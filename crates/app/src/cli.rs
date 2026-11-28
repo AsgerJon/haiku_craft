@@ -1,0 +1,582 @@
+//! Cli: the parsed command line.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use std::path::PathBuf;
+
+use crate::app_error::AppError;
+use crate::cli_mode::CliMode;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+/// The usage text, printed by `--help` and after a usage error.
+/// Own text, R133.
+pub const USAGE: &str = "\
+usage: haiku_craft [--help]
+       haiku_craft --headless --world <dir> [--seed <s>] --ticks <n>
+       haiku_craft --screenshot <out.png> [--seed <s>] [--size WxH]
+                   [--time <t>]
+       haiku_craft --gen-bench <n> [--seed <s>]";
+
+/// The flag that prints the usage text. Own addition, R130.
+const HELP_FLAG: &str = "--help";
+
+/// The flag that runs ticks in a world folder with no window.
+/// Own flag name, R133.
+const HEADLESS_FLAG: &str = "--headless";
+
+/// The flag that names the world folder for headless runs.
+/// Own flag name, R133.
+const WORLD_FLAG: &str = "--world";
+
+/// The flag that gives the seed text of a new world or the bench.
+/// Own flag name, R133.
+const SEED_FLAG: &str = "--seed";
+
+/// The flag that gives the number of ticks for a headless run.
+/// Own flag name, R133.
+const TICKS_FLAG: &str = "--ticks";
+
+/// The flag that names the PNG file a screenshot writes.
+/// Own flag name, R133.
+const SCREENSHOT_FLAG: &str = "--screenshot";
+
+/// The flag that gives the window size of a screenshot.
+/// Own flag name, R133.
+const SIZE_FLAG: &str = "--size";
+
+/// The flag that sets the world clock of a screenshot.
+/// Own flag name, R133.
+const TIME_FLAG: &str = "--time";
+
+/// The flag that times terrain generation for a number of chunks.
+/// Own flag name, R133.
+const GEN_BENCH_FLAG: &str = "--gen-bench";
+
+/// The flags that take no value.
+/// Own flag list, R133.
+const SWITCH_FLAGS: [&str; 2] = [HELP_FLAG, HEADLESS_FLAG];
+
+/// The flags that take a value.
+/// Own flag list, R133.
+const VALUE_FLAGS: [&str; 7] = [
+  WORLD_FLAG,
+  SEED_FLAG,
+  TICKS_FLAG,
+  SCREENSHOT_FLAG,
+  SIZE_FLAG,
+  TIME_FLAG,
+  GEN_BENCH_FLAG,
+];
+
+/// The flags that select a mode.
+/// Own flag list, R133.
+const MODE_FLAGS: [&str; 3] =
+  [HEADLESS_FLAG, SCREENSHOT_FLAG, GEN_BENCH_FLAG];
+
+/// The size text a `--size` value must have, in words.
+/// Own text, R133.
+const SIZE_EXPECTED: &str = "a size like 854x480";
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+/// The parsed command line: the mode and its settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cli {
+  /// The mode the command line selects.
+  mode: CliMode,
+}
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+impl Cli {
+  /// Parses the arguments that follow the program name.
+  ///
+  /// No arguments select the window. `--help` selects the usage text.
+  ///
+  /// # Errors
+  ///
+  /// The usage errors of `AppError`: an unknown, repeated, or valueless
+  /// flag, a value the flag does not accept, a flag that does not belong
+  /// to its mode, a mode flag missing its required flags, and two mode
+  /// flags together.
+  pub fn parse<I>(args: I) -> Result<Cli, AppError>
+  where
+    I: IntoIterator<Item = String>,
+  {
+    let flags = collect_flags(args)?;
+    let mode = mode_of(&flags)?;
+    Ok(Cli { mode })
+  }
+
+  /// The parsed mode, consuming the command line.
+  pub fn into_mode(self) -> CliMode {
+    self.mode
+  }
+}
+
+/// Splits the arguments into flags and their values.
+///
+/// A switch gets an empty value. A flag that takes a value takes the
+/// next argument, which must not itself start with `--`.
+fn collect_flags<I>(args: I) -> Result<Vec<(String, String)>, AppError>
+where
+  I: IntoIterator<Item = String>,
+{
+  let mut flags: Vec<(String, String)> = Vec::new();
+  let mut rest = args.into_iter();
+  while let Some(arg) = rest.next() {
+    if !arg.starts_with("--") {
+      return Err(AppError::UnexpectedArgument { arg });
+    }
+    if !is_known(&arg) {
+      return Err(AppError::UnknownFlag { flag: arg });
+    }
+    if has(&flags, &arg) {
+      return Err(AppError::RepeatedFlag { flag: arg });
+    }
+    let value = if VALUE_FLAGS.contains(&arg.as_str()) {
+      match rest.next() {
+        Some(value) if !value.starts_with("--") => value,
+        _ => return Err(AppError::MissingValue { flag: arg }),
+      }
+    } else {
+      String::new()
+    };
+    flags.push((arg, value));
+  }
+  Ok(flags)
+}
+
+/// Whether `flag` is one the program knows.
+fn is_known(flag: &str) -> bool {
+  SWITCH_FLAGS.contains(&flag) || VALUE_FLAGS.contains(&flag)
+}
+
+/// Whether `flags` holds `name`.
+fn has(flags: &[(String, String)], name: &str) -> bool {
+  flags.iter().any(|(flag, _)| flag == name)
+}
+
+/// The value given with `name`, when `flags` holds it.
+fn value_of<'a>(
+  flags: &'a [(String, String)],
+  name: &str,
+) -> Option<&'a str> {
+  flags
+    .iter()
+    .find(|(flag, _)| flag == name)
+    .map(|(_, value)| value.as_str())
+}
+
+/// The value given with `name`, which must be present.
+///
+/// # Errors
+///
+/// `AppError::MissingFlag` when `name` is not in `flags`.
+fn required<'a>(
+  flags: &'a [(String, String)],
+  name: &str,
+  mode: &str,
+) -> Result<&'a str, AppError> {
+  value_of(flags, name).ok_or_else(|| AppError::MissingFlag {
+    flag: name.to_string(),
+    mode: mode.to_string(),
+  })
+}
+
+/// Checks that every flag in `flags` is one of `allowed` for `mode`.
+///
+/// # Errors
+///
+/// `AppError::FlagNotAllowed` for the first flag that is not allowed.
+fn check_allowed(
+  flags: &[(String, String)],
+  mode: &str,
+  allowed: &[&str],
+) -> Result<(), AppError> {
+  for (flag, _) in flags {
+    if !allowed.contains(&flag.as_str()) {
+      return Err(AppError::FlagNotAllowed {
+        flag: flag.clone(),
+        mode: mode.to_string(),
+      });
+    }
+  }
+  Ok(())
+}
+
+/// Chooses the mode from the flags.
+///
+/// # Errors
+///
+/// The usage errors of the mode flags, `ConflictingModes` for two mode
+/// flags, and `NeedsMode` for flags given without a mode flag.
+fn mode_of(flags: &[(String, String)]) -> Result<CliMode, AppError> {
+  let Some((first, _)) = flags.first() else {
+    return Ok(CliMode::Window);
+  };
+  if has(flags, HELP_FLAG) {
+    return Ok(CliMode::Help);
+  }
+  let modes: Vec<&str> = MODE_FLAGS
+    .iter()
+    .copied()
+    .filter(|mode| has(flags, mode))
+    .collect();
+  match modes.as_slice() {
+    [one, two, ..] => Err(AppError::ConflictingModes {
+      first: one.to_string(),
+      second: two.to_string(),
+    }),
+    [HEADLESS_FLAG] => headless_mode(flags),
+    [SCREENSHOT_FLAG] => screenshot_mode(flags),
+    [GEN_BENCH_FLAG] => gen_bench_mode(flags),
+    _ => Err(AppError::NeedsMode {
+      flag: first.clone(),
+    }),
+  }
+}
+
+/// The headless mode from its flags.
+///
+/// # Errors
+///
+/// `MissingFlag` without `--world` or `--ticks`, and the value errors of
+/// those flags.
+fn headless_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
+  check_allowed(
+    flags,
+    HEADLESS_FLAG,
+    &[HEADLESS_FLAG, WORLD_FLAG, SEED_FLAG, TICKS_FLAG],
+  )?;
+  let world = required(flags, WORLD_FLAG, HEADLESS_FLAG)?;
+  let ticks = required(flags, TICKS_FLAG, HEADLESS_FLAG)?;
+  Ok(CliMode::Headless {
+    world: path_of(WORLD_FLAG, world)?,
+    seed: seed_of(flags)?,
+    ticks: parse_count(TICKS_FLAG, ticks)?,
+  })
+}
+
+/// The screenshot mode from its flags.
+///
+/// # Errors
+///
+/// The value errors of `--screenshot`, `--size`, and `--time`.
+fn screenshot_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
+  check_allowed(
+    flags,
+    SCREENSHOT_FLAG,
+    &[SCREENSHOT_FLAG, SEED_FLAG, SIZE_FLAG, TIME_FLAG],
+  )?;
+  let path = required(flags, SCREENSHOT_FLAG, SCREENSHOT_FLAG)?;
+  let size = value_of(flags, SIZE_FLAG).map(parse_size).transpose()?;
+  let time = value_of(flags, TIME_FLAG)
+    .map(|value| parse_count(TIME_FLAG, value))
+    .transpose()?;
+  Ok(CliMode::Screenshot {
+    path: path_of(SCREENSHOT_FLAG, path)?,
+    seed: seed_of(flags)?,
+    size,
+    time,
+  })
+}
+
+/// The bench mode from its flags.
+///
+/// # Errors
+///
+/// The value errors of `--gen-bench` and `--seed`.
+fn gen_bench_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
+  check_allowed(flags, GEN_BENCH_FLAG, &[GEN_BENCH_FLAG, SEED_FLAG])?;
+  let chunks = required(flags, GEN_BENCH_FLAG, GEN_BENCH_FLAG)?;
+  Ok(CliMode::GenBench {
+    chunks: parse_chunks(chunks)?,
+    seed: seed_of(flags)?,
+  })
+}
+
+/// Builds the error for a value that `flag` does not accept.
+fn bad_value(flag: &str, value: &str, expected: &str) -> AppError {
+  AppError::BadValue {
+    flag: flag.to_string(),
+    value: value.to_string(),
+    expected: expected.to_string(),
+  }
+}
+
+/// A path from a flag value, which must not be blank.
+///
+/// # Errors
+///
+/// `AppError::BadValue` for a blank value.
+fn path_of(flag: &str, value: &str) -> Result<PathBuf, AppError> {
+  if value.trim().is_empty() {
+    return Err(bad_value(flag, value, "a path that is not blank"));
+  }
+  Ok(PathBuf::from(value))
+}
+
+/// The seed text from `--seed`, when given. It must not be blank.
+///
+/// # Errors
+///
+/// `AppError::BadValue` for a blank seed.
+fn seed_of(flags: &[(String, String)]) -> Result<Option<String>, AppError> {
+  match value_of(flags, SEED_FLAG) {
+    None => Ok(None),
+    Some(text) if text.trim().is_empty() => {
+      Err(bad_value(SEED_FLAG, text, "a seed that is not blank"))
+    }
+    Some(text) => Ok(Some(text.to_string())),
+  }
+}
+
+/// A count of ticks or clock ticks, as a whole number from zero up.
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is not a whole number.
+fn parse_count(flag: &str, value: &str) -> Result<u64, AppError> {
+  value
+    .parse::<u64>()
+    .map_err(|_| bad_value(flag, value, "a whole number of ticks"))
+}
+
+/// A window size from `WxH`, with both sides at least 1.
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is not two positive numbers.
+fn parse_size(value: &str) -> Result<(u32, u32), AppError> {
+  let size_error = || bad_value(SIZE_FLAG, value, SIZE_EXPECTED);
+  let (w, h) = value.split_once('x').ok_or_else(size_error)?;
+  let width = w.parse::<u32>().map_err(|_| size_error())?;
+  let height = h.parse::<u32>().map_err(|_| size_error())?;
+  if width == 0 || height == 0 {
+    return Err(size_error());
+  }
+  Ok((width, height))
+}
+
+/// A bench chunk count, which must be at least 1.
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is not a whole number of 1 or more.
+fn parse_chunks(value: &str) -> Result<i32, AppError> {
+  value.parse::<i32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+    bad_value(GEN_BENCH_FLAG, value, "a whole number of chunks, 1 up")
+  })
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Parses `args` as if they followed the program name.
+  fn mode_of_args(args: &[&str]) -> Result<CliMode, AppError> {
+    let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    Cli::parse(owned).map(Cli::into_mode)
+  }
+
+  #[test]
+  fn no_arguments_open_the_window() {
+    let mode = mode_of_args(&[]).expect("no arguments parse");
+    assert_eq!(mode, CliMode::Window);
+  }
+
+  #[test]
+  fn help_flag_selects_the_usage_text() {
+    let mode = mode_of_args(&["--help"]).expect("help parses");
+    assert_eq!(mode, CliMode::Help);
+  }
+
+  #[test]
+  fn headless_takes_world_seed_and_ticks() {
+    let mode = mode_of_args(&[
+      "--headless",
+      "--world",
+      "saves/w1",
+      "--seed",
+      "7",
+      "--ticks",
+      "2400",
+    ])
+    .expect("headless parses");
+    assert_eq!(
+      mode,
+      CliMode::Headless {
+        world: PathBuf::from("saves/w1"),
+        seed: Some("7".to_string()),
+        ticks: 2400,
+      }
+    );
+  }
+
+  #[test]
+  fn headless_without_ticks_is_a_missing_flag() {
+    let result = mode_of_args(&["--headless", "--world", "w"]);
+    assert!(matches!(result, Err(AppError::MissingFlag { .. })));
+  }
+
+  #[test]
+  fn screenshot_takes_size_and_time() {
+    let mode = mode_of_args(&[
+      "--screenshot",
+      "shot.png",
+      "--size",
+      "640x360",
+      "--time",
+      "6000",
+    ])
+    .expect("screenshot parses");
+    assert_eq!(
+      mode,
+      CliMode::Screenshot {
+        path: PathBuf::from("shot.png"),
+        seed: None,
+        size: Some((640, 360)),
+        time: Some(6000),
+      }
+    );
+  }
+
+  #[test]
+  fn zero_size_side_is_a_bad_value() {
+    let result = mode_of_args(&["--screenshot", "a.png", "--size", "0x3"]);
+    assert!(matches!(result, Err(AppError::BadValue { .. })));
+  }
+
+  #[test]
+  fn world_flag_without_a_mode_is_an_error() {
+    let result = mode_of_args(&["--world", "w"]);
+    assert!(matches!(result, Err(AppError::NeedsMode { .. })));
+  }
+
+  #[test]
+  fn size_does_not_belong_to_headless() {
+    let result = mode_of_args(&[
+      "--headless",
+      "--world",
+      "w",
+      "--ticks",
+      "1",
+      "--size",
+      "2x2",
+    ]);
+    assert!(matches!(result, Err(AppError::FlagNotAllowed { .. })));
+  }
+
+  #[test]
+  fn unknown_flag_is_named() {
+    let result = mode_of_args(&["--nope"]);
+    match result {
+      Err(AppError::UnknownFlag { flag }) => assert_eq!(flag, "--nope"),
+      other => panic!("expected UnknownFlag, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn value_flag_followed_by_a_flag_has_no_value() {
+    let result = mode_of_args(&["--seed", "--ticks"]);
+    assert!(matches!(result, Err(AppError::MissingValue { .. })));
+  }
+
+  #[test]
+  fn repeated_flag_is_an_error() {
+    let result = mode_of_args(&["--gen-bench", "2", "--gen-bench", "3"]);
+    assert!(matches!(result, Err(AppError::RepeatedFlag { .. })));
+  }
+
+  #[test]
+  fn two_mode_flags_conflict() {
+    let result = mode_of_args(&["--gen-bench", "4", "--headless"]);
+    assert!(matches!(result, Err(AppError::ConflictingModes { .. })));
+  }
+
+  #[test]
+  fn zero_bench_chunks_is_a_bad_value() {
+    let result = mode_of_args(&["--gen-bench", "0"]);
+    assert!(matches!(result, Err(AppError::BadValue { .. })));
+  }
+
+  #[test]
+  fn negative_seed_is_passed_through() {
+    let mode = mode_of_args(&["--gen-bench", "2", "--seed", "-5"])
+      .expect("bench parses");
+    assert_eq!(
+      mode,
+      CliMode::GenBench {
+        chunks: 2,
+        seed: Some("-5".to_string()),
+      }
+    );
+  }
+
+  #[test]
+  fn stray_word_is_an_unexpected_argument() {
+    let result = mode_of_args(&["stray"]);
+    assert!(matches!(result, Err(AppError::UnexpectedArgument { .. })));
+  }
+
+  #[test]
+  fn value_flag_at_the_end_has_no_value() {
+    let result = mode_of_args(&["--gen-bench"]);
+    assert!(matches!(result, Err(AppError::MissingValue { .. })));
+  }
+
+  #[test]
+  fn blank_seed_is_a_bad_value() {
+    let result = mode_of_args(&["--gen-bench", "2", "--seed", " "]);
+    assert!(matches!(result, Err(AppError::BadValue { .. })));
+  }
+
+  #[test]
+  fn blank_world_path_is_a_bad_value() {
+    let result =
+      mode_of_args(&["--headless", "--world", " ", "--ticks", "1"]);
+    assert!(matches!(result, Err(AppError::BadValue { .. })));
+  }
+
+  #[test]
+  fn ticks_that_are_not_a_number_are_a_bad_value() {
+    let result =
+      mode_of_args(&["--headless", "--world", "w", "--ticks", "x"]);
+    assert!(matches!(result, Err(AppError::BadValue { .. })));
+  }
+
+  #[test]
+  fn size_without_a_separator_is_a_bad_value() {
+    let result = mode_of_args(&["--screenshot", "a.png", "--size", "640"]);
+    assert!(matches!(result, Err(AppError::BadValue { .. })));
+  }
+
+  #[test]
+  fn screenshot_without_options_leaves_them_unset() {
+    let mode = mode_of_args(&["--screenshot", "a.png"])
+      .expect("bare screenshot parses");
+    assert_eq!(
+      mode,
+      CliMode::Screenshot {
+        path: PathBuf::from("a.png"),
+        seed: None,
+        size: None,
+        time: None,
+      }
+    );
+  }
+}

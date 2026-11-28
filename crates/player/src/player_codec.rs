@@ -1,0 +1,798 @@
+//! ContentCodec for Player: the persisted player record (Spec 11.5,
+//! architecture 3.6 and 7).
+//!
+//! The record holds, in this order: the body (every public field and
+//! the body parameters), the inventory, the game modes, the abilities,
+//! health, absorption, food, experience, effects, sleep, respawn,
+//! pose, sprinting, sneaking, perspective, ticks since a swing, the
+//! death state, the score, and the last death position. Numbers are
+//! big-endian, booleans and presence flags are one byte (0 or 1), and
+//! enums are one-byte tags.
+//!
+//! Not saved, with the reason for each:
+//! - `menu`, `damage_window`, `mining`, and `using`: the record list of
+//!   Spec 11.5 (L5254) names what a player record holds, and none of
+//!   these is on it. A loaded player has no open menu, no hit window,
+//!   and no mining or item use in progress.
+//! - The body's private `sprinting`, `sneaking`, and `flying` flags:
+//!   `Player::tick` sets them again from the saved `Player::sprinting`,
+//!   `Player::sneaking`, and `Abilities::flying` before any movement
+//!   (architecture 3.6, `Body::travel` takes `flying` on every call).
+//! - `death_reported` and `last_hurt`: private to the player. `decode`
+//!   takes a dead player as already reported (R104), and `last_hurt`
+//!   is read only when a death is first reported.
+//! - `content`: the catalog, taken from the decode context instead.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use haiku_content::{Content, ContentCodec, DecodeContext, StatusEffect};
+use haiku_core::{BinReader, BinWriter, BlockPos, Codec, CodecError, Vec3};
+use haiku_items::PlayerInventory;
+
+use crate::abilities::Abilities;
+use crate::active_effects::ActiveEffects;
+use crate::body::Body;
+use crate::body_params::BodyParams;
+use crate::effect_instance::{EffectInstance, PHASE_PERIOD};
+use crate::experience::Experience;
+use crate::food_data::FoodData;
+use crate::game_mode::GameMode;
+use crate::perspective::Perspective;
+use crate::player::Player;
+use crate::pose::Pose;
+use crate::respawn_point::RespawnPoint;
+use crate::sleep_state::SleepState;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+/// Largest food level (architecture 4.8).
+const FOOD_LEVEL_MAX: i32 = 20;
+
+/// Largest food exhaustion (architecture 4.8).
+const EXHAUSTION_MAX: f32 = 40.0;
+
+/// Largest total experience, the largest i32 (architecture 4.8).
+const XP_TOTAL_MAX: u32 = i32::MAX as u32;
+
+/// Deepest hidden chain a record may hold (R104).
+const HIDDEN_DEPTH_MAX: u32 = 256;
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+impl ContentCodec for Player {
+  /// Writes the record in the field order of the module docs.
+  fn encode(&self, w: &mut BinWriter, content: &Content) {
+    encode_body(&self.body, w);
+    ContentCodec::encode(&self.inventory, w, content);
+    w.u8(self.game_mode.id());
+    match self.previous_game_mode {
+      Some(mode) => {
+        w.bool(true);
+        w.u8(mode.id());
+      }
+      None => w.bool(false),
+    }
+    encode_abilities(&self.abilities, w);
+    w.f32(self.health);
+    w.f32(self.absorption);
+    encode_food(&self.food, w);
+    encode_experience(&self.experience, w);
+    encode_effects(&self.effects, w);
+    encode_sleep(self.sleep, w);
+    match self.respawn {
+      Some(point) => {
+        w.bool(true);
+        Codec::encode(&point.pos, w);
+        w.f32(point.angle);
+      }
+      None => w.bool(false),
+    }
+    encode_pose(self.pose, w);
+    w.bool(self.sprinting);
+    w.bool(self.sneaking);
+    encode_perspective(self.perspective, w);
+    w.u32(self.ticks_since_swing);
+    w.bool(self.dead);
+    w.u32(self.death_ticks);
+    w.u32(self.score);
+    match self.last_death {
+      Some(pos) => {
+        w.bool(true);
+        Codec::encode(&pos, w);
+      }
+      None => w.bool(false),
+    }
+  }
+
+  /// Reads the record that `encode` wrote.
+  ///
+  /// Nothing is defaulted: a missing byte is an error, and so is a
+  /// value outside its domain. A dead player counts as reported (R104).
+  ///
+  /// # Errors
+  ///
+  /// Any `CodecError` from the reads, or `InvalidValue` for a game
+  /// mode id, pose, perspective, or sleep tag that names no value, a
+  /// health above the maximum, an effect repeated in the record, or a
+  /// number outside the range the game keeps it in.
+  fn decode(
+    r: &mut BinReader<'_>,
+    ctx: &mut DecodeContext,
+  ) -> Result<Player, CodecError> {
+    let body = decode_body(r)?;
+    let inventory = <PlayerInventory as ContentCodec>::decode(r, ctx)?;
+    let game_mode = decode_mode(r)?;
+    let previous_game_mode = if r.bool()? {
+      Some(decode_mode(r)?)
+    } else {
+      None
+    };
+    let abilities = decode_abilities(r)?;
+    let health = finite_f32(r, "player health")?;
+    let absorption = ranged_f32(r, "player absorption", 0.0, f32::MAX)?;
+    let food = decode_food(r)?;
+    let experience = decode_experience(r)?;
+    let effects = decode_effects(r)?;
+    let sleep = decode_sleep(r)?;
+    let respawn = if r.bool()? {
+      let pos = <BlockPos as Codec>::decode(r)?;
+      let angle = finite_f32(r, "respawn angle")?;
+      Some(RespawnPoint { pos, angle })
+    } else {
+      None
+    };
+    let pose = decode_pose(r)?;
+    let sprinting = r.bool()?;
+    let sneaking = r.bool()?;
+    let perspective = decode_perspective(r)?;
+    let ticks_since_swing = r.u32()?;
+    let dead = r.bool()?;
+    let death_ticks = r.u32()?;
+    let score = r.u32()?;
+    let last_death = if r.bool()? {
+      Some(<BlockPos as Codec>::decode(r)?)
+    } else {
+      None
+    };
+
+    let mut player = Player::new(body.pos, game_mode, ctx.content);
+    if !(0.0..=player.max_health()).contains(&health) {
+      let raw = u64::from(health.to_bits());
+      return Err(invalid("player health", raw));
+    }
+    player.body = body;
+    player.inventory = inventory;
+    player.previous_game_mode = previous_game_mode;
+    player.abilities = abilities;
+    player.health = health;
+    player.absorption = absorption;
+    player.food = food;
+    player.experience = experience;
+    player.effects = effects;
+    player.sleep = sleep;
+    player.respawn = respawn;
+    player.pose = pose;
+    player.sprinting = sprinting;
+    player.sneaking = sneaking;
+    player.perspective = perspective;
+    player.ticks_since_swing = ticks_since_swing;
+    player.dead = dead;
+    player.death_ticks = death_ticks;
+    player.score = score;
+    player.last_death = last_death;
+    player.set_death_reported(dead);
+    Ok(player)
+  }
+}
+
+/// A `CodecError::InvalidValue` for field `what` holding `value`.
+fn invalid(what: &'static str, value: u64) -> CodecError {
+  CodecError::InvalidValue { what, value }
+}
+
+/// Reads an `f32` that must lie within `lo` to `hi`, NaN excluded.
+fn ranged_f32(
+  r: &mut BinReader<'_>,
+  what: &'static str,
+  lo: f32,
+  hi: f32,
+) -> Result<f32, CodecError> {
+  let v = r.f32()?;
+  if (lo..=hi).contains(&v) {
+    Ok(v)
+  } else {
+    Err(invalid(what, u64::from(v.to_bits())))
+  }
+}
+
+/// Reads an `f32` that must be finite.
+fn finite_f32(
+  r: &mut BinReader<'_>,
+  what: &'static str,
+) -> Result<f32, CodecError> {
+  ranged_f32(r, what, f32::MIN, f32::MAX)
+}
+
+/// Reads an `f64` that must lie within `lo` to `hi`, NaN excluded.
+fn ranged_f64(
+  r: &mut BinReader<'_>,
+  what: &'static str,
+  lo: f64,
+  hi: f64,
+) -> Result<f64, CodecError> {
+  let v = r.f64()?;
+  if (lo..=hi).contains(&v) {
+    Ok(v)
+  } else {
+    Err(invalid(what, v.to_bits()))
+  }
+}
+
+/// Writes the body: every public field, then the body parameters.
+///
+/// The private movement flags are not written (see the module docs).
+fn encode_body(b: &Body, w: &mut BinWriter) {
+  Codec::encode(&b.pos, w);
+  Codec::encode(&b.prev_pos, w);
+  Codec::encode(&b.velocity, w);
+  w.f32(b.yaw);
+  w.f32(b.pitch);
+  w.f32(b.prev_yaw);
+  w.f32(b.prev_pitch);
+  w.bool(b.on_ground);
+  w.bool(b.horizontal_collision);
+  w.f64(b.fall_distance);
+  w.bool(b.in_water);
+  w.bool(b.in_lava);
+  w.bool(b.eyes_in_water);
+  w.bool(b.in_powder_snow);
+  w.i32(b.fire_ticks);
+  w.i32(b.frozen_ticks);
+  w.i32(b.air);
+  let p = &b.params;
+  w.f64(p.width);
+  w.f64(p.height);
+  w.f64(p.eye_height);
+  w.f64(p.gravity);
+  w.f64(p.step_height);
+  w.bool(p.fall_immune);
+  w.bool(p.fire_immune);
+}
+
+/// Reads the body, with the checks `Body::new` would otherwise assert.
+fn decode_body(r: &mut BinReader<'_>) -> Result<Body, CodecError> {
+  let pos = <Vec3 as Codec>::decode(r)?;
+  let prev_pos = <Vec3 as Codec>::decode(r)?;
+  let velocity = <Vec3 as Codec>::decode(r)?;
+  let yaw = finite_f32(r, "body yaw")?;
+  let pitch = finite_f32(r, "body pitch")?;
+  let prev_yaw = finite_f32(r, "body previous yaw")?;
+  let prev_pitch = finite_f32(r, "body previous pitch")?;
+  let on_ground = r.bool()?;
+  let horizontal_collision = r.bool()?;
+  let fall_distance = ranged_f64(r, "body fall", f64::MIN, f64::MAX)?;
+  let in_water = r.bool()?;
+  let in_lava = r.bool()?;
+  let eyes_in_water = r.bool()?;
+  let in_powder_snow = r.bool()?;
+  let fire_ticks = r.i32()?;
+  let frozen_ticks = r.i32()?;
+  let air = r.i32()?;
+  let params = decode_body_params(r)?;
+  let mut body = Body::new(pos, params);
+  body.prev_pos = prev_pos;
+  body.velocity = velocity;
+  body.yaw = yaw;
+  body.pitch = pitch;
+  body.prev_yaw = prev_yaw;
+  body.prev_pitch = prev_pitch;
+  body.on_ground = on_ground;
+  body.horizontal_collision = horizontal_collision;
+  body.fall_distance = fall_distance;
+  body.in_water = in_water;
+  body.in_lava = in_lava;
+  body.eyes_in_water = eyes_in_water;
+  body.in_powder_snow = in_powder_snow;
+  body.fire_ticks = fire_ticks;
+  body.frozen_ticks = frozen_ticks;
+  body.air = air;
+  Ok(body)
+}
+
+/// Reads the body parameters, in the domain `Body::new` asserts.
+fn decode_body_params(
+  r: &mut BinReader<'_>,
+) -> Result<BodyParams, CodecError> {
+  let width = ranged_f64(r, "body width", f64::MIN_POSITIVE, f64::MAX)?;
+  let height = ranged_f64(r, "body height", f64::MIN_POSITIVE, f64::MAX)?;
+  let eye_height = ranged_f64(r, "body eye height", 0.0, f64::MAX)?;
+  let gravity = ranged_f64(r, "body gravity", 0.0, f64::MAX)?;
+  let step_height = ranged_f64(r, "body step height", 0.0, f64::MAX)?;
+  let fall_immune = r.bool()?;
+  let fire_immune = r.bool()?;
+  Ok(BodyParams {
+    width,
+    height,
+    eye_height,
+    gravity,
+    step_height,
+    fall_immune,
+    fire_immune,
+  })
+}
+
+/// Writes a game mode as its id.
+fn decode_mode(r: &mut BinReader<'_>) -> Result<GameMode, CodecError> {
+  let id = r.u8()?;
+  GameMode::from_id(id)
+    .ok_or_else(|| invalid("player game mode", u64::from(id)))
+}
+
+/// Writes the six permissions in field order.
+fn encode_abilities(a: &Abilities, w: &mut BinWriter) {
+  w.bool(a.may_fly);
+  w.bool(a.flying);
+  w.bool(a.instabuild);
+  w.bool(a.invulnerable);
+  w.bool(a.may_build);
+  w.bool(a.infinite_materials);
+}
+
+/// Reads the six permissions, in field order.
+fn decode_abilities(r: &mut BinReader<'_>) -> Result<Abilities, CodecError> {
+  Ok(Abilities {
+    may_fly: r.bool()?,
+    flying: r.bool()?,
+    instabuild: r.bool()?,
+    invulnerable: r.bool()?,
+    may_build: r.bool()?,
+    infinite_materials: r.bool()?,
+  })
+}
+
+/// Writes the food level, saturation, exhaustion, and timer.
+fn encode_food(f: &FoodData, w: &mut BinWriter) {
+  w.i32(f.level);
+  w.f32(f.saturation);
+  w.f32(f.exhaustion);
+  w.u32(f.timer);
+}
+
+/// Reads the food, with the level, saturation, and exhaustion ranges.
+fn decode_food(r: &mut BinReader<'_>) -> Result<FoodData, CodecError> {
+  let level = r.i32()?;
+  if !(0..=FOOD_LEVEL_MAX).contains(&level) {
+    return Err(invalid("food level", level as u64));
+  }
+  let saturation = ranged_f32(r, "food saturation", 0.0, level as f32)?;
+  let exhaustion = ranged_f32(r, "food exhaustion", 0.0, EXHAUSTION_MAX)?;
+  let timer = r.u32()?;
+  Ok(FoodData {
+    level,
+    saturation,
+    exhaustion,
+    timer,
+  })
+}
+
+/// Writes the experience level, progress, and total.
+fn encode_experience(e: &Experience, w: &mut BinWriter) {
+  w.u32(e.level);
+  w.f32(e.progress);
+  w.u32(e.total);
+}
+
+/// Reads the experience, with the progress and total ranges.
+fn decode_experience(
+  r: &mut BinReader<'_>,
+) -> Result<Experience, CodecError> {
+  let level = r.u32()?;
+  let progress = ranged_f32(r, "experience progress", 0.0, 1.0)?;
+  let total = r.u32()?;
+  if total > XP_TOTAL_MAX {
+    return Err(invalid("experience total", u64::from(total)));
+  }
+  Ok(Experience {
+    level,
+    progress,
+    total,
+  })
+}
+
+/// Writes the count of active effects, then each one.
+fn encode_effects(effects: &ActiveEffects, w: &mut BinWriter) {
+  let all = effects.all();
+  let count = u32::try_from(all.len())
+    .expect("a player holds at most one effect per status effect");
+  w.u32(count);
+  for e in all {
+    encode_effect(e, w);
+  }
+}
+
+/// Reads the active effects, refusing a repeated effect.
+fn decode_effects(
+  r: &mut BinReader<'_>,
+) -> Result<ActiveEffects, CodecError> {
+  let count = r.u32()?;
+  if count as usize > StatusEffect::ALL.len() {
+    return Err(invalid("player effect count", u64::from(count)));
+  }
+  let mut effects = ActiveEffects::new();
+  for _ in 0..count {
+    let instance = decode_effect(r, 1)?;
+    if effects.get(instance.effect).is_some() {
+      let tag = effect_tag(instance.effect);
+      return Err(invalid("player effect repeated", u64::from(tag)));
+    }
+    effects.add(instance);
+  }
+  Ok(effects)
+}
+
+/// Writes one effect instance and the chain of hidden ones under it.
+fn encode_effect(e: &EffectInstance, w: &mut BinWriter) {
+  w.u8(effect_tag(e.effect));
+  w.u8(e.amplifier);
+  match e.duration {
+    Some(ticks) => {
+      w.bool(true);
+      w.u32(ticks);
+    }
+    None => w.bool(false),
+  }
+  w.bool(e.ambient);
+  w.bool(e.show_particles);
+  w.bool(e.show_icon);
+  match e.hidden.as_deref() {
+    Some(hidden) => {
+      w.bool(true);
+      encode_effect(hidden, w);
+    }
+    None => w.bool(false),
+  }
+  w.u32(e.elapsed);
+}
+
+/// Reads one effect instance; `depth` counts it and the ones above it.
+fn decode_effect(
+  r: &mut BinReader<'_>,
+  depth: u32,
+) -> Result<EffectInstance, CodecError> {
+  if depth > HIDDEN_DEPTH_MAX {
+    return Err(invalid("effect hidden depth", u64::from(depth)));
+  }
+  let effect = decode_status_effect(r)?;
+  let amplifier = r.u8()?;
+  let duration = if r.bool()? { Some(r.u32()?) } else { None };
+  let ambient = r.bool()?;
+  let show_particles = r.bool()?;
+  let show_icon = r.bool()?;
+  let hidden = if r.bool()? {
+    Some(Box::new(decode_effect(r, depth + 1)?))
+  } else {
+    None
+  };
+  let elapsed = r.u32()?;
+  if elapsed >= PHASE_PERIOD {
+    return Err(invalid("effect elapsed", u64::from(elapsed)));
+  }
+  Ok(EffectInstance {
+    effect,
+    amplifier,
+    duration,
+    ambient,
+    show_particles,
+    show_icon,
+    hidden,
+    elapsed,
+  })
+}
+
+/// The position of `effect` in `StatusEffect::ALL`, as a tag.
+fn effect_tag(effect: StatusEffect) -> u8 {
+  let at = StatusEffect::ALL.iter().position(|a| *a == effect);
+  let at = at.expect("every status effect is listed in ALL");
+  u8::try_from(at).expect("StatusEffect::ALL holds under 256 effects")
+}
+
+/// Reads a status effect tag through `StatusEffect::ALL`.
+fn decode_status_effect(
+  r: &mut BinReader<'_>,
+) -> Result<StatusEffect, CodecError> {
+  let tag = r.u8()?;
+  StatusEffect::ALL
+    .get(usize::from(tag))
+    .copied()
+    .ok_or_else(|| invalid("player effect kind", u64::from(tag)))
+}
+
+/// Writes the sleep state as a tag, then its fields.
+fn encode_sleep(sleep: SleepState, w: &mut BinWriter) {
+  match sleep {
+    SleepState::Awake => w.u8(0),
+    SleepState::Asleep { bed, ticks } => {
+      w.u8(1);
+      Codec::encode(&bed, w);
+      w.u32(ticks);
+    }
+    SleepState::Waking { ticks } => {
+      w.u8(2);
+      w.u32(ticks);
+    }
+  }
+}
+
+/// Reads the sleep state from its tag.
+fn decode_sleep(r: &mut BinReader<'_>) -> Result<SleepState, CodecError> {
+  match r.u8()? {
+    0 => Ok(SleepState::Awake),
+    1 => {
+      let bed = <BlockPos as Codec>::decode(r)?;
+      let ticks = r.u32()?;
+      Ok(SleepState::Asleep { bed, ticks })
+    }
+    2 => {
+      let ticks = r.u32()?;
+      Ok(SleepState::Waking { ticks })
+    }
+    other => Err(invalid("player sleep state", u64::from(other))),
+  }
+}
+
+/// Writes the pose as a tag.
+fn encode_pose(pose: Pose, w: &mut BinWriter) {
+  let tag: u8 = match pose {
+    Pose::Standing => 0,
+    Pose::Sneaking => 1,
+    Pose::Swimming => 2,
+    Pose::Sleeping => 3,
+    Pose::Dying => 4,
+  };
+  w.u8(tag);
+}
+
+/// Reads the pose from its tag.
+fn decode_pose(r: &mut BinReader<'_>) -> Result<Pose, CodecError> {
+  match r.u8()? {
+    0 => Ok(Pose::Standing),
+    1 => Ok(Pose::Sneaking),
+    2 => Ok(Pose::Swimming),
+    3 => Ok(Pose::Sleeping),
+    4 => Ok(Pose::Dying),
+    other => Err(invalid("player pose", u64::from(other))),
+  }
+}
+
+/// Writes the perspective as a tag.
+fn encode_perspective(perspective: Perspective, w: &mut BinWriter) {
+  let tag: u8 = match perspective {
+    Perspective::FirstPerson => 0,
+    Perspective::ThirdPersonBack => 1,
+    Perspective::ThirdPersonFront => 2,
+  };
+  w.u8(tag);
+}
+
+/// Reads the perspective from its tag.
+fn decode_perspective(
+  r: &mut BinReader<'_>,
+) -> Result<Perspective, CodecError> {
+  match r.u8()? {
+    0 => Ok(Perspective::FirstPerson),
+    1 => Ok(Perspective::ThirdPersonBack),
+    2 => Ok(Perspective::ThirdPersonFront),
+    other => Err(invalid("player perspective", u64::from(other))),
+  }
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::mining_state::MiningState;
+  use haiku_content::ItemKind;
+  use haiku_core::Direction;
+  use haiku_items::ItemStack;
+
+  fn content() -> &'static Content {
+    Content::get()
+  }
+
+  fn encode_bytes(p: &Player) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    ContentCodec::encode(p, &mut w, content());
+    w.into_bytes()
+  }
+
+  fn decode_bytes(bytes: &[u8]) -> Result<Player, CodecError> {
+    let mut r = BinReader::new(bytes);
+    let mut ctx = DecodeContext::new(content());
+    let player = <Player as ContentCodec>::decode(&mut r, &mut ctx)?;
+    r.finish()?;
+    Ok(player)
+  }
+
+  /// A player with non-default values in every persisted field.
+  fn busy_player() -> Player {
+    let feet = Vec3::new(10.5, 64.0, -3.25);
+    let mut p = Player::new(feet, GameMode::Creative, content());
+    p.body.prev_pos = Vec3::new(10.25, 64.0, -3.0);
+    p.body.velocity = Vec3::new(0.25, -0.5, 0.0);
+    p.body.yaw = 90.0;
+    p.body.pitch = -15.0;
+    p.body.prev_yaw = 80.0;
+    p.body.prev_pitch = -10.0;
+    p.body.on_ground = true;
+    p.body.horizontal_collision = true;
+    p.body.fall_distance = 2.5;
+    p.body.in_water = true;
+    p.body.eyes_in_water = true;
+    p.body.in_powder_snow = true;
+    p.body.fire_ticks = 40;
+    p.body.frozen_ticks = 7;
+    p.body.air = 120;
+    p.inventory.selected = 2;
+    let shears = ItemStack::of(ItemKind::Shears, 1, content());
+    *p.inventory.slot_mut(2) = Some(shears);
+    p.previous_game_mode = Some(GameMode::Survival);
+    p.abilities.flying = true;
+    p.health = 13.5;
+    p.absorption = 4.0;
+    p.food = FoodData {
+      level: 15,
+      saturation: 2.5,
+      exhaustion: 1.25,
+      timer: 33,
+    };
+    p.experience = Experience {
+      level: 7,
+      progress: 0.4,
+      total: 150,
+    };
+    let weaker = EffectInstance {
+      effect: StatusEffect::Regeneration,
+      amplifier: 0,
+      duration: None,
+      ambient: true,
+      show_particles: false,
+      show_icon: true,
+      hidden: None,
+      elapsed: 3,
+    };
+    let stronger = EffectInstance {
+      effect: StatusEffect::Regeneration,
+      amplifier: 1,
+      duration: Some(200),
+      ambient: false,
+      show_particles: true,
+      show_icon: false,
+      hidden: Some(Box::new(weaker)),
+      elapsed: 42,
+    };
+    p.effects.add(stronger);
+    p.effects.add(EffectInstance {
+      effect: StatusEffect::Absorption,
+      amplifier: 0,
+      duration: None,
+      ambient: false,
+      show_particles: true,
+      show_icon: true,
+      hidden: None,
+      elapsed: 299,
+    });
+    p.sleep = SleepState::Waking { ticks: 5 };
+    p.respawn = Some(RespawnPoint {
+      pos: BlockPos::new(5, 64, -2),
+      angle: 1.5,
+    });
+    p.pose = Pose::Swimming;
+    p.sprinting = true;
+    p.perspective = Perspective::ThirdPersonBack;
+    p.ticks_since_swing = 12;
+    p.dead = true;
+    p.death_ticks = 9;
+    p.score = 150;
+    p.last_death = Some(BlockPos::new(-4, 70, 9));
+    p.damage_window.invul_ticks = 10;
+    p.damage_window.hurt_flash = 4;
+    p.mining = Some(MiningState {
+      pos: BlockPos::new(1, 2, 3),
+      face: Direction::Up,
+      progress: 0.5,
+      ticks: 4,
+    });
+    p
+  }
+
+  #[test]
+  fn player_record_round_trips_persisted_values() {
+    let before = busy_player();
+    let bytes = encode_bytes(&before);
+    let after = decode_bytes(&bytes).expect("a written record decodes");
+    assert_eq!(encode_bytes(&after), bytes);
+    assert_eq!(after.body.pos, before.body.pos);
+    assert_eq!(after.body.prev_pos, before.body.prev_pos);
+    assert_eq!(after.body.velocity, before.body.velocity);
+    assert_eq!(after.body.yaw, 90.0);
+    assert_eq!(after.body.pitch, -15.0);
+    assert_eq!(after.body.fall_distance, 2.5);
+    assert_eq!(after.body.air, 120);
+    assert_eq!(after.body.params, before.body.params);
+    assert_eq!(after.inventory, before.inventory);
+    assert_eq!(after.game_mode, GameMode::Creative);
+    assert_eq!(after.previous_game_mode, Some(GameMode::Survival));
+    assert_eq!(after.abilities, before.abilities);
+    assert_eq!(after.health, 13.5);
+    assert_eq!(after.absorption, 4.0);
+    assert_eq!(after.food, before.food);
+    assert_eq!(after.experience, before.experience);
+    assert_eq!(after.effects, before.effects);
+    assert_eq!(after.sleep, before.sleep);
+    assert_eq!(after.respawn, before.respawn);
+    assert_eq!(after.pose, Pose::Swimming);
+    assert!(after.sprinting);
+    assert!(!after.sneaking);
+    assert_eq!(after.perspective, Perspective::ThirdPersonBack);
+    assert_eq!(after.ticks_since_swing, 12);
+    assert!(after.dead);
+    assert_eq!(after.death_ticks, 9);
+    assert_eq!(after.score, 150);
+    assert_eq!(after.last_death, Some(BlockPos::new(-4, 70, 9)));
+  }
+
+  #[test]
+  fn transient_state_is_not_restored() {
+    let before = busy_player();
+    assert!(before.mining.is_some());
+    let after = decode_bytes(&encode_bytes(&before)).expect("decodes");
+    assert!(after.menu.is_none());
+    assert!(after.mining.is_none());
+    assert!(after.using.is_none());
+    assert_eq!(after.damage_window.invul_ticks, 0);
+    assert_eq!(after.damage_window.hurt_flash, 0);
+  }
+
+  #[test]
+  fn truncated_or_empty_input_is_refused_not_defaulted() {
+    let bytes = encode_bytes(&busy_player());
+    let cut = &bytes[..bytes.len() - 1];
+    assert!(matches!(
+      decode_bytes(cut),
+      Err(CodecError::UnexpectedEnd { .. })
+    ));
+    assert!(matches!(
+      decode_bytes(&[]),
+      Err(CodecError::UnexpectedEnd { .. })
+    ));
+  }
+
+  #[test]
+  fn unknown_game_mode_id_is_refused() {
+    let p = busy_player();
+    let mut w = BinWriter::new();
+    encode_body(&p.body, &mut w);
+    ContentCodec::encode(&p.inventory, &mut w, content());
+    w.u8(9);
+    let bytes = w.into_bytes();
+    let err = decode_bytes(&bytes).err();
+    let expected = CodecError::InvalidValue {
+      what: "player game mode",
+      value: 9,
+    };
+    assert_eq!(err, Some(expected));
+  }
+}

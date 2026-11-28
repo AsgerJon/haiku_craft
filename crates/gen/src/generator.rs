@@ -1,0 +1,415 @@
+//! Generator: the chunk generation entry point.
+//!
+//! Contract: docs/architecture.md section 3.4.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use haiku_content::{
+  Biome, BlockKind, Content, FluidKind, RockKind, WoodType,
+};
+use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng, CHUNK_WIDTH};
+use haiku_world::{Chunk, ChunkRegion, ChunkStatus, World};
+
+use crate::aquifer::Aquifer;
+use crate::biome_source::BiomeSource;
+use crate::climate_sample::ClimateSample;
+use crate::feature_step::FeatureStep;
+use crate::noise_router::NoiseRouter;
+use crate::plant_patch::decorate_plants;
+use crate::surface_builder::SurfaceBuilder;
+use crate::terrain_shaper::{TerrainShaper, SEA_LEVEL};
+use crate::tree_kind::{decorate_trees, TreeKind};
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+/// Width of a biome cell in blocks (architecture section 4.3).
+const BIOME_CELL_WIDTH: i32 = 4;
+
+/// Biome cells along one side of a chunk (architecture section 4.3).
+const CELLS_PER_SIDE: u8 = 4;
+
+/// Salt of the bedrock roll, one draw per block (architecture 4.9).
+const BEDROCK_SALT: u64 = 40_000;
+
+/// Salt of the vegetal decoration stream of a chunk (architecture 4.9).
+const VEGETAL_SALT: u64 = 10_200;
+
+/// Largest Chebyshev distance searched for dry land (APPROX, R117).
+///
+/// The contract asks only for dry land near 0, 0 (architecture section
+/// 3.4), so this bound is ours (R117). Some seeds have no dry column
+/// within 256 blocks, so the bound is 1,024. It stops a search in a world
+/// with no dry land from running forever.
+const SPAWN_SEARCH_RADIUS: i32 = 1024;
+
+/// Reason given when no dry column lies within `SPAWN_SEARCH_RADIUS`
+/// (R117).
+const SPAWN_NOT_FOUND: &str =
+  "no dry land within SPAWN_SEARCH_RADIUS of the origin (R117)";
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+/// The chunk generator of one world (Spec 2.12).
+///
+/// Built once per seed and shared through `Arc`. Every method depends only
+/// on the seed and the position it is given, so the result does not depend
+/// on the order or the thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Generator {
+  /// The world seed, which keys every noise and random stream.
+  seed: i64,
+  /// The catalog the generated states resolve against.
+  content: &'static Content,
+  /// The seeded noise fields (Spec 2.2, APPROX).
+  router: NoiseRouter,
+  /// The height curves and density formula (Spec 2.3).
+  shaper: TerrainShaper,
+  /// The biome selection (Spec 2.5).
+  biomes: BiomeSource,
+  /// The underground fluids (Spec 2.4, APPROX).
+  aquifer: Aquifer,
+  /// The surface rules and the deepslate gradient (Spec 2.7).
+  surface: SurfaceBuilder,
+}
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+impl Generator {
+  /// The generator of the world with `seed`, reading blocks from `content`.
+  pub fn new(seed: i64, content: &'static Content) -> Generator {
+    Generator {
+      seed,
+      content,
+      router: NoiseRouter::new(seed),
+      shaper: TerrainShaper::new(),
+      biomes: BiomeSource::new(content),
+      aquifer: Aquifer::new(seed),
+      surface: SurfaceBuilder::new(seed),
+    }
+  }
+
+  /// The terrain of chunk `pos`, with status `Terrain` (Spec 2.12).
+  ///
+  /// Density decides solid and empty blocks, the aquifers fill the empty
+  /// ones with water, lava, or air, and the surface rules then rewrite
+  /// the stone of each column. Biome cells are set first, since the
+  /// surface rules read them.
+  ///
+  /// # Panics
+  ///
+  /// When the catalog lacks a block state this stage writes, which
+  /// `Content::build` rules out.
+  pub fn generate_terrain(&self, pos: ChunkPos) -> Chunk {
+    let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
+    for cz in 0..CELLS_PER_SIDE {
+      for cx in 0..CELLS_PER_SIDE {
+        let x = pos.min_block_x() + cell_offset(cx);
+        let z = pos.min_block_z() + cell_offset(cz);
+        let biome = self.biome_of_column(x, z);
+        chunk.set_biome(cx, cz, biome);
+      }
+    }
+    for lz in 0..CHUNK_WIDTH as u8 {
+      for lx in 0..CHUNK_WIDTH as u8 {
+        self.shape_column(&mut chunk, lx, lz);
+      }
+    }
+    self.surface.apply(&mut chunk, self.content);
+    chunk
+  }
+
+  /// Places the decoration steps of Spec 2.12 into the centre of `region`.
+  ///
+  /// The steps run in spec order, and the centre chunk ends with status
+  /// `Decorated`. Writes stay inside the region.
+  ///
+  /// # Panics
+  ///
+  /// When the region does not hold the centre chunk's columns, which a
+  /// region taken from the world always does.
+  pub fn decorate(&self, region: &mut ChunkRegion) {
+    let centre = region.center();
+    let (x0, z0) = (centre.min_block_x(), centre.min_block_z());
+    let mut biomes = Vec::new();
+    for cz in 0..CELLS_PER_SIDE {
+      for cx in 0..CELLS_PER_SIDE {
+        let at =
+          BlockPos::new(x0 + cell_offset(cx), 0, z0 + cell_offset(cz));
+        biomes.push(region.biome(at));
+      }
+    }
+    let per_row = usize::from(CELLS_PER_SIDE);
+    let temperature = |at: BlockPos| -> f64 {
+      let col = cell_index(x0, at.x);
+      let row = cell_index(z0, at.z);
+      let biome = biomes[row * per_row + col];
+      let frozen = self.router.frozen(at.x, at.z);
+      f64::from(self.biomes.temperature(biome, at, frozen))
+    };
+    let vegetal = |region: &mut ChunkRegion, seed: i64| {
+      let centre = region.center();
+      let mut rng = Rng::for_chunk(seed, VEGETAL_SALT, centre);
+      let grass = self.router.grass(
+        centre.min_block_x() + CHUNK_WIDTH / 2,
+        centre.min_block_z() + CHUNK_WIDTH / 2,
+      );
+      decorate_trees(region, &mut rng);
+      decorate_plants(region, grass, &mut rng);
+    };
+    for step in FeatureStep::ALL {
+      step.run(region, self.seed, &temperature, &vegetal);
+    }
+    region.center_chunk_mut().status = ChunkStatus::Decorated;
+  }
+
+  /// The biome at column (`x`, `z`), the same at every height (Spec 2.5).
+  ///
+  /// The biome is chosen once per 4 by 4 cell, so every column of a cell
+  /// gets the cell's biome. Height does not change the biome, since v1 has
+  /// no cave biomes and depth is ignored (decision R7).
+  pub fn biome_at(&self, x: i32, _y: i32, z: i32) -> Biome {
+    self.biome_of_column(x, z)
+  }
+
+  /// The climate at a block position, for the F3 overlay (Spec 2.5.1).
+  pub fn climate_at(&self, x: i32, y: i32, z: i32) -> ClimateSample {
+    self.router.climate(BlockPos::new(x, y, z))
+  }
+
+  /// A standing position on dry land near the origin (architecture 3.4).
+  ///
+  /// The search walks outward in square rings and takes the first column
+  /// whose surface lies above sea level. The result is the air block
+  /// over that surface.
+  ///
+  /// # Panics
+  ///
+  /// When no dry column lies within `SPAWN_SEARCH_RADIUS` of the origin.
+  pub fn find_spawn(&self) -> BlockPos {
+    self
+      .spawn_within(SPAWN_SEARCH_RADIUS)
+      .expect(SPAWN_NOT_FOUND)
+  }
+
+  /// The first dry column in rings up to `radius`, or `None` if no ring
+  /// holds one.
+  ///
+  /// The rings are the same as in `find_spawn`, so a larger radius only
+  /// appends rings and never changes the spawn of a smaller one.
+  fn spawn_within(&self, radius: i32) -> Option<BlockPos> {
+    for r in 0..=radius {
+      for (x, z) in ring(r) {
+        let surface = self.shaper.preliminary_surface(&self.router, x, z);
+        if surface > SEA_LEVEL {
+          return Some(BlockPos::new(x, surface + 1, z));
+        }
+      }
+    }
+    None
+  }
+
+  /// Replaces the sapling at `pos` with a tree of its wood (L1679).
+  ///
+  /// Returns false and changes nothing unless `world` still holds
+  /// `Sapling(wood)` at `pos`, and every cell of the tree is loaded,
+  /// inside the height range, and replaceable (2.10.2). The rng is
+  /// drawn only once the sapling is confirmed.
+  ///
+  /// # Panics
+  ///
+  /// When the catalog lacks a row the tree writes, or a write fails after
+  /// every cell was checked (R52).
+  pub fn grow_tree(
+    &self,
+    world: &mut World,
+    pos: BlockPos,
+    wood: WoodType,
+    rng: &mut Rng,
+  ) -> bool {
+    let Some(state) = world.block(pos) else {
+      return false;
+    };
+    if self.content.blocks.kind_of(state) != BlockKind::Sapling(wood) {
+      return false;
+    }
+    let kind = TreeKind::grown_from(wood, rng);
+    kind.place(world, self.content, pos, Some(wood), rng)
+  }
+
+  /// The biome of the cell that holds column (`x`, `z`).
+  fn biome_of_column(&self, x: i32, z: i32) -> Biome {
+    let climate = self.router.column_climate(cell_centre(x), cell_centre(z));
+    self.biomes.biome(&climate)
+  }
+
+  /// Writes the shaped blocks of column (`lx`, `lz`) of `chunk`.
+  ///
+  /// Air is the chunk's starting state, so an empty position writes
+  /// nothing.
+  fn shape_column(&self, chunk: &mut Chunk, lx: u8, lz: u8) {
+    let heights = DimensionHeights::OVERWORLD;
+    let x = chunk.pos.min_block_x() + i32::from(lx);
+    let z = chunk.pos.min_block_z() + i32::from(lz);
+    let column = self.router.column_climate(x, z);
+    let jagged = self.router.jagged(x, z);
+    let surface = self.shaper.preliminary_surface(&self.router, x, z);
+    for y in heights.min_y..=heights.max_y() {
+      let at = BlockPos::new(x, y, z);
+      let here = column.clone().with_height(y);
+      let base = self.router.base_noise(at);
+      let density = self.shaper.density(y, &here, jagged, base);
+      let kind = if self.bedrock_at(at) {
+        Some(BlockKind::Bedrock)
+      } else if density > 0.0 {
+        Some(BlockKind::Rock(RockKind::Stone))
+      } else {
+        self.empty_kind(at, &here, surface)
+      };
+      if let Some(kind) = kind {
+        let state = self.content.blocks.default_state(kind);
+        chunk.set_raw(lx, y, lz, state, self.content);
+      }
+    }
+  }
+
+  /// The block of a position that the density left empty (Spec 2.4).
+  ///
+  /// `None` means the position is air.
+  fn empty_kind(
+    &self,
+    at: BlockPos,
+    climate: &ClimateSample,
+    surface: i32,
+  ) -> Option<BlockKind> {
+    match self.aquifer.fluid_at(at, climate, surface) {
+      None => Some(BlockKind::Rock(RockKind::Stone)),
+      Some(None) => None,
+      Some(Some(FluidKind::Water)) => Some(BlockKind::Water),
+      Some(Some(FluidKind::Lava)) => Some(BlockKind::Lava),
+    }
+  }
+
+  /// Whether the unbreakable bottom layer takes `at` (Spec 2.1.1, L426).
+  fn bedrock_at(&self, at: BlockPos) -> bool {
+    let chance = TerrainShaper::bedrock_chance(at.y);
+    chance > 0.0
+      && Rng::for_block(self.seed, BEDROCK_SALT, at).chance(chance)
+  }
+}
+
+/// Local offset of biome cell `index` from the chunk's west or north edge.
+///
+/// The offset is the cell's start plus half a cell, so the column sits at
+/// the cell's centre.
+fn cell_offset(index: u8) -> i32 {
+  i32::from(index) * BIOME_CELL_WIDTH + BIOME_CELL_WIDTH / 2
+}
+
+/// The centre column of the biome cell that holds `v`.
+fn cell_centre(v: i32) -> i32 {
+  v.div_euclid(BIOME_CELL_WIDTH) * BIOME_CELL_WIDTH + BIOME_CELL_WIDTH / 2
+}
+
+/// The index of the biome cell that holds `v` in a chunk starting at
+/// `origin`.
+///
+/// # Panics
+///
+/// When `v` lies outside the chunk's columns.
+fn cell_index(origin: i32, v: i32) -> usize {
+  let offset = v - origin;
+  let cell = offset.div_euclid(BIOME_CELL_WIDTH);
+  assert!(
+    (0..i32::from(CELLS_PER_SIDE)).contains(&cell),
+    "column {v} lies outside the centre chunk"
+  );
+  usize::try_from(cell).expect("cell index is in 0..CELLS_PER_SIDE")
+}
+
+/// The columns at Chebyshev distance `radius` from the origin.
+fn ring(radius: i32) -> Vec<(i32, i32)> {
+  if radius == 0 {
+    return vec![(0, 0)];
+  }
+  let mut out = Vec::new();
+  for d in -radius..=radius {
+    out.push((d, -radius));
+    out.push((d, radius));
+  }
+  for d in (-radius + 1)..radius {
+    out.push((-radius, d));
+    out.push((radius, d));
+  }
+  out
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use haiku_content::Content;
+  use haiku_core::ChunkPos;
+  use haiku_world::ChunkStatus;
+
+  use super::{ring, Generator};
+  use crate::terrain_shaper::SEA_LEVEL;
+
+  /// A generator for `seed` over the shared catalog.
+  fn generator(seed: i64) -> Generator {
+    Generator::new(seed, Content::get())
+  }
+
+  #[test]
+  fn terrain_is_the_same_on_every_call() {
+    let g = generator(7);
+    let pos = ChunkPos::new(3, -2);
+    let first = g.generate_terrain(pos);
+    assert_eq!(first.status, ChunkStatus::Terrain);
+    assert_eq!(first, g.generate_terrain(pos));
+  }
+
+  #[test]
+  fn spawn_is_above_sea_level() {
+    let spawn = generator(7).find_spawn();
+    assert!(spawn.y > SEA_LEVEL, "spawn {spawn:?} is under water");
+  }
+
+  #[test]
+  fn spawn_is_found_past_the_old_radius() {
+    // The radius before R117, which left some seeds without a spawn.
+    const OLD_RADIUS: i32 = 256;
+    // Seed 10 is the known seed with no dry land within OLD_RADIUS.
+    let seed: i64 = 10;
+    assert!(
+      generator(seed).spawn_within(OLD_RADIUS).is_none(),
+      "seed {seed} has dry land within {OLD_RADIUS} blocks"
+    );
+    let spawn = generator(seed).find_spawn();
+    assert!(spawn.y > SEA_LEVEL, "spawn {spawn:?} is under water");
+    let reach = spawn.x.abs().max(spawn.z.abs());
+    assert!(reach > OLD_RADIUS, "seed {seed}: spawn {spawn:?} is near");
+  }
+
+  #[test]
+  fn biome_ignores_height() {
+    let g = generator(11);
+    assert_eq!(g.biome_at(40, 0, -9), g.biome_at(40, 200, -9));
+  }
+
+  #[test]
+  fn rings_hold_each_column_once() {
+    let cells = ring(2);
+    assert_eq!(cells.len(), 16);
+    assert!(cells.iter().all(|&(x, z)| x.abs().max(z.abs()) == 2));
+  }
+}

@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local Minecraft client jar (game asset, never committed)
+minecraft-26.3-client.jar
+
+# Local archive of the project and client jar (never committed)
+haiku_craft-archive-2026-11-26.zip

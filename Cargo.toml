@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# 1.89 is the first release with std::fs::File::try_lock, which the
+# session lock of haiku_save needs (docs/architecture.md, Risks R1).
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+# Internal crates, declared once (docs/architecture.md section 2).
+haiku_core = { path = "crates/core" }
+haiku_content = { path = "crates/content" }
+haiku_world = { path = "crates/world" }
+haiku_gen = { path = "crates/gen" }
+haiku_items = { path = "crates/items" }
+haiku_player = { path = "crates/player" }
+haiku_mobs = { path = "crates/mobs" }
+haiku_save = { path = "crates/save" }
+haiku_render = { path = "crates/render" }
+haiku_game = { path = "crates/game" }
+# External crates. Nothing else without a reason recorded under Risks.
+png = "0.17"
+winit = "0.30"
+softbuffer = "0.4"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

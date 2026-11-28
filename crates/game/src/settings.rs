@@ -1,0 +1,488 @@
+//! Settings: the options file values and their defaults (12.9).
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use crate::action::Action;
+use crate::game_error::GameError;
+use crate::key::Key;
+use crate::key_bindings::KeyBindings;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+/// The smallest field of view on the slider, in degrees (L5917).
+pub const MIN_FOV: f32 = 30.0;
+
+/// The largest field of view on the slider, in degrees (L5917).
+pub const MAX_FOV: f32 = 110.0;
+
+/// The field of view at the default, in degrees (L5917).
+const DEFAULT_FOV: f32 = 70.0;
+
+/// The smallest render distance, in chunks (L5774).
+pub const MIN_RENDER_DISTANCE: u32 = 2;
+
+/// The largest render distance, in chunks (L5774).
+pub const MAX_RENDER_DISTANCE: u32 = 32;
+
+/// The render distance at the default, in chunks (L5774).
+const DEFAULT_RENDER_DISTANCE: u32 = 12;
+
+/// The GUI scale at the default, where 0 means Auto (L5772).
+const DEFAULT_GUI_SCALE: u32 = 0;
+
+/// The percentage shown for a sensitivity fraction of 1 (L5802).
+pub const SENSITIVITY_PERCENT: f32 = 200.0;
+
+/// The mouse sensitivity fraction at the default (R20, L5802).
+const DEFAULT_SENSITIVITY: f32 = 0.25;
+
+/// The smallest value of a slider fraction (L5402).
+const MIN_FRACTION: f32 = 0.0;
+
+/// The largest value of a slider fraction (L5402).
+const MAX_FRACTION: f32 = 1.0;
+
+/// The brightness fraction at the default, 50 percent (L5976).
+const DEFAULT_GAMMA: f32 = 0.5;
+
+/// The internal render scale at the default (R22).
+const DEFAULT_RENDER_SCALE: u32 = 1;
+
+/// The largest internal render scale the file may hold (R22, own
+/// tunable: the spec has no render scale).
+const MAX_RENDER_SCALE: u32 = 4;
+
+/// The slope of the look factor base (L5802, inferred).
+const LOOK_SLOPE: f32 = 0.6;
+
+/// The offset of the look factor base (L5802, inferred).
+const LOOK_OFFSET: f32 = 0.2;
+
+/// The scale of the cubed look factor (L5802, inferred).
+const LOOK_SCALE: f32 = 8.0;
+
+/// The value of a key bind line that leaves the action unbound (R113).
+const UNBOUND: &str = "unbound";
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+/// The values of the options file (12.9, 12.9.8).
+///
+/// The options screens show the subset of 12.9: field of view, render
+/// distance, GUI scale, mouse sensitivity, and the key binds. The other
+/// fields are read by haiku_render and by the game, and have no screen
+/// of their own (R63).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+  /// Field of view in degrees, from `MIN_FOV` to `MAX_FOV` (L5917).
+  pub fov_degrees: f32,
+  /// Render distance in chunks (L5774).
+  pub render_distance: u32,
+  /// GUI scale, where 0 is Auto and larger values are whole numbers
+  /// (L5772, 12.1.1). The game clamps it to the window's maximum.
+  pub gui_scale: u32,
+  /// Mouse sensitivity as a fraction; it is shown as this times
+  /// `SENSITIVITY_PERCENT` percent (L5802, R20).
+  pub sensitivity: f32,
+  /// Whether the horizontal mouse axis is inverted (L5802).
+  pub invert_x: bool,
+  /// Whether the vertical mouse axis is inverted (L5802).
+  pub invert_y: bool,
+  /// Whether the view bobs while walking (L5812).
+  pub view_bobbing: bool,
+  /// How much effects change the field of view, 0 to 1 (L5812).
+  pub fov_effects: f32,
+  /// How much the camera shakes when hurt, 0 to 1 (L5812).
+  pub damage_tilt: f32,
+  /// Whether the debug overlay shows less text (L5808).
+  pub reduced_debug_info: bool,
+  /// Whether the game pauses when the window loses focus (L5824).
+  pub pause_on_lost_focus: bool,
+  /// Whether F3 and H show advanced tooltips (L5824, R65).
+  pub advanced_tooltips: bool,
+  /// Brightness as a fraction from 0 to 1 (L5976). The field keeps the
+  /// name of the contract; the options screens call it brightness.
+  pub gamma: f32,
+  /// Whether smooth lighting is on (L5778).
+  pub smooth_lighting: bool,
+  /// Whether clouds are drawn fancy (L5780).
+  pub fancy_clouds: bool,
+  /// The internal render scale, from 1 to `MAX_RENDER_SCALE`. Only the
+  /// options file holds it (R22).
+  pub render_scale: u32,
+}
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+impl Settings {
+  /// The defaults of Spec 12.9 and of the decision rows.
+  pub fn defaults() -> Settings {
+    Settings {
+      fov_degrees: DEFAULT_FOV,
+      render_distance: DEFAULT_RENDER_DISTANCE,
+      gui_scale: DEFAULT_GUI_SCALE,
+      sensitivity: DEFAULT_SENSITIVITY,
+      invert_x: false,
+      invert_y: false,
+      view_bobbing: true,
+      fov_effects: 1.0,
+      damage_tilt: 1.0,
+      reduced_debug_info: false,
+      pause_on_lost_focus: true,
+      advanced_tooltips: false,
+      gamma: DEFAULT_GAMMA,
+      smooth_lighting: true,
+      fancy_clouds: true,
+      render_scale: DEFAULT_RENDER_SCALE,
+    }
+  }
+
+  /// The mouse look factor, `(0.6 s + 0.2)^3 * 8` for the sensitivity
+  /// fraction `s` (L5802, inferred).
+  ///
+  /// The game multiplies it by the degrees per mouse count (R20).
+  pub fn look_factor(&self) -> f32 {
+    let base = LOOK_SLOPE * self.sensitivity + LOOK_OFFSET;
+    base * base * base * LOOK_SCALE
+  }
+
+  /// Reads the options file at `path`, and the key binds it holds into
+  /// `b`.
+  ///
+  /// A missing file gives the defaults and the default bindings. A key
+  /// the file does not name keeps its default. A line without `=`, an
+  /// unknown name, a repeated name, a value out of range, or a key name
+  /// that is not a key is an error that names the line.
+  ///
+  /// # Errors
+  ///
+  /// `GameError::Io` when the file exists but cannot be read, and
+  /// `GameError::Settings` for the first bad line.
+  pub fn load(
+    path: &Path,
+    b: &mut KeyBindings,
+  ) -> Result<Settings, GameError> {
+    let text = match fs::read_to_string(path) {
+      Ok(text) => text,
+      Err(source) if source.kind() == ErrorKind::NotFound => {
+        *b = KeyBindings::new();
+        return Ok(Settings::defaults());
+      }
+      Err(source) => {
+        return Err(GameError::Io {
+          path: path.to_path_buf(),
+          source,
+        });
+      }
+    };
+    let (settings, bindings) = parse(&text)?;
+    *b = bindings;
+    Ok(settings)
+  }
+
+  /// Writes the options and the bindings `b` to the file at `path`.
+  ///
+  /// # Errors
+  ///
+  /// `GameError::Io` when the file cannot be written.
+  pub fn save(&self, path: &Path, b: &KeyBindings) -> Result<(), GameError> {
+    fs::write(path, self.render(b)).map_err(|source| GameError::Io {
+      path: path.to_path_buf(),
+      source,
+    })
+  }
+
+  /// The file text: one `name=value` line per setting, then one
+  /// `key_<action>=<key>` line per action.
+  fn render(&self, b: &KeyBindings) -> String {
+    let mut lines = vec![
+      format!("fov={}", self.fov_degrees),
+      format!("render_distance={}", self.render_distance),
+      format!("gui_scale={}", self.gui_scale),
+      format!("sensitivity={}", self.sensitivity),
+      format!("invert_x={}", self.invert_x),
+      format!("invert_y={}", self.invert_y),
+      format!("view_bobbing={}", self.view_bobbing),
+      format!("fov_effects={}", self.fov_effects),
+      format!("damage_tilt={}", self.damage_tilt),
+      format!("reduced_debug_info={}", self.reduced_debug_info),
+      format!("pause_on_lost_focus={}", self.pause_on_lost_focus),
+      format!("advanced_tooltips={}", self.advanced_tooltips),
+      format!("gamma={}", self.gamma),
+      format!("smooth_lighting={}", self.smooth_lighting),
+      format!("fancy_clouds={}", self.fancy_clouds),
+      format!("render_scale={}", self.render_scale),
+    ];
+    lines.extend(b.iter().map(|(action, key)| {
+      let key_name = key.map_or(UNBOUND, Key::name);
+      format!("key_{}={key_name}", action.name())
+    }));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+  }
+}
+
+/// Parses the text of an options file into settings and bindings.
+///
+/// Settings the text does not name keep their defaults. A blank line
+/// is skipped.
+fn parse(text: &str) -> Result<(Settings, KeyBindings), GameError> {
+  let mut settings = Settings::defaults();
+  let mut bindings = KeyBindings::new();
+  let mut seen: HashSet<&str> = HashSet::new();
+  for (index, raw) in text.lines().enumerate() {
+    let line = index + 1;
+    if raw.trim().is_empty() {
+      continue;
+    }
+    let Some((name, value)) = raw.split_once('=') else {
+      return Err(settings_error(line, "expected name=value"));
+    };
+    let (name, value) = (name.trim(), value.trim());
+    if !seen.insert(name) {
+      return Err(settings_error(line, &format!("{name} repeats")));
+    }
+    if let Err(reason) = apply(&mut settings, &mut bindings, name, value) {
+      return Err(settings_error(line, &reason));
+    }
+  }
+  Ok((settings, bindings))
+}
+
+/// Applies one `name=value` line to the settings or the bindings.
+///
+/// # Errors
+///
+/// The reason the line is rejected: an unknown name, or a value that is
+/// malformed or out of range.
+fn apply(
+  settings: &mut Settings,
+  bindings: &mut KeyBindings,
+  name: &str,
+  value: &str,
+) -> Result<(), String> {
+  if let Some(action_name) = name.strip_prefix("key_") {
+    let action = Action::from_name(action_name)
+      .ok_or_else(|| format!("unknown action {action_name}"))?;
+    let key = if value == UNBOUND {
+      None
+    } else {
+      Some(
+        Key::from_name(value)
+          .ok_or_else(|| format!("unknown key {value}"))?,
+      )
+    };
+    bindings.set(action, key);
+    return Ok(());
+  }
+  match name {
+    "fov" => {
+      settings.fov_degrees = parse_f32_in(value, MIN_FOV, MAX_FOV)?;
+    }
+    "render_distance" => {
+      settings.render_distance =
+        parse_u32_in(value, MIN_RENDER_DISTANCE, MAX_RENDER_DISTANCE)?;
+    }
+    "gui_scale" => {
+      settings.gui_scale = parse_u32_in(value, 0, u32::MAX)?;
+    }
+    "sensitivity" => {
+      settings.sensitivity =
+        parse_f32_in(value, MIN_FRACTION, MAX_FRACTION)?;
+    }
+    "invert_x" => settings.invert_x = parse_bool(value)?,
+    "invert_y" => settings.invert_y = parse_bool(value)?,
+    "view_bobbing" => settings.view_bobbing = parse_bool(value)?,
+    "fov_effects" => {
+      settings.fov_effects =
+        parse_f32_in(value, MIN_FRACTION, MAX_FRACTION)?;
+    }
+    "damage_tilt" => {
+      settings.damage_tilt =
+        parse_f32_in(value, MIN_FRACTION, MAX_FRACTION)?;
+    }
+    "reduced_debug_info" => {
+      settings.reduced_debug_info = parse_bool(value)?;
+    }
+    "pause_on_lost_focus" => {
+      settings.pause_on_lost_focus = parse_bool(value)?;
+    }
+    "advanced_tooltips" => {
+      settings.advanced_tooltips = parse_bool(value)?;
+    }
+    "gamma" => {
+      settings.gamma = parse_f32_in(value, MIN_FRACTION, MAX_FRACTION)?;
+    }
+    "smooth_lighting" => settings.smooth_lighting = parse_bool(value)?,
+    "fancy_clouds" => settings.fancy_clouds = parse_bool(value)?,
+    "render_scale" => {
+      settings.render_scale = parse_u32_in(value, 1, MAX_RENDER_SCALE)?;
+    }
+    _ => return Err(format!("unknown setting {name}")),
+  }
+  Ok(())
+}
+
+/// Reads a finite number from `value` that lies in `min` to `max`.
+fn parse_f32_in(value: &str, min: f32, max: f32) -> Result<f32, String> {
+  let parsed: f32 = value
+    .parse()
+    .map_err(|_| format!("{value} is not a number"))?;
+  if !parsed.is_finite() || parsed < min || parsed > max {
+    return Err(format!("{value} is outside {min} to {max}"));
+  }
+  Ok(parsed)
+}
+
+/// Reads a whole number from `value` that lies in `min` to `max`.
+fn parse_u32_in(value: &str, min: u32, max: u32) -> Result<u32, String> {
+  let parsed: u32 = value
+    .parse()
+    .map_err(|_| format!("{value} is not a whole number"))?;
+  if parsed < min || parsed > max {
+    return Err(format!("{value} is outside {min} to {max}"));
+  }
+  Ok(parsed)
+}
+
+/// Reads `true` or `false` from `value`.
+fn parse_bool(value: &str) -> Result<bool, String> {
+  match value {
+    "true" => Ok(true),
+    "false" => Ok(false),
+    _ => Err(format!("{value} is not true or false")),
+  }
+}
+
+/// The error for a bad line `line`, with its reason.
+fn settings_error(line: usize, reason: &str) -> GameError {
+  GameError::Settings {
+    line,
+    reason: reason.to_string(),
+  }
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The line a bad options text is rejected at.
+  fn rejected_line(text: &str) -> usize {
+    match parse(text) {
+      Err(GameError::Settings { line, .. }) => line,
+      Err(_) => panic!("expected a Settings error"),
+      Ok(_) => panic!("expected the text to be rejected"),
+    }
+  }
+
+  #[test]
+  fn spec_12_9_defaults_match_the_options_screens() {
+    let s = Settings::defaults();
+    assert_eq!(s.fov_degrees, 70.0);
+    assert_eq!(s.render_distance, 12);
+    assert_eq!(s.gui_scale, 0);
+    assert_eq!(s.sensitivity, 0.25);
+    assert!(!s.invert_x && !s.invert_y);
+    assert!(s.view_bobbing && s.smooth_lighting && s.fancy_clouds);
+    assert_eq!(s.gamma, 0.5);
+    assert!(s.pause_on_lost_focus);
+    assert!(!s.advanced_tooltips);
+  }
+
+  #[test]
+  fn spec_12_9_4_look_factor_at_the_default_sensitivity() {
+    // (0.6 * 0.25 + 0.2)^3 * 8 = 0.35^3 * 8
+    let expected = 0.35_f32 * 0.35 * 0.35 * 8.0;
+    assert!((Settings::defaults().look_factor() - expected).abs() < 1e-6);
+  }
+
+  #[test]
+  fn spec_12_9_round_trip_keeps_every_value() {
+    let mut s = Settings::defaults();
+    s.fov_degrees = 90.5;
+    s.render_distance = 20;
+    s.gui_scale = 3;
+    s.sensitivity = 0.4;
+    s.invert_y = true;
+    s.render_scale = 2;
+    let mut b = KeyBindings::new();
+    b.set(Action::Jump, None);
+    b.set(Action::Attack, Some(Key::X));
+    let text = s.render(&b);
+    let (back, bindings) = match parse(&text) {
+      Ok(pair) => pair,
+      Err(_) => panic!("saved text must load"),
+    };
+    assert_eq!(back, s);
+    assert_eq!(bindings, b);
+  }
+
+  #[test]
+  fn spec_12_9_missing_names_keep_their_defaults() {
+    let (s, b) = match parse("fov=90\n") {
+      Ok(pair) => pair,
+      Err(_) => panic!("a partial file must load"),
+    };
+    assert_eq!(s.fov_degrees, 90.0);
+    assert_eq!(s.render_distance, DEFAULT_RENDER_DISTANCE);
+    assert_eq!(b, KeyBindings::new());
+  }
+
+  #[test]
+  fn spec_12_9_blank_lines_are_skipped() {
+    let (s, _) = match parse("\n  \nfov=80\n\n") {
+      Ok(pair) => pair,
+      Err(_) => panic!("blank lines must be skipped"),
+    };
+    assert_eq!(s.fov_degrees, 80.0);
+  }
+
+  #[test]
+  fn spec_12_9_out_of_range_values_name_their_line() {
+    assert_eq!(rejected_line("fov=200\n"), 1);
+    assert_eq!(rejected_line("fov=80\nrender_distance=1\n"), 2);
+    assert_eq!(rejected_line("sensitivity=1.5\n"), 1);
+    assert_eq!(rejected_line("fov=NaN\n"), 1);
+  }
+
+  #[test]
+  fn spec_12_9_malformed_and_unknown_lines_are_errors() {
+    assert_eq!(rejected_line("fov 70\n"), 1);
+    assert_eq!(rejected_line("bogus=1\n"), 1);
+    assert_eq!(rejected_line("invert_x=yes\n"), 1);
+    assert_eq!(rejected_line("key_no_such_action=W\n"), 1);
+    assert_eq!(rejected_line("key_jump=NoSuchKey\n"), 1);
+  }
+
+  #[test]
+  fn spec_12_9_repeated_names_are_errors() {
+    assert_eq!(rejected_line("fov=70\nfov=80\n"), 2);
+  }
+
+  #[test]
+  fn spec_12_9_unbound_keys_round_trip_as_unbound() {
+    let (_, b) = match parse("key_jump=unbound\n") {
+      Ok(pair) => pair,
+      Err(_) => panic!("unbound is a valid binding"),
+    };
+    assert_eq!(b.key(Action::Jump), None);
+  }
+}

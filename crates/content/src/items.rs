@@ -1,0 +1,44 @@
+//! Item catalog: ids, tools, armor, food (Spec 6).
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+pub(crate) mod armor_material;
+pub(crate) mod armor_material_def;
+pub(crate) mod armor_piece;
+pub(crate) mod food_def;
+pub(crate) mod food_effect;
+pub(crate) mod food_kind;
+pub(crate) mod harvest_tier;
+pub(crate) mod item_def;
+pub(crate) mod item_drop;
+pub(crate) mod item_id;
+pub(crate) mod item_kind;
+pub(crate) mod item_registry;
+pub(crate) mod item_row;
+pub(crate) mod item_use;
+pub(crate) mod mining_speed;
+pub(crate) mod rarity;
+pub(crate) mod seed_kind;
+pub(crate) mod tool_def;
+pub(crate) mod tool_kind;
+pub(crate) mod tool_material;
+pub(crate) mod tool_material_def;
+pub(crate) mod unknown_item_name;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------

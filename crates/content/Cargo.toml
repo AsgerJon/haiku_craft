@@ -1,0 +1,13 @@
+[package]
+name = "haiku_content"
+description = "Static game catalogs for Haiku Craft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+haiku_core.workspace = true

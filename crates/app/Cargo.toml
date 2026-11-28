@@ -1,0 +1,25 @@
+[package]
+name = "haiku_craft"
+description = "Haiku Craft game binary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "haiku_craft"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+haiku_core.workspace = true
+haiku_content.workspace = true
+haiku_world.workspace = true
+haiku_gen.workspace = true
+haiku_player.workspace = true
+haiku_game.workspace = true
+haiku_render.workspace = true
+winit.workspace = true
+softbuffer.workspace = true

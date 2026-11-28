@@ -1,0 +1,19 @@
+[package]
+name = "haiku_render"
+description = "Software renderer for Haiku Craft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+haiku_core.workspace = true
+haiku_content.workspace = true
+haiku_world.workspace = true
+haiku_items.workspace = true
+haiku_player.workspace = true
+haiku_mobs.workspace = true
+png.workspace = true

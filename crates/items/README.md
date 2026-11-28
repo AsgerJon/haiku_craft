@@ -1,0 +1,173 @@
+# haiku_items
+
+Status: done (wave W2). Contract: `docs/architecture.md` section 3.5.
+
+## Purpose
+
+Item stacks and their durability, the 41-slot player inventory,
+containers, block entities (chest and furnace contents), the open
+container screens with their slot click rules, crafting grid
+matching, furnace-style processing, and the armor helpers. Depends
+on haiku_core and haiku_content only; no world dependency.
+
+## Spec sections implemented
+
+Owned rows (`docs/coverage.md`):
+
+| Sections | Label | What is here |
+|---|---|---|
+| 6.1.1, 6.1.2 | MUST | `ItemStack`: count 1 to max stack, durability `wear`, `stacks_with` |
+| 6.5.1 to 6.5.4 | MUST | `EquipmentSlot`, `ArmorStats::of` (pieces count in their slot only), `reduce` (6.5.2), totals and durability tests over the material table (data in haiku_content) |
+| 7.2.1 | MUST | `CraftingGrid`: 2 by 2 and 3 by 3, trimmed shaped patterns anywhere, mirroring, exact shapeless multisets, one item per cell per craft |
+| 7.4.1, 7.4.4 (blasting, smoking) | MUST | `Furnace::tick`, `cook_total`, `take_xp` |
+
+Supporting rules for rows other crates own (labels from coverage):
+
+| Sections | Label | What is here | Row owner |
+|---|---|---|---|
+| 6.1.7 | MUST | crafting remainders in `CraftingGrid::consume`; the Lava Bucket's Bucket in the fuel slot | haiku_content |
+| 7.2.3 | MUST | Suspicious Stew takes its flower's effect: Allium Fire Resistance 60 ticks, Oxeye Daisy Regeneration 140, Lily of the Valley Poison 220 (R23) | haiku_content |
+| 10.2.3 step A | MUST | `ArmorStats::reduce`, `ArmorStats::wear` (max(1, floor(a / 4))) | haiku_player |
+| 11.9 | MUST | `decode_slot` removes stacks of unknown items and records the name in `DecodeContext::unknown_items` (R13) | haiku_save |
+| 12.4 | MUST | `Menu`: slot order, slot rules, every gesture of [L5516] | haiku_game |
+| 4.4.12 | MUST | chest and furnace contents; `Container::take_all` and `BlockEntities::remove` for the spill ([L1743], inferred) | haiku_content (data); haiku_game routes the spill |
+
+## APPROX deviations and own rules
+
+The spec is silent on these details; each rule is ours.
+
+- Inventory insertion (pickup, returns): merge first into matching
+  stacks with room (the selected slot, then the off-hand, then slots
+  0 to 35), then fill the first empty slot of 0 to 35, hotbar first.
+  Armor slots never fill this way.
+- Furnace experience: the credit is a single `f32` per furnace.
+  Taking any output by any gesture releases the whole credit: its
+  whole part plus 1 with the fractional part as chance ([L2899],
+  inferred there).
+- Furnace progress: the spec gives only the unlit decay of 2 per
+  tick. A lit furnace with nothing it can cook (no input, no recipe
+  of its kind, output full or different) resets progress to 0.
+- Fuel at the Blast Furnace and Smoker: the burn time is divided by
+  2 with integer division, rounded down. With no cookable input,
+  `cook_total` is the base 200 ticks over the speed multiplier.
+- Fuel slot: takes items with a burn time only; the Bucket a Lava
+  Bucket leaves stays there until the player takes it.
+- Crafting output: a click crafts once onto the cursor only when the
+  cursor is empty or can hold the whole result. Shift-click repeats
+  the same recipe while the whole result fits in the player slots.
+  The drop key on the output crafts once and drops the whole result.
+  A remainder goes back into its cell when the cell empties, else
+  into the inventory, else into `ClickResult::dropped`.
+- Shift-click destinations (each list is tried in order; a list
+  that takes nothing passes to the next):
+
+  | Menu | From | To |
+  |---|---|---|
+  | Inventory | main slot | its armor slot when empty (armor only), then the hotbar |
+  | Inventory | hotbar slot | its armor slot when empty (armor only), then main |
+  | Inventory | grid, armor, off-hand | main then hotbar |
+  | Crafting | player slot | the grid, then hotbar (from main) or main (from hotbar) |
+  | Crafting | grid | main then hotbar |
+  | Furnace | player slot | input when it has a recipe of the station's kind, else fuel when it burns, else hotbar or main |
+  | Furnace | input, fuel | main then hotbar |
+  | Furnace | output | hotbar from the right, then main from the bottom right |
+  | Chest | player slot | the chest slots in order |
+  | Chest | chest slot | hotbar from the right, then main from the bottom right |
+  | any | crafting output | as the furnace output, repeating crafts |
+
+  Each list merges into matching stacks first, then fills empty
+  slots.
+- Double-click gathers onto the cursor only when the clicked slot is
+  empty: partial stacks first, then full ones, in screen order,
+  never from an output slot.
+- Drags: at most one slot per cursor item; the left drag gives each
+  slot floor(count / slots), the right drag one each; the rest stays
+  on the cursor.
+- The drop key over a slot acts only with an empty cursor.
+- Armor wear rounds the quarter down ([L4672] calls the conversion
+  inferred).
+- Disk layout (architecture section 7 leaves it to the crate): a
+  slot is a presence flag, the item name, count `u8`, damage `u16`,
+  and an optional stew effect (a fixed per-effect code `u8` plus
+  ticks `u32`). Decoding rejects a count of 0 or above the max
+  stack, damage on an item without durability or at its durability,
+  and a stew effect on any item but Suspicious Stew. A container is
+  a `u32` slot count (at most 54) and its slots; a furnace is a
+  station code, three slots, `burn_left`, `burn_total`, `progress`,
+  and `xp_credit`; a block entity is a tag (0 chest, 1 furnace) and
+  its record.
+
+## DEFER and absent items
+
+- Stack components other than damage and the stew effect (6.1.1):
+  custom names, enchantments, dye colours, and trims belong to the
+  DEFER renaming, enchanting, dyeing (7.2.4), and trim (6.7) rows.
+- The Body slot and animal armor (6.5.1, 6.5.6), other worn items
+  (6.5.5), enchantment protection and Breach (6.5.2): DEFER.
+- Recipe-book categories and groups, the "Require recipe for
+  crafting" rule, and the Crafter (7.2.1); special and transmuting
+  recipes, including grid repair (7.2.4); campfire cooking (7.4.4):
+  DEFER.
+- Screens of 12.4 other than inventory, crafting table, furnace
+  family, and chest; the recipe book (12.4.3); locked and named
+  containers: DEFER.
+- SHOULD members of section 3.12 are not added yet: the anvil
+  (`MenuKind::Anvil`, `Menu::anvil`, `SlotRef::AnvilLeft`,
+  `AnvilRight`, `AnvilResult`; 7.7) and the creative inventory
+  (`MenuKind::Creative`, `ClickAction::CreativeTake`; 12.4.2). Both
+  rows are W5 and land with haiku_player and haiku_game.
+
+## Public API outline
+
+All items are re-exported from the crate root; no item beyond
+section 3.5 is public.
+
+- Stacks: `ItemStack` (new, of, def, max_stack, stacks_with, split,
+  wear, encode_slot, decode_slot).
+- Inventories: `PlayerInventory` (HOTBAR 0..9, MAIN 9..36, ARMOR
+  36..40 head to feet, OFFHAND 40; slot, slot_mut, hand, hand_mut,
+  equipment, insert, count, find, remove, take_all; `ContentCodec`),
+  `Container` (new, len, is_empty, slot, slot_mut, take_all),
+  `EquipmentSlot::for_piece`, `Hand`.
+- Crafting: `CraftingGrid` (new, cell, cell_mut, find_match, consume,
+  take_all), `CraftMatch`.
+- Processing: `Furnace` (new, tick, cook_total, take_xp),
+  `FurnaceTick`.
+- Block entities: `BlockEntity` (`ContentCodec`), `BlockEntities`
+  (new, positions, get, get_mut, insert, remove, in_chunk,
+  take_chunk; ordered by chunk, then block).
+- Menus: `Menu` (inventory, crafting_table, furnace, chest, slots,
+  stack, click, close), `MenuKind`, `SlotRef`, `ClickAction`,
+  `ClickResult`.
+- Armor: `ArmorStats` (of, reduce, wear).
+
+Fail-fast rules: a stack of 0 or above its max stack, a split that
+empties either part, wear on an item without durability, a grid
+that no longer holds the match being consumed, a menu slot the menu
+does not show, a hotbar key above 8, and a menu target without its
+block entity all panic with a message documented under `# Panics`.
+Decoding returns `CodecError`.
+
+## Derive classes (architecture 3.0)
+
+- `Clone, Copy, Debug, PartialEq, Eq, Hash`: `ItemStack`,
+  `CraftMatch`, `FurnaceTick`, `EquipmentSlot`, `Hand`, `MenuKind`,
+  `SlotRef`.
+- `Clone, Copy, Debug, PartialEq`: `ArmorStats` (floats).
+- `Clone, Debug, PartialEq`: `PlayerInventory`, `Container`,
+  `CraftingGrid`, `Furnace`, `BlockEntity`, `BlockEntities`, `Menu`,
+  `ClickAction`, `ClickResult`.
+
+## Tests
+
+147 unit tests (`cargo test -p haiku_items`), in the Tests banner of
+each file; the click rules are tested in `menu_click.rs`, the
+function-only file that holds them (R34). Spec rules are named after
+their section, for example `spec_7_4_2_coal_burns_1600_ticks_and_cooks_8_items`
+and `spec_6_5_2_effective_armor_floor_is_20_percent`. Every codec has
+a round-trip test.
+
+`tests/spec_checks.rs` holds 8 spec checks through the public API.
+Spec rows outside v1 are checked as absent by name with the decision
+that leaves them out, and the whole-game recipe counts of [L2806] as
+upper bounds (R82).

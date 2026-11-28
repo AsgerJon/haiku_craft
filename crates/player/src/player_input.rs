@@ -1,0 +1,56 @@
+//! PlayerInput: one tick of player intentions.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+/// The player's intentions for one tick, built by the game from the
+/// key states and mouse deltas since the last tick (architecture 5).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct PlayerInput {
+  /// Forward movement, -1 to 1 (positive is forward).
+  pub forward: f32,
+  /// Sideways movement, -1 to 1 (positive is to the left).
+  pub strafe: f32,
+  /// Whether jump is held.
+  pub jump: bool,
+  /// Whether sneak is held.
+  pub sneak: bool,
+  /// Whether sprint is held.
+  pub sprint: bool,
+  /// The yaw in degrees, absolute.
+  pub yaw: f32,
+  /// The pitch in degrees, absolute; the player clamps it to +-90.
+  pub pitch: f32,
+  /// Whether the attack button went down this tick.
+  pub attack: bool,
+  /// Whether the use button went down this tick.
+  pub use_item: bool,
+  /// Whether the pick-block button went down this tick.
+  pub pick_block: bool,
+  /// A hotbar slot, 0 to 8, selected this tick.
+  pub hotbar: Option<u8>,
+  /// A drop this tick: `Some(true)` drops the whole stack in the main
+  /// hand, `Some(false)` drops one item from it.
+  pub drop: Option<bool>,
+  /// Whether the main and off hands swap this tick.
+  pub swap_hands: bool,
+  /// Whether flight is toggled this tick.
+  pub toggle_flight: bool,
+}
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------

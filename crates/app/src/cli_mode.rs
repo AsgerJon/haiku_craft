@@ -1,0 +1,60 @@
+//! CliMode: the program mode chosen by the command line.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use std::path::PathBuf;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+/// What the program does, as chosen by the command line (architecture
+/// section 3.11).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CliMode {
+  /// The windowed game, when no arguments are given.
+  Window,
+  /// Print the usage text and exit with status 0.
+  Help,
+  /// Run game ticks in one world folder with no window (section 9).
+  Headless {
+    /// The world folder. Its parent folder holds the saves.
+    world: PathBuf,
+    /// The seed text for a new world, or None for a random seed.
+    seed: Option<String>,
+    /// The number of game ticks to run.
+    ticks: u64,
+  },
+  /// Write one PNG of a fresh world around spawn (section 9).
+  Screenshot {
+    /// The PNG file to write.
+    path: PathBuf,
+    /// The seed text for the new world, or None for a random seed.
+    seed: Option<String>,
+    /// The window size in pixels, or None for the default size.
+    size: Option<(u32, u32)>,
+    /// The world clock in ticks, or None to keep the new world's clock.
+    time: Option<u64>,
+  },
+  /// Time terrain generation for a number of chunks (section 9).
+  GenBench {
+    /// The number of chunks to generate, at least 1.
+    chunks: i32,
+    /// The seed text, or None for the bench default seed.
+    seed: Option<String>,
+  },
+}
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------

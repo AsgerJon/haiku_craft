@@ -1,0 +1,453 @@
+//! Ordinary fire: its life cycle, burning, and spread (Spec 5.5); free
+//! functions serving `World`.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use crate::block_updates::solid_face;
+use crate::{World, WorldEvent};
+use haiku_content::{
+  BlockKind, BlockStateId, BlockTag, PropertyKey, StateFlags,
+};
+use haiku_core::{BlockPos, Direction, Vec3};
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+/// Base delay of the fire update in ticks (Spec 5.5.2 (L2017)).
+const BASE_DELAY: u32 = 30;
+
+/// Random extra delay, drawn below this: 0 to 9 ticks (Spec 5.5.2
+/// (L2017)).
+const DELAY_ROLL: u32 = 10;
+
+/// The oldest fire (Spec 5.5.2 (L2017)).
+const MAX_AGE: u8 = 15;
+
+/// Rain puts out fire with chance 0.2 plus 0.03 per age (Spec 1.5.5
+/// (L256), 5.5.2 step 4 (L2024)).
+const RAIN_BASE: f64 = 0.2;
+
+/// Rain extinguish chance per age step (Spec 1.5.5 (L256)).
+const RAIN_PER_AGE: f64 = 0.03;
+
+/// Ageing draws below 3 and halves: 0, 0, or 1 (Spec 5.5.2 step 5
+/// (L2025)).
+const AGE_ROLL: u32 = 3;
+
+/// Old fire dies with chance 1 in 4 (Spec 5.5.2 step 6 (L2028)).
+const OLD_FIRE_ROLL: u32 = 4;
+
+/// Fire without fuel dies above this age (Spec 5.5.2 step 6 (L2027)).
+const BARE_AGE_LIMIT: u8 = 3;
+
+/// Burn chance denominator for horizontal neighbours (Spec 5.5.2 step
+/// 7 (L2029)).
+const SIDE_BURN: u32 = 300;
+
+/// Burn chance denominator above and below (Spec 5.5.2 step 7
+/// (L2029)).
+const VERTICAL_BURN: u32 = 250;
+
+/// A burnt neighbour turns to fire when a roll below age + 10 is below
+/// 5 (Spec 5.5.2 step 7 (L2029)).
+const CATCH_ROLL_BASE: u32 = 10;
+
+/// A burnt neighbour catches when its roll, drawn below age plus
+/// `CATCH_ROLL_BASE`, is below this and no rain falls there (Spec 5.5.2
+/// step 7 (L2029)).
+const CATCH_BELOW: u32 = 5;
+
+/// New fire is the age plus a roll below 5, divided by 4 (Spec 5.5.2
+/// (L2029-L2030)).
+const CHILD_AGE_ROLL: u32 = 5;
+
+/// The new fire's age is the age plus the roll below `CHILD_AGE_ROLL`
+/// divided by this, rounded down, capped at 15 (Spec 5.5.2 step 7
+/// (L2029)).
+const CHILD_AGE_DIVISOR: u32 = 4;
+
+/// Spread value: ignite odds plus 40 (Spec 5.5.2 step 8 (L2030)).
+const SPREAD_BONUS: u32 = 40;
+
+/// Spread value: plus 7 per difficulty level (Spec 5.5.2 step 8 (L2030)).
+const SPREAD_PER_DIFFICULTY: u32 = 7;
+
+/// Spread value: divided by age plus 30 (Spec 5.5.2 step 8 (L2030)).
+const SPREAD_AGE_BASE: u32 = 30;
+
+/// Spread roll: below 100, plus 100 per block above the first (Spec
+/// 5.5.2 step 8 (L2030)).
+const SPREAD_ROLL: u32 = 100;
+
+/// Spread reaches 1 block down (Spec 5.5.2 step 8 (L2030)).
+const SPREAD_DOWN: i32 = -1;
+
+/// Spread reaches 4 blocks up (Spec 5.5.2 step 8 (L2030)).
+const SPREAD_UP: i32 = 4;
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+/// Schedules the next fire update in 30 to 39 ticks (Spec 5.5.2).
+pub(crate) fn schedule(w: &mut World, pos: BlockPos, s: BlockStateId) {
+  let delay = BASE_DELAY + w.rng().below(DELAY_ROLL);
+  w.schedule_state(pos, s, delay);
+}
+
+/// Whether fire may spread at `pos`: within the fire spread radius of
+/// a player, or anywhere with radius -1 (Spec 5.1 (L1833)).
+pub(crate) fn fire_may_spread(
+  w: &World,
+  pos: BlockPos,
+  players: &[Vec3],
+) -> bool {
+  let r = w.rules.fire_spread_radius;
+  if r < 0 {
+    return true;
+  }
+  let r = f64::from(r);
+  let c = pos.center();
+  players.iter().any(|&p| (p - c).length_sq() <= r * r)
+}
+
+/// Fire stays on a solid top face or beside a flammable block (Spec
+/// 5.5.2 step 2 (L2022)).
+pub(crate) fn fire_can_survive(w: &World, pos: BlockPos) -> bool {
+  solid_face(w, pos.offset(Direction::Down), Direction::Up)
+    || any_flammable_around(w, pos)
+}
+
+/// Places fire of `age` at a loaded `pos`.
+pub(crate) fn place_fire(w: &mut World, pos: BlockPos, age: u8) {
+  let fire = w.state_of(BlockKind::Fire);
+  let s = w.with(fire, PropertyKey::Age, age.min(MAX_AGE));
+  w.put(pos, s);
+}
+
+/// One fire update (Spec 5.5.2 steps 1 to 8).
+pub(crate) fn fire_tick(w: &mut World, pos: BlockPos, players: &[Vec3]) {
+  let s = w.block(pos).expect("a due tick is in a loaded chunk");
+  schedule(w, pos, s);
+  if !fire_may_spread(w, pos, players) {
+    return;
+  }
+  if !fire_can_survive(w, pos) {
+    w.put(pos, BlockStateId::AIR);
+    return;
+  }
+  let below = pos.offset(Direction::Down);
+  let infinite = w.block(below).is_some_and(|b| {
+    let c = w.content();
+    c.tags.block_has(BlockTag::Infiniburn, c.blocks.block_of(b))
+  });
+  let age = w.value(s, PropertyKey::Age);
+  // Rain puts out young fire (5.5.2 step 4, 5.5.5 [L2065]).
+  let chance = RAIN_BASE + RAIN_PER_AGE * f64::from(age);
+  if age == 0 && raining_near(w, pos) && w.rng().chance(chance) {
+    w.put(pos, BlockStateId::AIR);
+    return;
+  }
+  let step = (w.rng().below(AGE_ROLL) / 2) as u8;
+  let age = (age + step).min(MAX_AGE);
+  if step > 0 {
+    let aged = w.with(s, PropertyKey::Age, age);
+    w.put(pos, aged);
+  }
+  if !infinite {
+    if !any_flammable_around(w, pos) {
+      if !solid_face(w, below, Direction::Up) || age > BARE_AGE_LIMIT {
+        w.put(pos, BlockStateId::AIR);
+      }
+      return;
+    }
+    let below_burns = flammable(w, below);
+    if age == MAX_AGE && w.rng().below(OLD_FIRE_ROLL) == 0 && !below_burns {
+      w.put(pos, BlockStateId::AIR);
+      return;
+    }
+  }
+  for d in Direction::ALL {
+    let denominator = if d.axis() == haiku_core::Axis::Y {
+      VERTICAL_BURN
+    } else {
+      SIDE_BURN
+    };
+    try_burn(w, pos.offset(d), denominator, age);
+  }
+  spread(w, pos, age);
+}
+
+/// Step 7: burns the block at `n` away or into fire; TNT is primed.
+fn try_burn(w: &mut World, n: BlockPos, denominator: u32, age: u8) {
+  if !w.is_loaded(n) {
+    return;
+  }
+  let odds = burn_odds(w, n);
+  if w.rng().below(denominator) >= u32::from(odds) {
+    return;
+  }
+  let s = w.block(n).expect("loaded");
+  if w.kind_of(s) == BlockKind::Tnt {
+    if w.rules.tnt_explodes {
+      w.put(n, BlockStateId::AIR);
+      w.emit(WorldEvent::TntPrimed { pos: n });
+    }
+    return;
+  }
+  let roll = w.rng().below(u32::from(age) + CATCH_ROLL_BASE);
+  if roll < CATCH_BELOW && !w.is_raining_at(n) {
+    let child = child_age(w, age);
+    place_fire(w, n, child);
+  } else {
+    let rest = w.remains_of(s);
+    w.put(n, rest);
+  }
+}
+
+/// Step 8: fire jumps into empty cells near flammable blocks.
+fn spread(w: &mut World, pos: BlockPos, age: u8) {
+  let difficulty = u32::from(w.difficulty.id());
+  for dy in SPREAD_DOWN..=SPREAD_UP {
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        if dx == 0 && dy == 0 && dz == 0 {
+          continue;
+        }
+        let c = pos.add(dx, dy, dz);
+        if w.block(c) != Some(BlockStateId::AIR) || !w.is_loaded(c) {
+          continue;
+        }
+        let ignite = Direction::ALL
+          .iter()
+          .map(|&d| ignite_odds(w, c.offset(d)))
+          .max()
+          .expect("six neighbours");
+        if ignite == 0 {
+          continue;
+        }
+        let value = (u32::from(ignite)
+          + SPREAD_BONUS
+          + SPREAD_PER_DIFFICULTY * difficulty)
+          / (u32::from(age) + SPREAD_AGE_BASE);
+        let k = SPREAD_ROLL + SPREAD_ROLL * (dy.max(1) - 1) as u32;
+        if value > 0 && w.rng().below(k) <= value && !w.is_raining_at(c) {
+          let child = child_age(w, age);
+          place_fire(w, c, child);
+        }
+      }
+    }
+  }
+}
+
+/// The age of fire born from fire of `age` (Spec 5.5.2 (L2029)).
+fn child_age(w: &mut World, age: u8) -> u8 {
+  let extra = w.rng().below(CHILD_AGE_ROLL) / CHILD_AGE_DIVISOR;
+  (age + extra as u8).min(MAX_AGE)
+}
+
+/// Rain falls on `pos` or a horizontal neighbour (Spec 5.5.2 step 4).
+fn raining_near(w: &World, pos: BlockPos) -> bool {
+  w.is_raining_at(pos)
+    || Direction::HORIZONTAL
+      .iter()
+      .any(|&d| w.is_raining_at(pos.offset(d)))
+}
+
+/// Whether the block at `p` counts as flammable (Spec 5.5.3 (L2034)).
+fn flammable(w: &World, p: BlockPos) -> bool {
+  w.info_at(p)
+    .is_some_and(|i| i.flags.contains(StateFlags::FLAMMABLE))
+}
+
+/// Whether any of the six neighbours of `pos` is flammable.
+fn any_flammable_around(w: &World, pos: BlockPos) -> bool {
+  Direction::ALL.iter().any(|&d| flammable(w, pos.offset(d)))
+}
+
+/// The ignite odds of the block at `p`, 0 when it does not burn.
+fn ignite_odds(w: &World, p: BlockPos) -> u8 {
+  odds(w, p).0
+}
+
+/// The burn odds of the block at `p`, 0 when it does not burn.
+fn burn_odds(w: &World, p: BlockPos) -> u8 {
+  odds(w, p).1
+}
+
+/// (ignite, burn) of the block at `p`; waterlogged blocks have none
+/// (Spec 5.5.3 (L2034)).
+fn odds(w: &World, p: BlockPos) -> (u8, u8) {
+  if !flammable(w, p) {
+    return (0, 0);
+  }
+  let s = w.block(p).expect("flammable cells are loaded");
+  let blocks = &w.content().blocks;
+  match blocks.def(blocks.block_of(s)).flammability {
+    Some(f) => (f.ignite, f.burn),
+    None => (0, 0),
+  }
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::world::tests::{all_chunks, flat_world, put_kind, SURFACE};
+  use crate::{SetBlockFlags, WeatherKind};
+  use haiku_content::WoodType;
+  use haiku_core::Rng;
+
+  fn run(w: &mut World, n: u32, players: &[Vec3]) {
+    let chunks = all_chunks(w);
+    w.rules.random_tick_speed = 0;
+    for _ in 0..n {
+      w.tick_clock();
+      w.tick_blocks(&chunks, players);
+    }
+  }
+
+  fn at(x: i32, z: i32) -> BlockPos {
+    BlockPos::new(x, SURFACE + 1, z)
+  }
+
+  #[test]
+  fn spec_5_5_2_fire_ticks_every_30_to_39() {
+    let mut w = flat_world();
+    put_kind(&mut w, at(0, 0), BlockKind::Fire);
+    let t = w.scheduled_in(at(0, 0).chunk());
+    assert_eq!(t.len(), 1);
+    assert!((30..=39).contains(&t[0].due), "{}", t[0].due);
+  }
+
+  #[test]
+  fn spec_5_5_2_spread_value_formula() {
+    // Planks ignite 5: (5 + 40 + 7 x 2) / (0 + 30) = 1 on Normal.
+    let v = (5 + SPREAD_BONUS + SPREAD_PER_DIFFICULTY * 2) / SPREAD_AGE_BASE;
+    assert_eq!(v, 1);
+    // Leaves ignite 30 at age 15 on Hard: (30 + 40 + 21) / 45 = 2.
+    let v = (30 + SPREAD_BONUS + SPREAD_PER_DIFFICULTY * 3) / (15 + 30);
+    assert_eq!(v, 2);
+  }
+
+  #[test]
+  fn spec_5_5_2_burn_denominators_and_rolls() {
+    assert_eq!((SIDE_BURN, VERTICAL_BURN), (300, 250));
+    assert_eq!((CATCH_ROLL_BASE, CATCH_BELOW), (10, 5));
+    assert_eq!(SPREAD_ROLL, 100);
+    assert_eq!((SPREAD_DOWN, SPREAD_UP), (-1, 4));
+  }
+
+  #[test]
+  fn spec_5_5_2_ageing_and_burn_out_rolls() {
+    assert_eq!((BASE_DELAY, DELAY_ROLL - 1), (30, 9));
+    assert_eq!(MAX_AGE, 15);
+    assert_eq!(OLD_FIRE_ROLL, 4);
+    assert_eq!(BARE_AGE_LIMIT, 3);
+    // Ageing by 0, 0, or 1: the roll below 3 halved.
+    let steps: Vec<u32> = (0..AGE_ROLL).map(|r| r / 2).collect();
+    assert_eq!(steps, vec![0, 0, 1]);
+    // Child fire: age plus a roll below 5 divided by 4 adds 0 or 1.
+    let extra: Vec<u32> =
+      (0..CHILD_AGE_ROLL).map(|r| r / CHILD_AGE_DIVISOR).collect();
+    assert_eq!(extra, vec![0, 0, 0, 0, 1]);
+  }
+
+  #[test]
+  fn spec_5_5_2_bare_fire_on_stone_burns_out() {
+    let mut w = flat_world();
+    put_kind(&mut w, at(0, 0), BlockKind::Fire);
+    run(&mut w, 2_000, &[at(0, 0).center()]);
+    assert_eq!(w.kind_at(at(0, 0)), Some(BlockKind::Air));
+  }
+
+  #[test]
+  fn spec_5_5_5_fire_waits_without_a_player_in_range() {
+    let mut w = flat_world();
+    put_kind(&mut w, at(0, 0), BlockKind::Fire);
+    run(&mut w, 2_000, &[Vec3::new(500.0, 64.0, 0.0)]);
+    assert_eq!(w.kind_at(at(0, 0)), Some(BlockKind::Fire));
+  }
+
+  #[test]
+  fn spec_5_5_2_fire_spreads_through_planks() {
+    let mut w = flat_world();
+    for x in 0..6 {
+      put_kind(&mut w, at(x, 0), BlockKind::Planks(WoodType::Oak));
+    }
+    put_kind(&mut w, at(0, 0).offset(Direction::Up), BlockKind::Fire);
+    run(&mut w, 6_000, &[at(0, 0).center()]);
+    let burnt = (0..6)
+      .filter(|&x| {
+        w.kind_at(at(x, 0)) != Some(BlockKind::Planks(WoodType::Oak))
+      })
+      .count();
+    assert!(burnt >= 2, "only {burnt} planks burnt");
+  }
+
+  #[test]
+  fn spec_5_5_2_burning_tnt_is_primed() {
+    let mut w = flat_world();
+    let p = at(0, 0);
+    put_kind(&mut w, p, BlockKind::Tnt);
+    w.drain_events();
+    // TNT burns 100 of 250 from below: plenty of chances in 2,000 ticks.
+    put_kind(&mut w, p.offset(Direction::Up), BlockKind::Fire);
+    run(&mut w, 2_000, &[p.center()]);
+    assert!(w.drain_events().contains(&WorldEvent::TntPrimed { pos: p }));
+    assert_eq!(w.kind_at(p), Some(BlockKind::Air));
+  }
+
+  /// Fires of age 0 on grass beside planks put out by one update, of
+  /// `tries`.
+  fn put_out(w: &mut World, tries: u32) -> u32 {
+    let fire = at(0, 0);
+    let fuel = at(1, 0);
+    let mut out = 0;
+    let planks = w.state_of(BlockKind::Planks(WoodType::Oak));
+    let young = w.state_of(BlockKind::Fire);
+    for _ in 0..tries {
+      w.set_block(fuel, planks, SetBlockFlags::NEIGHBORS)
+        .expect("loaded");
+      w.set_block(fire, young, SetBlockFlags::NEIGHBORS)
+        .expect("loaded");
+      fire_tick(w, fire, &[fire.center()]);
+      if w.kind_at(fire) != Some(BlockKind::Fire) {
+        out += 1;
+      }
+    }
+    out
+  }
+
+  #[test]
+  fn spec_5_5_2_rain_puts_out_young_fire_at_0_2() {
+    let mut w = flat_world();
+    assert_eq!(put_out(&mut w, 200), 0);
+    let mut rng = Rng::new(9);
+    w.weather.set(WeatherKind::Rain, Some(100_000), &mut rng);
+    let out = put_out(&mut w, 400);
+    // 0.2 of 400 is 80; allow a wide band.
+    assert!((50..=110).contains(&out), "{out} of 400 put out");
+  }
+
+  #[test]
+  fn spec_5_1_unlimited_radius_is_minus_1() {
+    let mut w = flat_world();
+    w.rules.fire_spread_radius = -1;
+    assert!(fire_may_spread(&w, at(0, 0), &[]));
+    w.rules.fire_spread_radius = 128;
+    assert!(!fire_may_spread(&w, at(0, 0), &[]));
+    let near = Vec3::new(100.0, 64.0, 0.0);
+    assert!(fire_may_spread(&w, at(0, 0), &[near]));
+  }
+}

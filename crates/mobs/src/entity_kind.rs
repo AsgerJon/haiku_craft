@@ -1,0 +1,52 @@
+//! EntityKind: the variants of an entity and their state.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use crate::arrow::Arrow;
+use crate::experience_orb::ExperienceOrb;
+use crate::falling_block::FallingBlock;
+use crate::item_entity::ItemEntity;
+use crate::lightning_bolt::LightningBolt;
+use crate::mob::Mob;
+use crate::primed_tnt::PrimedTnt;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+/// The kind of one entity with its per-kind state (architecture 3.7).
+///
+/// A mob is the only variant with an owner-private AI state. Boxing
+/// `Mob` is the pre-approved change of section 3.0 if clippy reports
+/// `large_enum_variant`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EntityKind {
+  /// A living mob with health, effects, and a brain.
+  Mob(Mob),
+  /// A dropped item stack (Spec 8.10.1).
+  Item(ItemEntity),
+  /// An experience orb (Spec 8.10.2).
+  ExperienceOrb(ExperienceOrb),
+  /// Primed TNT counting down its fuse (Spec 5.6.4).
+  PrimedTnt(PrimedTnt),
+  /// A block that falls under gravity (Spec 5.4.2).
+  FallingBlock(FallingBlock),
+  /// An arrow in flight or stuck in a block (Spec 10.6.1).
+  Arrow(Arrow),
+  /// A lightning bolt, never saved (Spec 8.10.7).
+  LightningBolt(LightningBolt),
+}
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------

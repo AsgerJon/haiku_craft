@@ -1,0 +1,1467 @@
+//! ScreenLayout: builds the UiFrame of each screen (12.1.1 to 12.4).
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use haiku_content::{Content, CookingStation};
+use haiku_core::{text_width, Rgb};
+use haiku_items::{
+  BlockEntities, BlockEntity, Furnace, Menu, MenuKind, PlayerInventory,
+  SlotRef,
+};
+use haiku_player::GameMode;
+use haiku_world::Difficulty;
+
+use crate::action::Action;
+use crate::create_world_options::CreateWorldOptions;
+use crate::key::Key;
+use crate::key_bindings::KeyBindings;
+use crate::settings::{
+  Settings, MAX_FOV, MAX_RENDER_DISTANCE, MIN_FOV, MIN_RENDER_DISTANCE,
+  SENSITIVITY_PERCENT,
+};
+use crate::ui_frame::UiFrame;
+use crate::ui_prim::UiPrim;
+use crate::ui_rect::UiRect;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+/// The narrowest canvas, in canvas units (L5409).
+const MIN_CANVAS_W: i32 = 320;
+
+/// The shortest canvas, in canvas units (L5409).
+const MIN_CANVAS_H: i32 = 240;
+
+/// The colour of the splash line, yellow (L5435).
+const SPLASH: Rgb = Rgb::from_hex(0xFFFF00);
+
+/// The colour of a key that another action also uses, red (L5804).
+const CONFLICT: Rgb = Rgb::from_hex(0xFF5555);
+
+/// The colour of the body text (R113).
+const TEXT: Rgb = Rgb::from_hex(0xFFFFFF);
+
+/// The colour of secondary text (R113).
+const MUTED: Rgb = Rgb::from_hex(0xAAAAAA);
+
+/// The loading overlay, opaque black (R113).
+const LOADING_ARGB: u32 = 0xFF00_0000;
+
+/// The tint over the death screen, a dark red (R113).
+const DEATH_ARGB: u32 = 0x9040_0000;
+
+/// The backing of the chat and its suggestions, black at half opacity
+/// (L5808).
+const CHAT_BACKGROUND_ARGB: u32 = 0x8000_0000;
+
+/// The highlight of one chat suggestion (R113).
+const HIGHLIGHT_ARGB: u32 = 0x80FF_FFFF;
+
+/// The width of a standard button (R113).
+const BUTTON_W: i32 = 200;
+
+/// The width of a button in a row of two (R113).
+const WIDE_W: i32 = 150;
+
+/// The width of a button in a row of three (R113).
+const NARROW_W: i32 = 90;
+
+/// The height of a button (R113).
+const BUTTON_H: i32 = 20;
+
+/// The gap between two buttons (R113).
+const BUTTON_GAP: i32 = 4;
+
+/// The pitch of stacked buttons (R113).
+const BUTTON_STEP: i32 = BUTTON_H + BUTTON_GAP;
+
+/// The pitch of a line of text (R113).
+const LINE_H: i32 = 12;
+
+/// The width of a list, a search box, and a dialog column (own
+/// tunable, R113).
+const LIST_W: i32 = 220;
+
+/// The height of one world row (R113).
+const ROW_H: i32 = 36;
+
+/// The top of the world list (R113).
+const LIST_TOP: i32 = 52;
+
+/// The room kept under the world list for its buttons (R113).
+const LIST_RESERVE: i32 = 64;
+
+/// The top of the key bind rows (R113).
+const KEYS_TOP: i32 = 112;
+
+/// The room kept under the key bind rows for the footer (R113).
+const KEYS_RESERVE: i32 = 40;
+
+/// The top of the first option row (R113).
+const OPTIONS_TOP: i32 = 28;
+
+/// The top of the buttons under a logo (R113).
+const TITLE_TOP: i32 = 96;
+
+/// The top of a heading line (R113).
+const HEADING_Y: i32 = 8;
+
+/// The height of the logo, drawn at twice the glyph size (R113).
+const LOGO_Y: i32 = 30;
+
+/// The glyph scale of the logo and the death title (R113).
+const LARGE_SCALE: u32 = 2;
+
+/// The top of the splash line (R113).
+const SPLASH_Y: i32 = 60;
+
+/// The width of a dialog (R113).
+const DIALOG_W: i32 = 240;
+
+/// The padding inside a dialog (R113).
+const DIALOG_PAD: i32 = 8;
+
+/// The gap between a dialog's text and its buttons (R113).
+const DIALOG_GAP: i32 = 12;
+
+/// The width of a Create World tab (R113).
+const TAB_W: i32 = 100;
+
+/// The top of the Create World tabs (R113).
+const TAB_Y: i32 = 24;
+
+/// The tabs of Create World, in order (L5452, L5453).
+const CREATE_TABS: [&str; 2] = ["Game", "World"];
+
+/// The top of the search box of the world list (R113).
+const SEARCH_Y: i32 = 24;
+
+/// The gap from the bottom of the canvas to a footer row (R113).
+const FOOTER_Y: i32 = 28;
+
+/// The ticks a death screen waits before its buttons work. The spec
+/// says only "a short delay" (L5479), so this is our own value (R114).
+const DEATH_DELAY_TICKS: u32 = 20;
+
+/// The height of one line of chat history (R113).
+pub(crate) const CHAT_LINE_H: i32 = 10;
+
+/// The margin around the chat (R113).
+const CHAT_MARGIN: i32 = 2;
+
+/// The height of the chat input (R113).
+const CHAT_INPUT_H: i32 = 12;
+
+/// The height of one suggestion (R113).
+const SUGGESTION_H: i32 = 10;
+
+/// The pitch of container slots, one slot and its border (R113).
+const SLOT_PITCH: i32 = 18;
+
+/// The side of an item drawn in a slot (R113).
+const ITEM_SIZE: i32 = 16;
+
+/// The width of a container window (R113).
+const WINDOW_W: i32 = 176;
+
+/// The top of the first row of container slots (R113).
+const GRID_TOP: i32 = 18;
+
+/// The left edge of the first column of container slots (R113).
+const LEFT: i32 = 8;
+
+/// The top of the main inventory when no chest is shown (R113).
+const MAIN_TOP: i32 = 84;
+
+/// The gap between a chest's rows and the main inventory (R113).
+const CHEST_GAP: i32 = 12;
+
+/// The gap from the main inventory to the hotbar (R113).
+const HOTBAR_GAP: i32 = 58;
+
+/// The space from the hotbar to the bottom of a window (R113).
+const WINDOW_BOTTOM: i32 = 25;
+
+/// The rows of one chest (L5521).
+const CHEST_ROWS: u8 = 3;
+
+/// The slots in one row of a container, nine across (L5516).
+const ROW_SLOTS: usize = 9;
+
+/// The top of the armor column in the inventory (R113).
+const ARMOR_TOP: i32 = 8;
+
+/// The place of the off-hand slot in the inventory window (R113).
+const OFFHAND_X: i32 = 77;
+
+/// The place of the off-hand slot in the inventory window (R113).
+const OFFHAND_Y: i32 = 62;
+
+/// The left edge of the player model in the inventory window (own
+/// tunable, R113).
+const PREVIEW_X: i32 = 26;
+
+/// The top edge of the player model in the inventory window (own
+/// tunable, R113).
+const PREVIEW_Y: i32 = 8;
+
+/// The width of the player model (R113).
+const PREVIEW_W: i32 = 50;
+
+/// The height of the player model (R113).
+const PREVIEW_H: i32 = 70;
+
+/// The distance of a tooltip from the cursor (R113).
+const TOOLTIP_OFFSET: i32 = 8;
+
+/// The left edge of a key name in a key bind row (R113).
+const KEY_COLUMN_X: i32 = 130;
+
+/// The furnace arrow place in its window (R113).
+const ARROW_X: i32 = 79;
+
+/// The furnace arrow place in its window (R113).
+const ARROW_Y: i32 = 34;
+
+/// The furnace flame place in its window (R113).
+const FLAME_X: i32 = 56;
+
+/// The furnace flame place in its window (R113).
+const FLAME_Y: i32 = 36;
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+/// The layout of every screen for one canvas and cursor (12.1.1).
+///
+/// A layout is built for each frame. The cursor sets the hover flags,
+/// and the same geometry serves hit tests, so a click finds the button
+/// drawn under it. Buttons are listed in the order their labels appear
+/// in each method. A background is dimmed when `in_world` is set, and a
+/// panorama turns by `seconds` otherwise (12.1.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenLayout {
+  canvas_w: i32,
+  canvas_h: i32,
+  cursor_x: i32,
+  cursor_y: i32,
+  in_world: bool,
+  seconds: f32,
+}
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+impl ScreenLayout {
+  /// A layout for a canvas of `canvas` units, a cursor at `cursor`.
+  ///
+  /// # Panics
+  ///
+  /// When the canvas is smaller than 320 by 240 units (L5409). The game
+  /// keeps the GUI scale within that limit, so this is a broken
+  /// invariant.
+  pub fn new(
+    canvas: (i32, i32),
+    cursor: (i32, i32),
+    in_world: bool,
+    seconds: f32,
+  ) -> ScreenLayout {
+    assert!(
+      canvas.0 >= MIN_CANVAS_W && canvas.1 >= MIN_CANVAS_H,
+      "canvas {}x{} is below 320x240 (L5409)",
+      canvas.0,
+      canvas.1
+    );
+    ScreenLayout {
+      canvas_w: canvas.0,
+      canvas_h: canvas.1,
+      cursor_x: cursor.0,
+      cursor_y: cursor.1,
+      in_world,
+      seconds,
+    }
+  }
+
+  /// How many worlds the list shows at once.
+  ///
+  /// # Panics
+  ///
+  /// Never: `new` keeps the canvas at least 240 units high.
+  pub fn world_rows_visible(&self) -> usize {
+    rows_in(self.canvas_h - LIST_RESERVE - LIST_TOP, ROW_H)
+  }
+
+  /// How many key bind rows the Controls screen shows at once.
+  ///
+  /// # Panics
+  ///
+  /// Never: `new` keeps the canvas at least 240 units high.
+  pub fn key_rows_visible(&self) -> usize {
+    rows_in(self.canvas_h - KEYS_RESERVE - KEYS_TOP, LINE_H)
+  }
+
+  /// The index, counted from the first row shown, of the key bind row
+  /// at canvas height `y`, or `None` above the rows or below the
+  /// visible ones.
+  pub fn key_row_at(&self, y: i32) -> Option<usize> {
+    let offset = y - KEYS_TOP;
+    if offset < 0 {
+      return None;
+    }
+    let row = usize::try_from(offset / LINE_H)
+      .expect("offset is checked non-negative above");
+    (row < self.key_rows_visible()).then_some(row)
+  }
+
+  /// The title screen with its splash line and version (12.2.2).
+  pub fn title(&self, splash: &str, version: &str) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, LOGO_Y, "Haiku Craft", TEXT, LARGE_SCALE);
+    self.centered(&mut frame, SPLASH_Y, splash, SPLASH, 1);
+    let labels = ["Singleplayer", "Options...", "Quit Game"];
+    for (index, label) in labels.iter().enumerate() {
+      let rect = self.column_rect(TITLE_TOP, index as i32);
+      self.button(&mut frame, rect, label, true);
+    }
+    let version_y = self.canvas_h - LINE_H;
+    self.label(&mut frame, LEFT, version_y, version, MUTED, 1);
+    frame
+  }
+
+  /// The list of worlds with its search box and footer (12.2.3).
+  ///
+  /// `rows` holds one entry of lines per world, already filtered by
+  /// `search`; `selected` and `scroll` index that filtered list.
+  pub fn select_world(
+    &self,
+    search: &str,
+    selected: Option<usize>,
+    scroll: usize,
+    rows: &[Vec<String>],
+  ) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "Select World", TEXT, 1);
+    let list_x = self.column_x(LIST_W);
+    let search_rect = UiRect::new(list_x, SEARCH_Y, LIST_W, BUTTON_H);
+    self.text_box(&mut frame, search_rect, search, "Search...");
+    let visible = self.world_rows_visible();
+    for (index, lines) in rows.iter().enumerate().skip(scroll).take(visible)
+    {
+      let top = LIST_TOP + (index - scroll) as i32 * ROW_H;
+      frame.push(UiPrim::ListRow {
+        rect: UiRect::new(list_x, top, LIST_W, ROW_H),
+        lines: lines.clone(),
+        selected: selected == Some(index),
+      });
+    }
+    let has_selection = selected.is_some();
+    let first = self.button_row(self.canvas_h - 56, WIDE_W, 2);
+    let second = self.button_row(self.canvas_h - 32, NARROW_W, 3);
+    self.button(&mut frame, first[0], "Play Selected World", has_selection);
+    self.button(&mut frame, first[1], "Create New World", true);
+    self.button(&mut frame, second[0], "Edit", has_selection);
+    self.button(&mut frame, second[1], "Delete", has_selection);
+    self.button(&mut frame, second[2], "Back", true);
+    frame
+  }
+
+  /// The Create World screen on tab `tab` (12.2.4).
+  ///
+  /// Tab 0 is Game (name, game mode, difficulty, commands) and tab 1 is
+  /// World (seed). The active tab is drawn disabled. The More tab is
+  /// absent: coverage.md gives 12.2.4 only the seed, game mode, and
+  /// difficulty as MUST.
+  ///
+  /// # Panics
+  ///
+  /// When `tab` is not 0 or 1.
+  pub fn create_world(
+    &self,
+    options: &CreateWorldOptions,
+    tab: usize,
+  ) -> UiFrame {
+    assert!(
+      tab < CREATE_TABS.len(),
+      "Create World has tabs 0 and 1, not {tab}"
+    );
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "Create New World", TEXT, 1);
+    let tabs = self.button_row(TAB_Y, TAB_W, CREATE_TABS.len() as i32);
+    for (index, (rect, name)) in tabs.iter().zip(CREATE_TABS).enumerate() {
+      self.button(&mut frame, *rect, name, index != tab);
+    }
+    if tab == 0 {
+      self.create_game_tab(&mut frame, options);
+    } else {
+      self.create_seed_tab(&mut frame, options);
+    }
+    let footer = self.button_row(self.canvas_h - FOOTER_Y, WIDE_W, 2);
+    self.button(&mut frame, footer[0], "Create New World", true);
+    self.button(&mut frame, footer[1], "Cancel", true);
+    frame
+  }
+
+  /// The Edit World screen, which renames a world (12.2.3).
+  pub fn edit_world(&self, name: &str) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "Edit World", TEXT, 1);
+    let left = self.column_x(BUTTON_W);
+    self.label(&mut frame, left, 56, "World Name", TEXT, 1);
+    let rect = UiRect::new(left, 66, BUTTON_W, BUTTON_H);
+    self.text_box(&mut frame, rect, name, "");
+    let row = self.button_row(96, WIDE_W, 2);
+    self.button(&mut frame, row[0], "Save", true);
+    self.button(&mut frame, row[1], "Cancel", true);
+    frame
+  }
+
+  /// The question before a world is deleted (12.2.3).
+  pub fn confirm_delete(&self, world: &str) -> UiFrame {
+    let detail = format!("'{world}' will be lost forever!");
+    self.dialog(
+      &[
+        "Are you sure you want to delete this world?",
+        detail.as_str(),
+      ],
+      &["Delete", "Cancel"],
+    )
+  }
+
+  /// The warning for a world saved by a newer version (12.2.3).
+  pub fn newer_world(&self, world: &str) -> UiFrame {
+    let detail = format!("'{world}' was saved by a newer version.");
+    self.dialog(
+      &[detail.as_str(), "Loading it may corrupt it."],
+      &["Back Up and Load", "Load Anyway", "Cancel"],
+    )
+  }
+
+  /// The question before leaving for the title screen (12.3.2).
+  pub fn confirm_quit(&self) -> UiFrame {
+    self.dialog(&["Are you sure you want to quit?"], &["Yes", "No"])
+  }
+
+  /// The loading overlay with its status line (12.2.6).
+  pub fn loading(&self, status: &str) -> UiFrame {
+    let mut frame = UiFrame::new();
+    let whole = UiRect::new(0, 0, self.canvas_w, self.canvas_h);
+    frame.push(UiPrim::Fill {
+      rect: whole,
+      argb: LOADING_ARGB,
+    });
+    let y = self.canvas_h / 2 - LINE_H / 2;
+    self.centered(&mut frame, y, status, TEXT, 1);
+    frame
+  }
+
+  /// The pause menu of a world (12.3.1). Advancements, statistics, and
+  /// the feedback and report buttons are absent (coverage DEFER rows
+  /// 12.3.3 to 12.3.9, and network-only features under R19).
+  pub fn pause(&self) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    let top = self.column_top(4);
+    self.centered(&mut frame, top - 2 * LINE_H, "Game Menu", TEXT, 1);
+    let labels = [
+      "Back to Game",
+      "Options...",
+      "World Options...",
+      "Save and Quit to Title",
+    ];
+    for (index, label) in labels.iter().enumerate() {
+      let rect = self.column_rect(top, index as i32);
+      self.button(&mut frame, rect, label, true);
+    }
+    frame
+  }
+
+  /// The in-world difficulty and game mode (12.3.1).
+  ///
+  /// The game rules list is absent: coverage.md has no row for a rule
+  /// editor on 12.3.1 (game rules are set by command, 9.12).
+  pub fn world_options(
+    &self,
+    difficulty: Difficulty,
+    mode: GameMode,
+  ) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "World Options", TEXT, 1);
+    let top = self.column_top(3);
+    let difficulty_text =
+      format!("Difficulty: {}", difficulty_label(difficulty));
+    let mode_text = format!("Game Mode: {}", mode_label(mode));
+    let difficulty_rect = self.column_rect(top, 0);
+    self.button(&mut frame, difficulty_rect, &difficulty_text, true);
+    let mode_rect = self.column_rect(top, 1);
+    self.button(&mut frame, mode_rect, &mode_text, true);
+    let done = self.column_rect(top, 2);
+    self.button(&mut frame, done, "Done", true);
+    frame
+  }
+
+  /// The options screen (12.9).
+  ///
+  /// `difficulty` is `Some` only in a world, where the difficulty cycle
+  /// shows (12.9). `max_gui_scale` is the largest GUI scale the window
+  /// allows (12.1.1); the scale slider runs from Auto up to it.
+  ///
+  /// # Panics
+  ///
+  /// When `max_gui_scale` is 0.
+  pub fn options(
+    &self,
+    settings: &Settings,
+    difficulty: Option<Difficulty>,
+    max_gui_scale: u32,
+  ) -> UiFrame {
+    assert!(max_gui_scale >= 1, "the GUI scale runs up to at least 1");
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "Options", TEXT, 1);
+    let mut row = 0;
+    let fov = settings.fov_degrees;
+    let fov_fraction = fraction(fov - MIN_FOV, MAX_FOV - MIN_FOV);
+    let fov_rect = self.column_rect(OPTIONS_TOP, row);
+    let fov_label = format!("FOV: {}", fov.round());
+    self.slider(&mut frame, fov_rect, fov_label, fov_fraction);
+    row += 1;
+    if let Some(difficulty) = difficulty {
+      let text = format!("Difficulty: {}", difficulty_label(difficulty));
+      let rect = self.column_rect(OPTIONS_TOP, row);
+      self.button(&mut frame, rect, &text, true);
+      row += 1;
+    }
+    let distance = settings.render_distance as f32;
+    let distance_fraction = fraction(
+      distance - MIN_RENDER_DISTANCE as f32,
+      (MAX_RENDER_DISTANCE - MIN_RENDER_DISTANCE) as f32,
+    );
+    let distance_rect = self.column_rect(OPTIONS_TOP, row);
+    let distance_label =
+      format!("Render Distance: {}", settings.render_distance);
+    self.slider(
+      &mut frame,
+      distance_rect,
+      distance_label,
+      distance_fraction,
+    );
+    row += 1;
+    let (gui_fraction, gui_label) = if settings.gui_scale == 0 {
+      (0.0, "GUI Scale: Auto".to_string())
+    } else {
+      let scale = settings.gui_scale as f32;
+      let label = format!("GUI Scale: {}", settings.gui_scale);
+      (fraction(scale, max_gui_scale as f32), label)
+    };
+    let gui_rect = self.column_rect(OPTIONS_TOP, row);
+    self.slider(&mut frame, gui_rect, gui_label, gui_fraction);
+    row += 1;
+    let controls = self.column_rect(OPTIONS_TOP, row);
+    self.button(&mut frame, controls, "Controls...", true);
+    let done = self.button_row(self.canvas_h - FOOTER_Y, BUTTON_W, 1);
+    self.button(&mut frame, done[0], "Done", true);
+    frame
+  }
+
+  /// The Controls screen: mouse sensitivity, the mouse axes, and the key
+  /// binds from `scroll` on (12.9.4).
+  ///
+  /// A key shared with another action is drawn red. The action waiting
+  /// for a key is drawn in yellow with a prompt.
+  pub fn controls(
+    &self,
+    settings: &Settings,
+    bindings: &KeyBindings,
+    scroll: usize,
+    listening: Option<Action>,
+  ) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "Controls", TEXT, 1);
+    let percent = (settings.sensitivity * SENSITIVITY_PERCENT).round();
+    let sensitivity_rect = self.column_rect(OPTIONS_TOP, 0);
+    let sensitivity_label = format!("Sensitivity: {percent}%");
+    let sensitivity = settings.sensitivity;
+    self.slider(
+      &mut frame,
+      sensitivity_rect,
+      sensitivity_label,
+      sensitivity,
+    );
+    let invert_x = format!("Invert Mouse X: {}", on_off(settings.invert_x));
+    let invert_x_rect = self.column_rect(OPTIONS_TOP, 1);
+    self.button(&mut frame, invert_x_rect, &invert_x, true);
+    let invert_y = format!("Invert Mouse Y: {}", on_off(settings.invert_y));
+    let invert_y_rect = self.column_rect(OPTIONS_TOP, 2);
+    self.button(&mut frame, invert_y_rect, &invert_y, true);
+    let left = self.column_x(BUTTON_W);
+    let header_y = KEYS_TOP - LINE_H - 2;
+    self.label(&mut frame, left, header_y, "Key Binds", TEXT, 1);
+    let visible = self.key_rows_visible();
+    for (index, (action, key)) in
+      bindings.iter().enumerate().skip(scroll).take(visible)
+    {
+      let top = KEYS_TOP + (index - scroll) as i32 * LINE_H;
+      let name = action_label(action);
+      self.label(&mut frame, left, top, &name, TEXT, 1);
+      let (text, color) = if listening == Some(action) {
+        ("> Press a key <".to_string(), SPLASH)
+      } else {
+        let key_name = key.map_or("unbound", Key::name);
+        let clashes = !bindings.conflicts(action).is_empty();
+        let color = if clashes { CONFLICT } else { TEXT };
+        (key_name.to_string(), color)
+      };
+      let key_x = left + KEY_COLUMN_X;
+      self.label(&mut frame, key_x, top, &text, color, 1);
+    }
+    let footer = self.button_row(self.canvas_h - FOOTER_Y, WIDE_W, 2);
+    self.button(&mut frame, footer[0], "Reset Keys", true);
+    self.button(&mut frame, footer[1], "Done", true);
+    frame
+  }
+
+  /// The death screen with its score and message (12.3.2).
+  ///
+  /// Its buttons wait `DEATH_DELAY_TICKS` after death, so a stray click
+  /// does not respawn the player at once. Hardcore is absent (DEFER).
+  pub fn death(
+    &self,
+    score: u32,
+    ticks_dead: u32,
+    message: &str,
+  ) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    let whole = UiRect::new(0, 0, self.canvas_w, self.canvas_h);
+    frame.push(UiPrim::Fill {
+      rect: whole,
+      argb: DEATH_ARGB,
+    });
+    self.centered(&mut frame, 60, "You Died!", TEXT, LARGE_SCALE);
+    let score_text = format!("Score: {score}");
+    self.centered(&mut frame, 96, &score_text, TEXT, 1);
+    self.centered(&mut frame, 108, message, MUTED, 1);
+    let enabled = ticks_dead >= DEATH_DELAY_TICKS;
+    let respawn = self.column_rect(132, 0);
+    self.button(&mut frame, respawn, "Respawn", enabled);
+    let title = self.column_rect(132, 1);
+    self.button(&mut frame, title, "Title Screen", enabled);
+    frame
+  }
+
+  /// The chat screen: history, the input, and the suggestions (12.7).
+  ///
+  /// `history` holds each line with whether it is a system message.
+  /// `highlight` indexes `suggestions`.
+  ///
+  /// # Panics
+  ///
+  /// When `highlight` is past the last suggestion.
+  pub fn chat(
+    &self,
+    input: &str,
+    cursor: usize,
+    history: &[(String, bool)],
+    suggestions: &[(String, Rgb)],
+    highlight: Option<usize>,
+  ) -> UiFrame {
+    if let Some(index) = highlight {
+      assert!(
+        index < suggestions.len(),
+        "the highlight {index} is past the suggestions"
+      );
+    }
+    let mut frame = UiFrame::new();
+    let input_y = self.canvas_h - CHAT_MARGIN - CHAT_INPUT_H;
+    let width = self.canvas_w - 2 * CHAT_MARGIN;
+    let above = input_y - CHAT_MARGIN;
+    let visible = rows_in(above, CHAT_LINE_H);
+    let start = history.len().saturating_sub(visible);
+    let shown = &history[start..];
+    let count = shown.len() as i32;
+    if count > 0 {
+      let rect = UiRect::new(
+        CHAT_MARGIN,
+        input_y - count * CHAT_LINE_H,
+        width,
+        count * CHAT_LINE_H,
+      );
+      frame.push(UiPrim::Fill {
+        rect,
+        argb: CHAT_BACKGROUND_ARGB,
+      });
+    }
+    for (index, (text, system)) in shown.iter().enumerate() {
+      let y = input_y - (count - index as i32) * CHAT_LINE_H;
+      let color = if *system { MUTED } else { TEXT };
+      self.label(&mut frame, CHAT_MARGIN + 2, y, text, color, 1);
+    }
+    let popup_h = suggestions.len() as i32 * SUGGESTION_H;
+    if !suggestions.is_empty() {
+      let rect = UiRect::new(CHAT_MARGIN, input_y - popup_h, width, popup_h);
+      frame.push(UiPrim::Fill {
+        rect,
+        argb: CHAT_BACKGROUND_ARGB,
+      });
+    }
+    for (index, (text, color)) in suggestions.iter().enumerate() {
+      let y = input_y - popup_h + index as i32 * SUGGESTION_H;
+      if highlight == Some(index) {
+        let rect = UiRect::new(CHAT_MARGIN, y, width, SUGGESTION_H);
+        frame.push(UiPrim::Fill {
+          rect,
+          argb: HIGHLIGHT_ARGB,
+        });
+      }
+      self.label(&mut frame, CHAT_MARGIN + 2, y + 1, text, *color, 1);
+    }
+    let input_rect = UiRect::new(CHAT_MARGIN, input_y, width, CHAT_INPUT_H);
+    frame.push(UiPrim::TextField {
+      rect: input_rect,
+      text: input.to_string(),
+      hint: String::new(),
+      focused: true,
+      cursor,
+    });
+    frame
+  }
+
+  /// A container screen: the inventory, a crafting grid, a furnace, or a
+  /// chest, with its slots, furnace gauges, held item, and tooltip
+  /// (12.4).
+  ///
+  /// # Panics
+  ///
+  /// When a slot of `menu` has no block entity behind it, or a furnace
+  /// menu has no furnace (the game closes such a menu first).
+  pub fn container(
+    &self,
+    menu: &Menu,
+    inv: &PlayerInventory,
+    e: &BlockEntities,
+    c: &Content,
+  ) -> UiFrame {
+    let kind = menu.kind;
+    let height = window_height(kind);
+    let x0 = (self.canvas_w - WINDOW_W) / 2;
+    let y0 = (self.canvas_h - height) / 2;
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    let window = UiRect::new(x0, y0, WINDOW_W, height);
+    frame.push(UiPrim::Panel { rect: window });
+    if let Some(title) = container_title(kind) {
+      self.label(&mut frame, x0 + LEFT, y0 + 6, title, TEXT, 1);
+    }
+    let mut hovered_name: Option<&str> = None;
+    for slot in menu.slots() {
+      let (dx, dy) = slot_offset(kind, slot);
+      let (x, y) = (x0 + dx, y0 + dy);
+      let stack = menu.stack(slot, inv, e);
+      let item_rect = UiRect::new(x, y, ITEM_SIZE, ITEM_SIZE);
+      let hovered = item_rect.contains(self.cursor_x, self.cursor_y);
+      if let Some(item) = stack.filter(|_| hovered) {
+        hovered_name = Some(item.def(c).display_name);
+      }
+      frame.push(UiPrim::Slot {
+        x,
+        y,
+        stack,
+        hovered,
+      });
+    }
+    if matches!(kind, MenuKind::Furnace(_)) {
+      let furnace = furnace_of(menu, e);
+      let total = furnace.cook_total(c);
+      frame.push(UiPrim::FurnaceArrow {
+        x: x0 + ARROW_X,
+        y: y0 + ARROW_Y,
+        fraction: ratio(furnace.progress, total),
+      });
+      frame.push(UiPrim::FurnaceFlame {
+        x: x0 + FLAME_X,
+        y: y0 + FLAME_Y,
+        fraction: ratio(furnace.burn_left, furnace.burn_total),
+      });
+    }
+    if kind == MenuKind::Inventory {
+      let rect =
+        UiRect::new(x0 + PREVIEW_X, y0 + PREVIEW_Y, PREVIEW_W, PREVIEW_H);
+      let centre_x = rect.x + rect.w / 2;
+      let centre_y = rect.y + rect.h / 2;
+      frame.push(UiPrim::PlayerPreview {
+        rect,
+        look_x: (self.cursor_x - centre_x) as f32,
+        look_y: (self.cursor_y - centre_y) as f32,
+      });
+    }
+    if let Some(held) = menu.cursor {
+      let x = self.cursor_x - ITEM_SIZE / 2;
+      let y = self.cursor_y - ITEM_SIZE / 2;
+      frame.push(UiPrim::Item { x, y, stack: held });
+    } else if let Some(name) = hovered_name {
+      frame.push(UiPrim::Tooltip {
+        x: self.cursor_x + TOOLTIP_OFFSET,
+        y: self.cursor_y - TOOLTIP_OFFSET,
+        lines: vec![(name.to_string(), TEXT)],
+      });
+    }
+    frame
+  }
+
+  /// Dims the world behind an in-world menu, or turns the panorama.
+  fn background(&self, frame: &mut UiFrame) {
+    if self.in_world {
+      frame.push(UiPrim::Dim);
+    } else {
+      frame.push(UiPrim::Panorama {
+        seconds: self.seconds,
+      });
+    }
+  }
+
+  /// A label whose text is centred across the canvas.
+  fn centered(
+    &self,
+    frame: &mut UiFrame,
+    y: i32,
+    text: &str,
+    color: Rgb,
+    scale: u32,
+  ) {
+    let x = (self.canvas_w - text_width(text) * scale as i32) / 2;
+    self.label(frame, x, y, text, color, scale);
+  }
+
+  /// A label with its top left corner at `(x, y)`.
+  fn label(
+    &self,
+    frame: &mut UiFrame,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: Rgb,
+    scale: u32,
+  ) {
+    frame.push(UiPrim::Label {
+      x,
+      y,
+      text: text.to_string(),
+      color,
+      shadow: true,
+      scale,
+    });
+  }
+
+  /// A button at `rect`, hovered when the cursor is over it.
+  fn button(
+    &self,
+    frame: &mut UiFrame,
+    rect: UiRect,
+    label: &str,
+    enabled: bool,
+  ) {
+    frame.push(UiPrim::Button {
+      rect,
+      label: label.to_string(),
+      hovered: rect.contains(self.cursor_x, self.cursor_y),
+      enabled,
+    });
+  }
+
+  /// A slider at `rect` filled to `fraction`.
+  fn slider(
+    &self,
+    frame: &mut UiFrame,
+    rect: UiRect,
+    label: String,
+    fraction: f32,
+  ) {
+    frame.push(UiPrim::Slider {
+      rect,
+      label,
+      fraction,
+      hovered: rect.contains(self.cursor_x, self.cursor_y),
+    });
+  }
+
+  /// A text box at `rect`, with the hint shown while it is empty.
+  fn text_box(
+    &self,
+    frame: &mut UiFrame,
+    rect: UiRect,
+    text: &str,
+    hint: &str,
+  ) {
+    frame.push(UiPrim::TextField {
+      rect,
+      text: text.to_string(),
+      hint: hint.to_string(),
+      focused: true,
+      cursor: text.chars().count(),
+    });
+  }
+
+  /// The Game tab of Create World: name, mode, difficulty, commands.
+  fn create_game_tab(
+    &self,
+    frame: &mut UiFrame,
+    options: &CreateWorldOptions,
+  ) {
+    let left = self.column_x(BUTTON_W);
+    self.label(frame, left, 56, "World Name", TEXT, 1);
+    let rect = UiRect::new(left, 66, BUTTON_W, BUTTON_H);
+    self.text_box(frame, rect, &options.name, "New World");
+    let mode = format!("Game Mode: {}", mode_label(options.game_mode));
+    let mode_rect = self.column_rect(96, 0);
+    self.button(frame, mode_rect, &mode, true);
+    let difficulty =
+      format!("Difficulty: {}", difficulty_label(options.difficulty));
+    let difficulty_rect = self.column_rect(96, 1);
+    self.button(frame, difficulty_rect, &difficulty, true);
+    let commands =
+      format!("Allow Commands: {}", on_off(options.commands_allowed));
+    let commands_rect = self.column_rect(96, 2);
+    self.button(frame, commands_rect, &commands, true);
+  }
+
+  /// The World tab of Create World: the seed (blank means random).
+  fn create_seed_tab(
+    &self,
+    frame: &mut UiFrame,
+    options: &CreateWorldOptions,
+  ) {
+    let left = self.column_x(BUTTON_W);
+    let label = "Seed for the world generator";
+    self.label(frame, left, 56, label, TEXT, 1);
+    let rect = UiRect::new(left, 66, BUTTON_W, BUTTON_H);
+    self.text_box(frame, rect, &options.seed_text, "Random");
+  }
+
+  /// A dialog: a panel with lines of text, then a stack of buttons.
+  ///
+  /// # Panics
+  ///
+  /// When `buttons` is empty.
+  fn dialog(&self, lines: &[&str], buttons: &[&str]) -> UiFrame {
+    assert!(!buttons.is_empty(), "a dialog has at least one button");
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    let lines_h = lines.len() as i32 * LINE_H;
+    let buttons_h = buttons.len() as i32 * BUTTON_STEP - BUTTON_GAP;
+    let height = DIALOG_PAD + lines_h + DIALOG_GAP + buttons_h + DIALOG_PAD;
+    let top = (self.canvas_h - height) / 2;
+    let panel = UiRect::new(self.column_x(DIALOG_W), top, DIALOG_W, height);
+    frame.push(UiPrim::Panel { rect: panel });
+    for (index, line) in lines.iter().enumerate() {
+      let y = top + DIALOG_PAD + index as i32 * LINE_H;
+      self.centered(&mut frame, y, line, TEXT, 1);
+    }
+    let buttons_top = top + DIALOG_PAD + lines_h + DIALOG_GAP;
+    for (index, label) in buttons.iter().enumerate() {
+      let rect = self.column_rect(buttons_top, index as i32);
+      self.button(&mut frame, rect, label, true);
+    }
+    frame
+  }
+
+  /// The left edge that centres a column of `width` units.
+  fn column_x(&self, width: i32) -> i32 {
+    (self.canvas_w - width) / 2
+  }
+
+  /// The top of a column of `count` buttons, centred vertically.
+  fn column_top(&self, count: i32) -> i32 {
+    (self.canvas_h - (count * BUTTON_STEP - BUTTON_GAP)) / 2
+  }
+
+  /// The rectangle of the `index`-th button of a centred column that
+  /// starts at `top`.
+  fn column_rect(&self, top: i32, index: i32) -> UiRect {
+    let y = top + index * BUTTON_STEP;
+    UiRect::new(self.column_x(BUTTON_W), y, BUTTON_W, BUTTON_H)
+  }
+
+  /// `count` buttons of `width` side by side, centred, starting at `top`.
+  fn button_row(&self, top: i32, width: i32, count: i32) -> Vec<UiRect> {
+    let total = count * width + (count - 1) * BUTTON_GAP;
+    let left = (self.canvas_w - total) / 2;
+    (0..count)
+      .map(|index| {
+        let x = left + index * (width + BUTTON_GAP);
+        UiRect::new(x, top, width, BUTTON_H)
+      })
+      .collect()
+  }
+}
+
+/// The fill of a slider: `part / span`, clamped to 0 to 1.
+fn fraction(part: f32, span: f32) -> f32 {
+  (part / span).clamp(0.0, 1.0)
+}
+
+/// The fill of a gauge: `part / whole`, or 0 when nothing is due.
+///
+/// A furnace with no recipe or no fuel has a `whole` of 0, and its
+/// gauge stays empty.
+fn ratio(part: u32, whole: u32) -> f32 {
+  if whole == 0 {
+    0.0
+  } else {
+    fraction(part as f32, whole as f32)
+  }
+}
+
+/// How many rows of `pitch` units fit in `space` units.
+///
+/// # Panics
+///
+/// When `space` is negative, which the minimum canvas rules out.
+fn rows_in(space: i32, pitch: i32) -> usize {
+  usize::try_from(space / pitch).expect("the canvas holds a list")
+}
+
+/// The height of a container window of `kind`.
+fn window_height(kind: MenuKind) -> i32 {
+  hotbar_top(kind) + WINDOW_BOTTOM
+}
+
+/// The top of the main inventory rows in a window of `kind`.
+fn main_top(kind: MenuKind) -> i32 {
+  match kind {
+    MenuKind::Chest { rows } => {
+      GRID_TOP + SLOT_PITCH * i32::from(rows) + CHEST_GAP
+    }
+    _ => MAIN_TOP,
+  }
+}
+
+/// The top of the hotbar in a window of `kind`.
+fn hotbar_top(kind: MenuKind) -> i32 {
+  main_top(kind) + HOTBAR_GAP
+}
+
+/// The title above a window of `kind`, or none for the inventory.
+fn container_title(kind: MenuKind) -> Option<&'static str> {
+  match kind {
+    MenuKind::Inventory => None,
+    MenuKind::Crafting => Some("Crafting"),
+    MenuKind::Furnace(station) => Some(match station {
+      CookingStation::Furnace => "Furnace",
+      CookingStation::BlastFurnace => "Blast Furnace",
+      CookingStation::Smoker => "Smoker",
+    }),
+    MenuKind::Chest { rows } => Some(if rows > CHEST_ROWS {
+      "Large Chest"
+    } else {
+      "Chest"
+    }),
+  }
+}
+
+/// The top left corner of the crafting grid in a window of `kind`, and
+/// the grid's width in cells (R113).
+///
+/// # Panics
+///
+/// When `kind` has no crafting grid.
+fn grid_origin(kind: MenuKind) -> (usize, i32, i32) {
+  match kind {
+    MenuKind::Inventory => (2, 98, GRID_TOP),
+    MenuKind::Crafting => (3, 30, GRID_TOP),
+    _ => panic!("a menu of this kind has no crafting grid"),
+  }
+}
+
+/// The place of a player slot in a window: hotbar, main, armor, or the
+/// off-hand, given the rows of the window.
+///
+/// # Panics
+///
+/// When `index` is above 40, the off-hand slot.
+fn player_offset(index: usize, main: i32, hotbar: i32) -> (i32, i32) {
+  match index {
+    0..=8 => (LEFT + index as i32 * SLOT_PITCH, hotbar),
+    9..=35 => {
+      let storage = index - 9;
+      let column = (storage % ROW_SLOTS) as i32;
+      let row = (storage / ROW_SLOTS) as i32;
+      (LEFT + column * SLOT_PITCH, main + row * SLOT_PITCH)
+    }
+    36..=39 => (LEFT, ARMOR_TOP + (index - 36) as i32 * SLOT_PITCH),
+    40 => (OFFHAND_X, OFFHAND_Y),
+    _ => panic!("the player inventory has slots 0 to 40, not {index}"),
+  }
+}
+
+/// The place of `slot` in a window of `kind`, from the window's corner.
+///
+/// # Panics
+///
+/// When `slot` is not a slot of a menu of `kind`. Slots from
+/// `Menu::slots` always are.
+fn slot_offset(kind: MenuKind, slot: SlotRef) -> (i32, i32) {
+  match slot {
+    SlotRef::Player(index) => {
+      player_offset(index, main_top(kind), hotbar_top(kind))
+    }
+    SlotRef::Grid(cell) => {
+      let (width, x, y) = grid_origin(kind);
+      let column = (cell % width) as i32;
+      let row = (cell / width) as i32;
+      (x + column * SLOT_PITCH, y + row * SLOT_PITCH)
+    }
+    SlotRef::GridResult => match kind {
+      MenuKind::Inventory => (154, 28),
+      MenuKind::Crafting => (124, 35),
+      _ => panic!("a menu of this kind has no crafting result"),
+    },
+    SlotRef::Container { target, index } => {
+      let rows = target * usize::from(CHEST_ROWS) + index / ROW_SLOTS;
+      let column = (index % ROW_SLOTS) as i32;
+      (
+        LEFT + column * SLOT_PITCH,
+        GRID_TOP + rows as i32 * SLOT_PITCH,
+      )
+    }
+    SlotRef::FurnaceInput => (56, 17),
+    SlotRef::FurnaceFuel => (56, 53),
+    SlotRef::FurnaceOutput => (116, 35),
+  }
+}
+
+/// The furnace block entity behind a furnace menu.
+///
+/// # Panics
+///
+/// When the menu has no block or its block holds no furnace.
+fn furnace_of<'e>(menu: &Menu, e: &'e BlockEntities) -> &'e Furnace {
+  let pos = menu
+    .targets
+    .first()
+    .copied()
+    .expect("a furnace menu names its block");
+  match e.get(pos) {
+    Some(BlockEntity::Furnace(furnace)) => furnace,
+    _ => panic!("a furnace menu needs its furnace block entity"),
+  }
+}
+
+/// The title of an action in the key bind list: its name with each
+/// word capitalised, such as "Walk Forward".
+fn action_label(action: Action) -> String {
+  action
+    .name()
+    .split('_')
+    .map(capitalise)
+    .collect::<Vec<String>>()
+    .join(" ")
+}
+
+/// `word` with its first letter in upper case.
+fn capitalise(word: &str) -> String {
+  let mut chars = word.chars();
+  match chars.next() {
+    Some(first) => first.to_uppercase().chain(chars).collect(),
+    None => String::new(),
+  }
+}
+
+/// The name of a game mode as the screens show it.
+fn mode_label(mode: GameMode) -> &'static str {
+  match mode {
+    GameMode::Survival => "Survival",
+    GameMode::Creative => "Creative",
+    GameMode::Adventure => "Adventure",
+    GameMode::Spectator => "Spectator",
+  }
+}
+
+/// The name of a difficulty as the screens show it.
+fn difficulty_label(difficulty: Difficulty) -> &'static str {
+  match difficulty {
+    Difficulty::Peaceful => "Peaceful",
+    Difficulty::Easy => "Easy",
+    Difficulty::Normal => "Normal",
+    Difficulty::Hard => "Hard",
+  }
+}
+
+/// `ON` or `OFF` for a check.
+fn on_off(flag: bool) -> &'static str {
+  if flag {
+    "ON"
+  } else {
+    "OFF"
+  }
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use haiku_core::BlockPos;
+  use haiku_items::Container;
+
+  /// A layout for a 320 by 240 canvas, out of a world.
+  fn layout() -> ScreenLayout {
+    ScreenLayout::new((320, 240), (0, 0), false, 0.0)
+  }
+
+  /// The label and enabled flag of every button, in draw order.
+  fn buttons(frame: &UiFrame) -> Vec<(String, bool)> {
+    frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Button { label, enabled, .. } => {
+          Some((label.clone(), *enabled))
+        }
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// Whether the button called `name` is drawn enabled.
+  fn enabled(frame: &UiFrame, name: &str) -> bool {
+    let found = buttons(frame).into_iter().find(|(label, _)| label == name);
+    match found {
+      Some((_, enabled)) => enabled,
+      None => panic!("no button called {name}"),
+    }
+  }
+
+  /// The slot count of a frame.
+  fn slots(frame: &UiFrame) -> usize {
+    frame
+      .prims
+      .iter()
+      .filter(|prim| matches!(prim, UiPrim::Slot { .. }))
+      .count()
+  }
+
+  #[test]
+  #[should_panic(expected = "below 320x240")]
+  fn spec_12_1_1_a_canvas_below_320_by_240_panics() {
+    ScreenLayout::new((319, 240), (0, 0), false, 0.0);
+  }
+
+  #[test]
+  fn spec_12_2_2_title_has_a_panorama_and_three_buttons() {
+    let frame = layout().title("Hello", "v1");
+    assert_eq!(frame.prims[0], UiPrim::Panorama { seconds: 0.0 });
+    let names: Vec<String> =
+      buttons(&frame).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["Singleplayer", "Options...", "Quit Game"]);
+  }
+
+  #[test]
+  fn spec_12_3_1_in_world_menus_dim_the_background() {
+    let world = ScreenLayout::new((320, 240), (0, 0), true, 0.0);
+    let frame = world.pause();
+    assert_eq!(frame.prims[0], UiPrim::Dim);
+  }
+
+  #[test]
+  fn spec_12_2_3_edit_and_delete_need_a_selection() {
+    let rows = vec![vec!["World".to_string()]];
+    let none = layout().select_world("", None, 0, &rows);
+    assert!(!enabled(&none, "Edit"));
+    assert!(!enabled(&none, "Delete"));
+    assert!(enabled(&none, "Create New World"));
+    let picked = layout().select_world("", Some(0), 0, &rows);
+    assert!(enabled(&picked, "Edit"));
+    assert!(enabled(&picked, "Play Selected World"));
+  }
+
+  #[test]
+  fn spec_12_2_3_scroll_skips_the_rows_above_the_window() {
+    let rows: Vec<Vec<String>> =
+      (0..10).map(|n| vec![format!("row {n}")]).collect();
+    let screen = layout();
+    let frame = screen.select_world("", None, 4, &rows);
+    let shown: Vec<String> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::ListRow { lines, .. } => Some(lines[0].clone()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(shown.len(), screen.world_rows_visible());
+    assert_eq!(shown[0], "row 4");
+  }
+
+  #[test]
+  fn spec_12_2_4_create_world_shows_the_game_tab_fields() {
+    let options = CreateWorldOptions::defaults();
+    let frame = layout().create_world(&options, 0);
+    let names: Vec<String> =
+      buttons(&frame).into_iter().map(|(name, _)| name).collect();
+    assert!(names.contains(&"Game Mode: Survival".to_string()));
+    assert!(names.contains(&"Difficulty: Normal".to_string()));
+    assert!(names.contains(&"Allow Commands: OFF".to_string()));
+  }
+
+  #[test]
+  #[should_panic(expected = "tabs 0 and 1")]
+  fn spec_12_2_4_create_world_has_no_third_tab() {
+    let options = CreateWorldOptions::defaults();
+    layout().create_world(&options, 2);
+  }
+
+  #[test]
+  fn spec_12_9_4_fov_slider_at_70_sits_at_half() {
+    let frame = layout().options(&Settings::defaults(), None, 4);
+    let found = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::Slider {
+        label, fraction, ..
+      } if label == "FOV: 70" => Some(*fraction),
+      _ => None,
+    });
+    assert_eq!(found, Some(0.5));
+  }
+
+  #[test]
+  fn spec_12_1_1_gui_scale_auto_sits_at_zero() {
+    let frame = layout().options(&Settings::defaults(), None, 4);
+    let found = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::Slider {
+        label, fraction, ..
+      } if label == "GUI Scale: Auto" => Some(*fraction),
+      _ => None,
+    });
+    assert_eq!(found, Some(0.0));
+  }
+
+  #[test]
+  fn spec_12_9_difficulty_shows_only_in_a_world() {
+    let title = layout().options(&Settings::defaults(), None, 4);
+    let no_difficulty = buttons(&title)
+      .iter()
+      .all(|(name, _)| !name.starts_with("Difficulty"));
+    assert!(no_difficulty);
+    let world =
+      layout().options(&Settings::defaults(), Some(Difficulty::Hard), 4);
+    assert!(enabled(&world, "Difficulty: Hard"));
+  }
+
+  #[test]
+  fn spec_12_3_2_death_buttons_wait_for_the_delay() {
+    let early = layout().death(10, 0, "Slain");
+    assert!(!enabled(&early, "Respawn"));
+    let ready = layout().death(10, DEATH_DELAY_TICKS, "Slain");
+    assert!(enabled(&ready, "Respawn"));
+    assert!(enabled(&ready, "Title Screen"));
+  }
+
+  #[test]
+  #[should_panic(expected = "past the suggestions")]
+  fn spec_12_7_chat_highlight_must_be_a_suggestion() {
+    layout().chat("/t", 2, &[], &[], Some(0));
+  }
+
+  #[test]
+  fn spec_12_9_4_clashing_keys_are_drawn_red() {
+    let mut bindings = KeyBindings::new();
+    bindings.set(Action::SwapOffHand, Some(Key::Q));
+    let settings = Settings::defaults();
+    let frame = layout().controls(&settings, &bindings, 10, None);
+    let red = frame.prims.iter().any(|prim| {
+      matches!(prim, UiPrim::Label { text, color, .. }
+        if text == "Q" && *color == CONFLICT)
+    });
+    assert!(red);
+  }
+
+  #[test]
+  fn spec_12_4_inventory_draws_one_slot_per_menu_slot() {
+    let content = Content::get();
+    let menu = Menu::inventory();
+    let inv = PlayerInventory::new();
+    let e = BlockEntities::new();
+    let frame = layout().container(&menu, &inv, &e, content);
+    assert_eq!(slots(&frame), menu.slots().len());
+    assert_eq!(menu.slots().len(), 46);
+  }
+
+  #[test]
+  fn spec_12_4_large_chest_draws_54_container_slots() {
+    let content = Content::get();
+    let left = BlockPos::new(0, 0, 0);
+    let right = BlockPos::new(2, 0, 0);
+    let mut e = BlockEntities::new();
+    e.insert(left, BlockEntity::Chest(Container::new(27)));
+    e.insert(right, BlockEntity::Chest(Container::new(27)));
+    let menu = Menu::chest(vec![left, right]);
+    assert_eq!(menu.kind, MenuKind::Chest { rows: 6 });
+    let inv = PlayerInventory::new();
+    let frame = layout().container(&menu, &inv, &e, content);
+    assert_eq!(slots(&frame), 54 + 36);
+  }
+
+  #[test]
+  fn spec_12_4_empty_furnace_has_empty_gauges() {
+    let content = Content::get();
+    let pos = BlockPos::new(0, 0, 0);
+    let mut e = BlockEntities::new();
+    let furnace = Furnace::new(CookingStation::Furnace);
+    e.insert(pos, BlockEntity::Furnace(furnace));
+    let menu = Menu::furnace(CookingStation::Furnace, pos);
+    let inv = PlayerInventory::new();
+    let frame = layout().container(&menu, &inv, &e, content);
+    let arrow = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::FurnaceArrow { fraction, .. } => Some(*fraction),
+      _ => None,
+    });
+    let flame = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::FurnaceFlame { fraction, .. } => Some(*fraction),
+      _ => None,
+    });
+    assert_eq!(arrow, Some(0.0));
+    assert_eq!(flame, Some(0.0));
+  }
+
+  #[test]
+  fn spec_12_4_player_slots_follow_the_inventory_grid() {
+    let inventory = MenuKind::Inventory;
+    let hotbar_first = slot_offset(inventory, SlotRef::Player(0));
+    assert_eq!(hotbar_first, (8, 142));
+    let main_first = slot_offset(inventory, SlotRef::Player(9));
+    assert_eq!(main_first, (8, 84));
+    let head = slot_offset(inventory, SlotRef::Player(36));
+    assert_eq!(head, (8, 8));
+    let offhand = slot_offset(inventory, SlotRef::Player(40));
+    assert_eq!(offhand, (77, 62));
+  }
+
+  #[test]
+  fn spec_12_4_large_chest_second_half_starts_at_row_three() {
+    let kind = MenuKind::Chest { rows: 6 };
+    let slot = SlotRef::Container {
+      target: 1,
+      index: 0,
+    };
+    assert_eq!(slot_offset(kind, slot), (8, 18 + 3 * 18));
+    assert_eq!(window_height(kind), 221);
+  }
+
+  #[test]
+  fn spec_12_4_inventory_window_is_176_by_167() {
+    assert_eq!(window_height(MenuKind::Inventory), 167);
+    assert_eq!(window_height(MenuKind::Crafting), 167);
+  }
+}

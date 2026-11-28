@@ -1,0 +1,138 @@
+//! Static catalogs: blocks and states, items, tools, armor, food,
+//! recipes, smelting, fuel, mobs and spawns, damage types, status
+//! effects, biomes, and tags.
+//!
+//! Contract: docs/architecture.md section 3.2. The data tables live
+//! under `catalog/`, one file per family; crates/content/README.md
+//! describes their row format.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+mod biomes;
+mod blocks;
+mod catalog;
+mod combat;
+mod content;
+mod content_codec;
+mod decode_context;
+mod items;
+mod mobs;
+mod recipes;
+mod tags;
+
+pub use biomes::biome::Biome;
+pub use biomes::biome_def::BiomeDef;
+pub use biomes::grass_modifier::GrassModifier;
+pub use biomes::precipitation::Precipitation;
+pub use biomes::temperature_modifier::TemperatureModifier;
+pub use blocks::bed_part::BedPart;
+pub use blocks::block_def::BlockDef;
+pub use blocks::block_id::BlockId;
+pub use blocks::block_kind::BlockKind;
+pub use blocks::block_loot::BlockLoot;
+pub use blocks::block_model::BlockModel;
+pub use blocks::block_registry::BlockRegistry;
+pub use blocks::block_state_id::BlockStateId;
+pub use blocks::chest_type::ChestType;
+pub use blocks::collision_rule::CollisionRule;
+pub use blocks::copper_stage::CopperStage;
+pub use blocks::crop_kind::CropKind;
+pub use blocks::double_block_half::DoubleBlockHalf;
+pub use blocks::drop_context::DropContext;
+pub use blocks::dye_color::DyeColor;
+pub use blocks::flammability::Flammability;
+pub use blocks::fluid_kind::FluidKind;
+pub use blocks::fluid_state::FluidState;
+pub use blocks::half::Half;
+pub use blocks::leaf_type::LeafType;
+pub use blocks::mineral_kind::MineralKind;
+pub use blocks::ore_kind::OreKind;
+pub use blocks::property_key::PropertyKey;
+pub use blocks::property_spec::PropertySpec;
+pub use blocks::property_value_error::PropertyValueError;
+pub use blocks::render_layer::RenderLayer;
+pub use blocks::rock_kind::RockKind;
+pub use blocks::shape_id::ShapeId;
+pub use blocks::slab_type::SlabType;
+pub use blocks::small_flower::SmallFlower;
+pub use blocks::stairs_shape::StairsShape;
+pub use blocks::state_flags::StateFlags;
+pub use blocks::state_info::StateInfo;
+pub use blocks::state_parse_error::StateParseError;
+pub use blocks::tall_flower::TallFlower;
+pub use blocks::tint_kind::TintKind;
+pub use blocks::unknown_block_name::UnknownBlockName;
+pub use blocks::wall_side::WallSide;
+pub use blocks::wood_type::WoodType;
+pub use combat::damage_scaling::DamageScaling;
+pub use combat::damage_source::DamageSource;
+pub use combat::damage_type::DamageType;
+pub use combat::damage_type_def::DamageTypeDef;
+pub use combat::effect_category::EffectCategory;
+pub use combat::status_effect::StatusEffect;
+pub use combat::status_effect_def::StatusEffectDef;
+pub use content::Content;
+pub use content_codec::ContentCodec;
+pub use decode_context::DecodeContext;
+pub use items::armor_material::ArmorMaterial;
+pub use items::armor_material_def::ArmorMaterialDef;
+pub use items::armor_piece::ArmorPiece;
+pub use items::food_def::FoodDef;
+pub use items::food_effect::FoodEffect;
+pub use items::food_kind::FoodKind;
+pub use items::harvest_tier::HarvestTier;
+pub use items::item_def::ItemDef;
+pub use items::item_drop::ItemDrop;
+pub use items::item_id::ItemId;
+pub use items::item_kind::ItemKind;
+pub use items::item_registry::ItemRegistry;
+pub use items::item_use::ItemUse;
+pub use items::mining_speed::MiningSpeed;
+pub use items::rarity::Rarity;
+pub use items::seed_kind::SeedKind;
+pub use items::tool_def::ToolDef;
+pub use items::tool_kind::ToolKind;
+pub use items::tool_material::ToolMaterial;
+pub use items::tool_material_def::ToolMaterialDef;
+pub use items::unknown_item_name::UnknownItemName;
+pub use mobs::loot_condition::LootCondition;
+pub use mobs::loot_entry::LootEntry;
+pub use mobs::loot_item::LootItem;
+pub use mobs::mob_attack::MobAttack;
+pub use mobs::mob_def::MobDef;
+pub use mobs::mob_kind::MobKind;
+pub use mobs::spawn_category::SpawnCategory;
+pub use mobs::spawn_entry::SpawnEntry;
+pub use mobs::spawn_rule::SpawnRule;
+pub use mobs::xp_reward::XpReward;
+pub use recipes::cooking_book::CookingBook;
+pub use recipes::cooking_kind::CookingKind;
+pub use recipes::cooking_recipe::CookingRecipe;
+pub use recipes::cooking_station::CookingStation;
+pub use recipes::ingredient::Ingredient;
+pub use recipes::recipe::Recipe;
+pub use recipes::recipe_book::RecipeBook;
+pub use recipes::recipe_id::RecipeId;
+pub use recipes::shaped_recipe::ShapedRecipe;
+pub use recipes::shapeless_recipe::ShapelessRecipe;
+pub use tags::block_tag::BlockTag;
+pub use tags::item_tag::ItemTag;
+pub use tags::tag_registry::TagRegistry;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
