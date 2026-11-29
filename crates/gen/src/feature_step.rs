@@ -9,6 +9,7 @@ use haiku_core::{BlockPos, DimensionHeights, Direction, Rng, CHUNK_WIDTH};
 use haiku_world::ChunkRegion;
 
 use crate::feature::Feature;
+use crate::igloo;
 use crate::large_vein::LargeVein;
 use crate::ore_feature::OreFeature;
 
@@ -37,7 +38,21 @@ const MAGMA_DEPTH_CHOICES: u32 = 3;
 const MAGMA_CHANCE: f64 = 0.5;
 
 /// The biomes whose ocean floors take underwater magma (L669, L672).
-const MAGMA_BIOMES: [Biome; 2] = [Biome::Ocean, Biome::FrozenOcean];
+///
+/// Stage A: the variants that fold to Ocean or Frozen Ocean are listed
+/// too, so each keeps the magma rule of its fold (biome_source.rs).
+const MAGMA_BIOMES: [Biome; 10] = [
+  Biome::Ocean,
+  Biome::FrozenOcean,
+  Biome::MushroomFields,
+  Biome::DeepOcean,
+  Biome::ColdOcean,
+  Biome::DeepColdOcean,
+  Biome::DeepFrozenOcean,
+  Biome::LukewarmOcean,
+  Biome::DeepLukewarmOcean,
+  Biome::WarmOcean,
+];
 
 /// Salt of the underwater magma stream (architecture 4.9).
 const MAGMA_SALT: u64 = 10_100;
@@ -49,10 +64,14 @@ const MAGMA_SALT: u64 = 10_100;
 /// One of the decoration steps of Spec 2.12 that v1 runs.
 ///
 /// The variants are listed in spec order, so iterating `ALL` runs the
-/// steps in placement order. Steps 0 to 5 and 7 to 8 are SHOULD or DEFER
-/// (architecture section 3.12) and join this enum with their features.
+/// steps in placement order. Steps 0 to 3, 5 and 7 to 8 are SHOULD or
+/// DEFER (architecture section 3.12) and join this enum with their
+/// features. Step 4 holds the igloo alone, since structures are DEFER
+/// in the v1 scope and the igloo is the one set the user asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FeatureStep {
+  /// Surface structures: the igloo (step 4, Spec 3.1.4, L1046 to L1058).
+  SurfaceStructures,
   /// Underground ores, large veins and underwater magma (step 6, L902).
   UndergroundOres,
   /// Trees, flowers, grass, mushrooms and plants (step 9, L905).
@@ -67,7 +86,8 @@ pub(crate) enum FeatureStep {
 
 impl FeatureStep {
   /// The v1 steps in the order of Spec 2.12.
-  pub(crate) const ALL: [FeatureStep; 3] = [
+  pub(crate) const ALL: [FeatureStep; 4] = [
+    FeatureStep::SurfaceStructures,
     FeatureStep::UndergroundOres,
     FeatureStep::VegetalDecoration,
     FeatureStep::TopLayerModification,
@@ -88,6 +108,7 @@ impl FeatureStep {
     vegetal: &dyn Fn(&mut ChunkRegion, i64),
   ) {
     match self {
+      FeatureStep::SurfaceStructures => igloo::place(region, seed),
       FeatureStep::UndergroundOres => place_underground_ores(region, seed),
       FeatureStep::VegetalDecoration => vegetal(region, seed),
       FeatureStep::TopLayerModification => {
@@ -255,7 +276,8 @@ fn kind_at(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
 
 #[cfg(test)]
 mod tests {
-  use super::FeatureStep;
+  use super::{FeatureStep, MAGMA_BIOMES};
+  use crate::biome_source::STAGE_A_FOLD;
   use haiku_content::{BlockKind, Content, RockKind};
   use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng};
   use haiku_world::{Chunk, ChunkRegion, World};
@@ -308,8 +330,10 @@ mod tests {
 
   #[test]
   fn steps_run_in_spec_order() {
-    assert_eq!(FeatureStep::ALL[0], FeatureStep::UndergroundOres);
-    assert_eq!(FeatureStep::ALL[2], FeatureStep::TopLayerModification);
+    assert_eq!(FeatureStep::ALL[0], FeatureStep::SurfaceStructures);
+    assert_eq!(FeatureStep::ALL[1], FeatureStep::UndergroundOres);
+    assert_eq!(FeatureStep::ALL[2], FeatureStep::VegetalDecoration);
+    assert_eq!(FeatureStep::ALL[3], FeatureStep::TopLayerModification);
   }
 
   #[test]
@@ -326,5 +350,13 @@ mod tests {
     let mut region = region_with_pool();
     run_top_layer(&mut region, 0.5);
     assert_eq!(kind(&region, BlockPos::new(5, 62, 5)), BlockKind::Water);
+  }
+
+  #[test]
+  fn stage_a_variants_keep_the_magma_rule_of_their_fold() {
+    for (new, fold) in STAGE_A_FOLD {
+      let listed = MAGMA_BIOMES.contains(&new);
+      assert_eq!(listed, MAGMA_BIOMES.contains(&fold), "{new:?}");
+    }
   }
 }

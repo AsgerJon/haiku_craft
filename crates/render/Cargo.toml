@@ -17,3 +17,5 @@ haiku_items.workspace = true
 haiku_player.workspace = true
 haiku_mobs.workspace = true
 png.workspace = true
+wgpu.workspace = true
+pollster.workspace = true

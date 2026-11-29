@@ -61,8 +61,17 @@ const JAGGED_OCTAVES: usize = 16;
 /// "sampled 1500 times wider horizontally").
 const JAGGED_WAVELENGTH: f64 = 1500.0;
 
-/// Fine 3D base noise octave count (APPROX, L459 gives no count).
-const BASE_OCTAVES: usize = 4;
+/// Fine 3D base noise octave count (APPROX, L459 gives no count). Two,
+/// not four: the finer octaves made a busy foreground of 1 and 2 block
+/// steps (R145).
+const BASE_OCTAVES: usize = 2;
+
+/// First-octave wavelength of the 3D base noise, in noise units. With the
+/// horizontal scale of 0.25 that is 32 blocks across, and 64 blocks up
+/// with the vertical scale of 0.125. At 1.0 (4 blocks across) the noise
+/// made the surface jump about 3 blocks per block (R145). APPROX: the
+/// spec gives the scales and factors but not this mapping.
+const BASE_WAVELENGTH: f64 = 8.0;
 
 /// Horizontal scale of the 3D base noise (L459).
 const BASE_SCALE_XZ: f64 = 0.25;
@@ -207,7 +216,7 @@ impl NoiseRouter {
         JAGGED_WAVELENGTH,
         JAGGED_OCTAVES,
       ),
-      base: octave_field(seed, STREAM_BASE, 1.0, BASE_OCTAVES),
+      base: octave_field(seed, STREAM_BASE, BASE_WAVELENGTH, BASE_OCTAVES),
       frozen: octave_field(
         seed,
         STREAM_FROZEN,

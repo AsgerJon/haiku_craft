@@ -13,7 +13,9 @@ use haiku_player::{EffectInstance, GameMode, Perspective, Player};
 use crate::chat_line_view::ChatLineView;
 use crate::gui_painter::{text_span, GuiPainter, LINE_HEIGHT};
 use crate::hud_state::HudState;
+use crate::pack_image::PackImage;
 use crate::scene::Scene;
+use crate::ui_sprite::UiSprite;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -163,6 +165,24 @@ const DEBUG_MARGIN: i32 = 2;
 const DEBUG_BG: u32 = 0x80_00_00_00;
 
 /// The heart icon mask, 9 by 9 (own art, R21).
+/// The empty, half, and full heart pictures of a resource pack (R195).
+const HEART_PICTURES: [UiSprite; 3] = [
+  UiSprite::HeartContainer,
+  UiSprite::HeartHalf,
+  UiSprite::HeartFull,
+];
+
+/// The empty, half, and full armour pictures of a resource pack (R195).
+const ARMOUR_PICTURES: [UiSprite; 3] = [
+  UiSprite::ArmourEmpty,
+  UiSprite::ArmourHalf,
+  UiSprite::ArmourFull,
+];
+
+/// The empty, half, and full hunger pictures of a resource pack (R195).
+const FOOD_PICTURES: [UiSprite; 3] =
+  [UiSprite::FoodEmpty, UiSprite::FoodHalf, UiSprite::FoodFull];
+
 const HEART_MASK: [&str; 9] = [
   " ##   ## ",
   "#### ####",
@@ -249,6 +269,9 @@ const BUBBLE_RGB: u32 = 0x9A_DC_FF;
 const HOTBAR_FILL: u32 = 0xA0_10_10_10;
 
 /// The colour of the selected slot frame (own palette, R21).
+/// The alpha byte of an opaque colour, for the RGB icon colours (R165).
+const OPAQUE: u32 = 0xFF_00_00_00;
+
 const SELECT_RGB: u32 = 0xFF_FF_FF_FF;
 
 /// The colour of the experience bar track (own palette, R21).
@@ -334,7 +357,10 @@ pub(crate) fn draw(
 /// The hotbar: background, nine slots with their items, the selected
 /// frame, and the off-hand slot when it holds an item.
 fn hotbar(gui: &mut GuiPainter<'_>, hb_x: i32, hb_y: i32, player: &Player) {
-  gui.fill((hb_x, hb_y, HOTBAR_WIDTH, HOTBAR_HEIGHT), HOTBAR_FILL);
+  match gui.ui_sprite(UiSprite::Hotbar) {
+    Some(image) => gui.blit(hb_x, hb_y, image),
+    None => gui.fill((hb_x, hb_y, HOTBAR_WIDTH, HOTBAR_HEIGHT), HOTBAR_FILL),
+  }
   let inv = &player.inventory;
   let selected = usize::from(inv.selected);
   for (i, slot) in PlayerInventory::HOTBAR.enumerate() {
@@ -346,7 +372,19 @@ fn hotbar(gui: &mut GuiPainter<'_>, hb_x: i32, hb_y: i32, player: &Player) {
     if i == selected {
       let fx = sx + 8 - SELECT_FRAME / 2;
       let fy = hb_y + ICON_INSET + 8 - SELECT_FRAME / 2;
-      frame_outline(gui, (fx, fy, SELECT_FRAME, SELECT_FRAME), SELECT_RGB);
+      match gui.ui_sprite(UiSprite::HotbarSelection) {
+        Some(image) => {
+          let (w, h) = (image.width() as i32, image.height() as i32);
+          gui.blit(sx + 8 - w / 2, hb_y + ICON_INSET + 8 - h / 2, image);
+        }
+        None => {
+          frame_outline(
+            gui,
+            (fx, fy, SELECT_FRAME, SELECT_FRAME),
+            SELECT_RGB,
+          );
+        }
+      }
     }
   }
   if let Some(stack) = inv.hand(Hand::Off) {
@@ -378,10 +416,16 @@ fn experience(
   player: &Player,
 ) {
   let y = hb_y - BAR_TOP_GAP - XP_BAR_HEIGHT;
-  gui.fill((hb_x, y, HOTBAR_WIDTH, XP_BAR_HEIGHT), XP_TRACK_RGB);
+  match gui.ui_sprite(UiSprite::ExperienceBack) {
+    Some(image) => gui.blit(hb_x, y, image),
+    None => gui.fill((hb_x, y, HOTBAR_WIDTH, XP_BAR_HEIGHT), XP_TRACK_RGB),
+  }
   let progress = player.experience.progress.clamp(0.0, 1.0);
   let filled = (HOTBAR_WIDTH as f32 * progress).round() as i32;
-  gui.fill((hb_x, y, filled, XP_BAR_HEIGHT), XP_RGB);
+  match gui.ui_sprite(UiSprite::ExperienceFront) {
+    Some(image) => gui.blit_columns(hb_x, y, image, filled),
+    None => gui.fill((hb_x, y, filled, XP_BAR_HEIGHT), XP_RGB),
+  }
   let level = player.experience.level;
   if level > 0 {
     let text = level.to_string();
@@ -416,7 +460,12 @@ fn vitals(
       } else {
         (0, EMPTY_ICON_RGB)
       };
-      sprite(gui, x, armour_y, &ARMOUR_MASK, colour, EMPTY_ICON_RGB, on);
+      match icon_picture(gui, ARMOUR_PICTURES, on) {
+        Some(image) => gui.blit(x, armour_y, image),
+        None => {
+          sprite(gui, x, armour_y, &ARMOUR_MASK, colour, EMPTY_ICON_RGB, on);
+        }
+      }
     }
   }
   food(gui, right_x, hearts_y, player, scene.world.game_time);
@@ -492,7 +541,20 @@ fn hearts(
       } else {
         (0, CONTAINER_RGB)
       };
-      sprite(gui, heart_x, row_y, &HEART_MASK, colour, CONTAINER_RGB, on);
+      match icon_picture(gui, HEART_PICTURES, on) {
+        Some(image) => gui.blit(heart_x, row_y, image),
+        None => {
+          sprite(
+            gui,
+            heart_x,
+            row_y,
+            &HEART_MASK,
+            colour,
+            CONTAINER_RGB,
+            on,
+          );
+        }
+      }
     }
   }
   let absorb = player.absorption;
@@ -540,16 +602,38 @@ fn food(
     } else {
       (0, EMPTY_ICON_RGB)
     };
-    sprite(
-      gui,
-      icon_x,
-      y + jitter,
-      &FOOD_MASK,
-      fill,
-      EMPTY_ICON_RGB,
-      on,
-    );
+    match icon_picture(gui, FOOD_PICTURES, on) {
+      Some(image) => gui.blit(icon_x, y + jitter, image),
+      None => sprite(
+        gui,
+        icon_x,
+        y + jitter,
+        &FOOD_MASK,
+        fill,
+        EMPTY_ICON_RGB,
+        on,
+      ),
+    }
   }
+}
+
+/// The pack picture of an icon with `lit` columns of its 9 lit: the full,
+/// half, or empty picture of `pictures`, which are in that order of
+/// empty, half, and full. None when the pack gives that picture (R195).
+fn icon_picture<'a>(
+  gui: &GuiPainter<'a>,
+  pictures: [UiSprite; 3],
+  lit: usize,
+) -> Option<&'a PackImage> {
+  let [empty, half, full] = pictures;
+  let sprite = if lit >= ICON_SIDE as usize {
+    full
+  } else if lit >= ICON_SIDE as usize / 2 {
+    half
+  } else {
+    empty
+  };
+  gui.ui_sprite(sprite)
 }
 
 /// Draws a 9 by 9 mask with its first `lit` columns in `on` and the
@@ -568,8 +652,10 @@ fn sprite(
       if ch != '#' {
         continue;
       }
-      let argb = if col < lit { on } else { off };
-      gui.fill((x + col as i32, y + row as i32, 1, 1), argb);
+      // The icon colours are RGB, so the texel is made opaque here; a
+      // zero alpha byte would leave the texel as it was (blend, R165).
+      let rgb = if col < lit { on } else { off };
+      gui.fill((x + col as i32, y + row as i32, 1, 1), OPAQUE | rgb);
     }
   }
 }
@@ -590,8 +676,15 @@ fn held_name(
   gui.text(x, hb_y - NAME_RISE, name, colour, true, 1);
 }
 
-/// The crosshair at the screen centre (12.5.5).
+/// The crosshair at the screen centre (12.5.5), the pack's picture when it
+/// gives one.
 fn crosshair(gui: &mut GuiPainter<'_>, cw: i32, ch: i32) {
+  if let Some(image) = gui.ui_sprite(UiSprite::Crosshair) {
+    let x0 = (cw - image.width() as i32) / 2;
+    let y0 = (ch - image.height() as i32) / 2;
+    gui.blit(x0, y0, image);
+    return;
+  }
   let x0 = (cw - CROSSHAIR_SIDE) / 2;
   let y0 = (ch - CROSSHAIR_SIDE) / 2;
   let half = CROSSHAIR_SIDE / 2;

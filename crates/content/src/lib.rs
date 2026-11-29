@@ -117,6 +117,8 @@ pub use recipes::recipe_book::RecipeBook;
 pub use recipes::recipe_id::RecipeId;
 pub use recipes::shaped_recipe::ShapedRecipe;
 pub use recipes::shapeless_recipe::ShapelessRecipe;
+pub use recipes::stonecutting::StonecuttingRecipe;
+pub use recipes::stonecutting_book::StonecuttingBook;
 pub use tags::block_tag::BlockTag;
 pub use tags::item_tag::ItemTag;
 pub use tags::tag_registry::TagRegistry;

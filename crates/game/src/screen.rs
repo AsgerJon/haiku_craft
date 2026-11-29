@@ -64,6 +64,8 @@ pub enum Screen {
   Loading {
     /// The status line, such as "Loading terrain...".
     status: String,
+    /// The share of the terrain meshed, from 0 to 1, for the bar (R143).
+    progress: f32,
   },
   /// The pause menu of a world (12.3.1).
   Pause,

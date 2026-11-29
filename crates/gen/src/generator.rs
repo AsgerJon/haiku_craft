@@ -6,6 +6,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use std::collections::HashMap;
+
 use haiku_content::{
   Biome, BlockKind, Content, FluidKind, RockKind, WoodType,
 };
@@ -203,17 +205,63 @@ impl Generator {
   /// holds one.
   ///
   /// The rings are the same as in `find_spawn`, so a larger radius only
-  /// appends rings and never changes the spawn of a smaller one.
+  /// appends rings and never changes the spawn of a smaller one. A column
+  /// is a candidate when its simplified surface is above sea level, and
+  /// then the real generated terrain decides: the fine base noise is not
+  /// in the simplified surface, so the two can differ by several blocks,
+  /// and the player must not start inside the ground (R146).
   fn spawn_within(&self, radius: i32) -> Option<BlockPos> {
+    let mut chunks: HashMap<ChunkPos, Chunk> = HashMap::new();
     for r in 0..=radius {
       for (x, z) in ring(r) {
         let surface = self.shaper.preliminary_surface(&self.router, x, z);
-        if surface > SEA_LEVEL {
-          return Some(BlockPos::new(x, surface + 1, z));
+        if surface <= SEA_LEVEL {
+          continue;
+        }
+        let pos = ChunkPos::new(
+          x.div_euclid(CHUNK_WIDTH),
+          z.div_euclid(CHUNK_WIDTH),
+        );
+        let chunk = chunks
+          .entry(pos)
+          .or_insert_with(|| self.generate_terrain(pos));
+        let (lx, lz) = (
+          x.rem_euclid(CHUNK_WIDTH) as u8,
+          z.rem_euclid(CHUNK_WIDTH) as u8,
+        );
+        if let Some(top) = self.dry_top(chunk, lx, lz) {
+          return Some(BlockPos::new(x, top + 1, z));
         }
       }
     }
     None
+  }
+
+  /// The top solid block of a generated column, when it is dry land above
+  /// sea level with two blocks of air above it for the player (R146).
+  fn dry_top(&self, chunk: &Chunk, lx: u8, lz: u8) -> Option<i32> {
+    let air = self.content.blocks.default_state(BlockKind::Air);
+    let mut top = None;
+    let heights = DimensionHeights::OVERWORLD;
+    for y in (heights.min_y..=heights.max_y()).rev() {
+      let state = chunk.block(lx, y, lz);
+      if state == air {
+        continue;
+      }
+      let kind = self.content.blocks.kind_of(state);
+      top = if matches!(kind, BlockKind::Water) {
+        None
+      } else {
+        Some(y)
+      };
+      break;
+    }
+    let y = top?;
+    if y <= SEA_LEVEL {
+      return None;
+    }
+    let headroom = (1..=2).all(|dy| chunk.block(lx, y + dy, lz) == air);
+    headroom.then_some(y)
   }
 
   /// Replaces the sapling at `pos` with a tree of its wood (L1679).

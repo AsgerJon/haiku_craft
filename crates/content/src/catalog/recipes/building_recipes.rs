@@ -1894,6 +1894,350 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::Bed(DyeColor::Black)),
     count: 1,
   },
+  // [L2835] White Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::White))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::White)),
+    count: 6,
+  },
+  // [L2835] White Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::White))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::White)),
+    count: 4,
+  },
+  // [L2835] Orange Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::Orange,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Orange)),
+    count: 6,
+  },
+  // [L2835] Orange Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::Orange,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Orange)),
+    count: 4,
+  },
+  // [L2835] Magenta Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::Magenta,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Magenta)),
+    count: 6,
+  },
+  // [L2835] Magenta Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::Magenta,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Magenta)),
+    count: 4,
+  },
+  // [L2835] Light Blue Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::LightBlue,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::LightBlue)),
+    count: 6,
+  },
+  // [L2835] Light Blue Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::LightBlue,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::LightBlue)),
+    count: 4,
+  },
+  // [L2835] Yellow Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::Yellow,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Yellow)),
+    count: 6,
+  },
+  // [L2835] Yellow Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::Yellow,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Yellow)),
+    count: 4,
+  },
+  // [L2835] Lime Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Lime))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Lime)),
+    count: 6,
+  },
+  // [L2835] Lime Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Lime))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Lime)),
+    count: 4,
+  },
+  // [L2835] Pink Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Pink))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Pink)),
+    count: 6,
+  },
+  // [L2835] Pink Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Pink))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Pink)),
+    count: 4,
+  },
+  // [L2835] Gray Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Gray))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Gray)),
+    count: 6,
+  },
+  // [L2835] Gray Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Gray))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Gray)),
+    count: 4,
+  },
+  // [L2835] Light Gray Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::LightGray,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::LightGray)),
+    count: 6,
+  },
+  // [L2835] Light Gray Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::LightGray,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::LightGray)),
+    count: 4,
+  },
+  // [L2835] Cyan Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Cyan))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Cyan)),
+    count: 6,
+  },
+  // [L2835] Cyan Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Cyan))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Cyan)),
+    count: 4,
+  },
+  // [L2835] Purple Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::Purple,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Purple)),
+    count: 6,
+  },
+  // [L2835] Purple Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+        DyeColor::Purple,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Purple)),
+    count: 4,
+  },
+  // [L2835] Blue Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Blue))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Blue)),
+    count: 6,
+  },
+  // [L2835] Blue Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Blue))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Blue)),
+    count: 4,
+  },
+  // [L2835] Brown Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Brown))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Brown)),
+    count: 6,
+  },
+  // [L2835] Brown Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Brown))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Brown)),
+    count: 4,
+  },
+  // [L2835] Green Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Green))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Green)),
+    count: 6,
+  },
+  // [L2835] Green Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Green))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Green)),
+    count: 4,
+  },
+  // [L2835] Red Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Red))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Red)),
+    count: 6,
+  },
+  // [L2835] Red Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Red))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Red)),
+    count: 4,
+  },
+  // [L2835] Black Wool Slab: 3 wool across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["WWW"],
+    key: &[(
+      'W',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Black))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolSlab(DyeColor::Black)),
+    count: 6,
+  },
+  // [L2835] Black Wool Stairs: 6 wool in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Wool(DyeColor::Black))),
+    )],
+    result: ItemKind::Block(BlockKind::WoolStairs(DyeColor::Black)),
+    count: 4,
+  },
   // [L2836] White Stained Glass: 8 glass around a dye, yields 8.
   RecipeRow::Shaped {
     pattern: &["GGG", "GDG", "GGG"],

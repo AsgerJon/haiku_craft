@@ -22,6 +22,11 @@ pub enum SlotRef {
   Grid(usize),
   /// The crafting output; take only.
   GridResult,
+  /// The stonecutter input: one item whose conversions are offered.
+  StonecutterInput,
+  /// The stonecutter output: one use of the chosen conversion; take
+  /// only (Spec 7.3, L5531).
+  StonecutterOutput,
   /// A chest slot.
   Container {
     /// Index into `Menu::targets`; 0 is the top chest.

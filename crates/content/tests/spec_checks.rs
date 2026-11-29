@@ -1487,10 +1487,26 @@ fn spec_7_4_2_fuel_100_group() {
 #[test]
 fn spec_7_4_2_fuel_carpets_slabs_50() {
   check_fuel("L2922", &fuel(&COLOURS, |c| format!("{c} Wool Carpet"), 67));
-  let mut absent = fuel(&COLOURS, |c| format!("{c} Wool Slab"), 50);
-  absent.push((by_name("Bamboo"), 50));
-  absent.push((by_name("Scaffolding"), 50));
-  check_absent_fuel("L2923-L2924 (R75, R79)", &absent);
+  // Wool slabs burn 50 (L2923); the wool stairs have no stated fuel value
+  // and stay unfuelled (APPROX, content README).
+  check_fuel("L2923", &fuel(&COLOURS, |c| format!("{c} Wool Slab"), 50));
+  let absent = vec![(by_name("Bamboo"), 50), (by_name("Scaffolding"), 50)];
+  check_absent_fuel("L2924 (R75)", &absent);
+}
+
+#[test]
+fn spec_4_4_9_wool_and_concrete_slabs_and_stairs() {
+  // Wool slabs and stairs: 0.8 / 0.8 (L1701, L1702). Concrete slabs and
+  // stairs: 1.8 (L1704), resistance APPROX (1.8). Each family has 16.
+  let bad = family_problems(16, |n| n.ends_with(" Wool Slab"), 0.8, 0.8);
+  assert!(bad.is_empty(), "L1702 wool slabs: {}", bad.join("; "));
+  let bad = family_problems(16, |n| n.ends_with(" Wool Stairs"), 0.8, 0.8);
+  assert!(bad.is_empty(), "L1702 wool stairs: {}", bad.join("; "));
+  let bad = family_problems(16, |n| n.ends_with(" Concrete Slab"), 1.8, 1.8);
+  assert!(bad.is_empty(), "L1704 concrete slabs: {}", bad.join("; "));
+  let bad =
+    family_problems(16, |n| n.ends_with(" Concrete Stairs"), 1.8, 1.8);
+  assert!(bad.is_empty(), "L1704 concrete stairs: {}", bad.join("; "));
 }
 
 #[test]

@@ -927,3 +927,38 @@ fn spec_10_9_2_type_column_listed_effects() {
   assert_eq!(StatusEffect::Hunger.category(), EffectCategory::Harmful);
   assert_eq!(StatusEffect::Nausea.category(), EffectCategory::Harmful);
 }
+
+/// Spec 4.1.1: mining runs while the attack button is held, so a block in
+/// view breaks after enough ticks with the button down.
+#[test]
+fn spec_4_1_1_holding_attack_breaks_the_block_in_view() {
+  let mut w = make_world();
+  let mut p = spawn_at(FLOOR_TOP, GameMode::Survival);
+  land(&mut p, &mut w);
+  let floor = BlockPos::new(0, FLOOR_Y, 0);
+  let held = PlayerInput {
+    pitch: 90.0,
+    mine: true,
+    ..PlayerInput::default()
+  };
+  let mut blocks = BlockEntities::new();
+  let mut rng = Rng::new(7);
+  for _ in 0..400 {
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+    };
+    p.tick(&held, &mut ctx);
+  }
+  let state = w.block(floor).expect("the floor cell is loaded");
+  assert_eq!(
+    Content::get().blocks.block_of(state),
+    Content::get()
+      .blocks
+      .block_of(Content::get().blocks.default_state(BlockKind::Air)),
+    "the floor block must be gone after holding attack"
+  );
+}

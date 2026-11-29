@@ -50,6 +50,14 @@ pub enum ClickAction {
     /// Whole cursor stack (left click) instead of one item.
     whole: bool,
   },
+  /// Stonecutter: choose the conversion at `index` of the input's
+  /// options, in table order (Spec 7.3). Takes no item. An index past
+  /// the input's options, with no input, or on another menu does
+  /// nothing.
+  Choose {
+    /// Index of the option, from 0 in table order.
+    index: usize,
+  },
 }
 
 // --------------------------------------------------------------------------

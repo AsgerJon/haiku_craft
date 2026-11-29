@@ -53,6 +53,14 @@ pub(crate) const NEVER_PICKUP: i32 = 32_767;
 /// Pickup delay of a new item, in ticks (L3816).
 pub(crate) const DEFAULT_PICKUP_DELAY: i32 = 10;
 
+/// How far past the player's box, to each side, an item still counts as
+/// touching it, in blocks (own choice, R151). The spec gives no reach.
+pub(crate) const PICKUP_REACH_SIDE: f64 = 1.0;
+
+/// How far past the player's box, up and down, an item still counts as
+/// touching it, in blocks (own choice, R151).
+pub(crate) const PICKUP_REACH_UP: f64 = 0.5;
+
 /// Horizontal distance within which stacks merge, in blocks (L3816).
 pub(crate) const MERGE_RADIUS: f64 = 0.5;
 
@@ -150,7 +158,8 @@ impl ItemEntity {
   /// Takes one tick of the item and returns true when it is removed.
   ///
   /// Order: pickup countdown, thrower hold, lifetime, hazards, pickup
-  /// into `player`, then motion.
+  /// into `player` when the item touches the player's box grown by the
+  /// pickup reach (R151), then motion.
   pub(crate) fn tick(
     &mut self,
     body: &mut Body,
@@ -175,10 +184,15 @@ impl ItemEntity {
       }
     }
     let held = self.thrower == Some(EntityId::PLAYER);
+    let reach = player.body.aabb().inflate(
+      PICKUP_REACH_SIDE,
+      PICKUP_REACH_UP,
+      PICKUP_REACH_SIDE,
+    );
     if self.pickup_delay == 0
       && !held
       && !player.dead
-      && body.aabb().intersects(&player.body.aabb())
+      && body.aabb().intersects(&reach)
     {
       match player.inventory.insert(self.stack, w.content()) {
         None => return true,
@@ -332,3 +346,38 @@ pub(crate) fn step_fall(
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use haiku_content::ItemKind;
+  use haiku_player::GameMode;
+
+  /// Whether one tick of a stick lying `gap` blocks past the player's
+  /// side picks it up. The player stands on the origin, and the item lies
+  /// on the ground at the same height and depth.
+  fn picked_up_across(gap: f64) -> bool {
+    let content = Content::get();
+    let world = World::new(1, Rng::new(1), content);
+    let mut player =
+      Player::new(Vec3::new(0.0, 0.0, 0.0), GameMode::Survival, content);
+    let edge = player.body.aabb().max.x;
+    let half = ItemEntity::body_params().width / 2.0;
+    let stack = ItemStack::of(ItemKind::Stick, 1, content);
+    let mut item = ItemEntity::new(stack, None);
+    item.pickup_delay = 0;
+    let at = Vec3::new(edge + gap + half, 0.0, 0.0);
+    let mut body = Body::new(at, ItemEntity::body_params());
+    item.tick(&mut body, 0, &world, &mut player)
+  }
+
+  #[test]
+  fn a_stick_a_block_away_is_picked_up() {
+    assert!(picked_up_across(0.8));
+  }
+
+  #[test]
+  fn a_stick_past_the_reach_is_left_on_the_ground() {
+    assert!(!picked_up_across(1.5));
+  }
+}

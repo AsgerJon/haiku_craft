@@ -1,9 +1,12 @@
-//! Spec 4.4.9 (L1698-L1711): expected rows 113.
+//! Spec 4.4.9 (L1698-L1711): expected rows 177.
 //!
 //! Kinds: `Wool(c)`, `Carpet(c)`, `DyedTerracotta(c)`, `Concrete(c)`,
 //! `ConcretePowder(c)`, `Bed(c)`, `GlazedTerracotta(c)` (1.4 / 1.4,
 //! `PropertySpec::HORIZONTAL_FACING` (L1707)) for the 16 `DyeColor`s, and
-//! plain Terracotta (L1706). Beds use `PropertySpec::BED`,
+//! plain Terracotta (L1706). Wool slabs and stairs (`WoolSlab(c)`,
+//! `WoolStairs(c)`, L1702) and concrete slabs and stairs (`ConcreteSlab(c)`,
+//! `ConcreteStairs(c)`, L1704) copy their base block (L1597, L1598); the
+//! concrete ones are APPROX in resistance. Beds use `PropertySpec::BED`,
 //! `BlockLoot::BedHead`, `item_stack: Some(1)` (L2367), bounce 0.75 and
 //! fall factor 0.5 (L1711).
 //!
@@ -205,6 +208,438 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     display_name: "Black Wool",
     hardness: 0.8,
     resistance: 0.8,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] White Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::White),
+    name: "white_wool_slab",
+    display_name: "White Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] White Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::White),
+    name: "white_wool_stairs",
+    display_name: "White Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Orange Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Orange),
+    name: "orange_wool_slab",
+    display_name: "Orange Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Orange Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Orange),
+    name: "orange_wool_stairs",
+    display_name: "Orange Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Magenta Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Magenta),
+    name: "magenta_wool_slab",
+    display_name: "Magenta Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Magenta Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Magenta),
+    name: "magenta_wool_stairs",
+    display_name: "Magenta Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Light Blue Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::LightBlue),
+    name: "light_blue_wool_slab",
+    display_name: "Light Blue Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Light Blue Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::LightBlue),
+    name: "light_blue_wool_stairs",
+    display_name: "Light Blue Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Yellow Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Yellow),
+    name: "yellow_wool_slab",
+    display_name: "Yellow Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Yellow Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Yellow),
+    name: "yellow_wool_stairs",
+    display_name: "Yellow Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Lime Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Lime),
+    name: "lime_wool_slab",
+    display_name: "Lime Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Lime Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Lime),
+    name: "lime_wool_stairs",
+    display_name: "Lime Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Pink Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Pink),
+    name: "pink_wool_slab",
+    display_name: "Pink Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Pink Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Pink),
+    name: "pink_wool_stairs",
+    display_name: "Pink Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Gray Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Gray),
+    name: "gray_wool_slab",
+    display_name: "Gray Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Gray Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Gray),
+    name: "gray_wool_stairs",
+    display_name: "Gray Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Light Gray Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::LightGray),
+    name: "light_gray_wool_slab",
+    display_name: "Light Gray Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Light Gray Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::LightGray),
+    name: "light_gray_wool_stairs",
+    display_name: "Light Gray Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Cyan Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Cyan),
+    name: "cyan_wool_slab",
+    display_name: "Cyan Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Cyan Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Cyan),
+    name: "cyan_wool_stairs",
+    display_name: "Cyan Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Purple Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Purple),
+    name: "purple_wool_slab",
+    display_name: "Purple Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Purple Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Purple),
+    name: "purple_wool_stairs",
+    display_name: "Purple Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Blue Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Blue),
+    name: "blue_wool_slab",
+    display_name: "Blue Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Blue Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Blue),
+    name: "blue_wool_stairs",
+    display_name: "Blue Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Brown Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Brown),
+    name: "brown_wool_slab",
+    display_name: "Brown Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Brown Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Brown),
+    name: "brown_wool_stairs",
+    display_name: "Brown Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Green Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Green),
+    name: "green_wool_slab",
+    display_name: "Green Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Green Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Green),
+    name: "green_wool_stairs",
+    display_name: "Green Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Red Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Red),
+    name: "red_wool_slab",
+    display_name: "Red Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Red Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Red),
+    name: "red_wool_stairs",
+    display_name: "Red Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1598][L1702] Black Wool Slab 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolSlab(DyeColor::Black),
+    name: "black_wool_slab",
+    display_name: "Black Wool Slab",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    flammability: Some(Flammability::LEAVES),
+    ignited_by_lava: true,
+    ..BlockRow::SOLID
+  },
+  // [L1597][L1702] Black Wool Stairs 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::WoolStairs(DyeColor::Black),
+    name: "black_wool_stairs",
+    display_name: "Black Wool Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
     flammability: Some(Flammability::LEAVES),
     ignited_by_lava: true,
     ..BlockRow::SOLID
@@ -591,6 +1026,406 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     display_name: "Black Concrete",
     hardness: 1.8,
     resistance: 1.8,
+    ..PICKAXE
+  },
+  // [L1598][L1704] White Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::White),
+    name: "white_concrete_slab",
+    display_name: "White Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] White Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::White),
+    name: "white_concrete_stairs",
+    display_name: "White Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Orange Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Orange),
+    name: "orange_concrete_slab",
+    display_name: "Orange Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Orange Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Orange),
+    name: "orange_concrete_stairs",
+    display_name: "Orange Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Magenta Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Magenta),
+    name: "magenta_concrete_slab",
+    display_name: "Magenta Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Magenta Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Magenta),
+    name: "magenta_concrete_stairs",
+    display_name: "Magenta Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Light Blue Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::LightBlue),
+    name: "light_blue_concrete_slab",
+    display_name: "Light Blue Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Light Blue Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::LightBlue),
+    name: "light_blue_concrete_stairs",
+    display_name: "Light Blue Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Yellow Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Yellow),
+    name: "yellow_concrete_slab",
+    display_name: "Yellow Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Yellow Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Yellow),
+    name: "yellow_concrete_stairs",
+    display_name: "Yellow Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Lime Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Lime),
+    name: "lime_concrete_slab",
+    display_name: "Lime Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Lime Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Lime),
+    name: "lime_concrete_stairs",
+    display_name: "Lime Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Pink Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Pink),
+    name: "pink_concrete_slab",
+    display_name: "Pink Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Pink Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Pink),
+    name: "pink_concrete_stairs",
+    display_name: "Pink Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Gray Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Gray),
+    name: "gray_concrete_slab",
+    display_name: "Gray Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Gray Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Gray),
+    name: "gray_concrete_stairs",
+    display_name: "Gray Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Light Gray Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::LightGray),
+    name: "light_gray_concrete_slab",
+    display_name: "Light Gray Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Light Gray Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::LightGray),
+    name: "light_gray_concrete_stairs",
+    display_name: "Light Gray Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Cyan Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Cyan),
+    name: "cyan_concrete_slab",
+    display_name: "Cyan Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Cyan Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Cyan),
+    name: "cyan_concrete_stairs",
+    display_name: "Cyan Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Purple Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Purple),
+    name: "purple_concrete_slab",
+    display_name: "Purple Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Purple Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Purple),
+    name: "purple_concrete_stairs",
+    display_name: "Purple Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Blue Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Blue),
+    name: "blue_concrete_slab",
+    display_name: "Blue Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Blue Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Blue),
+    name: "blue_concrete_stairs",
+    display_name: "Blue Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Brown Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Brown),
+    name: "brown_concrete_slab",
+    display_name: "Brown Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Brown Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Brown),
+    name: "brown_concrete_stairs",
+    display_name: "Brown Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Green Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Green),
+    name: "green_concrete_slab",
+    display_name: "Green Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Green Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Green),
+    name: "green_concrete_stairs",
+    display_name: "Green Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Red Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Red),
+    name: "red_concrete_slab",
+    display_name: "Red Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Red Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Red),
+    name: "red_concrete_stairs",
+    display_name: "Red Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1598][L1704] Black Concrete Slab 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteSlab(DyeColor::Black),
+    name: "black_concrete_slab",
+    display_name: "Black Concrete Slab",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1597][L1704] Black Concrete Stairs 1.8 / 1.8.
+  // APPROX: resistance 1.8; L1704 gives one value for the family.
+  BlockRow {
+    kind: BlockKind::ConcreteStairs(DyeColor::Black),
+    name: "black_concrete_stairs",
+    display_name: "Black Concrete Stairs",
+    hardness: 1.8,
+    resistance: 1.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
     ..PICKAXE
   },
   // [L1705][L1781][L1504] White Concrete Powder 0.5 / 0.5.

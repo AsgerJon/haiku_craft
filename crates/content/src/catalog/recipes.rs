@@ -8,6 +8,7 @@ pub(crate) mod blasting_and_smoking;
 pub(crate) mod building_recipes;
 pub(crate) mod fuels;
 pub(crate) mod smelting;
+pub(crate) mod stonecutting_recipes;
 pub(crate) mod tool_and_armor_recipes;
 
 // --------------------------------------------------------------------------

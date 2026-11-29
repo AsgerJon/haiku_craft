@@ -219,37 +219,71 @@ pub(crate) fn solid_face(w: &World, p: BlockPos, d: Direction) -> bool {
     return true;
   };
   let blocks = &w.content().blocks;
-  let info = blocks.info(s);
-  blocks
-    .shape(info.collision)
-    .iter()
-    .any(|b| covers_face(b, d))
+  covers_face(blocks.shape(blocks.info(s).collision), d)
 }
 
-/// Whether box `b` (block-local) covers the whole face toward `d`.
-fn covers_face(b: &Aabb, d: Direction) -> bool {
-  let full = |lo: f64, hi: f64| lo <= FACE_EPS && hi >= 1.0 - FACE_EPS;
-  let (lo, hi) = (b.min, b.max);
+/// Whether the boxes `boxes` (block-local) together cover the whole face
+/// toward `d`. The boxes lying flush against that face cover their
+/// rectangles, and those must cover its square: the back of a stairs block
+/// is its base and its quarter together (Spec 4.3, L1553).
+fn covers_face(boxes: &[Aabb], d: Direction) -> bool {
+  let rects: Vec<[f64; 4]> = boxes
+    .iter()
+    .filter(|b| flush(b, d))
+    .map(|b| face_rect(b, d))
+    .collect();
+  covers_square(&rects)
+}
+
+/// Whether box `b` lies flush against the face toward `d`.
+fn flush(b: &Aabb, d: Direction) -> bool {
   match d {
-    Direction::Up => {
-      hi.y >= 1.0 - FACE_EPS && full(lo.x, hi.x) && full(lo.z, hi.z)
+    Direction::Up => b.max.y >= 1.0 - FACE_EPS,
+    Direction::Down => b.min.y <= FACE_EPS,
+    Direction::North => b.min.z <= FACE_EPS,
+    Direction::South => b.max.z >= 1.0 - FACE_EPS,
+    Direction::West => b.min.x <= FACE_EPS,
+    Direction::East => b.max.x >= 1.0 - FACE_EPS,
+  }
+}
+
+/// The extent of box `b` in the plane of the face toward `d`, as
+/// [u0, u1, v0, v1].
+fn face_rect(b: &Aabb, d: Direction) -> [f64; 4] {
+  match d {
+    Direction::Up | Direction::Down => [b.min.x, b.max.x, b.min.z, b.max.z],
+    Direction::North | Direction::South => {
+      [b.min.x, b.max.x, b.min.y, b.max.y]
     }
-    Direction::Down => {
-      lo.y <= FACE_EPS && full(lo.x, hi.x) && full(lo.z, hi.z)
-    }
-    Direction::North => {
-      lo.z <= FACE_EPS && full(lo.x, hi.x) && full(lo.y, hi.y)
-    }
-    Direction::South => {
-      hi.z >= 1.0 - FACE_EPS && full(lo.x, hi.x) && full(lo.y, hi.y)
-    }
-    Direction::West => {
-      lo.x <= FACE_EPS && full(lo.y, hi.y) && full(lo.z, hi.z)
-    }
-    Direction::East => {
-      hi.x >= 1.0 - FACE_EPS && full(lo.y, hi.y) && full(lo.z, hi.z)
+    Direction::West | Direction::East => {
+      [b.min.z, b.max.z, b.min.y, b.max.y]
     }
   }
+}
+
+/// Whether the rectangles `rects`, each [u0, u1, v0, v1], cover the unit
+/// square. Exact for boxes on the 1/16 grid: the grid cut by every edge
+/// lies wholly inside or outside each rectangle, so the middle of each grid
+/// cell decides it.
+fn covers_square(rects: &[[f64; 4]]) -> bool {
+  let mut us = vec![0.0, 1.0];
+  let mut vs = vec![0.0, 1.0];
+  for r in rects {
+    us.extend([r[0], r[1]].into_iter().filter(|c| *c > 0.0 && *c < 1.0));
+    vs.extend([r[2], r[3]].into_iter().filter(|c| *c > 0.0 && *c < 1.0));
+  }
+  us.sort_by(f64::total_cmp);
+  us.dedup();
+  vs.sort_by(f64::total_cmp);
+  vs.dedup();
+  us.windows(2).all(|du| {
+    vs.windows(2).all(|dv| {
+      let (mu, mv) = ((du[0] + du[1]) / 2.0, (dv[0] + dv[1]) / 2.0);
+      rects
+        .iter()
+        .any(|r| r[0] <= mu && mu <= r[1] && r[2] <= mv && mv <= r[3])
+    })
+  })
 }
 
 /// Whether placement may overwrite state `s` (Spec 4.5 (L1771)).
@@ -700,8 +734,24 @@ fn facing_value(d: Direction) -> u8 {
     .unwrap_or_else(|| panic!("{d:?} is not horizontal")) as u8
 }
 
+/// Whether the block `ctx` places takes the top half of its cell: a
+/// Down face gives top, an Up face bottom, and a horizontal face top
+/// when the hit lies above the middle of the cell (Spec 4.4.2 (L1598)).
+fn takes_top_half(ctx: &PlaceContext) -> bool {
+  match ctx.face {
+    Direction::Down => true,
+    Direction::Up => false,
+    _ => ctx.hit.y - ctx.hit.y.floor() > 0.5,
+  }
+}
+
 /// A slab merging into a single slab of its kind, or a snow layer
 /// added to a stack (Spec 4.4.2 (L1598), 4.4.3 (L1611)).
+///
+/// A slab merges only when its half equals the half of the slab it
+/// meets (Spec 4.4.2 (L1598)). A slab in the target cell merges on any
+/// face. A slab in the clicked cell merges only on the face that opens
+/// it: Up for a bottom slab, Down for a top slab.
 fn merge(w: &World, ctx: &PlaceContext) -> Option<(BlockPos, BlockStateId)> {
   let blocks = &w.content().blocks;
   let kind = ctx.block;
@@ -715,12 +765,13 @@ fn merge(w: &World, ctx: &PlaceContext) -> Option<(BlockPos, BlockStateId)> {
     let clicked_into = cell == ctx.pos;
     if model_of(w, s) == BlockModel::Slab {
       let t = SlabType::from_index(w.value(s, PropertyKey::SlabType));
-      let opens = match t {
-        SlabType::Bottom => clicked_into || ctx.face == Direction::Up,
-        SlabType::Top => clicked_into || ctx.face == Direction::Down,
-        SlabType::Double => false,
+      let top = takes_top_half(ctx);
+      let (open_side, same_half) = match t {
+        SlabType::Bottom => (ctx.face == Direction::Up, !top),
+        SlabType::Top => (ctx.face == Direction::Down, top),
+        SlabType::Double => (false, false),
       };
-      if opens {
+      if same_half && (clicked_into || open_side) {
         let double =
           w.with(s, PropertyKey::SlabType, SlabType::Double.index());
         return Some((cell, w.with(double, PropertyKey::Waterlogged, 0)));
@@ -759,12 +810,7 @@ fn placement(
   let blocks = &w.content().blocks;
   let def = blocks.def(blocks.id(kind));
   let look = Direction::from_yaw(ctx.yaw);
-  let upper = ctx.hit.y - ctx.hit.y.floor() > 0.5;
-  let top_half = match ctx.face {
-    Direction::Down => true,
-    Direction::Up => false,
-    _ => upper,
-  };
+  let top_half = takes_top_half(ctx);
   let mut s = def.default_state;
   for spec in def.properties {
     let v = match spec.key {
@@ -1041,6 +1087,84 @@ mod tests {
   }
 
   #[test]
+  fn a_top_slab_clicked_into_a_bottom_slab_does_not_double_it() {
+    let mut w = flat_world();
+    let slab = BlockKind::RockSlab(RockKind::Stone);
+    w.place_block(&ctx(slab, ground(), Direction::Up))
+      .expect("slab");
+    let cell = ground().offset(Direction::Up);
+    let side = cell.offset(Direction::East);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let mut c = ctx(slab, side, Direction::West);
+    c.hit = Vec3::new(
+      f64::from(side.x),
+      f64::from(cell.y) + 0.75,
+      f64::from(side.z) + 0.5,
+    );
+    assert_eq!(w.place_block(&c), Err(PlaceError::NotReplaceable));
+    let s = w.block(cell).expect("loaded");
+    assert_eq!(w.value(s, PropertyKey::SlabType), SlabType::Bottom.index());
+  }
+
+  #[test]
+  fn a_bottom_slab_clicked_into_from_the_side_low_doubles_it() {
+    let mut w = flat_world();
+    let slab = BlockKind::RockSlab(RockKind::Stone);
+    w.place_block(&ctx(slab, ground(), Direction::Up))
+      .expect("slab");
+    let cell = ground().offset(Direction::Up);
+    let side = cell.offset(Direction::East);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let mut c = ctx(slab, side, Direction::West);
+    c.hit = Vec3::new(
+      f64::from(side.x),
+      f64::from(cell.y) + 0.25,
+      f64::from(side.z) + 0.5,
+    );
+    let s = w.place_block(&c).expect("merged");
+    assert_eq!(w.block(cell), Some(s));
+    assert_eq!(w.value(s, PropertyKey::SlabType), SlabType::Double.index());
+  }
+
+  #[test]
+  fn two_top_slabs_make_a_double_slab() {
+    let mut w = flat_world();
+    let slab = BlockKind::RockSlab(RockKind::Stone);
+    let roof = ground().add(0, 2, 0);
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    w.place_block(&ctx(slab, roof, Direction::Down))
+      .expect("top slab");
+    let cell = roof.offset(Direction::Down);
+    let s = w
+      .place_block(&ctx(slab, roof, Direction::Down))
+      .expect("merged");
+    assert_eq!(w.block(cell), Some(s));
+    assert_eq!(w.value(s, PropertyKey::SlabType), SlabType::Double.index());
+  }
+
+  #[test]
+  fn a_bottom_slab_clicked_from_the_side_places_beside_it() {
+    let mut w = flat_world();
+    let slab = BlockKind::RockSlab(RockKind::Stone);
+    w.place_block(&ctx(slab, ground(), Direction::Up))
+      .expect("slab");
+    let cell = ground().offset(Direction::Up);
+    let beside = cell.offset(Direction::East);
+    let mut c = ctx(slab, cell, Direction::East);
+    c.hit = Vec3::new(
+      f64::from(cell.x) + 1.0,
+      f64::from(cell.y) + 0.25,
+      f64::from(cell.z) + 0.5,
+    );
+    let s = w.place_block(&c).expect("placed beside");
+    assert_eq!(w.block(beside), Some(s));
+    assert_eq!(w.value(s, PropertyKey::SlabType), SlabType::Bottom.index());
+    let kept = w.block(cell).expect("loaded");
+    let kept_type = w.value(kept, PropertyKey::SlabType);
+    assert_eq!(kept_type, SlabType::Bottom.index());
+  }
+
+  #[test]
   fn spec_4_4_3_snow_layers_stack_to_8() {
     let mut w = flat_world();
     let at = ground().offset(Direction::Up);
@@ -1220,5 +1344,88 @@ mod tests {
     assert!(!solid_face(&w, p, Direction::Up));
     assert!(solid_face(&w, p, Direction::Down));
     assert!(solid_face(&w, ground(), Direction::Up));
+  }
+
+  /// Writes state `s` at `p` and lights it, as a placement does.
+  fn put_state(w: &mut World, p: BlockPos, s: BlockStateId) {
+    w.set_block(p, s, SetBlockFlags::DEFAULT).expect("loaded");
+    w.process_light(usize::MAX);
+  }
+
+  #[test]
+  fn top_and_double_slabs_are_solid_on_top_and_bottom_slabs_are_not() {
+    let mut w = flat_world();
+    let p = ground().offset(Direction::Up);
+    let blocks = &w.content().blocks;
+    let bottom = blocks.default_state(BlockKind::RockSlab(RockKind::Stone));
+    let top = blocks.with_value(
+      bottom,
+      PropertyKey::SlabType,
+      SlabType::Top.index(),
+    );
+    let double = blocks.with_value(
+      bottom,
+      PropertyKey::SlabType,
+      SlabType::Double.index(),
+    );
+    put_state(&mut w, p, top);
+    assert!(solid_face(&w, p, Direction::Up), "a top slab has no top");
+    put_state(&mut w, p, double);
+    assert!(solid_face(&w, p, Direction::Up), "a double slab has no top");
+    put_state(&mut w, p, bottom);
+    assert!(!solid_face(&w, p, Direction::Up), "a bottom slab has a top");
+  }
+
+  #[test]
+  fn upside_down_stairs_are_solid_on_top_and_bottom_stairs_are_not() {
+    let mut w = flat_world();
+    let p = ground().offset(Direction::Up);
+    let blocks = &w.content().blocks;
+    let stairs =
+      blocks.default_state(BlockKind::RockStairs(RockKind::Stone));
+    let upper =
+      blocks.with_value(stairs, PropertyKey::Half, Half::Top.index());
+    put_state(&mut w, p, upper);
+    assert!(
+      solid_face(&w, p, Direction::Up),
+      "upside-down stairs: no top"
+    );
+    assert!(
+      !solid_face(&w, p, Direction::Down),
+      "its underside is solid"
+    );
+    put_state(&mut w, p, stairs);
+    assert!(
+      !solid_face(&w, p, Direction::Up),
+      "bottom stairs have a top"
+    );
+    assert!(
+      solid_face(&w, p, Direction::Down),
+      "bottom stairs: no bottom"
+    );
+  }
+
+  #[test]
+  fn a_torch_sticks_to_the_back_of_stairs_and_not_to_the_open_front() {
+    let mut w = flat_world();
+    let p = ground().offset(Direction::Up);
+    let stairs = w
+      .content()
+      .blocks
+      .default_state(BlockKind::RockStairs(RockKind::Stone));
+    put_state(&mut w, p, stairs);
+    let sides = [
+      Direction::North,
+      Direction::South,
+      Direction::East,
+      Direction::West,
+    ];
+    let mut held = 0;
+    for side in sides {
+      if w.place_block(&ctx(BlockKind::Torch, p, side)).is_ok() {
+        held += 1;
+      }
+    }
+    assert_eq!(held, 1, "torches stick to {held} sides of the stairs");
   }
 }

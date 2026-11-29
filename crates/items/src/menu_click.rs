@@ -78,6 +78,7 @@ pub(crate) fn click(
     ClickAction::SpreadEven(slots) => spread(menu, &slots, false, inv, e, c),
     ClickAction::SpreadOne(slots) => spread(menu, &slots, true, inv, e, c),
     ClickAction::DropCursor { whole } => drop_cursor(menu, whole, &mut out),
+    ClickAction::Choose { index } => choose(menu, index, c),
   }
   menu.refresh(c);
   if menu.output_count(e) < output_before {
@@ -100,7 +101,11 @@ fn primary(
     craft_to_cursor(menu, inv, c, out);
     return;
   }
-  match (menu.cursor, menu.read(s, inv, e)) {
+  if s == SlotRef::StonecutterOutput {
+    stonecut_to_cursor(menu, inv, e, c, out);
+    return;
+  }
+  match (menu.cursor, menu.read(s, inv, e, c)) {
     (None, None) => {}
     (None, Some(st)) => {
       menu.write(s, inv, e, None);
@@ -109,7 +114,7 @@ fn primary(
     (Some(cur), None) => {
       if menu.accepts(s, &cur, c) {
         let n = cur.count.min(menu.limit(s, &cur, c));
-        put(menu, s, n, inv, e);
+        put(menu, s, n, inv, e, c);
       }
     }
     (Some(cur), Some(st)) if cur.stacks_with(&st) => {
@@ -117,7 +122,7 @@ fn primary(
         let room = menu.limit(s, &cur, c).saturating_sub(st.count);
         let n = cur.count.min(room);
         if n > 0 {
-          put(menu, s, n, inv, e);
+          put(menu, s, n, inv, e, c);
         }
       } else {
         pull_to_cursor(menu, s, st, inv, e, c);
@@ -127,7 +132,9 @@ fn primary(
   }
 }
 
-/// Right click: pick up half (rounded up) or put down one.
+/// Right click: pick up half (rounded up) or put down one. The
+/// stonecutter output is taken by the primary click and by shift-click
+/// only (Spec 7.3), so a right click on it does nothing.
 fn secondary(
   menu: &mut Menu,
   s: SlotRef,
@@ -140,21 +147,24 @@ fn secondary(
     craft_to_cursor(menu, inv, c, out);
     return;
   }
-  match (menu.cursor, menu.read(s, inv, e)) {
+  if s == SlotRef::StonecutterOutput {
+    return;
+  }
+  match (menu.cursor, menu.read(s, inv, e, c)) {
     (None, None) => {}
     (None, Some(st)) => {
-      let half = take(menu, s, st.count.div_ceil(2), inv, e);
+      let half = take(menu, s, st.count.div_ceil(2), inv, e, c);
       menu.cursor = Some(half);
     }
     (Some(cur), None) => {
       if menu.accepts(s, &cur, c) {
-        put(menu, s, 1, inv, e);
+        put(menu, s, 1, inv, e, c);
       }
     }
     (Some(cur), Some(st)) if cur.stacks_with(&st) => {
       if menu.accepts(s, &cur, c) {
         if st.count < menu.limit(s, &cur, c) {
-          put(menu, s, 1, inv, e);
+          put(menu, s, 1, inv, e, c);
         }
       } else {
         pull_to_cursor(menu, s, st, inv, e, c);
@@ -177,7 +187,11 @@ fn quick_move(
     craft_all(menu, inv, e, c, out);
     return;
   }
-  let Some(st) = menu.read(s, inv, e) else {
+  if s == SlotRef::StonecutterOutput {
+    stonecut_quick(menu, inv, e, c, out);
+    return;
+  }
+  let Some(st) = menu.read(s, inv, e, c) else {
     return;
   };
   for stage in quick_targets(menu, s, &st, inv, c) {
@@ -212,9 +226,15 @@ fn swap_with(
       }
     }
     SlotRef::FurnaceOutput => {
-      if let (None, Some(st)) = (held, menu.read(s, inv, e)) {
+      if let (None, Some(st)) = (held, menu.read(s, inv, e, c)) {
         menu.write(s, inv, e, None);
         *inv.slot_mut(pi) = Some(st);
+      }
+    }
+    SlotRef::StonecutterOutput => {
+      if let (None, Some(result)) = (held, menu.read(s, inv, e, c)) {
+        *inv.slot_mut(pi) = Some(result);
+        stonecut_use(menu, inv, e, c);
       }
     }
     _ => {
@@ -223,7 +243,7 @@ fn swap_with(
           return;
         }
       }
-      let src = menu.read(s, inv, e);
+      let src = menu.read(s, inv, e, c);
       menu.write(s, inv, e, held);
       *inv.slot_mut(pi) = src;
     }
@@ -252,11 +272,18 @@ fn drop_from(
     }
     return;
   }
-  let Some(st) = menu.read(s, inv, e) else {
+  if s == SlotRef::StonecutterOutput {
+    if let Some(result) = menu.read(s, inv, e, c) {
+      out.dropped.push(result);
+      stonecut_use(menu, inv, e, c);
+    }
+    return;
+  }
+  let Some(st) = menu.read(s, inv, e, c) else {
     return;
   };
   let n = if whole { st.count } else { 1 };
-  out.dropped.push(take(menu, s, n, inv, e));
+  out.dropped.push(take(menu, s, n, inv, e, c));
 }
 
 /// Double-click on an empty slot: fills the cursor from matching
@@ -271,7 +298,7 @@ fn gather(
   let Some(mut cur) = menu.cursor else {
     return;
   };
-  if menu.read(s, inv, e).is_some() {
+  if menu.read(s, inv, e, c).is_some() {
     return;
   }
   let max = cur.max_stack(c);
@@ -284,14 +311,14 @@ fn gather(
       if menu.is_output(d) {
         continue;
       }
-      let Some(st) = menu.read(d, inv, e) else {
+      let Some(st) = menu.read(d, inv, e, c) else {
         continue;
       };
       if !st.stacks_with(&cur) || (!full_stacks && st.count >= max) {
         continue;
       }
       let n = st.count.min(max - cur.count);
-      take(menu, d, n, inv, e);
+      take(menu, d, n, inv, e, c);
       cur.count += n;
     }
   }
@@ -320,7 +347,7 @@ fn spread(
     if eligible.contains(&s) || !menu.accepts(s, &cur, c) {
       continue;
     }
-    let fits = match menu.read(s, inv, e) {
+    let fits = match menu.read(s, inv, e, c) {
       None => true,
       Some(st) => st.stacks_with(&cur) && st.count < menu.limit(s, &cur, c),
     };
@@ -339,7 +366,7 @@ fn spread(
   };
   let mut left = cur.count;
   for s in eligible {
-    let have = menu.read(s, inv, e);
+    let have = menu.read(s, inv, e, c);
     let base = have.map_or(0, |st| st.count);
     let add = share.min(menu.limit(s, &cur, c) - base).min(left);
     if add == 0 {
@@ -446,6 +473,98 @@ fn finish_craft(
   menu.refresh(c);
 }
 
+/// Chooses option `index` of the stonecutter input. An index past the
+/// input's options, or no input, does nothing; so does any other menu.
+fn choose(menu: &mut Menu, index: usize, c: &Content) {
+  if menu.kind != MenuKind::Stonecutter {
+    return;
+  }
+  let state = menu.stonecut_mut();
+  let Some(input) = state.input() else {
+    return;
+  };
+  if index < c.stonecutting_options(input.item).len() {
+    state.set_choice(index);
+  }
+}
+
+/// Primary click on the stonecutter output: one use gives its result
+/// onto the cursor while the cursor is empty or holds the same stack,
+/// up to the stack size. The rest goes to the player slots, and what
+/// does not fit there goes to `ClickResult.dropped`. A cursor holding
+/// another item takes nothing.
+fn stonecut_to_cursor(
+  menu: &mut Menu,
+  inv: &mut PlayerInventory,
+  e: &mut BlockEntities,
+  c: &Content,
+  out: &mut ClickResult,
+) {
+  let Some(result) = menu.read(SlotRef::StonecutterOutput, inv, e, c) else {
+    return;
+  };
+  let room = match menu.cursor {
+    None => result.max_stack(c),
+    Some(cur) if cur.stacks_with(&result) => {
+      cur.max_stack(c) - cur.count
+    }
+    Some(_) => return,
+  };
+  let onto = result.count.min(room);
+  if onto > 0 {
+    menu.cursor = Some(match menu.cursor {
+      None => ItemStack {
+        count: onto,
+        ..result
+      },
+      Some(cur) => ItemStack {
+        count: cur.count + onto,
+        ..cur
+      },
+    });
+  }
+  let rest = ItemStack {
+    count: result.count - onto,
+    ..result
+  };
+  if rest.count > 0 {
+    if let Some(left) = move_into(menu, rest, &to_player(true), inv, e, c) {
+      out.dropped.push(left);
+    }
+  }
+  stonecut_use(menu, inv, e, c);
+}
+
+/// Shift-click on the stonecutter output: one use, its result moved
+/// into the player slots. What does not fit goes to
+/// `ClickResult.dropped`.
+fn stonecut_quick(
+  menu: &mut Menu,
+  inv: &mut PlayerInventory,
+  e: &mut BlockEntities,
+  c: &Content,
+  out: &mut ClickResult,
+) {
+  let Some(result) = menu.read(SlotRef::StonecutterOutput, inv, e, c) else {
+    return;
+  };
+  if let Some(left) = move_into(menu, result, &to_player(true), inv, e, c) {
+    out.dropped.push(left);
+  }
+  stonecut_use(menu, inv, e, c);
+}
+
+/// One use of the stonecutter: one input item is consumed. The choice
+/// clears itself when the input runs out (Spec 7.3, L2874).
+fn stonecut_use(
+  menu: &mut Menu,
+  inv: &mut PlayerInventory,
+  e: &mut BlockEntities,
+  c: &Content,
+) {
+  take(menu, SlotRef::StonecutterInput, 1, inv, e, c);
+}
+
 /// Moves `n` items from the cursor into slot `s`, which is empty or
 /// holds a matching stack with room.
 fn put(
@@ -454,9 +573,10 @@ fn put(
   n: u8,
   inv: &mut PlayerInventory,
   e: &mut BlockEntities,
+  c: &Content,
 ) {
   let cur = menu.cursor.expect("put moves items off a filled cursor");
-  let placed = match menu.read(s, inv, e) {
+  let placed = match menu.read(s, inv, e, c) {
     None => ItemStack { count: n, ..cur },
     Some(st) => ItemStack {
       count: st.count + n,
@@ -477,8 +597,9 @@ fn take(
   n: u8,
   inv: &mut PlayerInventory,
   e: &mut BlockEntities,
+  c: &Content,
 ) -> ItemStack {
-  let mut st = menu.read(s, inv, e).expect("take reads a filled slot");
+  let mut st = menu.read(s, inv, e, c).expect("take reads a filled slot");
   if n == st.count {
     menu.write(s, inv, e, None);
     return st;
@@ -502,7 +623,7 @@ fn pull_to_cursor(
   if n == 0 {
     return;
   }
-  take(menu, s, n, inv, e);
+  take(menu, s, n, inv, e, c);
   menu.cursor = Some(ItemStack {
     count: cur.count + n,
     ..cur
@@ -541,7 +662,7 @@ fn move_into(
     if !menu.accepts(d, &rest, c) {
       continue;
     }
-    let Some(t) = menu.read(d, inv, e) else {
+    let Some(t) = menu.read(d, inv, e, c) else {
       continue;
     };
     if !t.stacks_with(&rest) {
@@ -565,7 +686,7 @@ fn move_into(
     }
   }
   for &d in dests {
-    if menu.read(d, inv, e).is_some() || !menu.accepts(d, &rest, c) {
+    if menu.read(d, inv, e, c).is_some() || !menu.accepts(d, &rest, c) {
       continue;
     }
     let n = menu.limit(d, &rest, c).min(rest.count);
@@ -594,7 +715,7 @@ fn room_for(
         return 0;
       }
       let limit = u32::from(menu.limit(d, stack, c));
-      match menu.read(d, inv, e) {
+      match menu.read(d, inv, e, c) {
         None => limit,
         Some(t) if t.stacks_with(stack) => {
           limit.saturating_sub(u32::from(t.count))
@@ -646,6 +767,13 @@ fn quick_targets(
         .collect();
       vec![grid, other_row]
     }
+    MenuKind::Stonecutter => {
+      if c.stonecutting_options(st.item).is_empty() {
+        vec![other_row]
+      } else {
+        vec![vec![SlotRef::StonecutterInput]]
+      }
+    }
     MenuKind::Furnace(station) => {
       if c.cooking.find(station.kind(), st.item).is_some() {
         vec![vec![SlotRef::FurnaceInput]]
@@ -696,7 +824,8 @@ mod tests {
   use super::*;
   use crate::{BlockEntity, Container, Furnace};
   use haiku_content::{
-    ArmorMaterial, ArmorPiece, BlockKind, CookingStation, ItemKind, WoodType,
+    ArmorMaterial, ArmorPiece, BlockKind, CookingStation, ItemKind, RockKind,
+    WoodType,
   };
   use haiku_core::BlockPos;
 
@@ -707,9 +836,27 @@ mod tests {
   /// Iron helmet item kind, an armor stack for the click tests.
   const HELMET: ItemKind =
     ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron);
+  /// Stone block item kind, a stonecutter input for the tests.
+  const STONE: ItemKind = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
+  /// Cobblestone block item kind, a second stonecutter input.
+  const COBBLESTONE: ItemKind =
+    ItemKind::Block(BlockKind::Rock(RockKind::Cobblestone));
+  /// Stone Slab block item kind, the first result for stone (L2876).
+  const STONE_SLAB: ItemKind =
+    ItemKind::Block(BlockKind::RockSlab(RockKind::Stone));
 
   fn content() -> &'static Content {
     Content::get()
+  }
+
+  /// Applies one gesture, with a fresh rng for the few that use one.
+  fn act(
+    m: &mut Menu,
+    inv: &mut PlayerInventory,
+    e: &mut BlockEntities,
+    a: ClickAction,
+  ) -> ClickResult {
+    m.click(a, inv, e, content(), &mut Rng::new(1))
   }
 
   fn stack(kind: ItemKind, n: u8) -> ItemStack {
@@ -737,7 +884,7 @@ mod tests {
     e: &BlockEntities,
     s: SlotRef,
   ) -> Option<u8> {
-    m.stack(s, inv, e).map(|st| st.count)
+    m.stack(s, inv, e, content()).map(|st| st.count)
   }
 
   fn chest_menu(e: &mut BlockEntities) -> Menu {
@@ -815,7 +962,7 @@ mod tests {
     let c = content();
     assert_eq!(m.cursor.map(|s| s.def(c).kind), Some(ItemKind::Stick));
     assert_eq!(
-      m.stack(SlotRef::Player(0), &inv, &e).map(|s| s.def(c).kind),
+      m.stack(SlotRef::Player(0), &inv, &e, c).map(|s| s.def(c).kind),
       Some(ItemKind::Flint)
     );
   }
@@ -1054,7 +1201,7 @@ mod tests {
       &mut rng,
       ClickAction::Primary(SlotRef::GridResult),
     );
-    let left = m.stack(SlotRef::Grid(0), &inv, &e).expect("bottle");
+    let left = m.stack(SlotRef::Grid(0), &inv, &e, c).expect("bottle");
     assert_eq!(left.def(c).kind, ItemKind::GlassBottle);
     assert_eq!(m.cursor.map(|s| s.count), Some(6));
   }
@@ -1618,5 +1765,182 @@ mod tests {
       &mut rng,
       ClickAction::Primary(SlotRef::FurnaceFuel),
     );
+  }
+
+  #[test]
+  fn spec_7_3_stonecutter_one_stone_gives_two_slabs() {
+    let c = content();
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::stonecutter();
+    m.cursor = Some(stack(STONE, 1));
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterInput),
+    );
+    act(&mut m, &mut inv, &mut e, ClickAction::Choose { index: 0 });
+    let r = act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterOutput),
+    );
+    assert_eq!(r.crafted, None);
+    assert!(r.dropped.is_empty());
+    assert_eq!(
+      m.cursor.map(|s| (s.def(c).kind, s.count)),
+      Some((STONE_SLAB, 2))
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), None);
+  }
+
+  #[test]
+  fn spec_7_3_stonecutter_takes_one_item_per_use() {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::stonecutter();
+    m.cursor = Some(stack(STONE, 2));
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterInput),
+    );
+    act(&mut m, &mut inv, &mut e, ClickAction::Choose { index: 0 });
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterOutput),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), Some(1));
+    assert_eq!(m.cursor.map(|s| s.count), Some(2));
+    // The choice survives while the input still holds stone.
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterOutput), Some(2));
+  }
+
+  #[test]
+  fn spec_7_3_choice_past_the_options_does_nothing() {
+    let c = content();
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::stonecutter();
+    act(&mut m, &mut inv, &mut e, ClickAction::Choose { index: 0 });
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterOutput), None);
+    m.cursor = Some(stack(STONE, 1));
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterInput),
+    );
+    let options = c.stonecutting_options(c.items.id(STONE)).len();
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Choose { index: options },
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterOutput), None);
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterOutput),
+    );
+    assert_eq!(m.cursor, None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), Some(1));
+  }
+
+  #[test]
+  fn spec_7_3_changing_the_input_clears_the_choice() {
+    let c = content();
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::stonecutter();
+    m.cursor = Some(stack(STONE, 1));
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterInput),
+    );
+    act(&mut m, &mut inv, &mut e, ClickAction::Choose { index: 0 });
+    assert!(count(&m, &inv, &e, SlotRef::StonecutterOutput).is_some());
+    // Swapping the input for cobblestone: the cursor takes the stone.
+    m.cursor = Some(stack(COBBLESTONE, 1));
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterInput),
+    );
+    assert_eq!(
+      m.cursor.map(|s| s.def(c).kind),
+      Some(STONE),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterOutput), None);
+  }
+
+  #[test]
+  fn spec_7_3_closing_returns_the_input_to_the_inventory() {
+    let c = content();
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::stonecutter();
+    m.cursor = Some(stack(STONE, 3));
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterInput),
+    );
+    act(&mut m, &mut inv, &mut e, ClickAction::Choose { index: 0 });
+    let dropped = m.close(&mut inv, c);
+    assert!(dropped.is_empty());
+    assert_eq!(inv.count(c.items.id(STONE)), 3);
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterOutput), None);
+  }
+
+  #[test]
+  fn spec_7_3_an_item_without_a_conversion_is_refused() {
+    let c = content();
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::stonecutter();
+    let stick = stack(ItemKind::Stick, 1);
+    assert!(!m.accepts(SlotRef::StonecutterInput, &stick, c));
+    m.cursor = Some(stick);
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterInput),
+    );
+    assert_eq!(m.cursor, Some(stick));
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), None);
+  }
+
+  #[test]
+  fn spec_7_3_quick_move_takes_one_use_into_the_player_slots() {
+    let c = content();
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::stonecutter();
+    m.cursor = Some(stack(STONE, 2));
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::StonecutterInput),
+    );
+    act(&mut m, &mut inv, &mut e, ClickAction::Choose { index: 0 });
+    let r = act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::QuickMove(SlotRef::StonecutterOutput),
+    );
+    assert_eq!(r.crafted, None);
+    assert!(r.dropped.is_empty());
+    assert_eq!(m.cursor, None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), Some(1));
+    assert_eq!(inv.count(c.items.id(STONE_SLAB)), 2);
   }
 }

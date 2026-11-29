@@ -8,18 +8,28 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use haiku_content::{Biome, BiomeDef, Content, RenderLayer, StatusEffect};
+use haiku_content::{
+  Biome, BiomeDef, Content, ItemKind, RenderLayer, StatusEffect,
+};
 use haiku_core::{
   Aabb, BlockPos, ChunkPos, Rgb, SectionPos, Vec3, CHUNK_WIDTH, SECTION_SIZE,
 };
 use haiku_items::Hand;
+use haiku_mobs::EntityKind;
 use haiku_player::{Perspective, SleepState};
-use haiku_world::World;
+use haiku_world::{ChunkStatus, World};
 
+use crate::adapter_report::AdapterReport;
 use crate::camera::Camera;
-use crate::entity_model::{draw_line, draw_wire_box, EntityModel};
+use crate::entity_model::{draw_wire_box, EntityModel};
+use crate::flat_batch::FlatBatch;
 use crate::fog::Fog;
 use crate::framebuffer::Framebuffer;
+use crate::gpu_device::GpuDevice;
+use crate::gpu_error::GpuError;
+use crate::gpu_frame::FrameUniform;
+use crate::gpu_world::GpuWorld;
+use crate::gpu_world_frame::WorldFrame;
 use crate::gui_painter::GuiPainter;
 use crate::hud::draw as draw_hud_overlay;
 use crate::hud_state::HudState;
@@ -31,9 +41,17 @@ use crate::render_stats::RenderStats;
 use crate::scene::Scene;
 use crate::section_mesh::SectionMesh;
 use crate::section_snapshot::SectionSnapshot;
+use crate::skin::Skin;
+use crate::sky_input::SkyInput;
 use crate::sky_renderer::{fog_colour, SkyRenderer};
 use crate::texture_atlas::TextureAtlas;
 use crate::texture_id::TextureId;
+use crate::textured_batch::TexturedBatch;
+use crate::textured_draw::draw_textured;
+use crate::textured_items::{
+  block_boxes, block_face_tiles, is_box_model, light_at, push_crack,
+  push_dropped_item,
+};
 use crate::vertex::Vertex;
 
 // --------------------------------------------------------------------------
@@ -83,14 +101,22 @@ const BORDER_RGB: Rgb = Rgb::from_hex(0x20_80_FF);
 
 /// The colour of the outline around the targeted block (own palette,
 /// R21).
-const OUTLINE_RGB: u32 = 0x00_00_00;
+const OUTLINE_RGB: Rgb = Rgb::from_hex(0x00_00_00);
 
 /// The most sections submitted for meshing in one frame (own tunable,
 /// R22).
 const SUBMIT_BUDGET: usize = 32;
 
 /// The lowest alpha a cutout texel keeps (architecture section 8).
-const CUTOUT_ALPHA: f32 = 0.5;
+pub(crate) const CUTOUT_ALPHA: f32 = 0.5;
+
+/// The most pixels the internal frame may have (R160). A frame is read
+/// back to the CPU every frame, and at 4K that readback alone took about
+/// 50 ms, so a bigger window renders at a higher scale. 1920 by 1080 fits.
+const MAX_FRAME_PIXELS: u64 = 2_100_000;
+
+/// The largest render scale the budget may raise a window to (R160).
+const MAX_RENDER_SCALE: u32 = 8;
 
 /// The highest light level, 15, of the light map (L5999).
 const MAX_LIGHT: f32 = 15.0;
@@ -139,6 +165,23 @@ pub struct Renderer {
   sky: SkyRenderer,
   /// The box models of entities and the player.
   models: EntityModel,
+  /// World-space triangles of the entities and the player, filled after
+  /// the sections and before the fog.
+  world_batch: FlatBatch,
+  /// World-space triangles of the first-person hand, filled into the hand
+  /// pass over the frame (R171).
+  hand_batch: FlatBatch,
+  /// The textured triangles of the held item, drawn in the hand pass (R171).
+  hand_textured: TexturedBatch,
+  /// The framebuffer the hand is drawn into, with its own depth, so that no
+  /// block in front of the eye hides it (R171).
+  hand_frame: Framebuffer,
+  /// World-space lines of the hitboxes, chunk borders, and block
+  /// outline, drawn last.
+  overlay_batch: FlatBatch,
+  /// The textured triangles of the frame: dropped items and the destroy
+  /// overlay (R156). The held item is in `hand_textured`.
+  textured: TexturedBatch,
   /// Counters and timing of the last frame.
   stats: RenderStats,
   /// The procedural texture sheet, shared with the mesh threads.
@@ -151,6 +194,15 @@ pub struct Renderer {
   pending: HashMap<SectionPos, u32>,
   /// The window size in pixels, which the framebuffer scales down.
   window: (u32, u32),
+  /// The GPU world, when the window draws on the GPU (R135).
+  gpu: Option<GpuWorld>,
+  /// Whether every section in range has its current mesh and nothing is
+  /// pending, which lets the loading screen close (R139).
+  terrain_idle: bool,
+  /// The sections in range with their current mesh, for the progress bar.
+  terrain_done: usize,
+  /// The sections the render distance needs, for the progress bar (R143).
+  terrain_expected: usize,
 }
 
 // --------------------------------------------------------------------------
@@ -158,23 +210,40 @@ pub struct Renderer {
 // --------------------------------------------------------------------------
 
 impl Renderer {
-  /// A renderer for a `width` by `height` window.
-  ///
-  /// The framebuffer is the window divided by `render_scale`. Starts the
-  /// mesh threads and paints the texture sheet.
+  /// A renderer for a `width` by `height` window, with the built-in
+  /// texture sheet.
   ///
   /// # Panics
   ///
-  /// When `width` or `height` is 0, or `render_scale` is 0.
+  /// As for `with_atlas`.
   pub fn new(
     c: &'static Content,
     s: RenderSettings,
     width: u32,
     height: u32,
   ) -> Renderer {
+    Renderer::with_atlas(c, s, width, height, TextureAtlas::build(c))
+  }
+
+  /// A renderer for a `width` by `height` window that draws the tiles of
+  /// `atlas`, such as a sheet with a resource pack applied (R149).
+  ///
+  /// The framebuffer is the window divided by `render_scale`. Starts the
+  /// mesh threads.
+  ///
+  /// # Panics
+  ///
+  /// When `width` or `height` is 0, or `render_scale` is 0.
+  pub fn with_atlas(
+    c: &'static Content,
+    s: RenderSettings,
+    width: u32,
+    height: u32,
+    atlas: TextureAtlas,
+  ) -> Renderer {
     assert!(width > 0 && height > 0, "the window must not be empty");
     let (fw, fh) = frame_size((width, height), s.render_scale);
-    let atlas = Arc::new(TextureAtlas::build(c));
+    let atlas = Arc::new(atlas);
     Renderer {
       content: c,
       sky: SkyRenderer::new(s.fancy_clouds),
@@ -182,6 +251,12 @@ impl Renderer {
       frame: Framebuffer::new(fw, fh),
       window: (width, height),
       models: EntityModel::new(c),
+      world_batch: FlatBatch::new(),
+      hand_batch: FlatBatch::new(),
+      hand_textured: TexturedBatch::new(),
+      hand_frame: Framebuffer::new(fw, fh),
+      overlay_batch: FlatBatch::new(),
+      textured: TexturedBatch::new(),
       stats: RenderStats {
         sections_drawn: 0,
         sections_meshing: 0,
@@ -193,6 +268,10 @@ impl Renderer {
       atlas,
       meshes: HashMap::new(),
       pending: HashMap::new(),
+      gpu: None,
+      terrain_idle: false,
+      terrain_done: 0,
+      terrain_expected: 0,
     }
   }
 
@@ -208,11 +287,20 @@ impl Renderer {
     self.frame = Framebuffer::new(fw, fh);
   }
 
+  /// Sets the skin the inventory draws the player with, or None for the
+  /// plain colours (R162).
+  pub fn set_skin(&mut self, skin: Option<Skin>) {
+    self.models.set_skin(skin);
+  }
+
   /// Replaces the render settings used from the next frame on.
   ///
   /// A new `render_scale` resizes the framebuffer at once.
   pub fn set_settings(&mut self, s: RenderSettings) {
     self.sky.set_fancy_clouds(s.fancy_clouds);
+    if let Some(gpu) = self.gpu.as_mut() {
+      gpu.set_fancy_clouds(s.fancy_clouds);
+    }
     let (fw, fh) = frame_size(self.window, s.render_scale);
     if (fw, fh) != (self.frame.width, self.frame.height) {
       self.frame = Framebuffer::new(fw, fh);
@@ -226,12 +314,13 @@ impl Renderer {
   /// meshes (opaque and cutout front to back, translucent back to
   /// front), entities, fog, the first-person hand, the hitbox, chunk
   /// border, and block outline overlays, then the screen effects of
-  /// nausea, freezing, and sleep.
+  /// nausea, freezing, and sleep. The GPU path draws the same passes on
+  /// the GPU when `use_gpu` was called, and reads the colour back.
   ///
   /// # Panics
   ///
-  /// When the eye's chunk is not loaded, or the camera settings are out
-  /// of range (see `Camera::of`).
+  /// When the eye's chunk is not loaded, the camera settings are out of
+  /// range (see `Camera::of`), or the GPU frame cannot be read back.
   pub fn draw_world(&mut self, scene: &Scene<'_>) {
     let started = Instant::now();
     let cam = Camera::of(scene, &self.settings);
@@ -245,17 +334,11 @@ impl Renderer {
       light_colour,
       self.settings.gamma,
     );
-    self.frame.clear(BLACK);
-    self.sky.draw(
-      &mut self.frame,
-      &cam,
-      &scene.world.clock,
-      rain,
-      (biome.sky_color, biome.fog_color),
-      partial,
-    );
     let factor = scene.world.clock.sky_color_factor();
     let overworld = fog_colour(biome.fog_color, factor);
+    let fog = Fog::for_view(&scene.player.body, biome, overworld);
+    let render_blocks =
+      f64::from(self.settings.render_distance) * f64::from(CHUNK_WIDTH);
     let eye_chunk = BlockPos::containing(cam.eye).chunk();
     let sections = in_range_sections(
       scene.world,
@@ -263,17 +346,36 @@ impl Renderer {
       self.settings.render_distance,
     );
     self.refresh_meshes(scene, cam.eye, &sections);
-    let (drawn, mut triangles) =
-      self.draw_sections(&cam, &light, overworld, scene.seconds, &sections);
+    let order = self.visible_sections(&cam, scene.seconds, &sections);
+    self.world_batch.clear();
+    self.hand_batch.clear();
+    self.overlay_batch.clear();
+    self.textured.clear();
+    self.hand_textured.clear();
+    let mut triangles = 0;
     let mut entities_drawn = 0;
     for id in scene.entities.ids() {
       let Some(entity) = scene.entities.get(id) else {
         continue;
       };
+      if let EntityKind::Item(item) = &entity.kind {
+        let textured = push_dropped_item(
+          &mut self.textured,
+          entity,
+          &item.stack,
+          partial,
+          &self.atlas,
+          scene.world,
+        );
+        if textured {
+          entities_drawn += 1;
+          continue;
+        }
+      }
       let drawn =
         self
           .models
-          .draw_entity(&mut self.frame, &cam, entity, partial);
+          .draw_entity(&mut self.world_batch, entity, partial);
       if drawn > 0 {
         entities_drawn += 1;
       }
@@ -283,38 +385,151 @@ impl Renderer {
     if !first_person {
       let time = scene.world.game_time as f64 + f64::from(partial);
       triangles += self.models.draw_player(
-        &mut self.frame,
-        &cam,
+        &mut self.world_batch,
         scene.player,
         time,
         partial,
       );
     }
-    let fog = Fog::for_view(&scene.player.body, biome, overworld);
-    let render_blocks =
-      f64::from(self.settings.render_distance) * f64::from(CHUNK_WIDTH);
-    fog.apply(&mut self.frame, &cam, render_blocks);
-    if first_person && !scene.hide_hand {
-      triangles += draw_hand(&mut self.frame, &self.models, &cam, scene);
+    let hand_shown = first_person && !scene.hide_hand;
+    if hand_shown {
+      triangles += draw_hand(
+        &mut self.hand_batch,
+        &mut self.hand_textured,
+        &self.models,
+        &self.atlas,
+        &cam,
+        scene,
+      );
+    }
+    if let Some(mining) = scene.player.mining {
+      if scene.world.block(mining.pos).is_some() {
+        let stage = mining.crack_stage();
+        push_crack(
+          &mut self.textured,
+          mining.pos,
+          stage,
+          &self.atlas,
+          scene.world,
+        );
+      }
     }
     if scene.show_hitboxes {
-      self.draw_hitboxes(&cam, scene);
+      self.draw_hitboxes(scene);
     }
     if scene.show_chunk_borders {
-      draw_chunk_borders(&mut self.frame, &cam, scene.world);
+      draw_chunk_borders(&mut self.overlay_batch, scene.world);
     }
     if let Some(hit) = scene.target {
-      draw_outline(&mut self.frame, &cam, hit.pos);
+      draw_outline(&mut self.overlay_batch, hit.pos);
+    }
+    let sky = SkyInput {
+      cam: &cam,
+      clock: &scene.world.clock,
+      rain,
+      colours: (biome.sky_color, biome.fog_color),
+      partial,
+      size: (self.frame.width, self.frame.height),
+    };
+    let sections_drawn =
+      u32::try_from(order.len()).expect("the section count fits in a u32");
+    if let Some(gpu) = self.gpu.as_mut() {
+      let section_tris: u32 = order
+        .iter()
+        .map(|&(pos, _)| {
+          self
+            .meshes
+            .get(&pos)
+            .map_or(0, |entry| entry.0.triangle_count() as u32)
+        })
+        .sum();
+      triangles += section_tris;
+      let frame = FrameUniform::new(
+        &cam,
+        (self.frame.width, self.frame.height),
+        (fog.colour(), fog.environment()),
+        overworld,
+        render_blocks,
+      );
+      // The hand is drawn after the frame is read back, with its own depth.
+      let no_hand = FlatBatch::new();
+      let world = WorldFrame {
+        frame,
+        eye: cam.eye,
+        size: (self.frame.width, self.frame.height),
+        light: &light,
+        sections: &order,
+        world: &self.world_batch,
+        hand: &no_hand,
+        lines: &self.overlay_batch,
+        textured: &self.textured,
+      };
+      gpu
+        .draw(&world, &sky, &mut self.frame)
+        .expect("the GPU frame could not be read back");
+    } else {
+      self.frame.clear(BLACK);
+      self.sky.draw(
+        &mut self.frame,
+        &cam,
+        &scene.world.clock,
+        rain,
+        (biome.sky_color, biome.fog_color),
+        partial,
+      );
+      let (_, section_tris) =
+        self.draw_sections(&cam, &light, overworld, &order);
+      triangles += section_tris;
+      triangles += draw_textured(
+        &mut self.frame,
+        &cam,
+        &self.atlas,
+        &light,
+        overworld,
+        &self.textured,
+      );
+      self.world_batch.fill(&mut self.frame, &cam);
+      fog.apply(&mut self.frame, &cam, render_blocks);
+      self.overlay_batch.draw_lines(&mut self.frame, &cam);
+    }
+    if hand_shown {
+      self.draw_hand_overlay(&cam, &light, overworld);
     }
     self.screen_effects(scene);
     let frame_ms = started.elapsed().as_secs_f32() * 1000.0;
     self.stats = RenderStats {
-      sections_drawn: drawn,
+      sections_drawn,
       sections_meshing: self.workers.in_flight() as u32,
       triangles,
       entities_drawn,
       frame_ms,
     };
+  }
+
+  /// Draws the world on the GPU from the next frame on (architecture
+  /// section 8, R135). The HUD and the screens stay on the CPU.
+  ///
+  /// Meshes already built are uploaded now, and later ones as they
+  /// arrive.
+  ///
+  /// # Errors
+  ///
+  /// When no GPU adapter or device is available. The caller decides
+  /// whether that ends the program; there is no silent fallback.
+  pub fn use_gpu(&mut self) -> Result<(), GpuError> {
+    let device = GpuDevice::new()?;
+    let mut gpu =
+      GpuWorld::new(device, &self.atlas, self.settings.fancy_clouds);
+    for (mesh, _) in self.meshes.values() {
+      gpu.upload_section(mesh);
+    }
+    self.gpu = Some(gpu);
+    Ok(())
+  }
+
+  /// The GPU adapter in use, or None when the world is drawn on the CPU.
+  pub fn gpu_adapter(&self) -> Option<&AdapterReport> {
+    self.gpu.as_ref().map(GpuWorld::adapter)
   }
 
   /// Fills the whole framebuffer with `rgb`, for screens with no world.
@@ -327,6 +542,34 @@ impl Renderer {
   /// # Panics
   ///
   /// When `gui_scale` is 0.
+  /// Draws the first-person hand over the finished frame. The hand has its
+  /// own depth, cleared first, so no block between the eye and the hand
+  /// hides it (R171).
+  fn draw_hand_overlay(&mut self, cam: &Camera, light: &LightMap, fog: Rgb) {
+    let (w, h) = (self.frame.width, self.frame.height);
+    if self.hand_frame.width != w || self.hand_frame.height != h {
+      self.hand_frame = Framebuffer::new(w, h);
+    }
+    self.hand_frame.clear(Rgb::from_hex(0));
+    self.hand_batch.fill(&mut self.hand_frame, cam);
+    draw_textured(
+      &mut self.hand_frame,
+      cam,
+      &self.atlas,
+      light,
+      fog,
+      &self.hand_textured,
+    );
+    let covered = self.hand_frame.depth.iter().zip(&self.hand_frame.color);
+    for (dst, (&depth, &colour)) in self.frame.color.iter_mut().zip(covered)
+    {
+      if depth > 0.0 {
+        *dst = colour;
+      }
+    }
+  }
+
+  /// Draws the HUD over the frame (R171 leaves it on top of the hand).
   pub fn draw_hud(
     &mut self,
     scene: &Scene<'_>,
@@ -342,6 +585,7 @@ impl Renderer {
       self.content,
       &self.sky,
       &self.models,
+      &self.atlas,
     );
     draw_hud_overlay(&mut gui, scene, hud);
   }
@@ -358,6 +602,7 @@ impl Renderer {
       self.content,
       &self.sky,
       &self.models,
+      &self.atlas,
     )
   }
 
@@ -382,11 +627,14 @@ impl Renderer {
       out.len()
     );
     let (fw, fh) = (self.frame.width as usize, self.frame.height as usize);
+    // The source column of each output column is worked out once, so the
+    // per-pixel loop only indexes (the division per pixel was the cost).
+    let columns: Vec<usize> = (0..w).map(|x| x * fw / w).collect();
     for y in 0..h {
-      let sy = y * fh / h;
-      for x in 0..w {
-        let sx = x * fw / w;
-        out[y * w + x] = self.frame.color[sy * fw + sx];
+      let source_row = (y * fh / h) * fw;
+      let line = &mut out[y * w..(y + 1) * w];
+      for (pixel, &sx) in line.iter_mut().zip(&columns) {
+        *pixel = self.frame.color[source_row + sx];
       }
     }
   }
@@ -396,12 +644,44 @@ impl Renderer {
     self.stats
   }
 
+  /// Forgets the meshes of the previous world, when the game opens a new
+  /// one (R139). Meshes still being built for the old world are dropped
+  /// when they arrive, since their revisions are no longer pending.
+  pub fn begin_world(&mut self) {
+    self.meshes.clear();
+    self.pending.clear();
+    self.terrain_idle = false;
+    self.terrain_done = 0;
+    self.terrain_expected = 0;
+    if let Some(gpu) = self.gpu.as_mut() {
+      gpu.clear_sections();
+    }
+  }
+
+  /// The share of the sections the render distance needs that have their
+  /// current mesh, from 0 to 1 (R143). Zero until a frame has counted them.
+  pub fn terrain_progress(&self) -> f32 {
+    if self.terrain_expected == 0 {
+      return 0.0;
+    }
+    (self.terrain_done as f32 / self.terrain_expected as f32).clamp(0.0, 1.0)
+  }
+
+  /// Whether every section in range has its current mesh (R139). False
+  /// until a frame has checked the sections of the open world.
+  pub fn terrain_built(&self) -> bool {
+    self.terrain_idle
+  }
+
   /// Drops the meshes of every section of chunk `pos`.
   ///
   /// The game calls this when a chunk unloads. A mesh still being built
   /// for the chunk is dropped when it arrives.
   pub fn forget_chunk(&mut self, pos: ChunkPos) {
     self.meshes.retain(|section, _| section.chunk() != pos);
+    if let Some(gpu) = self.gpu.as_mut() {
+      gpu.forget_chunk(pos);
+    }
     self.pending.retain(|section, _| section.chunk() != pos);
   }
 
@@ -425,9 +705,13 @@ impl Renderer {
       self.pending.remove(&pos);
       let first =
         self.meshes.get(&pos).map_or(scene.seconds, |entry| entry.1);
+      if let Some(gpu) = self.gpu.as_mut() {
+        gpu.upload_section(&mesh);
+      }
       self.meshes.insert(pos, (mesh, first));
     }
     let mut wanted = Vec::new();
+    let mut done = 0;
     for &pos in sections {
       let Some(revision) = scene.world.section_revision(pos) else {
         continue;
@@ -436,11 +720,19 @@ impl Renderer {
         .meshes
         .get(&pos)
         .is_some_and(|entry| entry.0.revision() == revision);
-      if current || self.pending.get(&pos) == Some(&revision) {
+      if current {
+        done += 1;
+        continue;
+      }
+      if self.pending.get(&pos) == Some(&revision) {
         continue;
       }
       wanted.push(((section_centre(pos) - eye).length_sq(), pos));
     }
+    self.terrain_done = done;
+    self.terrain_expected =
+      expected_sections(scene.world, self.settings.render_distance);
+    let backlog = wanted.len();
     wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (_, pos) in wanted.into_iter().take(SUBMIT_BUDGET) {
       if let Some(snapshot) = SectionSnapshot::capture(scene.world, pos) {
@@ -448,6 +740,10 @@ impl Renderer {
         self.workers.submit(snapshot, self.settings.smooth_lighting);
       }
     }
+    let chunks_ready =
+      chunks_full_within(scene.world, eye, self.settings.render_distance);
+    self.terrain_idle =
+      chunks_ready && backlog == 0 && self.pending.is_empty();
   }
 
   /// Draws the section meshes in view and returns the section and
@@ -456,17 +752,18 @@ impl Renderer {
   /// Opaque and cutout layers go front to back. Translucent layers go
   /// back to front after them. Each section fades in from the fog
   /// colour over `chunk_fade_seconds`.
-  fn draw_sections(
-    &mut self,
+  /// The meshed sections in view, nearest first, each with its fade.
+  ///
+  /// A section is in view when its box reaches the frustum (R22). The
+  /// fade runs from the second the section first drew (L5973).
+  fn visible_sections(
+    &self,
     cam: &Camera,
-    light: &LightMap,
-    fog: Rgb,
     now: f64,
     sections: &[SectionPos],
-  ) -> (u32, u32) {
-    let (width, height) = (self.frame.width, self.frame.height);
-    let rast = Rasterizer::new(cam, width, height);
-    let tangents = half_tangents(cam, width, height);
+  ) -> Vec<(SectionPos, f32)> {
+    let rast = Rasterizer::new(cam, self.frame.width, self.frame.height);
+    let tangents = half_tangents(cam, self.frame.width, self.frame.height);
     let fade_seconds = self.settings.chunk_fade_seconds;
     let mut order: Vec<(f64, SectionPos, f32)> = Vec::new();
     for &pos in sections {
@@ -485,11 +782,28 @@ impl Renderer {
       order.push((distance, pos, amount));
     }
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    order
+      .into_iter()
+      .map(|(_, pos, amount)| (pos, amount))
+      .collect()
+  }
+
+  /// Draws the visible sections on the CPU, in the order `visible_sections`
+  /// gives. Returns the section and triangle counts.
+  fn draw_sections(
+    &mut self,
+    cam: &Camera,
+    light: &LightMap,
+    fog: Rgb,
+    order: &[(SectionPos, f32)],
+  ) -> (u32, u32) {
+    let (width, height) = (self.frame.width, self.frame.height);
+    let rast = Rasterizer::new(cam, width, height);
     let atlas: &TextureAtlas = &self.atlas;
     let frame = &mut self.frame;
     let meshes = &self.meshes;
     let mut triangles = 0;
-    for &(_, pos, amount) in &order {
+    for &(pos, amount) in order {
       let mesh = &meshes[&pos].0;
       let origin = section_origin(pos);
       let fade = (fog, amount);
@@ -515,7 +829,7 @@ impl Renderer {
         },
       );
     }
-    for &(_, pos, amount) in order.iter().rev() {
+    for &(pos, amount) in order.iter().rev() {
       let mesh = &meshes[&pos].0;
       let origin = section_origin(pos);
       let fade = (fog, amount);
@@ -534,18 +848,16 @@ impl Renderer {
     (drawn, triangles)
   }
 
-  /// Outlines the hitboxes of every entity and the player (12.10.2).
-  fn draw_hitboxes(&mut self, cam: &Camera, scene: &Scene<'_>) {
+  /// Records the hitboxes of every entity and the player (12.10.2).
+  fn draw_hitboxes(&mut self, scene: &Scene<'_>) {
     for id in scene.entities.ids() {
       if let Some(entity) = scene.entities.get(id) {
-        self
-          .models
-          .draw_hitbox(&mut self.frame, cam, entity.body.aabb());
+        let aabb = entity.body.aabb();
+        self.models.draw_hitbox(&mut self.overlay_batch, aabb);
       }
     }
-    self
-      .models
-      .draw_hitbox(&mut self.frame, cam, scene.player.body.aabb());
+    let aabb = scene.player.body.aabb();
+    self.models.draw_hitbox(&mut self.overlay_batch, aabb);
   }
 
   /// The full-screen effects: powder snow freezing, sleep darkening,
@@ -590,8 +902,23 @@ impl Renderer {
 ///
 /// When `scale` is 0.
 fn frame_size(window: (u32, u32), scale: u32) -> (u32, u32) {
-  assert!(scale >= 1, "the render scale must be at least 1");
+  let scale = effective_scale(window, scale);
   ((window.0 / scale).max(1), (window.1 / scale).max(1))
+}
+
+/// The render scale a `window` uses: the requested scale, raised by whole
+/// steps until the frame has at most `MAX_FRAME_PIXELS` pixels (R160).
+fn effective_scale(window: (u32, u32), requested: u32) -> u32 {
+  assert!(requested >= 1, "the render scale must be at least 1");
+  let mut scale = requested;
+  loop {
+    let w = u64::from((window.0 / scale).max(1));
+    let h = u64::from((window.1 / scale).max(1));
+    if w * h <= MAX_FRAME_PIXELS || scale >= MAX_RENDER_SCALE {
+      return scale;
+    }
+    scale += 1;
+  }
 }
 
 /// The biome of the eye, read from the world and the catalog.
@@ -662,6 +989,34 @@ fn section_origin(pos: SectionPos) -> Vec3 {
 fn section_centre(pos: SectionPos) -> Vec3 {
   let half = f64::from(SECTION_SIZE) / 2.0;
   section_origin(pos) + Vec3::new(half, half, half)
+}
+
+/// The sections the render distance needs, loaded or not: the square of
+/// chunks of the render distance times the sections of one column (R143).
+fn expected_sections(world: &World, radius: u32) -> usize {
+  let side =
+    2 * usize::try_from(radius).expect("the radius fits a usize") + 1;
+  side * side * world.dimension.heights.section_count()
+}
+
+/// Whether every chunk within `radius` chunks of `eye` is loaded and
+/// fully generated (R139). The square matches the sections in range.
+fn chunks_full_within(world: &World, eye: Vec3, radius: u32) -> bool {
+  let centre = BlockPos::containing(eye).chunk();
+  let reach =
+    i32::try_from(radius).expect("the render distance fits an i32");
+  for dz in -reach..=reach {
+    for dx in -reach..=reach {
+      let pos = ChunkPos::new(centre.x + dx, centre.z + dz);
+      let full = world
+        .chunk(pos)
+        .is_some_and(|chunk| chunk.status == ChunkStatus::Full);
+      if !full {
+        return false;
+      }
+    }
+  }
+  true
 }
 
 /// The eight corners of a section box in camera space.
@@ -760,7 +1115,7 @@ fn to_view(rast: &Rasterizer, origin: Vec3, v: &Vertex) -> Vertex {
 /// The texel is tinted by the biome when its tile is tinted, lit by the
 /// light map at the vertex's light levels, and shaded by its face. The
 /// colour mixes toward `fade.0` while `fade.1` is below 1.
-fn texel_colour(
+pub(crate) fn texel_colour(
   atlas: &TextureAtlas,
   light: &LightMap,
   fade: (Rgb, f32),
@@ -868,11 +1223,13 @@ pub(crate) fn project(
   Some((sx, sy, 1.0 / z))
 }
 
-/// Draws the first-person hand and its item, with the swing of the
+/// Records the first-person hand and its item, with the swing of the
 /// player's last attack.
 fn draw_hand(
-  frame: &mut Framebuffer,
+  batch: &mut FlatBatch,
+  textured: &mut TexturedBatch,
   models: &EntityModel,
+  atlas: &TextureAtlas,
   cam: &Camera,
   scene: &Scene<'_>,
 ) -> u32 {
@@ -881,31 +1238,51 @@ fn draw_hand(
     f64::from(player.ticks_since_swing) + f64::from(scene.partial_tick);
   let progress = (since / HAND_SWING_TICKS).min(1.0);
   let swing = (progress * std::f64::consts::PI).sin();
-  let held = player.inventory.hand(Hand::Main);
-  models.draw_hand(frame, cam, held, swing)
+  let Some(stack) = player.inventory.hand(Hand::Main) else {
+    return models.draw_hand(batch, cam, None, swing);
+  };
+  let content = scene.world.content();
+  let light = light_at(scene.world, BlockPos::containing(cam.eye));
+  let kind = stack.def(content).kind;
+  if let ItemKind::Block(block_kind) = kind {
+    let block = content.blocks.id(block_kind);
+    if is_box_model(content.blocks.def(block).model) {
+      let tiles = block_face_tiles(block);
+      let boxes = block_boxes(content, block);
+      models.push_held_boxes(textured, cam, boxes, tiles, light, swing);
+      return 0;
+    }
+  }
+  match atlas.item_model(content.items.id(kind)) {
+    Some(model) => {
+      models.push_held_model(textured, cam, model, light, swing)
+    }
+    None => return models.draw_hand(batch, cam, Some(stack), swing),
+  }
+  0
 }
 
-/// Outlines the block the player looks at (architecture section 8).
-fn draw_outline(frame: &mut Framebuffer, cam: &Camera, pos: BlockPos) {
+/// Records the outline of the block the player looks at (architecture
+/// section 8).
+fn draw_outline(batch: &mut FlatBatch, pos: BlockPos) {
   let min = Vec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
   let aabb = Aabb::new(min, min + Vec3::new(1.0, 1.0, 1.0));
-  draw_wire_box(frame, cam, aabb, OUTLINE_RGB);
+  draw_wire_box(batch, aabb, OUTLINE_RGB);
 }
 
-/// Outlines the borders of every loaded chunk, floor to ceiling (F3+G).
-fn draw_chunk_borders(frame: &mut Framebuffer, cam: &Camera, world: &World) {
+/// Records the borders of every loaded chunk, floor to ceiling (F3+G).
+fn draw_chunk_borders(batch: &mut FlatBatch, world: &World) {
   let low = f64::from(world.dimension.heights.min_section() * SECTION_SIZE);
   let high = f64::from(world.dimension.heights.max_y());
   let side = f64::from(CHUNK_WIDTH);
   for pos in world.chunk_positions() {
-    draw_chunk_corners(frame, cam, pos, (low, high, side));
+    draw_chunk_corners(batch, pos, (low, high, side));
   }
 }
 
-/// The four vertical border lines of one chunk.
+/// Records the four vertical border lines of one chunk.
 fn draw_chunk_corners(
-  frame: &mut Framebuffer,
-  cam: &Camera,
+  batch: &mut FlatBatch,
   pos: ChunkPos,
   span: (f64, f64, f64),
 ) {
@@ -916,13 +1293,7 @@ fn draw_chunk_corners(
   let z1 = z0 + side;
   let corners = [(x0, z0), (x1, z0), (x1, z1), (x0, z1)];
   for (x, z) in corners {
-    draw_line(
-      frame,
-      cam,
-      Vec3::new(x, low, z),
-      Vec3::new(x, high, z),
-      BORDER_RGB.to_u32(),
-    );
+    batch.push_line(Vec3::new(x, low, z), Vec3::new(x, high, z), BORDER_RGB);
   }
 }
 
@@ -1032,12 +1403,18 @@ mod tests {
   fn frame_is_the_window_over_the_render_scale() {
     assert_eq!(frame_size((640, 480), 2), (320, 240));
     assert_eq!(frame_size((3, 1), 2), (1, 1));
+    assert_eq!(frame_size((1920, 1080), 1), (1920, 1080));
+    assert_eq!(frame_size((2560, 1440), 1), (1280, 720));
+    assert_eq!(frame_size((3840, 2160), 1), (1920, 1080));
   }
 
   #[test]
   fn present_upscales_by_nearest_neighbour() {
-    let mut r =
-      Renderer::new(Content::get(), RenderSettings::default(), 2, 2);
+    let settings = RenderSettings {
+      render_scale: 1,
+      ..RenderSettings::default()
+    };
+    let mut r = Renderer::new(Content::get(), settings, 2, 2);
     r.frame.color = vec![1, 2, 3, 4];
     let mut out = vec![0_u32; 16];
     r.present(&mut out, 4, 4);

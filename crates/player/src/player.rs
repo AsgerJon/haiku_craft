@@ -86,6 +86,11 @@ const RESPAWN_RADIUS: i32 = 10;
 /// Base attack speed in swings per second (L3915).
 const ATTACK_BASE_SPEED: f32 = 4.0;
 
+/// The ticks of one arm swing while the button is held to mine. The
+/// renderer draws a swing over 6 ticks (HAND_SWING_TICKS); holding the
+/// button loops it. Own value, R140.
+const MINING_SWING_TICKS: u32 = 6;
+
 /// Bare-hand attack damage (L3914).
 const BARE_HAND_DAMAGE: f32 = 1.0;
 
@@ -221,6 +226,11 @@ pub struct Player {
   pub pose: Pose,
   /// Whether the player is sprinting this tick.
   pub sprinting: bool,
+  /// Horizontal distance walked on the ground, in blocks, since the start
+  /// of the world. The view bob follows it (R153).
+  pub walked: f64,
+  /// `walked` at the start of this tick, for drawing between ticks (R153).
+  pub walked_prev: f64,
   /// Whether the player is sneaking this tick.
   pub sneaking: bool,
   /// The camera perspective.
@@ -284,6 +294,8 @@ impl Player {
       respawn: None,
       pose: Pose::Standing,
       sprinting: false,
+      walked: 0.0,
+      walked_prev: 0.0,
       sneaking: false,
       perspective: Perspective::FirstPerson,
       ticks_since_swing: 0,
@@ -339,7 +351,12 @@ impl Player {
     self.apply_hands(input, &mut events);
     self.apply_look(input);
     self.apply_stance(input);
+    self.walked_prev = self.walked;
+    let start = self.body.pos;
     let travel = self.apply_movement(input, ctx.world);
+    if self.body.on_ground {
+      self.walked += (self.body.pos - start).horizontal_length();
+    }
     self.apply_fall(&travel, ctx.world);
     self.apply_air(ctx.world);
     if self.dead {
@@ -1036,21 +1053,19 @@ impl Player {
       forward /= len;
       strafe /= len;
     }
-    let (sin, cos) = f64::from(self.body.yaw).to_radians().sin_cos();
-    let mut dir = Vec3::new(
-      strafe * cos - forward * sin,
-      0.0,
-      forward * cos + strafe * sin,
-    );
+    // The input stays in the body's own frame: x is strafe (left is
+    // positive), z is forward. The body turns it by the yaw once, in
+    // `intent`, so the walk, the fly, and the look all agree.
+    let mut local = Vec3::new(strafe, 0.0, forward);
     if flying {
-      dir.y =
+      local.y =
         f64::from(u8::from(input.jump)) - f64::from(u8::from(input.sneak));
     } else if input.jump {
       self.body.jump(w);
     }
     self.body.update_fluids(w);
     self.body.prev_pos = self.body.pos;
-    self.body.travel(w, dir, speed, flying)
+    self.body.travel(w, local, speed, flying)
   }
 
   /// Handles the attack button: resets the cooldown, then, when the
@@ -1122,11 +1137,14 @@ impl Player {
     ctx: &mut PlayerTickContext<'_>,
     events: &mut Vec<PlayerEvent>,
   ) {
-    let Some(hit) = hit.filter(|_| input.attack && self.abilities.may_build)
+    let Some(hit) = hit.filter(|_| input.mine && self.abilities.may_build)
     else {
       self.mining = None;
       return;
     };
+    if self.ticks_since_swing >= MINING_SWING_TICKS {
+      self.ticks_since_swing = 0;
+    }
     let c = self.content;
     let state = ctx
       .world
@@ -1222,24 +1240,27 @@ impl Player {
       return;
     }
     if let Some(hit) = hit {
-      let feet = self.body.pos;
       let infinite = self.abilities.infinite_materials;
-      let inter = use_on_block(
-        hit,
-        Hand::Main,
-        &mut self.inventory,
-        ctx.block_entities,
-        ctx.world,
-        feet,
-        infinite,
-      );
-      events.extend(inter.events);
-      if let Some(menu) = inter.menu {
-        self.menu = Some(menu);
-      }
-      if inter.applied {
-        self.end_item_use();
-        return;
+      // The main hand is tried first, then the off hand when the main hand
+      // does not apply, so a block held in the off hand places (R168).
+      for hand in [Hand::Main, Hand::Off] {
+        let inter = use_on_block(
+          hit,
+          hand,
+          &mut self.inventory,
+          ctx.block_entities,
+          ctx.world,
+          &self.body,
+          infinite,
+        );
+        events.extend(inter.events);
+        if let Some(menu) = inter.menu {
+          self.menu = Some(menu);
+        }
+        if inter.applied {
+          self.end_item_use();
+          return;
+        }
       }
     }
     self.finish_meal(ctx);

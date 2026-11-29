@@ -2,9 +2,9 @@
 //! (ore table), 2.10.2 (tree heights) and 2.12 (stage order).
 //!
 //! Black-box: only the public API of haiku_gen and of the public types
-//! it names. Biomes are compared by `Biome::name`. An expected biome
-//! outside `Biome::ALL` is not checked, and a rule that expects only
-//! such biomes is removed (R88).
+//! it names. Biomes are compared by `Biome::name`. Stage B: selection
+//! yields the 52 surface biomes, and every expected biome of these rules
+//! must be one of them (a model error fails the check).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -38,6 +38,63 @@ const SCAN_STEP: i32 = 64;
 /// Samples this close to a band edge are skipped as ambiguous (own
 /// tunable, R90).
 const MARGIN: f64 = 0.003;
+
+/// The 52 surface biome names that selection yields in Stage B (Spec
+/// 2.6.2, L620 to L674), snake_case as `Biome::name` gives them.
+const SURFACE_NAMES: [&str; 52] = [
+  "plains",
+  "sunflower_plains",
+  "meadow",
+  "cherry_grove",
+  "savanna",
+  "savanna_plateau",
+  "windswept_savanna",
+  "forest",
+  "birch_forest",
+  "old_growth_birch_forest",
+  "dark_forest",
+  "flower_forest",
+  "dappled_forest",
+  "pale_garden",
+  "taiga",
+  "snowy_taiga",
+  "old_growth_pine_taiga",
+  "old_growth_spruce_taiga",
+  "grove",
+  "windswept_hills",
+  "windswept_gravelly_hills",
+  "windswept_forest",
+  "jungle",
+  "sparse_jungle",
+  "bamboo_jungle",
+  "desert",
+  "badlands",
+  "eroded_badlands",
+  "wooded_badlands",
+  "snowy_plains",
+  "ice_spikes",
+  "snowy_slopes",
+  "frozen_peaks",
+  "jagged_peaks",
+  "stony_peaks",
+  "snowy_beach",
+  "beach",
+  "stony_shore",
+  "frozen_river",
+  "river",
+  "swamp",
+  "mangrove_swamp",
+  "mushroom_fields",
+  "ocean",
+  "deep_ocean",
+  "cold_ocean",
+  "deep_cold_ocean",
+  "frozen_ocean",
+  "deep_frozen_ocean",
+  "lukewarm_ocean",
+  "deep_lukewarm_ocean",
+  "warm_ocean",
+];
 
 /// Temperature band edges (Spec 2.5.1).
 const TEMP_EDGES: [f64; 4] = [-0.45, -0.15, 0.2, 0.55];
@@ -327,15 +384,15 @@ fn columns() -> &'static [Column] {
   COLUMNS.get_or_init(scan_columns).as_slice()
 }
 
-/// Whether `name` is one of the v1 biomes of `Biome::ALL` (R88).
-fn in_v1(name: &str) -> bool {
-  Biome::ALL.iter().any(|b| b.name() == name)
+/// Whether `name` is one of the 52 surface biomes (Spec 2.6.2).
+fn is_surface(name: &str) -> bool {
+  SURFACE_NAMES.contains(&name)
 }
 
 /// Checks the biome of every stable column that `select` accepts.
 ///
-/// A column whose expected biome lies outside the v1 set is skipped
-/// (R88).
+/// An expected biome that is not a surface biome fails the check, since
+/// it would be a mistake in the model of the rule.
 fn check_rule(
   spec: &str,
   select: impl Fn(&Column) -> bool,
@@ -348,9 +405,7 @@ fn check_rule(
       continue;
     }
     let want = expect(col);
-    if !in_v1(want) {
-      continue;
-    }
+    assert!(is_surface(want), "{spec}: {want} is not a surface biome");
     checked += 1;
     if col.biome != want {
       bad.push(describe(col, want));

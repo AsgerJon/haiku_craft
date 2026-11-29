@@ -211,6 +211,25 @@ fn surface_rule(
     Biome::Beach | Biome::Desert => {
       Some(BlockKind::Rock(RockKind::Sandstone))
     }
+    // Stage A variants reach the surface rule of their fold.
+    Biome::WindsweptGravellyHills => {
+      surface_rule(Biome::WindsweptHills, y, run, above, noise)
+    }
+    Biome::WindsweptForest => {
+      surface_rule(Biome::WindsweptHills, y, run, above, noise)
+    }
+    Biome::Badlands => surface_rule(Biome::Desert, y, run, above, noise),
+    Biome::ErodedBadlands => {
+      surface_rule(Biome::Desert, y, run, above, noise)
+    }
+    Biome::JaggedPeaks => {
+      surface_rule(Biome::WindsweptHills, y, run, above, noise)
+    }
+    Biome::StonyPeaks => {
+      surface_rule(Biome::WindsweptHills, y, run, above, noise)
+    }
+    Biome::SnowyBeach => surface_rule(Biome::Beach, y, run, above, noise),
+    Biome::StonyShore => surface_rule(Biome::Beach, y, run, above, noise),
     Biome::WindsweptHills if secondary > WINDSWEPT_LIMIT => None,
     _ if f64::from(run) < depth => Some(BlockKind::Dirt),
     _ => None,
@@ -232,11 +251,50 @@ fn floor_block(
   if underwater {
     return Some(match biome {
       Biome::Beach => BlockKind::Sand,
+      // Stage A: the beach variants of the fold take sand.
+      Biome::SnowyBeach | Biome::StonyShore => BlockKind::Sand,
       _ => BlockKind::Gravel,
     });
   }
   match biome {
     Biome::Beach | Biome::Desert => Some(BlockKind::Sand),
+    // Stage A variants reach the floor rule of their fold.
+    Biome::WindsweptGravellyHills => {
+      floor_block(Biome::WindsweptHills, y, underwater, secondary, swamp)
+    }
+    Biome::WindsweptForest => {
+      floor_block(Biome::WindsweptHills, y, underwater, secondary, swamp)
+    }
+    Biome::Jungle => {
+      floor_block(Biome::Swamp, y, underwater, secondary, swamp)
+    }
+    Biome::SparseJungle => {
+      floor_block(Biome::Swamp, y, underwater, secondary, swamp)
+    }
+    Biome::BambooJungle => {
+      floor_block(Biome::Swamp, y, underwater, secondary, swamp)
+    }
+    Biome::Badlands => {
+      floor_block(Biome::Desert, y, underwater, secondary, swamp)
+    }
+    Biome::ErodedBadlands => {
+      floor_block(Biome::Desert, y, underwater, secondary, swamp)
+    }
+    Biome::JaggedPeaks => {
+      floor_block(Biome::WindsweptHills, y, underwater, secondary, swamp)
+    }
+    Biome::StonyPeaks => {
+      floor_block(Biome::WindsweptHills, y, underwater, secondary, swamp)
+    }
+    Biome::SnowyBeach => {
+      floor_block(Biome::Beach, y, underwater, secondary, swamp)
+    }
+    Biome::StonyShore => {
+      floor_block(Biome::Beach, y, underwater, secondary, swamp)
+    }
+    Biome::MangroveSwamp => {
+      floor_block(Biome::Swamp, y, underwater, secondary, swamp)
+    }
     Biome::WindsweptHills if secondary > WINDSWEPT_LIMIT => None,
     Biome::Swamp if y == SWAMP_WATER_Y && swamp > 0.0 => {
       Some(BlockKind::Water)
@@ -251,7 +309,8 @@ fn floor_block(
 
 #[cfg(test)]
 mod tests {
-  use super::SurfaceBuilder;
+  use super::{surface_rule, SurfaceBuilder};
+  use crate::biome_source::STAGE_A_FOLD;
   use haiku_content::{Biome, BlockKind, Content, RockKind};
   use haiku_core::{ChunkPos, DimensionHeights};
   use haiku_world::Chunk;
@@ -369,5 +428,30 @@ mod tests {
     }
     assert!(patches > 0, "the swamp noise should be positive somewhere");
     assert!(dry > 0, "the swamp noise should not be positive everywhere");
+  }
+
+  #[test]
+  fn stage_a_variants_build_the_surface_of_their_fold() {
+    let noises = [
+      [0.0, 0.0, 0.0],
+      [5.0, 0.5, 1.0],
+      [2.0, -0.9, -1.0],
+      [9.0, 0.9, 0.5],
+    ];
+    for (new, fold) in STAGE_A_FOLD {
+      for y in [-1, 0, 30, 61, 62, 63, 70] {
+        for run in [0, 1, 3, 6] {
+          for above in [BlockKind::Air, BlockKind::Water] {
+            for noise in noises {
+              assert_eq!(
+                surface_rule(new, y, run, above, noise),
+                surface_rule(fold, y, run, above, noise),
+                "{new:?} at y {y} run {run}"
+              );
+            }
+          }
+        }
+      }
+    }
   }
 }

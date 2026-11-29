@@ -42,6 +42,7 @@ use crate::catalog::recipes::blasting_and_smoking::BLASTING_AND_SMOKING;
 use crate::catalog::recipes::building_recipes::BUILDING_RECIPES;
 use crate::catalog::recipes::fuels::FUELS;
 use crate::catalog::recipes::smelting::SMELTING;
+use crate::catalog::recipes::stonecutting_recipes::STONECUTTING_RECIPES;
 use crate::catalog::recipes::tool_and_armor_recipes::TOOL_AND_ARMOR_RECIPES;
 use crate::catalog::tags::block_tags::BLOCK_TAGS;
 use crate::catalog::tags::item_tags::ITEM_TAGS;
@@ -51,7 +52,8 @@ use crate::{
   BlockRegistry, BlockStateId, BlockTag, CookingBook, CookingKind,
   DamageType, DropContext, FoodKind, ItemDrop, ItemId, ItemKind,
   ItemRegistry, MiningSpeed, MobDef, MobKind, PropertyKey, RecipeBook,
-  SlabType, StatusEffect, TagRegistry, ToolKind, ToolMaterial,
+  SlabType, StatusEffect, StonecuttingBook, StonecuttingRecipe, TagRegistry,
+  ToolKind, ToolMaterial,
 };
 
 // --------------------------------------------------------------------------
@@ -122,6 +124,8 @@ pub struct Content {
   pub recipes: RecipeBook,
   /// Furnace-style recipes.
   pub cooking: CookingBook,
+  /// Stonecutter conversions (Spec 7.3).
+  pub stonecutting: StonecuttingBook,
   /// Block and item tags.
   pub tags: TagRegistry,
   mobs: Vec<MobDef>,
@@ -176,6 +180,7 @@ impl Content {
     );
     let cooking =
       CookingBook::build(&items, &tags, &[SMELTING, BLASTING_AND_SMOKING]);
+    let stonecutting = StonecuttingBook::build(&items, STONECUTTING_RECIPES);
     let mobs = one_row_each("mob", &MobKind::ALL, ROSTER, |d| d.kind);
     let biomes =
       one_row_each("biome", &Biome::ALL, OVERWORLD_BIOMES, |d| d.biome);
@@ -198,6 +203,7 @@ impl Content {
       items,
       recipes,
       cooking,
+      stonecutting,
       tags,
       mobs,
       biomes,
@@ -499,6 +505,17 @@ impl Content {
       .find(CookingKind::Smelting, item)
       .map(|r| r.result)
   }
+
+  /// The stonecutter options for `input`, in table order (Spec 7.3).
+  ///
+  /// The list is empty when the table has no row for `input`; each
+  /// use of an option takes one `input` and yields its `count`.
+  pub fn stonecutting_options(
+    &self,
+    input: ItemId,
+  ) -> Vec<&StonecuttingRecipe> {
+    self.stonecutting.options(input)
+  }
 }
 
 impl fmt::Debug for Content {
@@ -510,6 +527,7 @@ impl fmt::Debug for Content {
       .field("items", &self.items.len())
       .field("recipes", &self.recipes.all().len())
       .field("cooking", &self.cooking.all().len())
+      .field("stonecutting", &self.stonecutting.all().len())
       .field("mobs", &self.mobs.len())
       .field("biomes", &self.biomes.len())
       .finish()
@@ -613,10 +631,11 @@ fn build_conversions(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::recipes::recipe::Recipe;
   use crate::recipes::recipe_row::RecipeRow;
   use crate::{
     ArmorPiece, CookingKind, CopperStage, DyeColor, FluidKind, HarvestTier,
-    ItemTag, MineralKind, RockKind, StateFlags,
+    ItemId, ItemTag, MineralKind, RockKind, StateFlags, ToolKind,
   };
   use std::hash::Hash;
 
@@ -656,7 +675,7 @@ mod tests {
       .map(|r| r.kind)
       .collect();
     exactly_one_each("block", &BlockKind::all(), &rows);
-    assert_eq!(rows.len(), 539);
+    assert_eq!(rows.len(), 604);
   }
 
   #[test]
@@ -761,6 +780,91 @@ mod tests {
     let s = c.blocks.with_value(c.blocks.default_state(kind), key, v);
     let mut rng = Rng::new(7);
     c.block_drops(s, DropContext::mined(true, false), &mut rng)
+  }
+
+  #[test]
+  fn spec_4_4_9_wool_slabs_and_stairs_copy_wool() {
+    // Stairs and slabs copy their base (L1597, L1598); wool is 0.8 / 0.8
+    // and needs no tool (L1701, L1702).
+    let wool = def_of(BlockKind::Wool(DyeColor::White));
+    assert_eq!((wool.hardness, wool.resistance), (0.8, 0.8));
+    for color in DyeColor::ALL {
+      let base = def_of(BlockKind::Wool(color));
+      for k in [BlockKind::WoolSlab(color), BlockKind::WoolStairs(color)] {
+        let d = def_of(k);
+        assert_eq!((d.hardness, d.resistance), (0.8, 0.8), "{k:?}");
+        assert_eq!(
+          (d.hardness, d.resistance),
+          (base.hardness, base.resistance),
+          "{k:?} copies its base"
+        );
+        assert!(!d.requires_tool, "{k:?} needs no tool (L1701)");
+      }
+    }
+  }
+
+  #[test]
+  fn spec_4_4_9_concrete_slabs_and_stairs_copy_concrete() {
+    // Concrete slabs and stairs are 1.8 with a pickaxe (L1704); the
+    // resistance is APPROX (1.8), the spec gives one value.
+    for color in DyeColor::ALL {
+      let base = def_of(BlockKind::Concrete(color));
+      assert_eq!((base.hardness, base.resistance), (1.8, 1.8));
+      for k in [
+        BlockKind::ConcreteSlab(color),
+        BlockKind::ConcreteStairs(color),
+      ] {
+        let d = def_of(k);
+        assert_eq!((d.hardness, d.resistance), (1.8, 1.8), "{k:?}");
+        assert!(d.requires_tool, "{k:?} needs a pickaxe (L1704)");
+        assert_eq!(d.mineable, Some(ToolKind::Pickaxe), "{k:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn spec_7_2_3_wool_slab_and_stairs_recipes_r83() {
+    // 3 wool across yields 6 slabs; 6 wool in a stair shape yields 4
+    // stairs (L2835).
+    let c = Content::get();
+    let wool = c
+      .items
+      .id(ItemKind::Block(BlockKind::Wool(DyeColor::White)));
+    let slab = c
+      .items
+      .id(ItemKind::Block(BlockKind::WoolSlab(DyeColor::White)));
+    let stairs = c
+      .items
+      .id(ItemKind::Block(BlockKind::WoolStairs(DyeColor::White)));
+    let find = |result: (ItemId, u8)| {
+      c.recipes
+        .all()
+        .iter()
+        .find(|r| r.result() == result)
+        .expect("a white wool recipe [L2835]")
+    };
+    let Recipe::Shaped(slab_recipe) = find((slab, 6)) else {
+      panic!("the wool slab recipe is shaped [L2835]");
+    };
+    assert_eq!((slab_recipe.width, slab_recipe.height), (3, 1));
+    assert_eq!(slab_recipe.cells.len(), 3);
+    assert!(
+      slab_recipe.cells.iter().flatten().all(|i| i.matches(wool)),
+      "every cell is white wool"
+    );
+    let Recipe::Shaped(stairs_recipe) = find((stairs, 4)) else {
+      panic!("the wool stairs recipe is shaped [L2835]");
+    };
+    assert_eq!((stairs_recipe.width, stairs_recipe.height), (3, 3));
+    assert_eq!(stairs_recipe.cells.iter().flatten().count(), 6);
+    assert!(
+      stairs_recipe
+        .cells
+        .iter()
+        .flatten()
+        .all(|i| i.matches(wool)),
+      "every stair cell is white wool"
+    );
   }
 
   #[test]
@@ -908,6 +1012,71 @@ mod tests {
       let r = c.cooking.find(kind, kelp).expect("Kelp cooks [L2934]");
       assert_eq!(r.result, item(ItemKind::Food(FoodKind::DriedKelp)));
     }
+  }
+
+  /// The count of `result` that one use of `input` yields in the
+  /// stonecutter, or `None` when the table does not offer it.
+  fn stonecut_count(
+    c: &Content,
+    input: ItemKind,
+    result: ItemKind,
+  ) -> Option<u8> {
+    let input = c.items.id(input);
+    let result = c.items.id(result);
+    c.stonecutting_options(input)
+      .into_iter()
+      .find(|r| r.result == result)
+      .map(|r| r.count)
+  }
+
+  #[test]
+  fn spec_7_3_stonecutter_block_row() {
+    let c = Content::get();
+    let def = c.blocks.def(c.blocks.id(BlockKind::Stonecutter));
+    assert_eq!((def.hardness, def.resistance), (3.5, 3.5));
+    assert_eq!(def.mineable, Some(ToolKind::Pickaxe));
+    assert!(def.requires_tool);
+  }
+
+  #[test]
+  fn spec_7_3_stonecutter_offers_each_listed_output() {
+    let c = Content::get();
+    let block = ItemKind::Block;
+    let stone = block(BlockKind::Rock(RockKind::Stone));
+    let stone_slab = block(BlockKind::RockSlab(RockKind::Stone));
+    assert_eq!(stonecut_count(c, stone, stone_slab), Some(2));
+    let copper = BlockKind::CopperBlock(CopperStage::Unaffected);
+    let cut = BlockKind::CutCopper(CopperStage::Unaffected);
+    assert_eq!(stonecut_count(c, block(copper), block(cut)), Some(4));
+    let slab = BlockKind::CutCopperSlab(CopperStage::Unaffected);
+    let stairs = BlockKind::CutCopperStairs(CopperStage::Unaffected);
+    assert_eq!(stonecut_count(c, block(copper), block(slab)), Some(8));
+    assert_eq!(stonecut_count(c, block(copper), block(stairs)), Some(4));
+    let concrete = BlockKind::Concrete(DyeColor::White);
+    let concrete_slab = BlockKind::ConcreteSlab(DyeColor::White);
+    assert_eq!(
+      stonecut_count(c, block(concrete), block(concrete_slab)),
+      Some(2)
+    );
+    assert_eq!(c.stonecutting.all().len(), 204);
+  }
+
+  #[test]
+  fn spec_7_3_stonecutter_gives_nothing_for_an_unlisted_input() {
+    let c = Content::get();
+    let obsidian = c.items.id(ItemKind::Block(BlockKind::Obsidian));
+    assert!(c.stonecutting_options(obsidian).is_empty());
+  }
+
+  #[test]
+  fn spec_7_3_stonecutter_skips_forms_the_spec_does_not_list() {
+    let c = Content::get();
+    let block = ItemKind::Block;
+    let polished = BlockKind::Rock(RockKind::PolishedDeepslate);
+    let own_slab = BlockKind::RockSlab(RockKind::PolishedDeepslate);
+    assert_eq!(stonecut_count(c, block(polished), block(own_slab)), None);
+    let tiles = c.items.id(block(BlockKind::Rock(RockKind::DeepslateTiles)));
+    assert_eq!(c.stonecutting_options(tiles).len(), 3);
   }
 
   #[test]

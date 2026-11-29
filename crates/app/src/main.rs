@@ -14,6 +14,8 @@ mod cli_mode;
 mod headless;
 mod hud_bridge;
 mod key_map;
+mod skin_fetch;
+mod texture_setup;
 mod ui_bridge;
 
 use std::path::PathBuf;
@@ -81,7 +83,20 @@ fn run() -> Result<(), AppError> {
       seed,
       size,
       time,
-    } => headless::run_screenshot(&path, seed.as_deref(), size, time),
+      gpu,
+      resource_packs,
+    } => {
+      let layers =
+        resource_packs.unwrap_or_else(texture_setup::default_layers);
+      headless::run_screenshot(
+        &path,
+        seed.as_deref(),
+        size,
+        time,
+        gpu,
+        &layers,
+      )
+    }
     CliMode::GenBench { chunks, seed } => {
       headless::run_gen_bench(chunks, seed.as_deref())
     }

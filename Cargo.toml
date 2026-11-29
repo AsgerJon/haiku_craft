@@ -25,8 +25,15 @@ haiku_render = { path = "crates/render" }
 haiku_game = { path = "crates/game" }
 # External crates. Nothing else without a reason recorded under Risks.
 png = "0.17"
+wgpu = "30"
+pollster = "1"
 winit = "0.30"
 softbuffer = "0.4"
+# Skin fetch from Mojang's servers (docs/architecture.md, R162): HTTPS
+# client, the JSON of the profile responses, and the base64 texture value.
+ureq = "3"
+serde_json = "1"
+base64 = "0.22"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -34,3 +41,11 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Dev builds run the frame loop, whose per-pixel readback, present, and
+# HUD loops are far too slow unoptimised (docs/architecture.md, R154).
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

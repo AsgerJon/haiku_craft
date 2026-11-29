@@ -1,26 +1,30 @@
 # haiku_content
 
-The static catalogs of wave W1: 539 blocks, 180 non-block items (698
-items with the block items), 519 crafting and 70 cooking recipes, 12
-fuel rows, 59 tool conversions, 8 mobs, 14 biomes, 23 damage types, 7
-status effects, 27 block tags, 12 item tags. Tests: 110 unit tests
-and 74 spec checks (`cargo test -p haiku_content`). Contract:
+The static catalogs of wave W1: 604 blocks, 180 non-block items (763
+items with the block items), 551 crafting, 70 cooking, and 204
+stonecutting recipes, 13 fuel rows, 59 tool conversions, 8 mobs, 14
+biomes, 23 damage types, 7 status effects, 27 block tags, 12 item tags.
+Tests: 117 unit tests and 75 spec checks (`cargo test -p haiku_content`).
+Contract:
 `docs/architecture.md` section 3.2 (decisions R75 to R81).
 
 ## Implemented spec sections
 
 All MUST, owned by this crate alone (`docs/coverage.md`):
 
-- 2.6.1, 2.6.2: biome data for the 14 v1 biomes (R7).
+- 2.6.1, 2.6.2: biome data for the 52 surface biomes: the 14 selected
+  (R7) and 38 Stage A variants.
 - 4.1.2, 4.1.3, 4.1.5, 4.1.6: harvest tiers, drops, flammability,
   light.
 - 4.2: the state property system; 4.3: shapes and collision.
-- 4.4.1 to 4.4.12, 4.4.13 (crafting table, furnace family), 4.4.14
+- 4.4.1 to 4.4.12, 4.4.13 (crafting table, furnace family, stonecutter),
+  4.4.14
   (bookshelf, ladder, cobweb, TNT), 4.4.16 (bedrock): block catalog.
 - 4.6.1 to 4.6.3: block and item tags, as data.
 - 6.1.3, 6.1.5 to 6.1.9, 6.2.1 to 6.2.4, 6.3.1 to 6.3.4, 6.3.8, 6.8.3,
   6.11: items, tool materials and mining speed, weapons, food.
-- 7.1, 7.2.2, 7.2.3, 7.4.2, 7.4.3: recipes, fuels, smelting.
+- 7.1, 7.2.2, 7.2.3, 7.3, 7.4.2, 7.4.3: recipes, stonecutting, fuels,
+  smelting.
 - 10.1.1 to 10.1.3: damage types of the v1 sources (R37).
 
 The data parts of the shared rows (6.5.1 to 6.5.4 armor, 8.2.10 spawn
@@ -56,7 +60,7 @@ One file per family, one `pub(crate) const` table per file:
 |---|---|
 | `catalog/blocks/` | `technical_and_fluids` (4.4.16, 5.2, 5.5), `stone_and_rock` (4.4.1, the exemplar), `stairs_slabs_walls` (4.4.2), `soil_sand_snow_ice` (4.4.3), `ores_and_minerals` (4.4.4), `wood_families` (4.4.5), `leaves_and_saplings` (4.4.6), `plants_and_crops` (4.4.7), `glass` (4.4.8), `dyed_blocks` (4.4.9), `metal_and_copper` (4.4.10), `lighting` (4.4.11), `containers_and_stations` (4.4.12, 4.4.13), `decorative_and_misc` (4.4.14), `tool_conversions` (6.2.5) |
 | `catalog/items/` | `tools`, `armor`, `shield_and_bow`, `food`, `materials`, `utility`, `tool_materials`, `armor_materials` |
-| `catalog/recipes/` | `tool_and_armor_recipes`, `building_recipes`, `smelting`, `blasting_and_smoking`, `fuels` |
+| `catalog/recipes/` | `tool_and_armor_recipes`, `building_recipes`, `smelting`, `blasting_and_smoking`, `stonecutting_recipes` (7.3), `fuels` |
 | `catalog/mobs/`, `combat/`, `biomes/`, `tags/` | `roster`; `damage_types`, `status_effects`; `overworld_biomes`; `block_tags`, `item_tags` |
 
 The header of each file gives its spec lines, the kinds it covers, and
@@ -169,6 +173,14 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
   7, wall post shown, facing north).
 - Stem seed drops: 3 rolls at (age + 1) / 15 each ([L1692] gives no
   numbers).
+- Stonecutter (L1747): resistance 3.5 (only the hardness is stated); a
+  full cube with no facing (the spec gives neither a model nor a facing;
+  L6054 says only that its saw shows in a tinted face, a rendering
+  matter); no tint kind yet.
+- Stonecutter recipes (L2876 to L2888): see `catalog/recipes/
+  stonecutting_recipes.rs`, which lists the skipped pairs and the
+  reading of two lines. The Copper Block and Cut Copper lines apply to
+  each unwaxed stage, stage to stage.
 - Rarity and status effect colours (R21). Mob sizes (R11).
 - Where the spec gives a hardness only, resistance equals it (Clay,
   Soul Sand, Powder Snow, Hay Bale, Ladder, Glass Pane, the furnace
@@ -220,6 +232,15 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
   Dandelion 1 (Plains, Forest, Birch Forest, Beach) and Blue Orchid 1
   (Swamp).
 
+- Wool and concrete slabs and stairs (L1702, L1704): concrete slabs and
+  stairs have resistance 1.8, since L1704 gives one value. Wool stairs
+  have no fuel value, and concrete slabs and stairs are not fuel
+  (L2921 to L2923 name only wool blocks and wool slabs). Wool slabs and
+  stairs keep the wool flags (LEAVES flammability, lit by lava). Concrete
+  slabs and stairs have no smelting or crafting recipe; the stonecutter
+  (L2887, stage 1 of 7.3) is their only source, one row per colour.
+  Dye recolouring of wool slabs and stairs (L2835) has no row yet.
+
 ## DEFER here
 
 Doors, trapdoors, buttons, and pressure plates (SHOULD, R76).
@@ -227,16 +248,17 @@ Bamboo, Crimson, and Warped woods, the Azalea family, Rooted Dirt,
 Bone Block, the Nether, End, and infested rock, and the other 4.4
 rows outside scope (R75, R76). R79 names the rest the spec checks
 found: Smooth Quartz, the Basalt and Prismarine families, Crying
-Obsidian, Pointed Dripstone, shelves, wool slabs, and the fuel items
-with no v1 member. R80 lists the scope-gap deferrals by spec line:
+Obsidian, Pointed Dripstone, shelves, and the fuel items with no v1
+member. The wool and concrete slabs and stairs (L1702, L1704) are now
+v1 rows, added against the R79 and R80 deferrals; `architecture.md`
+has not yet recorded that decision. R80 lists the scope-gap deferrals by spec line:
 the lush-cave plants (Moss, Cave Vines, Spore Blossom, Dripleaf,
 Hanging Roots), plants only biomes outside R7 place (Red Shrub, Pink
 Petals, Eyeblossoms, Pale Moss, Sea Pickle), blocks of mobs outside
 the roster (Torchflower and Pitcher crops, Wither Rose, eggs,
 Frogspawn, Froglights), Nether and End materials (Glowstone, End
 Rod, Fire Charge), Tinted Glass, Sea Lantern, Conduit, Beacon, Bell,
-Candles, wool and concrete stairs, Cake, Glow Lichen, and the Wither
-damage type. Silk touch and fortune are DEFER too, so every drop uses
+Candles, Cake, Glow Lichen, and the Wither damage type. Silk touch and fortune are DEFER too, so every drop uses
 the fortune 0 value. R81 removes Soul Fire (L2012), which R80 had
 added: the scope's 5.5 MUST is ordinary fire, and only Nether
 generation (DEFER) places it.

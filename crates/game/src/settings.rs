@@ -54,8 +54,16 @@ const MAX_FRACTION: f32 = 1.0;
 /// The brightness fraction at the default, 50 percent (L5976).
 const DEFAULT_GAMMA: f32 = 0.5;
 
-/// The internal render scale at the default (R22).
-const DEFAULT_RENDER_SCALE: u32 = 1;
+/// The resource packs of the default stack, highest priority first: the
+/// Faithful pack, then chill-pack for the files Faithful lacks (R195).
+pub const DEFAULT_RESOURCE_PACKS: [&str; 2] =
+  ["tmp/Faithful 32x - 26.3", "tmp/chill-pack"];
+
+/// The separator between the packs of a stack in the options file (R195).
+const PACK_SEPARATOR: &str = ";";
+
+/// The internal render scale at the default (R22, R134).
+const DEFAULT_RENDER_SCALE: u32 = 2;
 
 /// The largest internal render scale the file may hold (R22, own
 /// tunable: the spec has no render scale).
@@ -121,6 +129,17 @@ pub struct Settings {
   /// The internal render scale, from 1 to `MAX_RENDER_SCALE`. Only the
   /// options file holds it (R22).
   pub render_scale: u32,
+  /// The resource packs, highest priority first. A file is taken from the
+  /// first pack that has it, so the default stack is Faithful with
+  /// chill-pack under it (spec 11.7.3, R195). Empty for the built-in
+  /// textures. A relative path is taken from the game folder (R150). The
+  /// options file separates the names with ';', so a name cannot hold one,
+  /// and the spaces at each end of a name are dropped on load (R195).
+  pub resource_packs: Vec<String>,
+  /// The Minecraft user name whose skin the player model wears, or empty
+  /// for the plain colours. The skin is fetched from Mojang's servers
+  /// once and kept in the skins folder of the game folder (R162).
+  pub skin_user: String,
 }
 
 // --------------------------------------------------------------------------
@@ -147,6 +166,8 @@ impl Settings {
       smooth_lighting: true,
       fancy_clouds: true,
       render_scale: DEFAULT_RENDER_SCALE,
+      resource_packs: default_resource_packs(),
+      skin_user: String::new(),
     }
   }
 
@@ -225,6 +246,11 @@ impl Settings {
       format!("smooth_lighting={}", self.smooth_lighting),
       format!("fancy_clouds={}", self.fancy_clouds),
       format!("render_scale={}", self.render_scale),
+      format!(
+        "resource_packs={}",
+        self.resource_packs.join(PACK_SEPARATOR)
+      ),
+      format!("skin_user={}", self.skin_user),
     ];
     lines.extend(b.iter().map(|(action, key)| {
       let key_name = key.map_or(UNBOUND, Key::name);
@@ -332,9 +358,33 @@ fn apply(
     "render_scale" => {
       settings.render_scale = parse_u32_in(value, 1, MAX_RENDER_SCALE)?;
     }
+    "resource_packs" | "resource_pack" => {
+      settings.resource_packs = split_packs(value);
+    }
+    "skin_user" => settings.skin_user = value.to_string(),
     _ => return Err(format!("unknown setting {name}")),
   }
   Ok(())
+}
+
+/// The default stack of resource packs, as owned names (R195).
+fn default_resource_packs() -> Vec<String> {
+  DEFAULT_RESOURCE_PACKS
+    .iter()
+    .map(|pack| pack.to_string())
+    .collect()
+}
+
+/// The packs of a stack from its options text: the names between the
+/// separators, without the empty ones. An empty text gives no packs, which
+/// is the built-in textures (R195).
+fn split_packs(value: &str) -> Vec<String> {
+  value
+    .split(PACK_SEPARATOR)
+    .map(str::trim)
+    .filter(|pack| !pack.is_empty())
+    .map(str::to_string)
+    .collect()
 }
 
 /// Reads a finite number from `value` that lies in `min` to `max`.
@@ -423,6 +473,8 @@ mod tests {
     s.sensitivity = 0.4;
     s.invert_y = true;
     s.render_scale = 2;
+    s.resource_packs = vec!["tmp/Faithful 32x - 26.3".to_string()];
+    s.skin_user = "AsgerJon".to_string();
     let mut b = KeyBindings::new();
     b.set(Action::Jump, None);
     b.set(Action::Attack, Some(Key::X));
@@ -484,5 +536,44 @@ mod tests {
       Err(_) => panic!("unbound is a valid binding"),
     };
     assert_eq!(b.key(Action::Jump), None);
+  }
+
+  #[test]
+  fn the_default_stack_is_faithful_with_chill_pack_under_it() {
+    let packs = Settings::defaults().resource_packs;
+    assert_eq!(
+      packs,
+      vec![
+        "tmp/Faithful 32x - 26.3".to_string(),
+        "tmp/chill-pack".to_string(),
+      ]
+    );
+  }
+
+  #[test]
+  fn an_empty_packs_line_gives_the_built_in_textures() {
+    let (s, _) = match parse("resource_packs=\n") {
+      Ok(pair) => pair,
+      Err(_) => panic!("an empty stack is valid"),
+    };
+    assert!(s.resource_packs.is_empty());
+  }
+
+  #[test]
+  fn packs_are_split_on_semicolons_and_trimmed() {
+    let (s, _) = match parse("resource_packs= a ; b;;\n") {
+      Ok(pair) => pair,
+      Err(_) => panic!("a stack of names is valid"),
+    };
+    assert_eq!(s.resource_packs, vec!["a".to_string(), "b".to_string()]);
+  }
+
+  #[test]
+  fn the_old_single_pack_key_still_loads() {
+    let (s, _) = match parse("resource_pack=tmp/one\n") {
+      Ok(pair) => pair,
+      Err(_) => panic!("the old key is still read"),
+    };
+    assert_eq!(s.resource_packs, vec!["tmp/one".to_string()]);
   }
 }

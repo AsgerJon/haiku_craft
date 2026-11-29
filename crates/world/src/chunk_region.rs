@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::{Chunk, HeightmapKind};
+use crate::{ChestLoot, Chunk, HeightmapKind};
 use haiku_content::{Biome, BlockStateId, Content};
 use haiku_core::{BlockPos, ChunkPos, CHUNK_WIDTH};
 
@@ -30,6 +30,7 @@ pub struct ChunkRegion {
   center: ChunkPos,
   chunks: Vec<Chunk>,
   content: &'static Content,
+  pending_chests: Vec<(BlockPos, ChestLoot)>,
 }
 
 // --------------------------------------------------------------------------
@@ -56,6 +57,7 @@ impl ChunkRegion {
       center,
       chunks,
       content,
+      pending_chests: Vec::new(),
     }
   }
 
@@ -142,6 +144,19 @@ impl ChunkRegion {
   /// The catalog the region's states resolve against.
   pub fn content(&self) -> &'static Content {
     self.content
+  }
+
+  /// Records a chest at `pos` that `loot` fills once its chunk finishes
+  /// (Spec 3.14.4, L1372). Generation records the chest here because
+  /// the loot tables live outside the generator.
+  pub fn push_pending_chest(&mut self, pos: BlockPos, loot: ChestLoot) {
+    self.pending_chests.push((pos, loot));
+  }
+
+  /// Takes every pending chest, in the order they were recorded, and
+  /// leaves the region with none.
+  pub fn take_pending_chests(&mut self) -> Vec<(BlockPos, ChestLoot)> {
+    std::mem::take(&mut self.pending_chests)
   }
 
   /// The slot of chunk `c`, or `None` outside the region.

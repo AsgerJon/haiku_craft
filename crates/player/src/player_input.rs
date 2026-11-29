@@ -30,8 +30,10 @@ pub struct PlayerInput {
   pub yaw: f32,
   /// The pitch in degrees, absolute; the player clamps it to +-90.
   pub pitch: f32,
-  /// Whether the attack button went down this tick.
+  /// Whether the attack button went down this tick: a swing.
   pub attack: bool,
+  /// Whether the attack button is held this tick: mining continues.
+  pub mine: bool,
   /// Whether the use button went down this tick.
   pub use_item: bool,
   /// Whether the pick-block button went down this tick.

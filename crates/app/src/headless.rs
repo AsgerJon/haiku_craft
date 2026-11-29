@@ -19,6 +19,8 @@ use haiku_render::{write_png, RenderSettings, Renderer, Scene};
 use haiku_world::ChunkStatus;
 
 use crate::app_error::AppError;
+use crate::hud_bridge::hud_state;
+use crate::texture_setup::texture_sheet;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -126,6 +128,8 @@ pub fn run_screenshot(
   seed: Option<&str>,
   size: Option<(u32, u32)>,
   time: Option<u64>,
+  gpu: bool,
+  layers: &[PathBuf],
 ) -> Result<(), AppError> {
   let name = format!("{}{}", SHOT_ROOT_PREFIX, process::id());
   let root = std::env::temp_dir().join(name);
@@ -133,7 +137,7 @@ pub fn run_screenshot(
     path: root.clone(),
     source,
   })?;
-  let outcome = shoot(&root, path, seed, size, time);
+  let outcome = shoot(&root, path, seed, size, time, gpu, layers);
   let removed = fs::remove_dir_all(&root);
   match (outcome, removed) {
     (Ok(()), Ok(())) => Ok(()),
@@ -281,6 +285,8 @@ fn shoot(
   seed: Option<&str>,
   size: Option<(u32, u32)>,
   time: Option<u64>,
+  gpu: bool,
+  layers: &[PathBuf],
 ) -> Result<(), AppError> {
   let threads = GameConfig::default_gen_threads()?;
   let config = GameConfig::in_game_dir(root.to_path_buf(), threads);
@@ -303,7 +309,14 @@ fn shoot(
   if let Some(total) = time {
     session.world.clock.set(total);
   }
-  let mut renderer = Renderer::new(Content::get(), settings, width, height);
+  let sheet = texture_sheet(Content::get(), layers)?;
+  let mut renderer =
+    Renderer::with_atlas(Content::get(), settings, width, height, sheet);
+  if gpu {
+    renderer.use_gpu().map_err(|err| AppError::Window {
+      reason: format!("starting the GPU renderer failed: {err}"),
+    })?;
+  }
   let started = Instant::now();
   let mut ticks: u64 = 0;
   loop {
@@ -322,7 +335,15 @@ fn shoot(
   loop {
     let session = game.session().ok_or(GameError::NoSession)?;
     let seconds = started.elapsed().as_secs_f64();
-    renderer.draw_world(&scene_of(session, seconds));
+    let scene = scene_of(session, seconds);
+    renderer.draw_world(&scene);
+    let (fb_w, fb_h) = {
+      let frame = renderer.framebuffer();
+      (frame.width, frame.height)
+    };
+    let gui = game.gui_scale(fb_w, fb_h);
+    let hud = hud_state(&game, 0.0);
+    renderer.draw_hud(&scene, &hud, gui);
     let stats = renderer.stats();
     if stats.sections_drawn > 0 && stats.sections_meshing == 0 {
       break;

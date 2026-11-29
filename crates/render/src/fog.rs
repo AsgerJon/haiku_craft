@@ -19,7 +19,7 @@ use crate::renderer::{half_tangents, pixel_ray, view_basis};
 /// The fraction of the render distance where the render-distance ramp
 /// starts, 0.9; it reaches full fog at the render distance (architecture
 /// section 8, inferred start, APPROX).
-const RENDER_RAMP_START: f64 = 0.9;
+pub(crate) const RENDER_RAMP_START: f64 = 0.9;
 
 /// The lava fog start in blocks from the eye, negative 8 (L6037).
 const LAVA_FOG_START: f64 = -8.0;
@@ -69,6 +69,16 @@ pub struct Fog {
 // --------------------------------------------------------------------------
 
 impl Fog {
+  /// The colour the fog blends toward.
+  pub(crate) fn colour(&self) -> Rgb {
+    self.colour
+  }
+
+  /// The start and end in blocks of the environmental ramp, if any.
+  pub(crate) fn environment(&self) -> Option<(f64, f64)> {
+    self.environment
+  }
+
   /// The fog for an eye in `body`, in `biome`.
   ///
   /// `overworld` is the day and night fog colour of the open sky, used
@@ -81,10 +91,7 @@ impl Fog {
       };
     }
     if body.eyes_in_water {
-      let scale = match biome.biome {
-        Biome::Swamp => SWAMP_WATER_SCALE,
-        _ => 1.0,
-      };
+      let scale = water_scale(biome.biome);
       return Fog {
         colour: biome.water_fog_color,
         environment: Some((0.0, WATER_FOG_END * scale)),
@@ -164,6 +171,21 @@ fn ramp(value: f64, start: f64, end: f64) -> f64 {
   ((value - start) / (end - start)).clamp(0.0, 1.0)
 }
 
+/// The water fog distance scale of `biome` (Spec 13.1.5, R7).
+///
+/// Stage A: the variants that fold to Swamp (Jungle, Sparse and Bamboo
+/// Jungle, Mangrove Swamp) keep the Swamp scale of their fold.
+fn water_scale(biome: Biome) -> f64 {
+  match biome {
+    Biome::Swamp
+    | Biome::Jungle
+    | Biome::SparseJungle
+    | Biome::BambooJungle
+    | Biome::MangroveSwamp => SWAMP_WATER_SCALE,
+    _ => 1.0,
+  }
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -183,5 +205,18 @@ mod tests {
   fn lava_ramp_starts_below_the_eye() {
     assert!(ramp(0.0, LAVA_FOG_START, LAVA_FOG_END) > 0.0);
     assert_eq!(ramp(LAVA_FOG_END, LAVA_FOG_START, LAVA_FOG_END), 1.0);
+  }
+
+  #[test]
+  fn stage_a_swamp_fold_variants_keep_the_swamp_water_scale() {
+    for biome in [
+      Biome::Jungle,
+      Biome::SparseJungle,
+      Biome::BambooJungle,
+      Biome::MangroveSwamp,
+    ] {
+      assert_eq!(water_scale(biome), SWAMP_WATER_SCALE, "{biome:?}");
+    }
+    assert_eq!(water_scale(Biome::Plains), 1.0);
   }
 }

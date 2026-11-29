@@ -13,7 +13,7 @@ use haiku_core::{
   mix64, ChunkPos, Rgb, Rng, VersionInfo, WorldSeed, TICK_MILLIS,
 };
 use haiku_gen::Generator;
-use haiku_items::{ClickAction, ClickResult, Hand, Menu, SlotRef};
+use haiku_items::{ClickAction, Hand, Menu, SlotRef};
 use haiku_player::{GameMode, Perspective, PlayerInput};
 use haiku_save::{
   LevelData, SaveError, SaveLayout, VersionCheck, WorldSave, WorldSummary,
@@ -25,6 +25,8 @@ use crate::chat::{Chat, SCROLL_STEP};
 use crate::command::Command;
 use crate::command_error::CommandError;
 use crate::command_output::CommandOutput;
+use crate::container_drag::ContainerDrag;
+use crate::container_input::mark_dragged;
 use crate::create_world_options::CreateWorldOptions;
 use crate::debug_overlay::DebugOverlay;
 use crate::game_config::GameConfig;
@@ -61,6 +63,13 @@ const TICK_RATE: f64 = 1000.0 / TICK_MILLIS as f64;
 /// The double-tap window for sprint and for flight, in ticks (L5800).
 const DOUBLE_TAP_TICKS: u64 = 7;
 
+/// The loading status while the spawn terrain generates. Own text, R139.
+const LOADING_TERRAIN: &str = "Loading terrain...";
+
+/// The loading status while the generated terrain is meshed. Own text,
+/// R139.
+const BUILDING_TERRAIN: &str = "Building terrain...";
+
 /// The highest pitch the player can look, in degrees. The spec gives no
 /// look limit, so this is our own value (R126).
 const PITCH_LIMIT: f32 = 90.0;
@@ -85,8 +94,9 @@ const MIN_CANVAS_W: u32 = 320;
 /// The smallest canvas height in units (L5409).
 const MIN_CANVAS_H: u32 = 240;
 
-/// The canvas before the window reports its size (L5409).
-const START_CANVAS: (i32, i32) = (320, 240);
+/// The framebuffer before the window reports its size, at GUI scale 1
+/// (L5409).
+const START_FRAMEBUFFER: (u32, u32) = (320, 240);
 
 /// The command names offered as suggestions, in `Command::parse` order
 /// (L4293, L4295).
@@ -156,6 +166,13 @@ pub struct Game {
   pub(crate) chat: Chat,
   /// The open world, if any.
   pub(crate) session: Option<Session>,
+  /// Counts the worlds opened, so the app can tell a new world (R139).
+  session_serial: u64,
+  /// Whether the renderer has built every section in range, which the
+  /// loading screen waits for (R139).
+  terrain_built: bool,
+  /// The share of the terrain meshed, shown by the loading bar (R143).
+  terrain_progress: f32,
   /// The menus open on top of the game, first to last.
   pub(crate) screens: Vec<Screen>,
   /// The saved worlds, as read when Select World last refreshed.
@@ -186,8 +203,18 @@ pub struct Game {
   pub(crate) sprint_latch: bool,
   /// The cursor position in canvas units.
   pub(crate) cursor: (i32, i32),
-  /// The canvas size in units, from the last resize.
-  pub(crate) canvas: (i32, i32),
+  /// The framebuffer size in pixels, from the last resize. The canvas is
+  /// this over the GUI scale, which the settings change at any time (R165).
+  pub(crate) framebuffer: (u32, u32),
+  /// The mouse drag in an open container, if one is held (R174).
+  pub(crate) drag: Option<ContainerDrag>,
+  /// Whether a Shift key is held, for shift clicks (R174).
+  pub(crate) shift_down: bool,
+  /// Whether a Control key is held, for the whole-stack drop (R174).
+  pub(crate) control_down: bool,
+  /// The slot picked up last by a left press, and the tick, for double
+  /// clicks (R174).
+  pub(crate) last_pickup: Option<(u64, usize)>,
   /// The largest GUI scale the window fits, from the last resize.
   pub(crate) max_gui_scale: u32,
   /// Whether F2 asked for a screenshot.
@@ -241,6 +268,9 @@ impl Game {
       bindings,
       chat: Chat::new(),
       session: None,
+      session_serial: 0,
+      terrain_built: true,
+      terrain_progress: 0.0,
       screens: vec![Screen::Title {
         splash: String::new(),
       }],
@@ -258,7 +288,11 @@ impl Game {
       last_jump_tap: None,
       sprint_latch: false,
       cursor: (0, 0),
-      canvas: START_CANVAS,
+      framebuffer: START_FRAMEBUFFER,
+      drag: None,
+      shift_down: false,
+      control_down: false,
+      last_pickup: None,
       max_gui_scale: 1,
       screenshot: false,
       hud_hidden: false,
@@ -399,10 +433,14 @@ impl Game {
     event: InputEvent,
   ) -> Result<(), GameError> {
     match event {
-      InputEvent::KeyDown { key, repeat } => self.key_down(key, repeat),
+      InputEvent::KeyDown { key, repeat } => {
+        self.track_modifier(key, true);
+        self.key_down(key, repeat)
+      }
       InputEvent::KeyUp(key) => {
+        self.track_modifier(key, false);
         self.key_up(key);
-        Ok(())
+        self.container_release(key)
       }
       InputEvent::Text(c) => {
         self.text(c);
@@ -417,7 +455,7 @@ impl Game {
       }
       InputEvent::Cursor { x, y } => {
         self.cursor = (x.round() as i32, y.round() as i32);
-        Ok(())
+        self.container_drag_moved()
       }
       InputEvent::Wheel(notches) => self.wheel(notches),
       InputEvent::FocusLost => self.focus_lost(),
@@ -464,7 +502,9 @@ impl Game {
       }
       Screen::EditWorld { name, .. } => layout.edit_world(name),
       Screen::ConfirmDelete { folder } => layout.confirm_delete(folder),
-      Screen::Loading { status } => layout.loading(status),
+      Screen::Loading { status, progress } => {
+        layout.loading(status, *progress)
+      }
       Screen::Pause => layout.pause(),
       Screen::WorldOptions => {
         let session = self
@@ -522,6 +562,9 @@ impl Game {
       Screen::ConfirmQuit => layout.confirm_quit(),
       Screen::NewerWorld { folder } => layout.newer_world(folder),
     };
+    if let (Screen::Container, Some(drag)) = (top, self.drag.as_ref()) {
+      mark_dragged(&mut frame, drag.slots());
+    }
     let shown = self.notice.as_ref();
     let notice = shown.filter(|_| !matches!(top, Screen::Chat));
     if let Some(notice) = notice {
@@ -802,6 +845,23 @@ impl Game {
     }
   }
 
+  /// How many worlds have been opened, so the app can tell a new one.
+  pub fn session_serial(&self) -> u64 {
+    self.session_serial
+  }
+
+  /// Tells the game how much of the terrain the renderer has meshed, for
+  /// the loading bar (R143).
+  pub fn set_terrain_progress(&mut self, fraction: f32) {
+    self.terrain_progress = fraction.clamp(0.0, 1.0);
+  }
+
+  /// Tells the game whether the renderer has built every section in range.
+  /// The loading screen of a new world waits for it (R139).
+  pub fn set_terrain_built(&mut self, built: bool) {
+    self.terrain_built = built;
+  }
+
   /// Whether the cursor is captured for looking around: a world is open
   /// and no menu is.
   pub fn mouse_grabbed(&self) -> bool {
@@ -858,10 +918,12 @@ impl Game {
     let mut session = Session::create(save, level, self.content, threads)?;
     session.render_distance = self.settings.render_distance;
     self.session = Some(session);
+    self.session_serial += 1;
     self.held_key = None;
     self.screens.clear();
     self.screens.push(Screen::Loading {
-      status: "Loading terrain...".to_string(),
+      status: LOADING_TERRAIN.to_string(),
+      progress: 0.0,
     });
     self.sync_pause()
   }
@@ -928,8 +990,27 @@ impl Game {
         None => String::new(),
       },
     };
-    if spawned && matches!(self.screens.last(), Some(Screen::Loading { .. }))
+    // The loading screen closes once the spawn terrain is generated and
+    // every section in range is meshed (R139). Until then its status says
+    // which part is still going.
+    let ready = spawned && self.terrain_built;
+    let text = if spawned {
+      BUILDING_TERRAIN
+    } else {
+      LOADING_TERRAIN
+    };
+    let progress = if spawned { self.terrain_progress } else { 0.0 };
+    if let Some(Screen::Loading {
+      status,
+      progress: shown,
+    }) = self.screens.last_mut()
     {
+      if !ready && status != text {
+        *status = text.to_string();
+      }
+      *shown = progress;
+    }
+    if ready && matches!(self.screens.last(), Some(Screen::Loading { .. })) {
       self.screens.pop();
     }
     match self.screens.last() {
@@ -993,6 +1074,7 @@ impl Game {
       yaw: self.yaw,
       pitch: self.pitch,
       attack: pressed(Action::Attack),
+      mine: held(Action::Attack),
       use_item: pressed(Action::UseItem),
       pick_block: pressed(Action::PickBlock),
       hotbar: self.pressed.iter().find_map(|a| a.hotbar_slot()),
@@ -1143,6 +1225,15 @@ impl Game {
     }
   }
 
+  /// Keeps the Shift and Control state for the container's clicks (R174).
+  fn track_modifier(&mut self, key: Key, down: bool) {
+    match key {
+      Key::LeftShift | Key::RightShift => self.shift_down = down,
+      Key::LeftControl | Key::RightControl => self.control_down = down,
+      _ => {}
+    }
+  }
+
   /// Handles a key going up.
   fn key_up(&mut self, key: Key) {
     self.skip_text = false;
@@ -1273,19 +1364,15 @@ impl Game {
     if actions.contains(&Action::Inventory) {
       return self.close_container();
     }
-    if key == Key::MouseLeft {
-      return self.container_gesture(ClickAction::Primary);
-    }
-    if key == Key::MouseRight {
-      return self.container_gesture(ClickAction::Secondary);
+    if key == Key::MouseLeft || key == Key::MouseRight {
+      return self.container_press(key);
     }
     if let Some(hotbar) = actions.iter().find_map(|a| a.hotbar_slot()) {
       return self
         .container_gesture(|slot| ClickAction::HotbarSwap { slot, hotbar });
     }
     if actions.contains(&Action::DropItem) {
-      return self
-        .container_gesture(|slot| ClickAction::Drop { slot, whole: false });
+      return self.container_drop_key();
     }
     if actions.contains(&Action::SwapOffHand) {
       return self.container_gesture(ClickAction::OffhandSwap);
@@ -1299,29 +1386,10 @@ impl Game {
     &mut self,
     build: impl FnOnce(SlotRef) -> ClickAction,
   ) -> Result<(), GameError> {
-    let frame = self.ui_frame(self.canvas.0, self.canvas.1);
-    let Some(index) = frame.slot_at(self.cursor.0, self.cursor.1) else {
-      return Ok(());
-    };
-    let session = self.session.as_mut().ok_or(GameError::NoSession)?;
-    let Some(menu) = session.player.menu.as_mut() else {
-      return Ok(());
-    };
-    let slots = menu.slots();
-    let slot = *slots
-      .get(index)
-      .expect("the container draws one slot per menu slot");
-    let ClickResult { dropped, xp, .. } = menu.click(
-      build(slot),
-      &mut session.player.inventory,
-      &mut session.block_entities,
-      self.content,
-      &mut session.rng,
-    );
-    let at = session.player.body.pos;
-    session.entities.drop_stacks(at, dropped, &mut session.rng);
-    session.entities.drop_xp(at, xp);
-    Ok(())
+    match self.hovered_index() {
+      None => Ok(()),
+      Some(index) => self.apply_index(index, build),
+    }
   }
 
   /// Handles a left click on the menu on top: a button, a row of the
@@ -1331,7 +1399,8 @@ impl Game {
       return Ok(());
     };
     let (x, y) = self.cursor;
-    let frame = self.ui_frame(self.canvas.0, self.canvas.1);
+    let (canvas_w, canvas_h) = self.canvas();
+    let frame = self.ui_frame(canvas_w, canvas_h);
     if let Some(index) = frame.button_at(x, y) {
       self.notice = None;
       let result = self.press_button(top, index);
@@ -1345,7 +1414,7 @@ impl Game {
     }
     if let Screen::Controls { scroll, .. } = top {
       let layout = ScreenLayout::new(
-        self.canvas,
+        self.canvas(),
         self.cursor,
         self.session.is_some(),
         0.0,
@@ -1604,15 +1673,19 @@ impl Game {
     Ok(())
   }
 
-  /// Handles a resize: the canvas is the framebuffer over the GUI scale.
-  fn resized(&mut self, width: u32, height: u32) {
-    self.max_gui_scale = largest_gui_scale(width, height);
+  /// The canvas in units: the framebuffer over the GUI scale the settings
+  /// give now (R165). The screens are laid out and hit-tested on it, the
+  /// same canvas the frame is drawn on.
+  pub(crate) fn canvas(&self) -> (i32, i32) {
+    let (width, height) = self.framebuffer;
     let gui = self.gui_scale(width, height);
-    let canvas_w =
-      i32::try_from(width / gui).expect("a canvas width fits an i32");
-    let canvas_h =
-      i32::try_from(height / gui).expect("a canvas height fits an i32");
-    self.canvas = (canvas_w, canvas_h);
+    (canvas_side(width, gui), canvas_side(height, gui))
+  }
+
+  /// Handles a resize: the framebuffer size is kept, and the canvas follows.
+  fn resized(&mut self, width: u32, height: u32) {
+    self.framebuffer = (width, height);
+    self.max_gui_scale = largest_gui_scale(width, height);
   }
 
   /// Handles the window's close button: in the world it asks first.
@@ -1735,7 +1808,7 @@ impl Game {
   /// Scrolls the world list by `steps` rows, keeping the last row in view.
   fn scroll_worlds(&mut self, steps: i32) {
     let visible = ScreenLayout::new(
-      self.canvas,
+      self.canvas(),
       self.cursor,
       self.session.is_some(),
       0.0,
@@ -1882,6 +1955,11 @@ fn pauses_world(screen: &Screen) -> bool {
 }
 
 /// The largest GUI scale a framebuffer fits, at least 1 (L5409).
+/// One side of the canvas: a framebuffer side over the GUI scale (R165).
+fn canvas_side(side: u32, gui: u32) -> i32 {
+  i32::try_from(side / gui).expect("a canvas side fits an i32")
+}
+
 fn largest_gui_scale(framebuffer_w: u32, framebuffer_h: u32) -> u32 {
   (framebuffer_w / MIN_CANVAS_W)
     .min(framebuffer_h / MIN_CANVAS_H)

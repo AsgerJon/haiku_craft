@@ -716,12 +716,12 @@ fn spec_7_2_1_matching_rules() {
   // bound takes the smaller figure (R82).
   let total = c.cooking.all().len();
   check_at_most(&mut miss, 2806, "cooking recipes total", 107, total);
-  // The other stations of L2806 are DEFER: the Stonecutter (7.3),
-  // smithing (7.5), and brewing (7.6). The Crafter of L2805 is a
-  // redstone block (out, section 1); it would use the 3 by 3 grid
-  // checked above.
-  let stations = names(&["Stonecutter", "Smithing Table", "Brewing Stand"]);
-  check_absent(c, &mut miss, 2806, "7.3, 7.5, 7.6 DEFER", &stations);
+  // The other stations of L2806 are DEFER: smithing (7.5) and brewing
+  // (7.6). The Stonecutter (7.3) is v1 since stage 1 of 7.3. The Crafter
+  // of L2805 is a redstone block (out, section 1); it would use the 3 by
+  // 3 grid checked above.
+  let stations = names(&["Smithing Table", "Brewing Stand"]);
+  check_absent(c, &mut miss, 2806, "7.5, 7.6 DEFER", &stations);
   let crafter = names(&["Crafter"]);
   check_absent(c, &mut miss, 2805, "redstone out", &crafter);
   let log = ItemKind::Block(BlockKind::Log(WoodType::Oak));
@@ -831,6 +831,8 @@ fn spec_7_4_2_fuel_burn_values() {
     rows.push((2921, format!("{col:?} wool"), wool, 100));
     let carpet = ItemKind::Block(BlockKind::Carpet(col));
     rows.push((2922, format!("{col:?} carpet"), carpet, 67));
+    let slab = ItemKind::Block(BlockKind::WoolSlab(col));
+    rows.push((2923, format!("{col:?} wool slab"), slab, 50));
   }
   for (line, label, kind, ticks) in rows {
     match item_def(c, kind) {
@@ -846,7 +848,6 @@ fn spec_7_4_2_fuel_burn_values() {
   let tree: Vec<&str> = WOODS.iter().map(|w| w.name()).collect();
   let mut woods = tree.clone();
   woods.push("bamboo");
-  let colours: Vec<&str> = DYES.iter().map(|d| d.name()).collect();
   let stations = names(&[
     "Jukebox",
     "Lectern",
@@ -899,7 +900,6 @@ fn spec_7_4_2_fuel_burn_values() {
     ),
     (2919, "R75", names(&["Azalea", "Flowering Azalea"]), 100),
     (2920, "R76", forms(&woods, "button"), 100),
-    (2923, "R79", forms(&colours, "wool_slab"), 50),
     (2924, "R75, R79", names(&["Bamboo", "Scaffolding"]), 50),
   ];
   for (line, why, held_names, ticks) in absent {

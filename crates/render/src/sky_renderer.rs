@@ -30,44 +30,44 @@ const NIGHT_BLUE_GREY: Rgb = Rgb::from_hex(0x0C_10_18);
 const WHITE: Rgb = Rgb::from_hex(0xFF_FF_FF);
 
 /// The sun disc colour, a warm white (own palette, R21).
-const SUN_COLOUR: Rgb = Rgb::from_hex(0xFF_F4_D0);
+pub(crate) const SUN_COLOUR: Rgb = Rgb::from_hex(0xFF_F4_D0);
 
 /// The moon disc colour where lit (own palette, R21).
-const MOON_COLOUR: Rgb = Rgb::from_hex(0xE6_E8_F2);
+pub(crate) const MOON_COLOUR: Rgb = Rgb::from_hex(0xE6_E8_F2);
 
 /// The sun disc radius in degrees (own art, R122).
-const SUN_RADIUS_DEG: f64 = 5.0;
+pub(crate) const SUN_RADIUS_DEG: f64 = 5.0;
 
 /// The moon disc radius in degrees (own art, R21).
-const MOON_RADIUS_DEG: f64 = 4.0;
+pub(crate) const MOON_RADIUS_DEG: f64 = 4.0;
 
 /// The height of the cloud layer in blocks, 192.33 (L317, L6032).
-const CLOUD_HEIGHT: f64 = 192.33;
+pub(crate) const CLOUD_HEIGHT: f64 = 192.33;
 
 /// The thickness of fancy clouds in blocks, 4 (architecture section 8).
-const CLOUD_THICKNESS: f64 = 4.0;
+pub(crate) const CLOUD_THICKNESS: f64 = 4.0;
 
 /// The cloud opacity by day, about 80 percent (L6032).
-const CLOUD_ALPHA: f32 = 0.8;
+pub(crate) const CLOUD_ALPHA: f32 = 0.8;
 
 /// The side face shade of clouds, the north and south factor (L6014).
-const CLOUD_SIDE_SHADE: f32 = 0.8;
+pub(crate) const CLOUD_SIDE_SHADE: f32 = 0.8;
 
 /// The width of one cloud cell in blocks, 12 (architecture section 8,
 /// APPROX: the spec gives the layer, not its cells; own tunable).
-const CLOUD_CELL: f64 = 12.0;
+pub(crate) const CLOUD_CELL: f64 = 12.0;
 
 /// The share of cloud cells that hold cloud, 0.5 (architecture section
 /// 8, APPROX; own tunable).
-const CLOUD_COVER: f64 = 0.5;
+pub(crate) const CLOUD_COVER: f64 = 0.5;
 
 /// The depth samples through a fancy cloud slab, 16 (architecture
 /// section 8, APPROX; own tunable).
-const CLOUD_SAMPLES: u32 = 16;
+pub(crate) const CLOUD_SAMPLES: u32 = 16;
 
 /// The height of the horizon band as a fraction of the view, 0.25
 /// (own art, R21).
-const HORIZON_BAND: f64 = 0.25;
+pub(crate) const HORIZON_BAND: f64 = 0.25;
 
 /// The time of day of the title screen panorama, 6000 ticks (own art,
 /// R21).
@@ -87,10 +87,10 @@ const PANORAMA_FOV_DEG: f32 = 70.0;
 const PANORAMA_FAR: f32 = 512.0;
 
 /// The hash multiplier of the cloud cell key (own value, R127).
-const KEY_X: u64 = 0x9E37_79B9_7F4A_7C15;
+pub(crate) const KEY_X: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// The hash multiplier of the cloud cell key (own value, R127).
-const KEY_Z: u64 = 0xC2B2_AE3D_27D4_EB4F;
+pub(crate) const KEY_Z: u64 = 0xC2B2_AE3D_27D4_EB4F;
 
 /// Two to the power of 53, the divisor of a 53-bit fraction (structural,
 /// R123).
@@ -141,6 +141,11 @@ impl SkyRenderer {
   /// Switches between flat (Fast) and thick (Fancy) clouds.
   pub fn set_fancy_clouds(&mut self, on: bool) {
     self.fancy = on;
+  }
+
+  /// The unit directions of the stars, in the order of the layout.
+  pub(crate) fn star_directions(&self) -> &[Vec3] {
+    &self.stars
   }
 
   /// Draws the whole sky of one frame into `fb`.
@@ -251,7 +256,9 @@ impl SkyRenderer {
   ) {
     let size = (fb.width, fb.height);
     for &star in &self.stars {
-      let projected = project(cam, basis, tangents, size, star);
+      // Directions are unit vectors from the eye, so the point is one
+      // block along the direction. project subtracts the eye (R138).
+      let projected = project(cam, basis, tangents, size, cam.eye + star);
       let Some((sx, sy, _)) = projected else {
         continue;
       };
@@ -279,7 +286,7 @@ pub(crate) fn fog_colour(base: Rgb, factor: f32) -> Rgb {
 }
 
 /// The cloud colour: dark blue-grey at night, white by day (L317).
-fn cloud_colour(factor: f32) -> Rgb {
+pub(crate) fn cloud_colour(factor: f32) -> Rgb {
   NIGHT_BLUE_GREY.lerp(WHITE, factor)
 }
 
@@ -287,7 +294,7 @@ fn cloud_colour(factor: f32) -> Rgb {
 ///
 /// The angle comes from `Clock::sun_angle`: 0 at the eastern horizon,
 /// 90 overhead, 180 in the west. The moon lies opposite.
-fn sun_direction(angle_deg: f32) -> Vec3 {
+pub(crate) fn sun_direction(angle_deg: f32) -> Vec3 {
   let a = f64::from(angle_deg).to_radians();
   Vec3::new(a.cos(), a.sin(), 0.0)
 }
@@ -345,7 +352,7 @@ fn cloud_hit(eye: Vec3, dir: Vec3, fancy: bool) -> Option<(f64, bool)> {
 }
 
 /// Whether the cloud cell under the point `at` holds cloud.
-fn cloud_cell_present(at: Vec3) -> bool {
+pub(crate) fn cloud_cell_present(at: Vec3) -> bool {
   let ix = (at.x / CLOUD_CELL).floor() as i64;
   let iz = (at.z / CLOUD_CELL).floor() as i64;
   let kx = (ix as u64).wrapping_mul(KEY_X);
@@ -359,7 +366,7 @@ fn cloud_cell_present(at: Vec3) -> bool {
 ///
 /// The fraction runs 0 (new) to 1 (full). The side is +1 for a waxing
 /// moon, lit on the right, and -1 for a waning moon, lit on the left.
-fn moon_shape(phase: MoonPhase) -> (f64, f64) {
+pub(crate) fn moon_shape(phase: MoonPhase) -> (f64, f64) {
   match phase {
     MoonPhase::FullMoon => (1.0, 1.0),
     MoonPhase::WaningGibbous => (0.75, -1.0),
@@ -399,7 +406,10 @@ fn draw_disc<F>(
   F: Fn(f64, f64) -> Option<Rgb>,
 {
   let size = (fb.width, fb.height);
-  let Some((cx, cy, _)) = project(cam, basis, tangents, size, centre) else {
+  // The centre is a unit direction from the eye (see draw_stars).
+  let Some((cx, cy, _)) =
+    project(cam, basis, tangents, size, cam.eye + centre)
+  else {
     return;
   };
   let (w, h) = (f64::from(size.0), f64::from(size.1));

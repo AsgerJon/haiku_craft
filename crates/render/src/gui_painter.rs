@@ -5,15 +5,21 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Biome, Content, ItemKind};
-use haiku_core::{mix64, text_width, Rgb, GLYPH_ADVANCE};
+use haiku_content::{Biome, BlockId, Content, ItemKind};
+use haiku_core::{mix64, text_width, Aabb, Direction, Rgb, GLYPH_ADVANCE};
 use haiku_items::ItemStack;
 use haiku_player::Player;
 
 use crate::bitmap_font::{BitmapFont, GLYPH_COLUMNS, GLYPH_ROWS};
-use crate::entity_model::EntityModel;
+use crate::entity_model::{preview_camera, EntityModel};
+use crate::flat_batch::FlatBatch;
 use crate::framebuffer::Framebuffer;
+use crate::pack_image::PackImage;
 use crate::sky_renderer::SkyRenderer;
+use crate::texture_atlas::TextureAtlas;
+use crate::texture_id::TextureId;
+use crate::textured_items::{block_boxes, is_box_model};
+use crate::ui_sprite::UiSprite;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -58,6 +64,10 @@ const SHADE_LEFT: f32 = 0.8;
 
 /// The right face shade of an item cube, 0.6 (L6014, west and east).
 const SHADE_RIGHT: f32 = 0.6;
+
+/// The colour that tints grass-type textures in block icons, which have no
+/// biome. Own colour, R148.
+const GRASS_ICON_TINT: u32 = 0x91_BD_59;
 
 /// The darkened rim of a flat item icon (own art, R21).
 const RIM_SHADE: f32 = 0.5;
@@ -183,6 +193,8 @@ pub struct GuiPainter<'a> {
   sky: &'a SkyRenderer,
   /// The entity models, for the inventory player preview.
   models: &'a EntityModel,
+  /// The texture sheet, for the faces of block icons (R148).
+  atlas: &'a TextureAtlas,
 }
 
 // --------------------------------------------------------------------------
@@ -202,6 +214,7 @@ impl<'a> GuiPainter<'a> {
     content: &'static Content,
     sky: &'a SkyRenderer,
     models: &'a EntityModel,
+    atlas: &'a TextureAtlas,
   ) -> GuiPainter<'a> {
     assert!(gui_scale >= 1, "the GUI scale must be at least 1");
     GuiPainter {
@@ -210,6 +223,7 @@ impl<'a> GuiPainter<'a> {
       content,
       sky,
       models,
+      atlas,
     }
   }
 
@@ -234,10 +248,90 @@ impl<'a> GuiPainter<'a> {
     }
   }
 
+  /// The interface picture `sprite` of the resource pack, at its own size,
+  /// or None when the pack gives none (R195).
+  pub(crate) fn ui_sprite(&self, sprite: UiSprite) -> Option<&'a PackImage> {
+    let atlas: &'a TextureAtlas = self.atlas;
+    atlas.ui(sprite)
+  }
+
+  /// Blends `image` over the canvas with its top left at (`x`, `y`), one
+  /// canvas unit per texel (R195).
+  pub(crate) fn blit(&mut self, x: i32, y: i32, image: &PackImage) {
+    self.blit_columns(x, y, image, image.width() as i32);
+  }
+
+  /// Blends the first `columns` columns of `image` over the canvas, so a
+  /// bar fills from its left edge. A count above the width draws the whole
+  /// picture (R195).
+  pub(crate) fn blit_columns(
+    &mut self,
+    x: i32,
+    y: i32,
+    image: &PackImage,
+    columns: i32,
+  ) {
+    let shown = columns.clamp(0, image.width() as i32) as u32;
+    for ty in 0..image.height() {
+      for tx in 0..shown {
+        let argb = image.texel(tx, ty);
+        if argb >> 24 != 0 {
+          let at = (x + tx as i32, y + ty as i32, 1, 1);
+          self.fill(at, argb);
+        }
+      }
+    }
+  }
+
+  /// Blends `image` with its centre at `centre` on the canvas (R195).
+  fn blit_centred(&mut self, centre: (i32, i32), image: &PackImage) {
+    let x = centre.0 - image.width() as i32 / 2;
+    let y = centre.1 - image.height() as i32 / 2;
+    self.blit(x, y, image);
+  }
+
+  /// Blends `image` repeated from the top left corner of `r` over the
+  /// rectangle `r` only (R195).
+  pub(crate) fn tile_within(
+    &mut self,
+    r: (i32, i32, i32, i32),
+    image: &PackImage,
+  ) {
+    let (x0, y0, w, h) = r;
+    let (iw, ih) = (image.width() as i32, image.height() as i32);
+    for py in 0..h {
+      for px in 0..w {
+        let texel = image.texel((px % iw) as u32, (py % ih) as u32);
+        if texel >> 24 != 0 {
+          self.fill((x0 + px, y0 + py, 1, 1), texel);
+        }
+      }
+    }
+  }
+
+  /// Blends `image` over the whole canvas, repeated from the top left
+  /// corner in whole tiles (R195).
+  pub(crate) fn tile(&mut self, image: &PackImage) {
+    let (cw, ch) = self.canvas();
+    let (w, h) = (image.width() as i32, image.height() as i32);
+    let mut y = 0;
+    while y < ch {
+      let mut x = 0;
+      while x < cw {
+        self.blit(x, y, image);
+        x += w;
+      }
+      y += h;
+    }
+  }
+
   /// Draws a bevelled grey panel over a rectangle.
   pub fn panel(&mut self, r: (i32, i32, i32, i32)) {
     let (x, y, w, h) = r;
-    self.fill(r, PANEL_FILL);
+    match self.ui_sprite(UiSprite::MenuListBackground) {
+      Some(image) => self.tile_within(r, image),
+      None => self.fill(r, PANEL_FILL),
+    }
     self.fill((x, y, w, 1), PANEL_LIGHT);
     self.fill((x, y, 1, h), PANEL_LIGHT);
     self.fill((x, y + h - 1, w, 1), PANEL_DARK);
@@ -401,18 +495,32 @@ impl<'a> GuiPainter<'a> {
     self.fill((x, y, SLOT_SIDE, SLOT_SIDE), SLOT_LIGHT);
     self.fill((x, y, SLOT_SIDE - 1, SLOT_SIDE - 1), SLOT_DARK);
     self.fill((x + 1, y + 1, ICON_SIDE, ICON_SIDE), SLOT_FILL);
+    let back = self.ui_sprite(UiSprite::SlotHighlightBack);
+    let front = self.ui_sprite(UiSprite::SlotHighlightFront);
+    let centre = (x + 1 + ICON_SIDE / 2, y + 1 + ICON_SIDE / 2);
     if hovered {
-      self.fill((x + 1, y + 1, ICON_SIDE, ICON_SIDE), HOVER_TINT);
+      if back.is_none() && front.is_none() {
+        self.fill((x + 1, y + 1, ICON_SIDE, ICON_SIDE), HOVER_TINT);
+      }
+      if let Some(image) = back {
+        self.blit_centred(centre, image);
+      }
     }
     if let Some(stack) = stack {
       self.item(x + 1, y + 1, stack);
+    }
+    if hovered {
+      if let Some(image) = front {
+        self.blit_centred(centre, image);
+      }
     }
   }
 
   /// Draws an item's 16 by 16 icon, its count, and its durability bar.
   ///
-  /// Blocks draw as an isometric cube, other items as a flat disc. The
-  /// colour of each comes from the item's name (own palette, R21).
+  /// Blocks draw as an isometric cube. Other items draw their sprite from
+  /// the texture pack (R152), or a flat disc when the pack has none; the
+  /// disc colour comes from the item's name (own palette, R21).
   ///
   /// # Panics
   ///
@@ -421,8 +529,30 @@ impl<'a> GuiPainter<'a> {
     let def = stack.def(self.content);
     let hue = name_hue(def.name);
     match def.kind {
-      ItemKind::Block(_) => self.icon_cube(x, y, hue),
-      _ => self.icon_disc(x, y, hue),
+      ItemKind::Block(kind) => {
+        let block = self.content.blocks.id(kind);
+        if is_box_model(self.content.blocks.def(block).model) {
+          self.icon_boxes(x, y, block);
+        } else {
+          // A block that is not drawn as boxes, such as a torch, shows its
+          // item sprite; without one, its own block texture (R167).
+          let atlas = self.atlas;
+          let item = self.content.items.id(def.kind);
+          let tile = match atlas.item_tile(item) {
+            Some(tile) => tile,
+            None => TextureId::for_face(block, Direction::North, None),
+          };
+          self.icon_sprite(x, y, tile);
+        }
+      }
+      _ => {
+        let atlas = self.atlas;
+        let id = self.content.items.id(def.kind);
+        match atlas.item_tile(id) {
+          Some(tile) => self.icon_sprite(x, y, tile),
+          None => self.icon_disc(x, y, hue),
+        }
+      }
     }
     if stack.count > 1 {
       let count = stack.count.to_string();
@@ -513,18 +643,20 @@ impl<'a> GuiPainter<'a> {
   ) {
     let (x, y, w, h) = r;
     assert!(w > 0 && h > 0, "the preview rectangle is empty");
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let nx = ((look_x - cx) / PREVIEW_SPAN).clamp(-1.0, 1.0);
-    let ny = ((look_y - cy) / PREVIEW_SPAN).clamp(-1.0, 1.0);
+    // The look is already the pointer's offset from the rectangle's centre
+    // (screen_layout), so it is only scaled here (R169).
+    let nx = (look_x / PREVIEW_SPAN).clamp(-1.0, 1.0);
+    let ny = (look_y / PREVIEW_SPAN).clamp(-1.0, 1.0);
     let scale = self.gui_scale;
     let pw = w as u32 * scale;
     let ph = h as u32 * scale;
     let mut scratch = Framebuffer::new(pw, ph);
     scratch.clear(Rgb::from_hex(0));
+    let mut batch = FlatBatch::new();
     self
       .models
-      .draw_preview(&mut scratch, p, f64::from(nx), f64::from(ny));
+      .draw_preview(&mut batch, p, f64::from(nx), f64::from(ny));
+    batch.fill(&mut scratch, &preview_camera());
     let (fw, fh) = (self.frame.width as i64, self.frame.height as i64);
     let ox = i64::from(x) * i64::from(scale);
     let oy = i64::from(y) * i64::from(scale);
@@ -555,8 +687,14 @@ impl<'a> GuiPainter<'a> {
     self.sky.panorama(self.frame, seconds, colours);
   }
 
-  /// Darkens the whole framebuffer by half, the backdrop of a screen.
+  /// The backdrop of a screen over the world: the pack's in-world menu
+  /// picture tiled over the frame, or the frame darkened by half when the
+  /// pack gives none (R195).
   pub fn dim(&mut self) {
+    if let Some(image) = self.ui_sprite(UiSprite::InworldBackground) {
+      self.tile(image);
+      return;
+    }
     for c in self.frame.color.iter_mut() {
       *c = (*c >> 1) & 0x007F_7F7F;
     }
@@ -602,42 +740,64 @@ impl<'a> GuiPainter<'a> {
     }
   }
 
-  /// An isometric cube of `hue` in a 16 by 16 icon at (`x`, `y`).
-  fn icon_cube(&mut self, x: i32, y: i32, hue: Rgb) {
-    let top = hue.scale(SHADE_TOP);
-    let left = hue.scale(SHADE_LEFT);
-    let right = hue.scale(SHADE_RIGHT);
+  /// An isometric block in a 16 by 16 icon at (`x`, `y`), with the block's
+  /// own textures on the three faces each box shows (R148, R183). A whole
+  /// cell is the cube icon. The boxes are painted back to front, so the
+  /// nearest box with an opaque texel at a pixel is the one shown.
+  fn icon_boxes(&mut self, x: i32, y: i32, block: BlockId) {
+    let atlas = self.atlas;
+    let tiles = [
+      self.face_tile(block, Direction::Up),
+      self.face_tile(block, Direction::North),
+      self.face_tile(block, Direction::East),
+    ];
+    let shades = [SHADE_TOP, SHADE_LEFT, SHADE_RIGHT];
+    let mut boxes = block_boxes(self.content, block).to_vec();
+    boxes.sort_by(|a, b| icon_depth(a).total_cmp(&icon_depth(b)));
     for py in 0..ICON_SIDE {
       for px in 0..ICON_SIDE {
         let cx = f64::from(px) + 0.5;
         let cy = f64::from(py) + 0.5;
-        let colour = if cx < 8.0 {
-          let top_edge = 4.0 + cx * 0.5;
-          let bottom_edge = 12.0 + cx * 0.5;
-          if cy >= top_edge && cy < bottom_edge {
-            Some(left)
+        for b in boxes.iter().rev() {
+          let Some((face, u, v)) = icon_face(b, cx, cy) else {
+            continue;
+          };
+          let tile = tiles[face];
+          let texel = atlas.sample(tile, u as f32, v as f32);
+          if texel >> 24 == 0 {
+            continue;
+          }
+          let colour = Rgb::from_hex(texel & 0x00FF_FFFF);
+          let colour = colour.scale(shades[face]);
+          let colour = if atlas.is_tinted(tile) {
+            multiply(colour, Rgb::from_hex(GRASS_ICON_TINT))
           } else {
-            None
-          }
-        } else {
-          let top_edge = 12.0 - cx * 0.5;
-          let bottom_edge = 20.0 - cx * 0.5;
-          if cy >= top_edge && cy < bottom_edge {
-            Some(right)
-          } else {
-            None
-          }
-        };
-        let colour = match colour {
-          Some(c) => Some(c),
-          None => {
-            let diamond = (cx - 8.0).abs() / 8.0 + (cy - 4.0).abs() / 4.0;
-            (diamond <= 1.0).then_some(top)
-          }
-        };
-        if let Some(c) = colour {
-          self.fill((x + px, y + py, 1, 1), 0xFF_00_00_00 | c.to_u32());
+            colour
+          };
+          let argb = 0xFF_00_00_00 | colour.to_u32();
+          self.fill((x + px, y + py, 1, 1), argb);
+          break;
         }
+      }
+    }
+  }
+
+  /// The texture of one face of a block, with no biome tint applied.
+  fn face_tile(&self, block: BlockId, face: Direction) -> TextureId {
+    TextureId::for_face(block, face, None)
+  }
+
+  /// Draws the 16 by 16 sprite on atlas tile `tile`, leaving its holes
+  /// (texels with alpha 0) as they are.
+  fn icon_sprite(&mut self, x: i32, y: i32, tile: TextureId) {
+    let atlas = self.atlas;
+    for py in 0..ICON_SIDE {
+      for px in 0..ICON_SIDE {
+        let argb = atlas.texel(tile, px as u32, py as u32);
+        if argb >> 24 == 0 {
+          continue;
+        }
+        self.fill((x + px, y + py, 1, 1), argb);
       }
     }
   }
@@ -706,6 +866,66 @@ pub(crate) fn name_hue(name: &str) -> Rgb {
   }
 }
 
+/// `colour` with each channel multiplied by the same channel of `tint`,
+/// as a fraction of a full byte.
+fn multiply(colour: Rgb, tint: Rgb) -> Rgb {
+  let mul =
+    |c: u8, t: u8| -> u8 { ((u16::from(c) * u16::from(t)) / 255) as u8 };
+  Rgb {
+    r: mul(colour.r, tint.r),
+    g: mul(colour.g, tint.g),
+    b: mul(colour.b, tint.b),
+  }
+}
+
+/// The depth of a box in an icon: the dot of its centre with (1, 1, -1),
+/// the way the icon's viewer looks. Larger is nearer the viewer (R183).
+fn icon_depth(b: &Aabb) -> f64 {
+  let c = (b.min + b.max) * 0.5;
+  c.x + c.y - c.z
+}
+
+/// Whether `v` lies in the span from `lo` up to, not including, `hi`.
+fn within(v: f64, lo: f64, hi: f64) -> bool {
+  v >= lo && v < hi
+}
+
+/// The face of box `b` that the icon pixel centred on (`cx`, `cy`) shows,
+/// with its texture coordinates, or `None` when the box misses the pixel.
+///
+/// The icon projects a point (x, y, z) of a block cell to the pixel
+/// (8 (x + z), 12 + 4 x - 4 z - 8 y), so the viewer looks along
+/// (1, 1, -1) and sees the north face (z low), the east face (x high),
+/// and the top (R148). The face is 0 for the top, 1 for north, and 2 for
+/// east. The north and east faces take the mesher's coordinates, x and
+/// 1 minus y, or z and 1 minus y (R183). The top keeps the diamond
+/// mapping of the cube icon (R148), so a whole cell draws as before.
+fn icon_face(b: &Aabb, cx: f64, cy: f64) -> Option<(usize, f64, f64)> {
+  let (lo, hi) = (b.min, b.max);
+  // The north face lies at z = lo.z, where cx / 8 = x + z.
+  let x = cx / 8.0 - lo.z;
+  let y = (12.0 + 4.0 * x - 4.0 * lo.z - cy) / 8.0;
+  if within(x, lo.x, hi.x) && within(y, lo.y, hi.y) {
+    return Some((1, x, 1.0 - y));
+  }
+  // The east face lies at x = hi.x.
+  let z = cx / 8.0 - hi.x;
+  let y = (12.0 + 4.0 * hi.x - 4.0 * z - cy) / 8.0;
+  if within(z, lo.z, hi.z) && within(y, lo.y, hi.y) {
+    return Some((2, z, 1.0 - y));
+  }
+  // The top lies at y = hi.y, where x + z = cx / 8 and
+  // x - z = (cy - 12 + 8 hi.y) / 4.
+  let sum = cx / 8.0;
+  let diff = (cy - 12.0 + 8.0 * hi.y) / 4.0;
+  let x = (sum + diff) / 2.0;
+  let z = (sum - diff) / 2.0;
+  if within(x, lo.x, hi.x) && within(z, lo.z, hi.z) {
+    return Some((0, (x + z) / 2.0, 0.5 + (x - z) / 2.0));
+  }
+  None
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -713,6 +933,82 @@ pub(crate) fn name_hue(name: &str) -> Rgb {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use haiku_content::{BlockKind, RockKind, WoodType};
+  use haiku_items::ItemStack;
+
+  #[test]
+  fn block_icons_show_the_block_textures_not_one_colour() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut frame = Framebuffer::new(16, 16);
+    let stone = ItemStack::of(
+      ItemKind::Block(BlockKind::Rock(RockKind::Stone)),
+      1,
+      content,
+    );
+    {
+      let mut painter =
+        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+      painter.item(0, 0, &stone);
+    }
+    let mut colours: Vec<u32> =
+      frame.color.iter().copied().filter(|&c| c != 0).collect();
+    colours.sort_unstable();
+    colours.dedup();
+    assert!(
+      colours.len() >= 8,
+      "a stone icon has {} colours, so it is one flat colour",
+      colours.len()
+    );
+  }
+
+  #[test]
+  fn a_pack_sprite_is_drawn_in_the_item_icon() {
+    let content = Content::get();
+    let pickaxe = haiku_content::ItemKind::Tool(
+      haiku_content::ToolKind::Pickaxe,
+      haiku_content::ToolMaterial::Wood,
+    );
+    let stack = ItemStack::of(pickaxe, 1, content);
+    // A blue sprite whose left column is transparent.
+    let data: Vec<u8> = (0..256)
+      .flat_map(|i| {
+        if i % 16 == 0 {
+          [0, 0, 0, 0]
+        } else {
+          [0, 0, 0xFF, 0xFF]
+        }
+      })
+      .collect();
+    let png = crate::texture_pack_image::encode_png(
+      16,
+      16,
+      png::ColorType::Rgba,
+      &data,
+    );
+    let files = vec![("wooden_pickaxe.png".to_string(), png)];
+    let pack = crate::texture_pack::TexturePack::from_files(
+      content,
+      Vec::new(),
+      files,
+    )
+    .expect("the sprite loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut frame = Framebuffer::new(16, 16);
+    {
+      let mut painter =
+        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+      painter.item(0, 0, &stack);
+    }
+    let centre = frame.color[8 * 16 + 8];
+    let hole = frame.color[8 * 16];
+    assert_eq!(centre, 0x00_00_00_FF, "the icon is not the sprite");
+    assert_eq!(hole, 0, "the sprite's hole was painted over");
+  }
 
   #[test]
   fn opaque_source_replaces_the_destination() {
@@ -741,5 +1037,98 @@ mod tests {
   fn text_span_counts_six_units_per_glyph() {
     assert_eq!(text_span("ab", 1), 12);
     assert_eq!(text_span("ab", 2), 24);
+  }
+
+  /// The pixels an item icon of block `kind` paints, as the frame holds
+  /// them, row by row.
+  fn icon_pixels(kind: BlockKind) -> Vec<u32> {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let stack = ItemStack::of(ItemKind::Block(kind), 1, content);
+    let mut frame = Framebuffer::new(16, 16);
+    {
+      let mut painter =
+        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+      painter.item(0, 0, &stack);
+    }
+    frame.color
+  }
+
+  #[test]
+  fn a_bottom_slab_icon_is_shorter_than_a_block_icon() {
+    let block = icon_pixels(BlockKind::Rock(RockKind::Stone));
+    let slab = icon_pixels(BlockKind::RockSlab(RockKind::Stone));
+    let rows = |pixels: &[u32]| {
+      pixels
+        .chunks(16)
+        .filter(|row| row.iter().any(|&c| c != 0))
+        .count()
+    };
+    assert_eq!(rows(&block), 16, "a block icon fills the icon");
+    let (block_rows, slab_rows) = (rows(&block), rows(&slab));
+    assert!(
+      slab_rows < block_rows,
+      "a slab icon is {slab_rows} rows tall, a block's {block_rows}"
+    );
+  }
+
+  #[test]
+  fn a_stairs_icon_has_its_step_and_a_cut_back_corner() {
+    let painted =
+      |pixels: Vec<u32>| pixels.iter().filter(|&&c| c != 0).count();
+    let block = painted(icon_pixels(BlockKind::Rock(RockKind::Stone)));
+    let slab = painted(icon_pixels(BlockKind::WoodSlab(WoodType::Oak)));
+    let stairs = painted(icon_pixels(BlockKind::WoodStairs(WoodType::Oak)));
+    // The step adds pixels to the bottom slab's icon, and the back top
+    // corner that the stairs lack leaves the icon short of a full block.
+    assert!(
+      slab < stairs && stairs < block,
+      "slab {slab}, stairs {stairs}, block {block} pixels"
+    );
+  }
+
+  #[test]
+  fn a_blitted_picture_lands_at_its_place_and_skips_clear_texels() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut frame = Framebuffer::new(8, 8);
+    let image = PackImage::new(2, 1, vec![0xFF_FF_00_00, 0x00_00_FF_00]);
+    {
+      let mut painter =
+        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+      painter.blit(3, 4, &image);
+    }
+    assert_eq!(frame.color[4 * 8 + 3], 0x00_FF_00_00);
+    assert_eq!(frame.color[4 * 8 + 4], 0);
+  }
+
+  #[test]
+  fn a_tiled_picture_repeats_over_the_whole_canvas() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut frame = Framebuffer::new(4, 4);
+    let image = PackImage::new(
+      2,
+      2,
+      vec![0xFF_11_11_11, 0xFF_22_22_22, 0xFF_33_33_33, 0xFF_44_44_44],
+    );
+    {
+      let mut painter =
+        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+      painter.tile(&image);
+    }
+    for y in 0..4_u32 {
+      for x in 0..4_u32 {
+        let at = (y * 4 + x) as usize;
+        let expected = image.texel(x % 2, y % 2) & 0x00FF_FFFF;
+        assert_eq!(frame.color[at], expected, "texel ({x}, {y})");
+      }
+    }
   }
 }

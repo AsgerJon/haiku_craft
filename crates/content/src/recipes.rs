@@ -1,4 +1,4 @@
-//! Recipes: crafting, cooking, fuel (Spec 7.1, 7.2, 7.4).
+//! Recipes: crafting, stonecutting, cooking, fuel (Spec 7.1 to 7.4).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -18,6 +18,9 @@ pub(crate) mod recipe_id;
 pub(crate) mod recipe_row;
 pub(crate) mod shaped_recipe;
 pub(crate) mod shapeless_recipe;
+pub(crate) mod stonecutting;
+pub(crate) mod stonecutting_book;
+pub(crate) mod stonecutting_row;
 
 // --------------------------------------------------------------------------
 // Constants

@@ -20,7 +20,7 @@ use crate::{
 ///
 /// Spec 1.1.3: a chunk is 16 by 16 blocks and runs the full height of
 /// the dimension (architecture section 4.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChunkPos {
   /// Column index along X.
   pub x: i32,

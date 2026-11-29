@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,9 @@ use haiku_core::{
   mix64, Aabb, BlockPos, ChunkPos, EntityId, Rng, Vec3, TICKS_PER_SECOND,
 };
 use haiku_gen::Generator;
-use haiku_items::{BlockEntities, BlockEntity, ItemStack};
+use haiku_items::{
+  BlockEntities, BlockEntity, Container, ItemStack, LootTable, IGLOO_CHEST,
+};
 use haiku_mobs::{
   EntityEvent, EntityStore, MobTickContext, NaturalSpawner, SpawnReason,
 };
@@ -24,8 +26,8 @@ use haiku_save::{
   ChunkLoad, ChunkRecord, LevelData, LoadedChunk, SaveError, WorldSave,
 };
 use haiku_world::{
-  BlockHit, ChunkStatus, Explosion, FluidMode, SetBlockFlags, World,
-  WorldEvent,
+  BlockHit, ChestLoot, ChunkRegion, ChunkStatus, Explosion, FluidMode,
+  SetBlockFlags, World, WorldEvent,
 };
 
 use crate::chunk_loader::ChunkLoader;
@@ -35,6 +37,15 @@ use crate::tick_stats::TickStats;
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
+
+/// The chunk ring around the spawn that a respawn needs `Full` (R166).
+const RESPAWN_READY_RING: i32 = 1;
+
+/// The chunk ring around the spawn that stays loaded while a respawn
+/// waits. A chunk becomes `Full` only once its neighbours are decorated,
+/// and a decorated chunk needs its neighbours generated, so the ring is
+/// two chunks wider than the ring that must be `Full` (R166).
+const RESPAWN_KEEP_RING: i32 = 3;
 
 /// The simulation distance default, in chunks (L5969).
 pub const SIMULATION_DISTANCE: i32 = 12;
@@ -95,6 +106,12 @@ pub const NO_HOME_BED_MESSAGE: &str =
 /// distance: 1 gives the eight neighbours (structural, R119).
 const NEIGHBOUR_RADIUS: i32 = 1;
 
+/// Slots of a chest, which a generated chest is made with (R159).
+const CHEST_SLOTS: usize = 27;
+
+/// The salt of a generated chest's loot stream (own value, R191).
+const CHEST_LOOT_SALT: u64 = 50_200;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -135,6 +152,8 @@ pub struct Session {
   loader: ChunkLoader,
   /// Positions requested from the workers and not yet inserted.
   pending: HashSet<ChunkPos>,
+  /// Whether a respawn waits until the chunks it reads are loaded (R166).
+  pending_respawn: bool,
   /// Positions unloaded since the last `take_unloaded`.
   unloaded: Vec<ChunkPos>,
   /// Chat lines waiting for the next tick to return them.
@@ -143,6 +162,9 @@ pub struct Session {
   stats: TickStats,
   /// Sleeping players seen at the last tick, for the chat tally.
   slept_tally: i64,
+  /// Chests that decoration placed and `finish_ready` fills, by the
+  /// centre chunk that holds them (Spec 3.14.4, L1372).
+  pending_chests: BTreeMap<ChunkPos, Vec<(BlockPos, ChestLoot)>>,
 }
 
 // --------------------------------------------------------------------------
@@ -219,10 +241,12 @@ impl Session {
       render_distance: DEFAULT_RENDER_DISTANCE,
       loader,
       pending: HashSet::new(),
+      pending_respawn: false,
       unloaded: Vec::new(),
       chat,
       stats: TickStats::new(),
       slept_tally: 0,
+      pending_chests: BTreeMap::new(),
     })
   }
 
@@ -331,14 +355,64 @@ impl Session {
     Ok(())
   }
 
-  /// Respawns the player now (Spec 9.9.3).
+  /// Respawns the player (Spec 9.9.3).
+  ///
+  /// The respawn waits until the chunks it reads are loaded: a far
+  /// teleport can leave the spawn and the bed unloaded (R166). The death
+  /// screen stays open meanwhile, because the player is still dead.
+  pub fn respawn(&mut self) {
+    self.pending_respawn = true;
+    self.finish_respawn();
+  }
+
+  /// Respawns the player if the chunks it reads are all `Full`.
   ///
   /// A missing respawn point is announced in chat.
-  pub fn respawn(&mut self) {
+  fn finish_respawn(&mut self) {
+    if !self.pending_respawn {
+      return;
+    }
+    let ready = self
+      .respawn_chunks(RESPAWN_READY_RING)
+      .iter()
+      .all(|p| self.is_full(*p));
+    if !ready {
+      return;
+    }
+    self.pending_respawn = false;
     let outcome = self.player.respawn(&mut self.world);
     if outcome.bed_missing {
       self.chat.push(NO_HOME_BED_MESSAGE.to_owned());
     }
+  }
+
+  /// The chunks a respawn reads, `reach` chunks out from the world spawn
+  /// and from the bed when one is set. Within one chunk of the spawn lie
+  /// the spawn columns of the respawn radius, and the bed's neighbours
+  /// (R166).
+  fn respawn_chunks(&self, reach: i32) -> Vec<ChunkPos> {
+    let mut centres = vec![self.world.spawn.chunk()];
+    if let Some(point) = self.player.respawn {
+      centres.push(point.pos.chunk());
+    }
+    let mut out = Vec::new();
+    for c in centres {
+      for dz in -reach..=reach {
+        for dx in -reach..=reach {
+          let pos = ChunkPos::new(c.x + dx, c.z + dz);
+          if !out.contains(&pos) {
+            out.push(pos);
+          }
+        }
+      }
+    }
+    out
+  }
+
+  /// Whether the chunk at `pos` is kept loaded for a waiting respawn.
+  fn kept_for_respawn(&self, pos: ChunkPos) -> bool {
+    self.pending_respawn
+      && self.respawn_chunks(RESPAWN_KEEP_RING).contains(&pos)
   }
 
   /// Saves the world and releases the session lock.
@@ -471,6 +545,7 @@ impl Session {
     self.decorate_ready();
     self.finish_ready();
     self.fill_missing(centre, reach)?;
+    self.finish_respawn();
     self.unload_far(centre, reach);
     Ok(())
   }
@@ -480,7 +555,7 @@ impl Session {
   fn take_finished(&mut self, centre: ChunkPos, reach: i32) {
     for (pos, chunk) in self.loader.poll() {
       self.pending.remove(&pos);
-      if pos.chebyshev(centre) <= reach {
+      if pos.chebyshev(centre) <= reach || self.kept_for_respawn(pos) {
         self.world.insert_chunk(chunk);
       }
     }
@@ -498,6 +573,15 @@ impl Session {
       for dx in -reach..=reach {
         let pos = ChunkPos::new(centre.x + dx, centre.z + dz);
         if self.world.chunk(pos).is_none() && !self.pending.contains(&pos) {
+          missing.push(pos);
+        }
+      }
+    }
+    if self.pending_respawn {
+      for pos in self.respawn_chunks(RESPAWN_KEEP_RING) {
+        let known =
+          self.world.chunk(pos).is_some() || self.pending.contains(&pos);
+        if !known && !missing.contains(&pos) {
           missing.push(pos);
         }
       }
@@ -584,8 +668,33 @@ impl Session {
     for pos in candidates {
       if let Some(mut region) = self.world.take_region(pos) {
         self.generator.decorate(&mut region);
+        self.stash_pending_chests(&mut region);
         self.world.put_region(region);
       }
+    }
+  }
+
+  /// Keeps the chests that decorating `region` left pending, under the
+  /// centre chunk that holds them, until `finish_ready` fills them.
+  ///
+  /// # Panics
+  ///
+  /// When a pending chest lies outside the centre chunk, since
+  /// generation records only the centre's own chests (Spec 3.14.4,
+  /// L1372).
+  fn stash_pending_chests(&mut self, region: &mut ChunkRegion) {
+    let centre = region.center();
+    for (at, loot) in region.take_pending_chests() {
+      let holder = at.chunk();
+      assert_eq!(
+        holder, centre,
+        "pending chest {at:?} is outside {centre:?}"
+      );
+      self
+        .pending_chests
+        .entry(holder)
+        .or_default()
+        .push((at, loot));
     }
   }
 
@@ -625,6 +734,7 @@ impl Session {
       .filter(|p| self.ready_to_finish(*p))
       .collect();
     for pos in ready {
+      self.fill_pending_chests(pos);
       self.world.finish_chunk(pos);
       self.spawner.populate_chunk(
         &mut self.entities,
@@ -635,13 +745,31 @@ impl Session {
     }
   }
 
+  /// Places a filled chest at each pending position of chunk `pos`,
+  /// and forgets them (Spec 3.14.4, L1372).
+  ///
+  /// # Panics
+  ///
+  /// When a block entity already exists at a pending position.
+  fn fill_pending_chests(&mut self, pos: ChunkPos) {
+    let Some(chests) = self.pending_chests.remove(&pos) else {
+      return;
+    };
+    let seed = self.world.seed;
+    let c = self.world.content();
+    for (at, loot) in chests {
+      let chest = fill_chest(loot, seed, at, c);
+      self.block_entities.insert(at, BlockEntity::Chest(chest));
+    }
+  }
+
   /// Captures every chunk beyond the load radius into the save queue.
   fn unload_far(&mut self, centre: ChunkPos, reach: i32) {
     let far: Vec<ChunkPos> = self
       .world
       .chunk_positions()
       .into_iter()
-      .filter(|p| p.chebyshev(centre) > reach)
+      .filter(|p| p.chebyshev(centre) > reach && !self.kept_for_respawn(*p))
       .collect();
     let mut records = Vec::with_capacity(far.len());
     for pos in far {
@@ -1082,6 +1210,38 @@ fn sleepers_needed(total: i64, percent: i32) -> i64 {
   ((scaled + 99).div_euclid(100)).max(1)
 }
 
+/// The loot table that fills a chest of the kind `loot` names.
+fn chest_table(loot: ChestLoot) -> &'static LootTable {
+  match loot {
+    ChestLoot::Igloo => &IGLOO_CHEST,
+  }
+}
+
+/// A chest of `CHEST_SLOTS` slots, filled by one roll of the table of
+/// `loot`. The roll draws from the world seed and the chest's position,
+/// so one chest always gets the same contents.
+///
+/// # Panics
+///
+/// When a rolled stack finds no free slot, which the table sizes rule
+/// out (Spec 3.14.4, L1372).
+fn fill_chest(
+  loot: ChestLoot,
+  seed: i64,
+  at: BlockPos,
+  c: &Content,
+) -> Container {
+  let mut rng = Rng::for_block(seed, CHEST_LOOT_SALT, at);
+  let stacks = chest_table(loot).roll(&mut rng, c);
+  let mut chest = Container::new(CHEST_SLOTS);
+  for stack in stacks {
+    let free = (0..chest.len()).find(|&i| chest.slot(i).is_none());
+    let i = free.expect("a generated chest has a free slot per stack");
+    *chest.slot_mut(i) = Some(stack);
+  }
+  chest
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -1089,6 +1249,144 @@ fn sleepers_needed(total: i64, percent: i32) -> i64 {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use haiku_content::{FoodKind, ItemKind};
+  use haiku_core::DimensionHeights;
+  use haiku_save::SaveLayout;
+  use haiku_world::{Chunk, Clock, Difficulty, GameRules, Weather};
+
+  /// A new folder for a test world, emptied first.
+  fn scratch(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_session_{tag}_{}", std::process::id()));
+    if dir.exists() {
+      std::fs::remove_dir_all(&dir).expect("the old scratch dir goes");
+    }
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+  }
+
+  /// A session on a new empty world kept under `dir`.
+  fn empty_session(dir: &std::path::Path) -> Session {
+    let c = Content::get();
+    let level = LevelData {
+      world_name: "pending chests".to_owned(),
+      seed: 7,
+      game_time: 0,
+      clock: Clock::new(),
+      weather: Weather::new(&mut Rng::new(1)),
+      spawn: BlockPos::new(0, 64, 0),
+      spawn_angle: 0.0,
+      default_game_mode: GameMode::Survival,
+      difficulty: Difficulty::Normal,
+      difficulty_locked: false,
+      commands_allowed: false,
+      rules: GameRules::new(),
+      last_played_ms: 0,
+      version_history: Vec::new(),
+    };
+    let layout = SaveLayout::new(dir.join("saves"), dir.join("backups"));
+    let save = WorldSave::create(&layout, "world", &level, c)
+      .expect("the world folder is new");
+    Session::create(save, level, c, 1).expect("the session opens")
+  }
+
+  /// Loads the nine chunks around `centre`, each `Decorated`.
+  fn decorated_nine(session: &mut Session, centre: ChunkPos) {
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        let pos = ChunkPos::new(centre.x + dx, centre.z + dz);
+        let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
+        chunk.status = ChunkStatus::Decorated;
+        session.world.insert_chunk(chunk);
+      }
+    }
+  }
+
+  #[test]
+  fn an_igloo_chest_holds_a_golden_apple_and_at_most_nine_stacks() {
+    let c = Content::get();
+    let at = BlockPos::new(5, 64, 9);
+    let chest = fill_chest(ChestLoot::Igloo, 7, at, c);
+    assert_eq!(chest.len(), CHEST_SLOTS);
+    let golden = ItemKind::Food(FoodKind::GoldenApple);
+    let stacks: Vec<&ItemStack> =
+      (0..chest.len()).filter_map(|i| chest.slot(i)).collect();
+    assert!(
+      stacks.iter().any(|s| s.def(c).kind == golden),
+      "the igloo chest has no golden apple"
+    );
+    // Two to eight picks, one stack each, plus the golden apple.
+    assert!((3..=9).contains(&stacks.len()), "{} stacks", stacks.len());
+  }
+
+  #[test]
+  fn the_same_seed_and_place_give_the_same_chest() {
+    let c = Content::get();
+    let at = BlockPos::new(5, 64, 9);
+    let first = fill_chest(ChestLoot::Igloo, 7, at, c);
+    let again = fill_chest(ChestLoot::Igloo, 7, at, c);
+    assert_eq!(first, again);
+    let others =
+      (0..32).any(|seed| fill_chest(ChestLoot::Igloo, seed, at, c) != first);
+    assert!(others, "every seed gave the same igloo chest");
+  }
+
+  #[test]
+  fn decoration_keeps_pending_chests_under_their_centre() {
+    let dir = scratch("stash");
+    let mut session = empty_session(&dir);
+    let centre = ChunkPos::new(0, 0);
+    decorated_nine(&mut session, centre);
+    let at = BlockPos::new(5, 64, 9);
+    let mut region = session
+      .world
+      .take_region(centre)
+      .expect("the nine chunks are loaded");
+    region.push_pending_chest(at, ChestLoot::Igloo);
+    session.stash_pending_chests(&mut region);
+    session.world.put_region(region);
+    let kept = session.pending_chests.get(&centre);
+    assert_eq!(kept, Some(&vec![(at, ChestLoot::Igloo)]));
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  #[should_panic(expected = "is outside")]
+  fn a_pending_chest_outside_the_centre_is_refused() {
+    let dir = scratch("outside");
+    let mut session = empty_session(&dir);
+    let centre = ChunkPos::new(0, 0);
+    decorated_nine(&mut session, centre);
+    let mut region = session
+      .world
+      .take_region(centre)
+      .expect("the nine chunks are loaded");
+    // x 20 lies in chunk (1, 0), beside the centre.
+    region.push_pending_chest(BlockPos::new(20, 64, 9), ChestLoot::Igloo);
+    session.stash_pending_chests(&mut region);
+  }
+
+  #[test]
+  fn finishing_a_chunk_places_its_pending_chest_filled() {
+    let dir = scratch("finish");
+    let mut session = empty_session(&dir);
+    let centre = ChunkPos::new(0, 0);
+    decorated_nine(&mut session, centre);
+    let at = BlockPos::new(5, 64, 9);
+    session
+      .pending_chests
+      .insert(centre, vec![(at, ChestLoot::Igloo)]);
+    session.finish_ready();
+    let entity = session.block_entities.get(at);
+    let expected = fill_chest(ChestLoot::Igloo, 7, at, Content::get());
+    assert_eq!(entity, Some(&BlockEntity::Chest(expected)));
+    assert!(session.pending_chests.is_empty(), "a pending chest is left");
+    let status = session.world.chunk(centre).map(|c| c.status);
+    assert_eq!(status, Some(ChunkStatus::Full), "the centre did not finish");
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
 
   #[test]
   fn autosave_runs_every_six_thousand_ticks() {

@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use haiku_content::Content;
-use haiku_core::Rgb;
+use haiku_core::{BlockPos, Rgb};
 use haiku_game::{Game, InputEvent, Key, Settings};
-use haiku_render::{write_png, RenderSettings, Renderer, Scene};
+use haiku_render::{write_png, RenderSettings, Renderer, Scene, Skin};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -32,6 +32,8 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::app_error::AppError;
 use crate::hud_bridge::hud_state;
 use crate::key_map::{key_of_button, key_of_physical};
+use crate::skin_fetch::load_skin;
+use crate::texture_setup::texture_sheet;
 use crate::ui_bridge::paint_frame;
 
 // --------------------------------------------------------------------------
@@ -88,6 +90,8 @@ const NOT_STARTED: &str = "the window exists once resumed has run";
 pub struct App {
   /// The game, with its session, screens, and settings.
   game: Game,
+  /// The last world the renderer was told about (R139).
+  world_serial: u64,
   /// The catalog every renderer and world reads.
   content: &'static Content,
   /// The game folder, under which screenshots are written.
@@ -166,6 +170,7 @@ impl App {
       context: None,
       surface: None,
       renderer: None,
+      world_serial: 0,
       grabbed: false,
       next_frame: now,
       fps_frames: 0,
@@ -173,6 +178,36 @@ impl App {
       fps: 0.0,
       error: None,
       stopped: false,
+    }
+  }
+
+  /// The resource packs from the options, highest priority first. Empty
+  /// for the built-in textures. A relative folder is taken from the game
+  /// folder (R150, R195).
+  fn pack_layers(&self) -> Vec<PathBuf> {
+    self
+      .game
+      .settings
+      .resource_packs
+      .iter()
+      .map(|name| self.game_dir.join(name))
+      .collect()
+  }
+
+  /// The player's skin from the options, or None for the plain colours
+  /// (R162). A skin that cannot be fetched is reported on the error
+  /// output, and the plain colours are used instead.
+  fn player_skin(&self) -> Option<Skin> {
+    let name = &self.game.settings.skin_user;
+    if name.is_empty() {
+      return None;
+    }
+    match load_skin(name, &self.game_dir) {
+      Ok(skin) => Some(skin),
+      Err(err) => {
+        eprintln!("haiku_craft: {err}; the player keeps the plain colours");
+        None
+      }
     }
   }
 
@@ -197,12 +232,18 @@ impl App {
       .map_err(|err| window_error("opening the graphics context", err))?;
     let surface = Surface::new(&context, Arc::clone(&window))
       .map_err(|err| window_error("creating the surface", err))?;
-    let renderer = Renderer::new(
+    let sheet = texture_sheet(self.content, &self.pack_layers())?;
+    let mut renderer = Renderer::with_atlas(
       self.content,
       render_settings(&self.game.settings),
       size.width,
       size.height,
+      sheet,
     );
+    renderer.set_skin(self.player_skin());
+    renderer
+      .use_gpu()
+      .map_err(|err| window_error("starting the GPU renderer", err))?;
     let frame = renderer.framebuffer();
     let (fb_w, fb_h) = (frame.width, frame.height);
     self.window = Some(window);
@@ -366,9 +407,24 @@ impl App {
     self.send(InputEvent::Cursor { x, y })
   }
 
+  /// Keeps the renderer and the game in step before the game's frame: a
+  /// new world starts with no meshes of the old one, and the game's
+  /// loading screen waits for the terrain the last frame built (R139).
+  fn sync_world_gate(&mut self) {
+    let serial = self.game.session_serial();
+    let renderer = self.renderer.as_mut().expect(NOT_STARTED);
+    if serial != self.world_serial {
+      self.world_serial = serial;
+      renderer.begin_world();
+    }
+    self.game.set_terrain_built(renderer.terrain_built());
+    self.game.set_terrain_progress(renderer.terrain_progress());
+  }
+
   /// Runs the frame: the due ticks, the world and HUD, the menus, the
   /// screenshot if one was asked for, and the present to the window.
   fn draw(&mut self, now: Instant) -> Result<(), AppError> {
+    self.sync_world_gate();
     self.game.frame(now).map_err(AppError::Game)?;
     let renderer = self.renderer.as_mut().expect(NOT_STARTED);
     let surface = self.surface.as_mut().expect(NOT_STARTED);
@@ -385,7 +441,14 @@ impl App {
     let canvas_h = canvas_units(fb_h, gui);
     let ui = self.game.ui_frame(canvas_w, canvas_h);
     let hud = hud_state(&self.game, self.fps);
-    match self.game.session() {
+    // Terrain loads on worker threads, so the first frames can come before
+    // the chunk under the eyes exists. The renderer requires that chunk, so
+    // until it arrives only the loading screen is drawn (spec 12.2.6).
+    let loaded = self.game.session().filter(|session| {
+      let eye = BlockPos::containing(session.player.eye_pos());
+      session.world.biome(eye).is_some()
+    });
+    match loaded {
       Some(session) => {
         let scene = Scene {
           world: &session.world,

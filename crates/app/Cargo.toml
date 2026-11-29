@@ -22,4 +22,7 @@ haiku_player.workspace = true
 haiku_game.workspace = true
 haiku_render.workspace = true
 winit.workspace = true
+ureq.workspace = true
+serde_json.workspace = true
+base64.workspace = true
 softbuffer.workspace = true

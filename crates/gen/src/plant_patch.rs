@@ -526,6 +526,91 @@ fn patches_for(
       out.push(kelp(KELP_COLD_TRIES));
     }
     Biome::SnowyPlains | Biome::Beach => {}
+    // Stage A variants reach the rules of their fold.
+    Biome::SunflowerPlains => {
+      return patches_for(Biome::Plains, c, grass_noise);
+    }
+    Biome::Meadow => return patches_for(Biome::Plains, c, grass_noise),
+    Biome::CherryGrove => return patches_for(Biome::Plains, c, grass_noise),
+    Biome::SavannaPlateau => {
+      return patches_for(Biome::Savanna, c, grass_noise);
+    }
+    Biome::WindsweptSavanna => {
+      return patches_for(Biome::Savanna, c, grass_noise);
+    }
+    Biome::OldGrowthBirchForest => {
+      return patches_for(Biome::BirchForest, c, grass_noise);
+    }
+    Biome::DarkForest => return patches_for(Biome::Forest, c, grass_noise),
+    Biome::FlowerForest => {
+      return patches_for(Biome::Forest, c, grass_noise)
+    }
+    Biome::DappledForest => {
+      return patches_for(Biome::Forest, c, grass_noise);
+    }
+    Biome::PaleGarden => return patches_for(Biome::Forest, c, grass_noise),
+    Biome::SnowyTaiga => return patches_for(Biome::Taiga, c, grass_noise),
+    Biome::OldGrowthPineTaiga => {
+      return patches_for(Biome::Taiga, c, grass_noise);
+    }
+    Biome::OldGrowthSpruceTaiga => {
+      return patches_for(Biome::Taiga, c, grass_noise);
+    }
+    Biome::Grove => return patches_for(Biome::Taiga, c, grass_noise),
+    Biome::WindsweptGravellyHills => {
+      return patches_for(Biome::WindsweptHills, c, grass_noise);
+    }
+    Biome::WindsweptForest => {
+      return patches_for(Biome::WindsweptHills, c, grass_noise);
+    }
+    Biome::Jungle => return patches_for(Biome::Swamp, c, grass_noise),
+    Biome::SparseJungle => return patches_for(Biome::Swamp, c, grass_noise),
+    Biome::BambooJungle => return patches_for(Biome::Swamp, c, grass_noise),
+    Biome::Badlands => return patches_for(Biome::Desert, c, grass_noise),
+    Biome::ErodedBadlands => {
+      return patches_for(Biome::Desert, c, grass_noise);
+    }
+    Biome::WoodedBadlands => {
+      return patches_for(Biome::Savanna, c, grass_noise);
+    }
+    Biome::IceSpikes => {
+      return patches_for(Biome::SnowyPlains, c, grass_noise);
+    }
+    Biome::SnowySlopes => {
+      return patches_for(Biome::SnowyPlains, c, grass_noise);
+    }
+    Biome::FrozenPeaks => {
+      return patches_for(Biome::SnowyPlains, c, grass_noise);
+    }
+    Biome::JaggedPeaks => {
+      return patches_for(Biome::WindsweptHills, c, grass_noise);
+    }
+    Biome::StonyPeaks => {
+      return patches_for(Biome::WindsweptHills, c, grass_noise);
+    }
+    Biome::SnowyBeach => return patches_for(Biome::Beach, c, grass_noise),
+    Biome::StonyShore => return patches_for(Biome::Beach, c, grass_noise),
+    Biome::MangroveSwamp => {
+      return patches_for(Biome::Swamp, c, grass_noise)
+    }
+    Biome::MushroomFields => {
+      return patches_for(Biome::Ocean, c, grass_noise);
+    }
+    Biome::DeepOcean => return patches_for(Biome::Ocean, c, grass_noise),
+    Biome::ColdOcean => return patches_for(Biome::Ocean, c, grass_noise),
+    Biome::DeepColdOcean => {
+      return patches_for(Biome::Ocean, c, grass_noise)
+    }
+    Biome::DeepFrozenOcean => {
+      return patches_for(Biome::FrozenOcean, c, grass_noise);
+    }
+    Biome::LukewarmOcean => {
+      return patches_for(Biome::Ocean, c, grass_noise)
+    }
+    Biome::DeepLukewarmOcean => {
+      return patches_for(Biome::Ocean, c, grass_noise);
+    }
+    Biome::WarmOcean => return patches_for(Biome::Ocean, c, grass_noise),
   }
   let flowers = c.biome(biome).flowers;
   if !flowers.is_empty() {
@@ -680,6 +765,8 @@ fn kelp(tries: u32) -> PlantPatch {
 
 #[cfg(test)]
 mod tests {
+  use super::patches_for;
+  use crate::biome_source::STAGE_A_FOLD;
   use std::collections::HashMap;
 
   use haiku_content::{BlockKind, BlockStateId, Content};
@@ -780,5 +867,19 @@ mod tests {
       assert!((2..=4).contains(&v), "draw {v}");
     }
     assert_eq!(draw((3, 3), &mut rng), 3);
+  }
+
+  #[test]
+  fn stage_a_variants_plant_like_their_fold() {
+    let c = Content::get();
+    for (new, fold) in STAGE_A_FOLD {
+      for noise in [-1.0, 0.0, 1.0] {
+        assert_eq!(
+          patches_for(new, c, noise),
+          patches_for(fold, c, noise),
+          "{new:?} plants at noise {noise}"
+        );
+      }
+    }
   }
 }

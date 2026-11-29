@@ -21,11 +21,15 @@ mod furnace;
 mod furnace_tick;
 mod hand;
 mod item_stack;
+mod loot_entry;
+mod loot_table;
+mod loot_tables;
 mod menu;
 mod menu_click;
 mod menu_kind;
 mod player_inventory;
 mod slot_ref;
+mod stonecut_state;
 
 pub use armor_stats::ArmorStats;
 pub use block_entities::BlockEntities;
@@ -40,10 +44,14 @@ pub use furnace::Furnace;
 pub use furnace_tick::FurnaceTick;
 pub use hand::Hand;
 pub use item_stack::ItemStack;
+pub use loot_entry::LootEntry;
+pub use loot_table::LootTable;
+pub use loot_tables::IGLOO_CHEST;
 pub use menu::Menu;
 pub use menu_kind::MenuKind;
 pub use player_inventory::PlayerInventory;
 pub use slot_ref::SlotRef;
+pub use stonecut_state::StonecutState;
 
 // --------------------------------------------------------------------------
 // Constants

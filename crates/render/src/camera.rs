@@ -29,6 +29,11 @@ const NEAR_PLANE: f32 = 0.05;
 /// Distance of the third-person camera from the player (L5916).
 const THIRD_PERSON_DISTANCE: f64 = 4.0;
 
+/// How far the camera stops short of a wall, beyond the near plane, so
+/// that the head of the third-person model, which reaches about this far
+/// behind the eye's axis, is not clipped (R175).
+const MODEL_CLEARANCE: f32 = 0.25;
+
 /// Ticks the hurt flash lasts after a hit (L4666).
 const HURT_FLASH_TICKS: i32 = 10;
 
@@ -133,7 +138,9 @@ impl Camera {
     let (eye, yaw, pitch) = match player.perspective {
       Perspective::FirstPerson => {
         let bob = if s.view_bobbing {
-          bob_offset(feet, body.velocity, body.on_ground)
+          let walked = player.walked_prev
+            + (player.walked - player.walked_prev) * f64::from(partial);
+          bob_offset(walked, body.velocity, body.on_ground)
         } else {
           0.0
         };
@@ -214,17 +221,17 @@ fn hurt_roll(flash: i32, damage_tilt: f32) -> f32 {
 
 /// The vertical bob of the first-person eye, in blocks.
 ///
-/// The bob is driven by the distance walked along the horizontal
-/// velocity, so it stops when the body stops and fades in with speed.
-/// It is zero in the air.
-fn bob_offset(feet: Vec3, velocity: Vec3, on_ground: bool) -> f64 {
+/// The phase is the distance walked on the ground, `walked`, so the bob
+/// keeps its rhythm through turns and far from the origin (R153). Its
+/// size grows with the horizontal speed, and it is zero in the air and at
+/// rest.
+fn bob_offset(walked: f64, velocity: Vec3, on_ground: bool) -> f64 {
   let speed = velocity.horizontal_length();
   if !on_ground || speed <= 0.0 {
     return 0.0;
   }
   let amplitude = BOB_HEIGHT_BLOCKS * (speed / BOB_FULL_SPEED).min(1.0);
-  let along = (feet.x * velocity.x + feet.z * velocity.z) / speed;
-  amplitude * (along / BOB_CYCLE_BLOCKS * TAU).sin()
+  amplitude * (walked / BOB_CYCLE_BLOCKS * TAU).sin()
 }
 
 /// The third-person eye, behind (`sign` -1) or in front (`sign` 1).
@@ -241,7 +248,7 @@ fn third_person_eye(
   let distance = match scene.world.raycast(eye, reach, FluidMode::Ignore) {
     Some(hit) => {
       let to_hit = (hit.point - eye).length();
-      (to_hit - f64::from(NEAR_PLANE)).max(0.0)
+      (to_hit - f64::from(NEAR_PLANE) - f64::from(MODEL_CLEARANCE)).max(0.0)
     }
     None => THIRD_PERSON_DISTANCE,
   };
@@ -341,18 +348,29 @@ mod tests {
 
   #[test]
   fn bob_is_zero_in_the_air_and_at_rest() {
-    let feet = Vec3::new(0.3, 64.0, 0.0);
     let walking = Vec3::new(0.1, 0.0, 0.0);
-    assert_eq!(bob_offset(feet, walking, false), 0.0);
-    assert_eq!(bob_offset(feet, Vec3::ZERO, true), 0.0);
+    assert_eq!(bob_offset(3.0, walking, false), 0.0);
+    assert_eq!(bob_offset(3.0, Vec3::ZERO, true), 0.0);
   }
 
   #[test]
   fn bob_peaks_a_quarter_cycle_in_at_full_speed() {
-    let feet = Vec3::new(BOB_CYCLE_BLOCKS / 4.0, 64.0, 0.0);
     let velocity = Vec3::new(BOB_FULL_SPEED, 0.0, 0.0);
-    let bob = bob_offset(feet, velocity, true);
+    let bob = bob_offset(BOB_CYCLE_BLOCKS / 4.0, velocity, true);
     assert!((bob - BOB_HEIGHT_BLOCKS).abs() < 1e-9, "bob {bob}");
+  }
+
+  #[test]
+  fn bob_depends_on_the_distance_walked_not_the_heading() {
+    // Turning changes the velocity direction but not the distance walked,
+    // so the bob must match for the same distance whatever the heading.
+    let east = Vec3::new(BOB_FULL_SPEED, 0.0, 0.0);
+    let south = Vec3::new(0.0, 0.0, BOB_FULL_SPEED);
+    let walked = 0.37;
+    assert_eq!(
+      bob_offset(walked, east, true),
+      bob_offset(walked, south, true)
+    );
   }
 
   #[test]

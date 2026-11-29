@@ -12,7 +12,7 @@ use crate::player_inventory::armor_slot;
 use crate::{
   BlockEntities, BlockEntity, ClickAction, ClickResult, Container,
   CraftMatch, CraftingGrid, Furnace, ItemStack, MenuKind, PlayerInventory,
-  SlotRef,
+  SlotRef, StonecutState,
 };
 
 // --------------------------------------------------------------------------
@@ -42,7 +42,8 @@ const ARMOR_SLOT_LIMIT: u8 = 1;
 // --------------------------------------------------------------------------
 
 /// An open container screen: its kind, the blocks it shows, the
-/// stack on the cursor, and any crafting grid (Spec 12.4).
+/// stack on the cursor, any crafting grid, and any stonecutter state
+/// (Spec 12.4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
   /// Which screen this is.
@@ -54,6 +55,7 @@ pub struct Menu {
   pub cursor: Option<ItemStack>,
   grid: Option<CraftingGrid>,
   result: Option<CraftMatch>,
+  stonecut: Option<StonecutState>,
 }
 
 // --------------------------------------------------------------------------
@@ -71,6 +73,19 @@ impl Menu {
     Menu::with_grid(MenuKind::Crafting, TABLE_GRID)
   }
 
+  /// The Stonecutter screen with an empty input and no choice
+  /// (Spec 7.3, L5531).
+  pub fn stonecutter() -> Menu {
+    Menu {
+      kind: MenuKind::Stonecutter,
+      targets: Vec::new(),
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: Some(StonecutState::default()),
+    }
+  }
+
   /// The screen of the furnace-style block at `pos` (L5520).
   pub fn furnace(station: CookingStation, pos: BlockPos) -> Menu {
     Menu {
@@ -79,6 +94,7 @@ impl Menu {
       cursor: None,
       grid: None,
       result: None,
+      stonecut: None,
     }
   }
 
@@ -102,12 +118,14 @@ impl Menu {
       cursor: None,
       grid: None,
       result: None,
+      stonecut: None,
     }
   }
 
   /// Every slot in screen order: the block's slots (crafting output
-  /// first; then armor in the inventory), the 27 main slots, the 9
-  /// hotbar slots, and last the inventory's off-hand (L5516).
+  /// first; then armor in the inventory; the stonecutter's input and
+  /// output), the 27 main slots, the 9 hotbar slots, and last the
+  /// inventory's off-hand (L5516).
   pub fn slots(&self) -> Vec<SlotRef> {
     let mut out = Vec::new();
     match self.kind {
@@ -118,6 +136,10 @@ impl Menu {
           out.extend(PlayerInventory::ARMOR.map(SlotRef::Player));
         }
       }
+      MenuKind::Stonecutter => out.extend([
+        SlotRef::StonecutterInput,
+        SlotRef::StonecutterOutput,
+      ]),
       MenuKind::Furnace(_) => out.extend([
         SlotRef::FurnaceInput,
         SlotRef::FurnaceFuel,
@@ -140,7 +162,8 @@ impl Menu {
     out
   }
 
-  /// What slot `s` shows; the crafting output is the current match.
+  /// What slot `s` shows; the crafting output is the current match,
+  /// and the stonecutter output is the chosen conversion's result.
   ///
   /// # Panics
   ///
@@ -151,9 +174,10 @@ impl Menu {
     s: SlotRef,
     inv: &PlayerInventory,
     e: &BlockEntities,
+    c: &Content,
   ) -> Option<ItemStack> {
     self.check(s);
-    self.read(s, inv, e)
+    self.read(s, inv, e, c)
   }
 
   /// Applies one gesture under the slot rules of Spec 12.4 (L5516).
@@ -181,8 +205,9 @@ impl Menu {
     menu_click::click(self, a, inv, e, c, rng)
   }
 
-  /// Closes the menu: the cursor stack and the grid contents go back
-  /// into the inventory; returns what did not fit, for dropping.
+  /// Closes the menu: the cursor stack, the grid contents, and the
+  /// stonecutter input go back into the inventory; returns what did
+  /// not fit, for dropping.
   ///
   /// # Panics
   ///
@@ -195,6 +220,9 @@ impl Menu {
     let mut back: Vec<ItemStack> = self.cursor.take().into_iter().collect();
     if let Some(grid) = &mut self.grid {
       back.extend(grid.take_all());
+    }
+    if let Some(stonecut) = &mut self.stonecut {
+      back.extend(stonecut.take_input());
     }
     self.result = None;
     back
@@ -211,6 +239,7 @@ impl Menu {
       cursor: None,
       grid: Some(CraftingGrid::new(width)),
       result: None,
+      stonecut: None,
     }
   }
 
@@ -237,6 +266,9 @@ impl Menu {
           && target < self.targets.len()
           && index < CHEST_SLOTS
       }
+      SlotRef::StonecutterInput | SlotRef::StonecutterOutput => {
+        self.kind == MenuKind::Stonecutter
+      }
       SlotRef::FurnaceInput
       | SlotRef::FurnaceFuel
       | SlotRef::FurnaceOutput => matches!(self.kind, MenuKind::Furnace(_)),
@@ -250,11 +282,14 @@ impl Menu {
     s: SlotRef,
     inv: &PlayerInventory,
     e: &BlockEntities,
+    c: &Content,
   ) -> Option<ItemStack> {
     match s {
       SlotRef::Player(i) => inv.slot(i).copied(),
       SlotRef::Grid(i) => self.grid().cell(i).copied(),
       SlotRef::GridResult => self.result.map(|m| m.result),
+      SlotRef::StonecutterInput => self.stonecut().input(),
+      SlotRef::StonecutterOutput => self.stonecut_result(c),
       SlotRef::Container { target, index } => {
         self.chest_ref(e, target).slot(index).copied()
       }
@@ -264,11 +299,13 @@ impl Menu {
     }
   }
 
-  /// Sets slot `s` to `v`.
+  /// Sets slot `s` to `v`. Setting the stonecutter input to another
+  /// item clears its choice (Spec 7.3).
   ///
   /// # Panics
   ///
-  /// For the crafting output, which only crafting changes.
+  /// For the crafting and stonecutter outputs, which only crafting
+  /// and taking the output change.
   pub(crate) fn write(
     &mut self,
     s: SlotRef,
@@ -281,6 +318,10 @@ impl Menu {
       SlotRef::Grid(i) => *self.grid_mut().cell_mut(i) = v,
       SlotRef::GridResult => {
         panic!("the crafting output is changed only by crafting")
+      }
+      SlotRef::StonecutterInput => self.stonecut_mut().set_input(v),
+      SlotRef::StonecutterOutput => {
+        panic!("the stonecutter output is changed only by taking it")
       }
       SlotRef::Container { target, index } => {
         *self.chest_mut(e, target).slot_mut(index) = v;
@@ -303,7 +344,12 @@ impl Menu {
         .def(c)
         .armor
         .is_some_and(|(piece, _)| armor_slot(piece) == i),
-      SlotRef::GridResult | SlotRef::FurnaceOutput => false,
+      SlotRef::StonecutterInput => {
+        !c.stonecutting_options(stack.item).is_empty()
+      }
+      SlotRef::GridResult
+      | SlotRef::FurnaceOutput
+      | SlotRef::StonecutterOutput => false,
       SlotRef::FurnaceFuel => stack.def(c).fuel_ticks > 0,
       _ => true,
     }
@@ -327,7 +373,62 @@ impl Menu {
 
   /// Whether `s` is a take-only output slot.
   pub(crate) fn is_output(&self, s: SlotRef) -> bool {
-    matches!(s, SlotRef::GridResult | SlotRef::FurnaceOutput)
+    matches!(
+      s,
+      SlotRef::GridResult
+        | SlotRef::FurnaceOutput
+        | SlotRef::StonecutterOutput
+    )
+  }
+
+  /// The conversion the stonecutter offers: one use of the chosen
+  /// option yields its result; none without an input or a choice.
+  ///
+  /// # Panics
+  ///
+  /// When the choice is not an option of the input. The choice is
+  /// cleared whenever the input changes, so this is a broken
+  /// invariant.
+  fn stonecut_result(&self, c: &Content) -> Option<ItemStack> {
+    let state = self.stonecut();
+    let input = state.input()?;
+    let index = state.choice()?;
+    let options = c.stonecutting_options(input.item);
+    let Some(option) = options.get(index) else {
+      panic!("choice {index} is not an option of {:?}", input.item);
+    };
+    Some(ItemStack::new(option.result, option.count, c))
+  }
+
+  /// The option the stonecutter has chosen, or `None` when none is
+  /// chosen or the menu is not a Stonecutter (Spec 7.3).
+  pub fn stonecut_choice(&self) -> Option<usize> {
+    self.stonecut.as_ref().and_then(StonecutState::choice)
+  }
+
+  /// The stonecutter state, read only.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not a Stonecutter.
+  fn stonecut(&self) -> &StonecutState {
+    match &self.stonecut {
+      Some(state) => state,
+      None => panic!("a {:?} menu has no stonecutter state", self.kind),
+    }
+  }
+
+  /// The stonecutter state, for writing.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not a Stonecutter.
+  pub(crate) fn stonecut_mut(&mut self) -> &mut StonecutState {
+    let kind = self.kind;
+    match &mut self.stonecut {
+      Some(state) => state,
+      None => panic!("a {kind:?} menu has no stonecutter state"),
+    }
   }
 
   /// The current crafting match.
@@ -520,6 +621,7 @@ mod tests {
       SlotRef::Player(36),
       &PlayerInventory::new(),
       &BlockEntities::new(),
+      content(),
     );
   }
 
@@ -531,7 +633,12 @@ mod tests {
       target: 0,
       index: 0,
     };
-    m.stack(slot, &PlayerInventory::new(), &BlockEntities::new());
+    m.stack(
+      slot,
+      &PlayerInventory::new(),
+      &BlockEntities::new(),
+      content(),
+    );
   }
 
   #[test]

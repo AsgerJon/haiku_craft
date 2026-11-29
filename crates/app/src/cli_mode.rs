@@ -41,6 +41,11 @@ pub enum CliMode {
     size: Option<(u32, u32)>,
     /// The world clock in ticks, or None to keep the new world's clock.
     time: Option<u64>,
+    /// Whether the frame is drawn on the GPU instead of the CPU (R135).
+    gpu: bool,
+    /// The resource packs whose textures the frame uses, highest priority
+    /// first, or None for the default stack (spec 11.7, R150, R195).
+    resource_packs: Option<Vec<PathBuf>>,
   },
   /// Time terrain generation for a number of chunks (section 9).
   GenBench {

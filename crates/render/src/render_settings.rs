@@ -35,8 +35,9 @@ const DEFAULT_FANCY_CLOUDS: bool = true;
 /// Default for view bobbing. Our own choice, see R63.
 const DEFAULT_VIEW_BOBBING: bool = true;
 
-/// Default internal render scale, one pixel per window pixel (R22).
-const DEFAULT_RENDER_SCALE: u32 = 1;
+/// Default internal render scale: the frame has half the window size per
+/// side, a quarter of the pixels (R22, R134).
+const DEFAULT_RENDER_SCALE: u32 = 2;
 
 // --------------------------------------------------------------------------
 // Types

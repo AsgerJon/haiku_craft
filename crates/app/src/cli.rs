@@ -19,7 +19,7 @@ pub const USAGE: &str = "\
 usage: haiku_craft [--help]
        haiku_craft --headless --world <dir> [--seed <s>] --ticks <n>
        haiku_craft --screenshot <out.png> [--seed <s>] [--size WxH]
-                   [--time <t>]
+                   [--time <t>] [--gpu] [--resource-pack <a;b>]
        haiku_craft --gen-bench <n> [--seed <s>]";
 
 /// The flag that prints the usage text. Own addition, R130.
@@ -53,17 +53,25 @@ const SIZE_FLAG: &str = "--size";
 /// Own flag name, R133.
 const TIME_FLAG: &str = "--time";
 
+/// The switch that draws a screenshot on the GPU (R135).
+/// Own flag name, R135.
+const GPU_FLAG: &str = "--gpu";
+
+/// The flag that names the resource pack folder of a screenshot (R150).
+/// Own flag name, R150.
+const RESOURCE_PACK_FLAG: &str = "--resource-pack";
+
 /// The flag that times terrain generation for a number of chunks.
 /// Own flag name, R133.
 const GEN_BENCH_FLAG: &str = "--gen-bench";
 
 /// The flags that take no value.
 /// Own flag list, R133.
-const SWITCH_FLAGS: [&str; 2] = [HELP_FLAG, HEADLESS_FLAG];
+const SWITCH_FLAGS: [&str; 3] = [HELP_FLAG, HEADLESS_FLAG, GPU_FLAG];
 
 /// The flags that take a value.
 /// Own flag list, R133.
-const VALUE_FLAGS: [&str; 7] = [
+const VALUE_FLAGS: [&str; 8] = [
   WORLD_FLAG,
   SEED_FLAG,
   TICKS_FLAG,
@@ -71,6 +79,7 @@ const VALUE_FLAGS: [&str; 7] = [
   SIZE_FLAG,
   TIME_FLAG,
   GEN_BENCH_FLAG,
+  RESOURCE_PACK_FLAG,
 ];
 
 /// The flags that select a mode.
@@ -271,24 +280,47 @@ fn headless_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
 ///
 /// # Errors
 ///
-/// The value errors of `--screenshot`, `--size`, and `--time`.
+/// The value errors of `--screenshot`, `--size`, `--time`, and
+/// `--resource-pack`.
 fn screenshot_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
   check_allowed(
     flags,
     SCREENSHOT_FLAG,
-    &[SCREENSHOT_FLAG, SEED_FLAG, SIZE_FLAG, TIME_FLAG],
+    &[
+      SCREENSHOT_FLAG,
+      SEED_FLAG,
+      SIZE_FLAG,
+      TIME_FLAG,
+      GPU_FLAG,
+      RESOURCE_PACK_FLAG,
+    ],
   )?;
   let path = required(flags, SCREENSHOT_FLAG, SCREENSHOT_FLAG)?;
   let size = value_of(flags, SIZE_FLAG).map(parse_size).transpose()?;
   let time = value_of(flags, TIME_FLAG)
     .map(|value| parse_count(TIME_FLAG, value))
     .transpose()?;
+  let resource_packs = value_of(flags, RESOURCE_PACK_FLAG).map(packs_of);
   Ok(CliMode::Screenshot {
     path: path_of(SCREENSHOT_FLAG, path)?,
     seed: seed_of(flags)?,
     size,
     time,
+    gpu: has(flags, GPU_FLAG),
+    resource_packs,
   })
+}
+
+/// The resource packs of a `--resource-pack` value: folder names separated
+/// by semicolons, highest priority first. An empty value is no packs, which
+/// is the built-in textures (R195).
+fn packs_of(value: &str) -> Vec<PathBuf> {
+  value
+    .split(';')
+    .map(str::trim)
+    .filter(|name| !name.is_empty())
+    .map(PathBuf::from)
+    .collect()
 }
 
 /// The bench mode from its flags.
@@ -451,6 +483,8 @@ mod tests {
         seed: None,
         size: Some((640, 360)),
         time: Some(6000),
+        gpu: false,
+        resource_packs: None,
       }
     );
   }
@@ -576,7 +610,62 @@ mod tests {
         seed: None,
         size: None,
         time: None,
+        gpu: false,
+        resource_packs: None,
       }
     );
+  }
+
+  #[test]
+  fn resource_packs_name_a_stack_for_a_screenshot() {
+    let mode = mode_of_args(&[
+      "--screenshot",
+      "a.png",
+      "--resource-pack",
+      "tmp/Faithful 32x - 26.3;tmp/chill-pack",
+    ])
+    .expect("the pack flag parses");
+    assert_eq!(
+      mode,
+      CliMode::Screenshot {
+        path: PathBuf::from("a.png"),
+        seed: None,
+        size: None,
+        time: None,
+        gpu: false,
+        resource_packs: Some(vec![
+          PathBuf::from("tmp/Faithful 32x - 26.3"),
+          PathBuf::from("tmp/chill-pack"),
+        ]),
+      }
+    );
+  }
+
+  #[test]
+  fn an_empty_resource_pack_value_is_no_packs() {
+    let mode =
+      mode_of_args(&["--screenshot", "a.png", "--resource-pack", ""])
+        .expect("an empty pack flag parses");
+    match mode {
+      CliMode::Screenshot {
+        resource_packs: Some(packs),
+        ..
+      } => assert!(packs.is_empty()),
+      other => panic!("expected a screenshot with no packs: {other:?}"),
+    }
+  }
+
+  #[test]
+  fn resource_pack_is_not_allowed_in_headless_mode() {
+    let result = mode_of_args(&[
+      "--headless",
+      "--world",
+      "w",
+      "--ticks",
+      "1",
+      "--resource-pack",
+      "p",
+    ]);
+    assert!(matches!(result, Err(AppError::FlagNotAllowed { .. })));
   }
 }

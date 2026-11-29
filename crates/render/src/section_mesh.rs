@@ -93,7 +93,6 @@ impl SectionMesh {
   }
 
   /// The number of triangles in all three layers together.
-  #[cfg(test)]
   pub fn triangle_count(&self) -> usize {
     (self.solid.len() + self.cutout.len() + self.translucent.len()) / CORNERS
   }

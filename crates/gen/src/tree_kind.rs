@@ -504,6 +504,51 @@ fn tree_attempts(biome: Biome, rng: &mut Rng) -> u32 {
     Biome::River | Biome::FrozenRiver => (0, 1, 0.10),
     Biome::Ocean | Biome::FrozenOcean => (0, 1, 0.10),
     Biome::Desert | Biome::Beach => (0, 0, 0.0),
+    // Stage A variants reach the row of their fold.
+    Biome::SunflowerPlains => return tree_attempts(Biome::Plains, rng),
+    Biome::Meadow => return tree_attempts(Biome::Plains, rng),
+    Biome::CherryGrove => return tree_attempts(Biome::Plains, rng),
+    Biome::SavannaPlateau => return tree_attempts(Biome::Savanna, rng),
+    Biome::WindsweptSavanna => return tree_attempts(Biome::Savanna, rng),
+    Biome::OldGrowthBirchForest => {
+      return tree_attempts(Biome::BirchForest, rng);
+    }
+    Biome::DarkForest => return tree_attempts(Biome::Forest, rng),
+    Biome::FlowerForest => return tree_attempts(Biome::Forest, rng),
+    Biome::DappledForest => return tree_attempts(Biome::Forest, rng),
+    Biome::PaleGarden => return tree_attempts(Biome::Forest, rng),
+    Biome::SnowyTaiga => return tree_attempts(Biome::Taiga, rng),
+    Biome::OldGrowthPineTaiga => return tree_attempts(Biome::Taiga, rng),
+    Biome::OldGrowthSpruceTaiga => return tree_attempts(Biome::Taiga, rng),
+    Biome::Grove => return tree_attempts(Biome::Taiga, rng),
+    Biome::WindsweptGravellyHills => {
+      return tree_attempts(Biome::WindsweptHills, rng);
+    }
+    Biome::WindsweptForest => {
+      return tree_attempts(Biome::WindsweptHills, rng);
+    }
+    Biome::Jungle => return tree_attempts(Biome::Swamp, rng),
+    Biome::SparseJungle => return tree_attempts(Biome::Swamp, rng),
+    Biome::BambooJungle => return tree_attempts(Biome::Swamp, rng),
+    Biome::Badlands => return tree_attempts(Biome::Desert, rng),
+    Biome::ErodedBadlands => return tree_attempts(Biome::Desert, rng),
+    Biome::WoodedBadlands => return tree_attempts(Biome::Savanna, rng),
+    Biome::IceSpikes => return tree_attempts(Biome::SnowyPlains, rng),
+    Biome::SnowySlopes => return tree_attempts(Biome::SnowyPlains, rng),
+    Biome::FrozenPeaks => return tree_attempts(Biome::SnowyPlains, rng),
+    Biome::JaggedPeaks => return tree_attempts(Biome::WindsweptHills, rng),
+    Biome::StonyPeaks => return tree_attempts(Biome::WindsweptHills, rng),
+    Biome::SnowyBeach => return tree_attempts(Biome::Beach, rng),
+    Biome::StonyShore => return tree_attempts(Biome::Beach, rng),
+    Biome::MangroveSwamp => return tree_attempts(Biome::Swamp, rng),
+    Biome::MushroomFields => return tree_attempts(Biome::Ocean, rng),
+    Biome::DeepOcean => return tree_attempts(Biome::Ocean, rng),
+    Biome::ColdOcean => return tree_attempts(Biome::Ocean, rng),
+    Biome::DeepColdOcean => return tree_attempts(Biome::Ocean, rng),
+    Biome::DeepFrozenOcean => return tree_attempts(Biome::FrozenOcean, rng),
+    Biome::LukewarmOcean => return tree_attempts(Biome::Ocean, rng),
+    Biome::DeepLukewarmOcean => return tree_attempts(Biome::Ocean, rng),
+    Biome::WarmOcean => return tree_attempts(Biome::Ocean, rng),
   };
   if rng.chance(chance) {
     high
@@ -541,6 +586,45 @@ fn species(biome: Biome) -> &'static [(TreeKind, u32)] {
       &[(TreeKind::Oak, 90), (TreeKind::FancyOak, 10)]
     }
     Biome::Desert | Biome::Beach => &[],
+    // Stage A variants reach the table of their fold.
+    Biome::SunflowerPlains => species(Biome::Plains),
+    Biome::Meadow => species(Biome::Plains),
+    Biome::CherryGrove => species(Biome::Plains),
+    Biome::SavannaPlateau => species(Biome::Savanna),
+    Biome::WindsweptSavanna => species(Biome::Savanna),
+    Biome::OldGrowthBirchForest => species(Biome::BirchForest),
+    Biome::DarkForest => species(Biome::Forest),
+    Biome::FlowerForest => species(Biome::Forest),
+    Biome::DappledForest => species(Biome::Forest),
+    Biome::PaleGarden => species(Biome::Forest),
+    Biome::SnowyTaiga => species(Biome::Taiga),
+    Biome::OldGrowthPineTaiga => species(Biome::Taiga),
+    Biome::OldGrowthSpruceTaiga => species(Biome::Taiga),
+    Biome::Grove => species(Biome::Taiga),
+    Biome::WindsweptGravellyHills => species(Biome::WindsweptHills),
+    Biome::WindsweptForest => species(Biome::WindsweptHills),
+    Biome::Jungle => species(Biome::Swamp),
+    Biome::SparseJungle => species(Biome::Swamp),
+    Biome::BambooJungle => species(Biome::Swamp),
+    Biome::Badlands => species(Biome::Desert),
+    Biome::ErodedBadlands => species(Biome::Desert),
+    Biome::WoodedBadlands => species(Biome::Savanna),
+    Biome::IceSpikes => species(Biome::SnowyPlains),
+    Biome::SnowySlopes => species(Biome::SnowyPlains),
+    Biome::FrozenPeaks => species(Biome::SnowyPlains),
+    Biome::JaggedPeaks => species(Biome::WindsweptHills),
+    Biome::StonyPeaks => species(Biome::WindsweptHills),
+    Biome::SnowyBeach => species(Biome::Beach),
+    Biome::StonyShore => species(Biome::Beach),
+    Biome::MangroveSwamp => species(Biome::Swamp),
+    Biome::MushroomFields => species(Biome::Ocean),
+    Biome::DeepOcean => species(Biome::Ocean),
+    Biome::ColdOcean => species(Biome::Ocean),
+    Biome::DeepColdOcean => species(Biome::Ocean),
+    Biome::DeepFrozenOcean => species(Biome::FrozenOcean),
+    Biome::LukewarmOcean => species(Biome::Ocean),
+    Biome::DeepLukewarmOcean => species(Biome::Ocean),
+    Biome::WarmOcean => species(Biome::Ocean),
   }
 }
 
@@ -834,7 +918,8 @@ mod tests {
   };
   use haiku_core::{BlockPos, Rng};
 
-  use super::{pick_weighted, TreeKind};
+  use super::{pick_weighted, species, tree_attempts, TreeKind};
+  use crate::biome_source::STAGE_A_FOLD;
 
   /// Grass at y 0 and air above, over a square yard around (0, 1, 0).
   fn yard(c: &Content) -> HashMap<BlockPos, BlockStateId> {
@@ -1007,5 +1092,21 @@ mod tests {
     let mut rng = Rng::new(1);
     let table = [(TreeKind::Pine, 5)];
     assert_eq!(pick_weighted(&table, &mut rng), TreeKind::Pine);
+  }
+
+  #[test]
+  fn stage_a_variants_grow_the_trees_of_their_fold() {
+    for (new, fold) in STAGE_A_FOLD {
+      assert_eq!(species(new), species(fold), "{new:?} species");
+      for seed in 0..64 {
+        let mut a = Rng::new(seed);
+        let mut b = Rng::new(seed);
+        assert_eq!(
+          tree_attempts(new, &mut a),
+          tree_attempts(fold, &mut b),
+          "{new:?} attempts at seed {seed}"
+        );
+      }
+    }
   }
 }

@@ -7,8 +7,8 @@
 use haiku_content::{Content, CookingStation};
 use haiku_core::{text_width, Rgb};
 use haiku_items::{
-  BlockEntities, BlockEntity, Furnace, Menu, MenuKind, PlayerInventory,
-  SlotRef,
+  BlockEntities, BlockEntity, Furnace, ItemStack, Menu, MenuKind,
+  PlayerInventory, SlotRef,
 };
 use haiku_player::GameMode;
 use haiku_world::Difficulty;
@@ -49,6 +49,21 @@ const MUTED: Rgb = Rgb::from_hex(0xAAAAAA);
 
 /// The loading overlay, opaque black (R113).
 const LOADING_ARGB: u32 = 0xFF00_0000;
+
+/// The width of the loading bar in canvas units. Own value, R143.
+const BAR_W: i32 = 200;
+
+/// The height of the loading bar in canvas units. Own value, R143.
+const BAR_H: i32 = 6;
+
+/// The gap between the status line and the loading bar. Own value, R143.
+const BAR_GAP: i32 = 6;
+
+/// The empty part of the loading bar. Own colour, R143.
+const BAR_TRACK_ARGB: u32 = 0xFF40_4040;
+
+/// The meshed part of the loading bar. Own colour, R143.
+const BAR_FILL_ARGB: u32 = 0xFF5A_B04A;
 
 /// The tint over the death screen, a dark red (R113).
 const DEATH_ARGB: u32 = 0x9040_0000;
@@ -190,6 +205,31 @@ const CHEST_ROWS: u8 = 3;
 
 /// The slots in one row of a container, nine across (L5516).
 const ROW_SLOTS: usize = 9;
+
+/// The place of the Stonecutter input slot in its window (R113).
+const STONECUT_INPUT_X: i32 = 20;
+
+/// The place of the Stonecutter input slot in its window (R113).
+const STONECUT_INPUT_Y: i32 = 33;
+
+/// The place of the Stonecutter output slot in its window (R113).
+const STONECUT_OUTPUT_X: i32 = 143;
+
+/// The place of the Stonecutter output slot in its window (R113).
+const STONECUT_OUTPUT_Y: i32 = 33;
+
+/// The left edge of the recipe button grid of the Stonecutter (L5531).
+const STONECUT_GRID_X: i32 = 52;
+
+/// The recipe buttons in one row of the Stonecutter grid (R113).
+const STONECUT_COLUMNS: usize = 4;
+
+/// The rows of recipe buttons a Stonecutter window holds (R113). The
+/// largest option list, Deepslate with 17 options (L2882), needs 5.
+const STONECUT_ROWS: usize = 5;
+
+/// The gap from the recipe grid to the main inventory (R113).
+const STONECUT_GAP: i32 = 12;
 
 /// The top of the armor column in the inventory (R113).
 const ARMOR_TOP: i32 = 8;
@@ -450,8 +490,9 @@ impl ScreenLayout {
     self.dialog(&["Are you sure you want to quit?"], &["Yes", "No"])
   }
 
-  /// The loading overlay with its status line (12.2.6).
-  pub fn loading(&self, status: &str) -> UiFrame {
+  /// The loading overlay with its status line (12.2.6) and the bar of the
+  /// share of terrain meshed, from 0 to 1 (R143).
+  pub fn loading(&self, status: &str, progress: f32) -> UiFrame {
     let mut frame = UiFrame::new();
     let whole = UiRect::new(0, 0, self.canvas_w, self.canvas_h);
     frame.push(UiPrim::Fill {
@@ -460,6 +501,20 @@ impl ScreenLayout {
     });
     let y = self.canvas_h / 2 - LINE_H / 2;
     self.centered(&mut frame, y, status, TEXT, 1);
+    let bar_y = y + LINE_H + BAR_GAP;
+    let left = (self.canvas_w - BAR_W) / 2;
+    frame.push(UiPrim::Fill {
+      rect: UiRect::new(left, bar_y, BAR_W, BAR_H),
+      argb: BAR_TRACK_ARGB,
+    });
+    let share = progress.clamp(0.0, 1.0);
+    let filled = (BAR_W as f32 * share).round() as i32;
+    if filled > 0 {
+      frame.push(UiPrim::Fill {
+        rect: UiRect::new(left, bar_y, filled, BAR_H),
+        argb: BAR_FILL_ARGB,
+      });
+    }
     frame
   }
 
@@ -767,7 +822,7 @@ impl ScreenLayout {
     for slot in menu.slots() {
       let (dx, dy) = slot_offset(kind, slot);
       let (x, y) = (x0 + dx, y0 + dy);
-      let stack = menu.stack(slot, inv, e);
+      let stack = menu.stack(slot, inv, e, c);
       let item_rect = UiRect::new(x, y, ITEM_SIZE, ITEM_SIZE);
       let hovered = item_rect.contains(self.cursor_x, self.cursor_y);
       if let Some(item) = stack.filter(|_| hovered) {
@@ -794,6 +849,17 @@ impl ScreenLayout {
         fraction: ratio(furnace.burn_left, furnace.burn_total),
       });
     }
+    if kind == MenuKind::Stonecutter {
+      let input = menu.stack(SlotRef::StonecutterInput, inv, e, c);
+      let chosen = menu.stonecut_choice();
+      self.stonecutter_buttons(
+        &mut frame,
+        (x0, y0),
+        input.as_ref(),
+        chosen,
+        c,
+      );
+    }
     if kind == MenuKind::Inventory {
       let rect =
         UiRect::new(x0 + PREVIEW_X, y0 + PREVIEW_Y, PREVIEW_W, PREVIEW_H);
@@ -817,6 +883,45 @@ impl ScreenLayout {
       });
     }
     frame
+  }
+
+  /// The recipe buttons of a Stonecutter window at `origin`: one per
+  /// option of `input`, in table order, each showing the option's output
+  /// icon. The chosen option is highlighted. No input draws no button
+  /// (L2874, L5531).
+  ///
+  /// # Panics
+  ///
+  /// When the input has more options than the window holds (see
+  /// `stonecutter_cell`).
+  fn stonecutter_buttons(
+    &self,
+    frame: &mut UiFrame,
+    origin: (i32, i32),
+    input: Option<&ItemStack>,
+    chosen: Option<usize>,
+    c: &Content,
+  ) {
+    let Some(input) = input else {
+      return;
+    };
+    let (x0, y0) = origin;
+    let options = c.stonecutting_options(input.item);
+    for (index, option) in options.iter().enumerate() {
+      let (dx, dy) = stonecutter_cell(index);
+      let rect = UiRect::new(x0 + dx, y0 + dy, SLOT_PITCH, SLOT_PITCH);
+      self.button(frame, rect, "", true);
+      let (x, y) = (rect.x + 1, rect.y + 1);
+      if chosen == Some(index) {
+        let inner = UiRect::new(x, y, ITEM_SIZE, ITEM_SIZE);
+        frame.push(UiPrim::Fill {
+          rect: inner,
+          argb: HIGHLIGHT_ARGB,
+        });
+      }
+      let stack = ItemStack::new(option.result, option.count, c);
+      frame.push(UiPrim::Item { x, y, stack });
+    }
   }
 
   /// Dims the world behind an in-world menu, or turns the panorama.
@@ -1042,8 +1147,31 @@ fn main_top(kind: MenuKind) -> i32 {
     MenuKind::Chest { rows } => {
       GRID_TOP + SLOT_PITCH * i32::from(rows) + CHEST_GAP
     }
+    MenuKind::Stonecutter => {
+      GRID_TOP + SLOT_PITCH * STONECUT_ROWS as i32 + STONECUT_GAP
+    }
     _ => MAIN_TOP,
   }
+}
+
+/// The place of recipe button `index` of a Stonecutter window, from the
+/// window's corner: four across, one row under the next (R113).
+///
+/// # Panics
+///
+/// When `index` is past the rows the window holds. The largest option
+/// list of the table fits, and a test asserts it.
+fn stonecutter_cell(index: usize) -> (i32, i32) {
+  let row = index / STONECUT_COLUMNS;
+  let column = index % STONECUT_COLUMNS;
+  assert!(
+    row < STONECUT_ROWS,
+    "option {index} has no room, a Stonecutter holds {} options",
+    STONECUT_ROWS * STONECUT_COLUMNS
+  );
+  let x = STONECUT_GRID_X + column as i32 * SLOT_PITCH;
+  let y = GRID_TOP + row as i32 * SLOT_PITCH;
+  (x, y)
 }
 
 /// The top of the hotbar in a window of `kind`.
@@ -1051,10 +1179,11 @@ fn hotbar_top(kind: MenuKind) -> i32 {
   main_top(kind) + HOTBAR_GAP
 }
 
-/// The title above a window of `kind`, or none for the inventory.
+/// The title above a window of `kind`, or none for the inventory and
+/// for the Stonecutter, which L5531 gives no title.
 fn container_title(kind: MenuKind) -> Option<&'static str> {
   match kind {
-    MenuKind::Inventory => None,
+    MenuKind::Inventory | MenuKind::Stonecutter => None,
     MenuKind::Crafting => Some("Crafting"),
     MenuKind::Furnace(station) => Some(match station {
       CookingStation::Furnace => "Furnace",
@@ -1137,6 +1266,8 @@ fn slot_offset(kind: MenuKind, slot: SlotRef) -> (i32, i32) {
     SlotRef::FurnaceInput => (56, 17),
     SlotRef::FurnaceFuel => (56, 53),
     SlotRef::FurnaceOutput => (116, 35),
+    SlotRef::StonecutterInput => (STONECUT_INPUT_X, STONECUT_INPUT_Y),
+    SlotRef::StonecutterOutput => (STONECUT_OUTPUT_X, STONECUT_OUTPUT_Y),
   }
 }
 
@@ -1213,8 +1344,30 @@ fn on_off(flag: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_core::BlockPos;
-  use haiku_items::Container;
+  use haiku_content::{BlockKind, ItemKind, RockKind};
+  use haiku_core::{BlockPos, Rng};
+  use haiku_items::{ClickAction, Container};
+
+  #[test]
+  fn loading_bar_fills_in_proportion_to_the_progress() {
+    let fill_width = |share: f32| {
+      let frame = layout().loading("Building terrain...", share);
+      frame
+        .prims
+        .iter()
+        .filter_map(|prim| match prim {
+          UiPrim::Fill { rect, argb } if *argb == BAR_FILL_ARGB => {
+            Some(rect.w)
+          }
+          _ => None,
+        })
+        .sum::<i32>()
+    };
+    assert_eq!(fill_width(0.0), 0);
+    assert_eq!(fill_width(0.5), BAR_W / 2);
+    assert_eq!(fill_width(1.0), BAR_W);
+    assert_eq!(fill_width(2.0), BAR_W, "progress above one is one");
+  }
 
   /// A layout for a 320 by 240 canvas, out of a world.
   fn layout() -> ScreenLayout {
@@ -1463,5 +1616,141 @@ mod tests {
   fn spec_12_4_inventory_window_is_176_by_167() {
     assert_eq!(window_height(MenuKind::Inventory), 167);
     assert_eq!(window_height(MenuKind::Crafting), 167);
+  }
+
+  /// The item of the stone that a Stonecutter input is tested with.
+  fn stone() -> ItemKind {
+    ItemKind::Block(BlockKind::Rock(RockKind::Stone))
+  }
+
+  /// A Stonecutter menu whose input holds one `item`, moved there from
+  /// the player's first hotbar slot by two clicks.
+  fn stonecutter_with(
+    item: ItemKind,
+  ) -> (Menu, PlayerInventory, BlockEntities) {
+    let c = Content::get();
+    let mut inv = PlayerInventory::new();
+    *inv.slot_mut(0) = Some(ItemStack::of(item, 1, c));
+    let mut e = BlockEntities::new();
+    let mut menu = Menu::stonecutter();
+    let mut rng = Rng::new(0);
+    let pick = ClickAction::Primary(SlotRef::Player(0));
+    menu.click(pick, &mut inv, &mut e, c, &mut rng);
+    let place = ClickAction::Primary(SlotRef::StonecutterInput);
+    menu.click(place, &mut inv, &mut e, c, &mut rng);
+    (menu, inv, e)
+  }
+
+  /// The rectangles of the buttons of `frame`, in draw order.
+  fn button_rects(frame: &UiFrame) -> Vec<UiRect> {
+    frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Button { rect, .. } => Some(*rect),
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// The top left corner of a Stonecutter window on a 320 by 240 canvas.
+  fn stonecutter_origin() -> (i32, i32) {
+    let x0 = (320 - WINDOW_W) / 2;
+    let y0 = (240 - window_height(MenuKind::Stonecutter)) / 2;
+    (x0, y0)
+  }
+
+  #[test]
+  fn stonecutter_draws_one_button_per_option_in_table_order() {
+    let c = Content::get();
+    let (menu, inv, e) = stonecutter_with(stone());
+    let frame = layout().container(&menu, &inv, &e, c);
+    let stone_id = c.items.id(stone());
+    let options = c.stonecutting_options(stone_id);
+    assert_eq!(button_rects(&frame).len(), options.len());
+    let icons: Vec<ItemStack> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Item { stack, .. } => Some(*stack),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(icons.len(), options.len());
+    for (icon, option) in icons.iter().zip(options.iter()) {
+      assert_eq!(icon.item, option.result);
+      assert_eq!(icon.count, option.count);
+    }
+  }
+
+  #[test]
+  fn stonecutter_buttons_are_four_across_and_fill_rows_down() {
+    let c = Content::get();
+    let (menu, inv, e) = stonecutter_with(stone());
+    let frame = layout().container(&menu, &inv, &e, c);
+    let rects = button_rects(&frame);
+    let (x0, y0) = stonecutter_origin();
+    let first = (x0 + STONECUT_GRID_X, y0 + GRID_TOP);
+    assert_eq!((rects[0].x, rects[0].y), first);
+    let fourth = (first.0 + 3 * SLOT_PITCH, first.1);
+    assert_eq!((rects[3].x, rects[3].y), fourth);
+    let fifth = (first.0, first.1 + SLOT_PITCH);
+    assert_eq!((rects[4].x, rects[4].y), fifth);
+  }
+
+  #[test]
+  fn stonecutter_with_no_input_draws_no_button() {
+    let c = Content::get();
+    let menu = Menu::stonecutter();
+    let inv = PlayerInventory::new();
+    let e = BlockEntities::new();
+    let frame = layout().container(&menu, &inv, &e, c);
+    assert!(button_rects(&frame).is_empty());
+  }
+
+  #[test]
+  fn stonecutter_window_holds_the_largest_option_list() {
+    let c = Content::get();
+    let largest = c
+      .stonecutting
+      .all()
+      .iter()
+      .map(|recipe| c.stonecutting_options(recipe.input).len())
+      .max()
+      .expect("the table lists conversions");
+    let capacity = STONECUT_COLUMNS * STONECUT_ROWS;
+    assert!(
+      largest <= capacity,
+      "the largest list has {largest} options, the window holds {capacity}"
+    );
+    assert_eq!(largest, 17, "the Deepslate list (L2882) has 17 options");
+    let deepslate = ItemKind::Block(BlockKind::Rock(RockKind::Deepslate));
+    let (menu, inv, e) = stonecutter_with(deepslate);
+    let frame = layout().container(&menu, &inv, &e, c);
+    assert_eq!(button_rects(&frame).len(), largest);
+  }
+
+  #[test]
+  fn the_chosen_recipe_is_highlighted_and_only_it() {
+    let c = Content::get();
+    let (mut menu, mut inv, mut e) = stonecutter_with(stone());
+    let mut rng = Rng::new(0);
+    let choose = ClickAction::Choose { index: 1 };
+    menu.click(choose, &mut inv, &mut e, c, &mut rng);
+    let frame = layout().container(&menu, &inv, &e, c);
+    let highlights: Vec<UiRect> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Fill { rect, argb } if *argb == HIGHLIGHT_ARGB => {
+          Some(*rect)
+        }
+        _ => None,
+      })
+      .collect();
+    assert_eq!(highlights.len(), 1);
+    let (x0, y0) = stonecutter_origin();
+    let inner = (x0 + STONECUT_GRID_X + SLOT_PITCH + 1, y0 + GRID_TOP + 1);
+    assert_eq!((highlights[0].x, highlights[0].y), inner);
   }
 }

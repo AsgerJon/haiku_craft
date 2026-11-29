@@ -21,6 +21,9 @@ pub enum MenuKind {
   Inventory,
   /// The Crafting Table's 3 by 3 grid ("Crafting").
   Crafting,
+  /// The Stonecutter: a block station screen, like the Crafting Table
+  /// (Spec 7.3, L5531).
+  Stonecutter,
   /// A Furnace, Blast Furnace, or Smoker.
   Furnace(CookingStation),
   /// A chest (3 rows) or large chest (6 rows).

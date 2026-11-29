@@ -10,7 +10,7 @@ use std::io;
 use std::path::PathBuf;
 
 use haiku_game::GameError;
-use haiku_render::ScreenshotError;
+use haiku_render::{ScreenshotError, TexturePackError};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -112,6 +112,14 @@ pub enum AppError {
     /// The ticks run before the limit was reached.
     ticks: u64,
   },
+  /// The resource pack folder could not be read (spec 11.7, R149).
+  ResourcePack(TexturePackError),
+  /// The player's skin could not be fetched or read (R162), with the step
+  /// that failed named.
+  Skin {
+    /// The step and the error, in words.
+    reason: String,
+  },
   /// The window system failed, with the step that failed named.
   Window {
     /// The step and the error, in words.
@@ -177,6 +185,8 @@ impl fmt::Display for AppError {
       }
       AppError::Game(e) => write!(f, "{e}"),
       AppError::Screenshot(e) => write!(f, "{e}"),
+      AppError::ResourcePack(e) => write!(f, "resource pack: {e}"),
+      AppError::Skin { reason } => write!(f, "skin: {reason}"),
       AppError::Io { path, source } => {
         write!(f, "{} failed: {source}", path.display())
       }
@@ -212,6 +222,7 @@ impl Error for AppError {
     match self {
       AppError::Game(e) => Some(e),
       AppError::Screenshot(e) => Some(e),
+      AppError::ResourcePack(e) => Some(e),
       AppError::Io { source, .. } => Some(source),
       AppError::UnexpectedArgument { .. }
       | AppError::UnknownFlag { .. }
@@ -226,6 +237,7 @@ impl Error for AppError {
       | AppError::WorldNotOpened { .. }
       | AppError::SeedForExistingWorld { .. }
       | AppError::ChunksNotReady { .. }
+      | AppError::Skin { .. }
       | AppError::Window { .. } => None,
     }
   }

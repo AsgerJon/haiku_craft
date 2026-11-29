@@ -11,18 +11,24 @@ use haiku_content::{
 };
 use haiku_core::{Aabb, BlockPos, DimensionType, Direction, Vec3};
 use haiku_items::{
-  BlockEntities, BlockEntity, Hand, ItemStack, Menu, PlayerInventory,
+  BlockEntities, BlockEntity, Container, Furnace, Hand, ItemStack, Menu,
+  PlayerInventory,
 };
 use haiku_world::{
   BlockHit, Explosion, ExplosionInteraction, PlaceContext, SetBlockFlags,
   World,
 };
 
+use crate::body::Body;
 use crate::player_event::PlayerEvent;
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
+
+/// Slots of a chest, which a chest entity is made with when it has none
+/// (R159).
+const CHEST_SLOTS: usize = 27;
 
 /// Durability a flint and steel use costs (L2113).
 const FLINT_WEAR: u16 = 1;
@@ -73,28 +79,28 @@ pub(crate) struct Interaction {
 ///
 /// Beds, containers, and the crafting table act first, since the block
 /// takes the use itself (Spec 9.16). Otherwise the held item's use rule
-/// applies. `feet` is where the player stands, where spilled stacks
-/// land. `infinite` is the infinite materials ability (Spec 9.10): held
-/// consumables are then kept.
+/// applies. `body` is the player: its feet are where spilled stacks land
+/// and where a placed block may not lie, and its yaw and pitch give the
+/// facing of a placed block. `infinite` is the infinite materials
+/// ability (Spec 9.10): held consumables are then kept.
 ///
 /// # Panics
 ///
-/// When the hit cell lies in an unloaded chunk, or a chest or furnace
-/// has no block entity at its position.
+/// When the hit cell lies in an unloaded chunk.
 pub(crate) fn use_on_block(
   hit: BlockHit,
   hand: Hand,
   inv: &mut PlayerInventory,
-  blocks: &BlockEntities,
+  blocks: &mut BlockEntities,
   world: &mut World,
-  feet: Vec3,
+  body: &Body,
   infinite: bool,
 ) -> Interaction {
   let c = world.content();
   let state = state_at(world, hit.pos);
   let mut out = Interaction::default();
   out.applied = open_block(c, world, state, hit.pos, blocks, &mut out)
-    || held_rule(hit, hand, inv, world, feet, infinite, &mut out);
+    || held_rule(hit, hand, inv, world, body, infinite, &mut out);
   out
 }
 
@@ -110,16 +116,12 @@ fn state_at(world: &World, pos: BlockPos) -> BlockStateId {
 /// Opens the screen or sleep request of a block the use lands on.
 ///
 /// Returns false for blocks that take no use of their own.
-///
-/// # Panics
-///
-/// When a chest or furnace has no block entity at its position.
 fn open_block(
   c: &Content,
   world: &World,
   state: BlockStateId,
   pos: BlockPos,
-  blocks: &BlockEntities,
+  blocks: &mut BlockEntities,
   out: &mut Interaction,
 ) -> bool {
   match c.blocks.kind_of(state) {
@@ -139,6 +141,9 @@ fn open_block(
     BlockKind::CraftingTable => {
       out.menu = Some(Menu::crafting_table());
     }
+    BlockKind::Stonecutter => {
+      out.menu = Some(Menu::stonecutter());
+    }
     BlockKind::Bed(_) => {
       if world.dimension == DimensionType::OVERWORLD {
         let bed = bed_head(c, state, pos);
@@ -152,34 +157,27 @@ fn open_block(
   true
 }
 
-/// Opens the screen of the furnace-style block at `pos`.
-///
-/// # Panics
-///
-/// When no furnace block entity sits at `pos`.
+/// Opens the screen of the furnace-style block at `pos`, adding an empty
+/// furnace entity when the block has none (R159).
 fn furnace_screen(
   station: CookingStation,
   pos: BlockPos,
-  blocks: &BlockEntities,
+  blocks: &mut BlockEntities,
   out: &mut Interaction,
 ) {
-  assert!(
-    matches!(blocks.get(pos), Some(BlockEntity::Furnace(_))),
-    "no furnace block entity at {pos:?}"
-  );
+  if blocks.get(pos).is_none() {
+    blocks.insert(pos, BlockEntity::Furnace(Furnace::new(station)));
+  }
   out.menu = Some(Menu::furnace(station, pos));
 }
 
-/// The chest halves a screen shows, the left half first (L1741).
-///
-/// # Panics
-///
-/// When a half has no chest block entity.
+/// The chest halves a screen shows, the left half first (L1741). A half
+/// with no block entity gets an empty chest, as a furnace does (R159).
 fn chest_halves(
   c: &Content,
   state: BlockStateId,
   pos: BlockPos,
-  blocks: &BlockEntities,
+  blocks: &mut BlockEntities,
 ) -> Vec<BlockPos> {
   let facing = facing_of(c, state);
   let kind = ChestType::from_index(value(c, state, PropertyKey::ChestType));
@@ -189,10 +187,9 @@ fn chest_halves(
     ChestType::Right => vec![pos.offset(ccw(facing)), pos],
   };
   for &half in &halves {
-    assert!(
-      matches!(blocks.get(half), Some(BlockEntity::Chest(_))),
-      "no chest block entity at {half:?}"
-    );
+    if blocks.get(half).is_none() {
+      blocks.insert(half, BlockEntity::Chest(Container::new(CHEST_SLOTS)));
+    }
   }
   halves
 }
@@ -244,11 +241,12 @@ fn held_rule(
   hand: Hand,
   inv: &mut PlayerInventory,
   world: &mut World,
-  feet: Vec3,
+  body: &Body,
   infinite: bool,
   out: &mut Interaction,
 ) -> bool {
   let c = world.content();
+  let feet = body.pos;
   let (kind, rule) = match inv.hand(hand) {
     Some(stack) => (stack.def(c).kind, stack.def(c).use_kind),
     None => return false,
@@ -263,20 +261,31 @@ fn held_rule(
         FluidKind::Water => BlockKind::Water,
         FluidKind::Lava => BlockKind::Lava,
       };
-      let placed = place_against(world, hit, block, feet);
+      let placed = place_against(world, hit, block, body);
       if placed {
         swap_bucket(world, inv, hand, infinite, feet, out);
       }
       placed
     }
     ItemUse::PlacePowderSnow => {
-      let placed = place_against(world, hit, BlockKind::PowderSnow, feet);
+      let placed = place_against(world, hit, BlockKind::PowderSnow, body);
       if placed {
         swap_bucket(world, inv, hand, infinite, feet, out);
       }
       placed
     }
-    ItemUse::Ignite => ignite(hit, world, inv, hand, feet, out),
+    ItemUse::Place => {
+      let block = inv.hand(hand).and_then(|s| s.def(c).places);
+      let Some(block) = block else {
+        return false;
+      };
+      let placed = place_against(world, hit, block, body);
+      if placed && !infinite {
+        consume_held(inv, hand);
+      }
+      placed
+    }
+    ItemUse::Ignite => ignite(hit, world, inv, hand, body, out),
     ItemUse::BoneMeal => bone_meal(world, inv, hand, hit.pos, infinite),
     ItemUse::SpawnEgg(mob) => spawn_egg(hit, mob, inv, hand, infinite, out),
     _ => false,
@@ -364,13 +373,16 @@ fn fill_bucket(
 
 /// Places a block against the clicked face (Spec 4.1, 9.16).
 ///
+/// The placed block takes the yaw and pitch of `body`, so a stairs block
+/// faces the way the player looks (Spec 4.3, L1553).
+///
 /// A refusal by `World::place_block` is an answer, not a fault: the
 /// rule then does not apply and the caller may try something else.
 fn place_against(
   world: &mut World,
   hit: BlockHit,
   block: BlockKind,
-  feet: Vec3,
+  body: &Body,
 ) -> bool {
   let ctx = PlaceContext {
     block,
@@ -378,10 +390,10 @@ fn place_against(
     against: hit.pos,
     face: hit.face,
     hit: hit.point,
-    yaw: 0.0,
-    pitch: 0.0,
+    yaw: body.yaw,
+    pitch: body.pitch,
     sneaking: false,
-    blockers: vec![player_box(feet)],
+    blockers: vec![player_box(body.pos)],
   };
   world.place_block(&ctx).is_ok()
 }
@@ -411,7 +423,7 @@ fn ignite(
   world: &mut World,
   inv: &mut PlayerInventory,
   hand: Hand,
-  feet: Vec3,
+  body: &Body,
   out: &mut Interaction,
 ) -> bool {
   let c = world.content();
@@ -426,7 +438,7 @@ fn ignite(
     wear_held(c, inv, hand, FLINT_WEAR);
     return true;
   }
-  let lit = place_against(world, hit, BlockKind::Fire, feet);
+  let lit = place_against(world, hit, BlockKind::Fire, body);
   if lit {
     wear_held(c, inv, hand, FLINT_WEAR);
   }
@@ -581,7 +593,69 @@ fn player_box(feet: Vec3) -> Aabb {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::WoodType;
+  use crate::body_params::BodyParams;
+  use haiku_content::{RockKind, WoodType};
+  use haiku_core::{ChunkPos, DimensionHeights, Rng};
+  use haiku_items::MenuKind;
+  use haiku_world::Chunk;
+
+  /// A world with one stone block at (0, 10, 0) in a loaded chunk.
+  fn floor_world() -> World {
+    let content = Content::get();
+    let mut w = World::new(0, Rng::new(0), content);
+    let chunk = ChunkPos::new(0, 0);
+    w.insert_chunk(Chunk::new(chunk, DimensionHeights::OVERWORLD));
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let state = content.blocks.default_state(stone);
+    let floor = BlockPos::new(0, 10, 0);
+    w.set_block(floor, state, SetBlockFlags::RAW)
+      .expect("the floor lies in a loaded chunk");
+    w
+  }
+
+  /// The facing of the stairs placed on the floor by a player whose body
+  /// looks along `yaw`, through the use the player makes of the item.
+  fn stairs_facing_for_yaw(yaw: f32) -> Direction {
+    let c = Content::get();
+    let mut w = floor_world();
+    let stairs = BlockKind::RockStairs(RockKind::Stone);
+    let mut inv = PlayerInventory::new();
+    let item = ItemKind::Block(stairs);
+    *inv.hand_mut(Hand::Main) = Some(ItemStack::of(item, 1, c));
+    let mut blocks = BlockEntities::new();
+    let feet = Vec3::new(5.5, 11.0, 5.5);
+    let mut body = Body::new(feet, BodyParams::player());
+    body.yaw = yaw;
+    let hit = BlockHit {
+      pos: BlockPos::new(0, 10, 0),
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let out = use_on_block(
+      hit,
+      Hand::Main,
+      &mut inv,
+      &mut blocks,
+      &mut w,
+      &body,
+      false,
+    );
+    assert!(out.applied, "the stairs were not placed");
+    let cell = BlockPos::new(0, 11, 0);
+    let state = w.block(cell).expect("the cell lies in a loaded chunk");
+    assert_eq!(c.blocks.kind_of(state), stairs, "the cell is not stairs");
+    facing_of(c, state)
+  }
+
+  #[test]
+  fn stairs_placed_while_looking_north_face_north() {
+    assert_eq!(stairs_facing_for_yaw(180.0), Direction::North);
+  }
+
+  #[test]
+  fn stairs_placed_while_looking_east_face_east() {
+    assert_eq!(stairs_facing_for_yaw(-90.0), Direction::East);
+  }
 
   #[test]
   fn stripping_a_log_keeps_its_axis() {
@@ -592,6 +666,56 @@ mod tests {
     let next = convert(c, log, to);
     assert_eq!(c.blocks.kind_of(next), to);
     assert_eq!(value(c, next, PropertyKey::Axis), 0);
+  }
+
+  #[test]
+  fn opening_a_furnace_with_no_entity_adds_an_empty_one() {
+    let mut blocks = BlockEntities::new();
+    let pos = BlockPos::new(1, 64, 1);
+    let mut out = Interaction::default();
+    furnace_screen(CookingStation::Furnace, pos, &mut blocks, &mut out);
+    assert!(matches!(blocks.get(pos), Some(BlockEntity::Furnace(_))));
+    assert!(out.menu.is_some(), "the furnace screen did not open");
+  }
+
+  #[test]
+  fn opening_a_chest_with_no_entity_adds_an_empty_one() {
+    let c = Content::get();
+    let state = c.blocks.default_state(BlockKind::Chest);
+    let mut blocks = BlockEntities::new();
+    let pos = BlockPos::new(1, 64, 1);
+    let halves = chest_halves(c, state, pos, &mut blocks);
+    assert_eq!(halves, vec![pos]);
+    assert!(matches!(blocks.get(pos), Some(BlockEntity::Chest(_))));
+  }
+
+  #[test]
+  fn right_click_on_a_stonecutter_opens_a_stonecutter_menu() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = c.blocks.default_state(BlockKind::Stonecutter);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the stonecutter lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let out = use_on_block(
+      hit,
+      Hand::Main,
+      &mut inv,
+      &mut blocks,
+      &mut w,
+      &body,
+      false,
+    );
+    let menu = out.menu.expect("a stonecutter opens a menu");
+    assert_eq!(menu.kind, MenuKind::Stonecutter);
   }
 
   #[test]

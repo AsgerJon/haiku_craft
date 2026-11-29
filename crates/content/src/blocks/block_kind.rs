@@ -220,6 +220,10 @@ pub enum BlockKind {
   // catalog/blocks/dyed_blocks.rs (4.4.9)
   /// Wool (L1701).
   Wool(DyeColor),
+  /// Wool Slab (L1702, L1598).
+  WoolSlab(DyeColor),
+  /// Wool Stairs (L1702, L1597).
+  WoolStairs(DyeColor),
   /// Wool Carpet (L1703).
   Carpet(DyeColor),
   /// Plain Terracotta (L1706).
@@ -230,6 +234,10 @@ pub enum BlockKind {
   GlazedTerracotta(DyeColor),
   /// Concrete (L1704).
   Concrete(DyeColor),
+  /// Concrete Slab (L1704, L1598).
+  ConcreteSlab(DyeColor),
+  /// Concrete Stairs (L1704, L1597).
+  ConcreteStairs(DyeColor),
   /// Concrete Powder (L1705).
   ConcretePowder(DyeColor),
   /// A bed (L1711).
@@ -290,6 +298,8 @@ pub enum BlockKind {
   BlastFurnace,
   /// Smoker (L1747).
   Smoker,
+  /// Stonecutter (L1747).
+  Stonecutter,
   // catalog/blocks/decorative_and_misc.rs (4.4.14)
   /// Bookshelf (L1751).
   Bookshelf,
@@ -417,11 +427,15 @@ impl BlockKind {
     out.extend(DyeColor::ALL.map(BlockKind::StainedGlass));
     out.extend(DyeColor::ALL.map(BlockKind::StainedGlassPane));
     out.extend(DyeColor::ALL.map(BlockKind::Wool));
+    out.extend(DyeColor::ALL.map(BlockKind::WoolSlab));
+    out.extend(DyeColor::ALL.map(BlockKind::WoolStairs));
     out.extend(DyeColor::ALL.map(BlockKind::Carpet));
     out.push(BlockKind::Terracotta);
     out.extend(DyeColor::ALL.map(BlockKind::DyedTerracotta));
     out.extend(DyeColor::ALL.map(BlockKind::GlazedTerracotta));
     out.extend(DyeColor::ALL.map(BlockKind::Concrete));
+    out.extend(DyeColor::ALL.map(BlockKind::ConcreteSlab));
+    out.extend(DyeColor::ALL.map(BlockKind::ConcreteStairs));
     out.extend(DyeColor::ALL.map(BlockKind::ConcretePowder));
     out.extend(DyeColor::ALL.map(BlockKind::Bed));
     out.extend([BlockKind::IronBars, BlockKind::IronChain]);
@@ -451,6 +465,7 @@ impl BlockKind {
       BlockKind::Furnace,
       BlockKind::BlastFurnace,
       BlockKind::Smoker,
+      BlockKind::Stonecutter,
       BlockKind::Bookshelf,
       BlockKind::HayBale,
       BlockKind::Ladder,
@@ -481,9 +496,10 @@ mod tests {
   #[test]
   fn all_matches_the_family_file_row_counts() {
     // technical 5, stone 41, stairs/slabs/walls 70, soil 22, ores 27,
-    // woods 91, leaves and saplings 22, plants 54, glass 34, dyed 113,
-    // metal and copper 38, lighting 12, containers 5, misc 5 (R80; Soul
-    // Fire removed by R81).
-    assert_eq!(BlockKind::all().len(), 539);
+    // woods 91, leaves and saplings 22, plants 54, glass 34, dyed 177
+    // (113 plus the 64 wool and concrete slabs and stairs, L1702, L1704),
+    // metal and copper 38, lighting 12, containers 6, misc 5 (R80; Soul
+    // Fire removed by R81; Stonecutter added by stage 1 of 7.3).
+    assert_eq!(BlockKind::all().len(), 604);
   }
 }

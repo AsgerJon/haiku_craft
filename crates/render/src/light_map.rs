@@ -104,6 +104,11 @@ impl LightMap {
     self.colours[b * LEVELS + s]
   }
 
+  /// The cells in row-major order: cell `(b, s)` is at `b * 16 + s`.
+  pub(crate) fn colours(&self) -> &[Rgb] {
+    &self.colours
+  }
+
   /// The colour at fractional levels, blended between the four cells
   /// around them. Levels are clamped to 0 to 15.
   ///

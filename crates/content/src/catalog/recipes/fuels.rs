@@ -12,8 +12,8 @@
 use crate::recipes::fuel_row::FuelRow;
 use crate::recipes::ingredient_row::IngredientRow;
 use crate::{
-  BlockKind, ItemKind, ItemTag, MineralKind, ToolKind, ToolMaterial,
-  WoodType,
+  BlockKind, DyeColor, ItemKind, ItemTag, MineralKind, ToolKind,
+  ToolMaterial, WoodType,
 };
 
 // --------------------------------------------------------------------------
@@ -207,6 +207,28 @@ pub(crate) const FUELS: &[FuelRow] = &[
   FuelRow {
     item: IngredientRow::Tag(ItemTag::WoolCarpets),
     ticks: 67,
+  },
+  // [L2923] Wool slabs (all 16 colours) burn 50 ticks.
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::White)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Orange)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Magenta)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::LightBlue)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Yellow)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Lime)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Pink)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Gray)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::LightGray)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Cyan)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Purple)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Blue)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Brown)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Green)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Red)),
+      ItemKind::Block(BlockKind::WoolSlab(DyeColor::Black)),
+    ]),
+    ticks: 50,
   },
 ];
 

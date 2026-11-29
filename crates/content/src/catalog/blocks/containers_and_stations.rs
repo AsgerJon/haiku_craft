@@ -1,7 +1,8 @@
-//! Spec 4.4.12, 4.4.13 (L1739-L1747): expected rows 5.
+//! Spec 4.4.12, 4.4.13 (L1739-L1747): expected rows 6.
 //!
 //! Kinds: Chest (`Chest`, `PropertySpec::CHEST`), CraftingTable, Furnace,
-//! BlastFurnace, Smoker (`PropertySpec::FURNACE`, lit light 13 (L1727)).
+//! BlastFurnace, Smoker (`PropertySpec::FURNACE`, lit light 13 (L1727)),
+//! Stonecutter (a cube with no facing; the spec gives neither).
 //! Chests and the furnace family set `HAS_BLOCK_ENTITY`.
 //!
 //! Row format and naming: crates/content/README.md.
@@ -85,6 +86,20 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     hardness: 3.5,
     resistance: 3.5,
     ..FURNACE_TYPE
+  },
+  // [L1747] Stonecutter 3.5 (pickaxe); keeps its name.
+  // APPROX: resistance 3.5 (only the hardness is stated).
+  // APPROX: a full cube with no facing (the spec gives no model or
+  // facing; L6054 only says its saw shows in a tinted face).
+  BlockRow {
+    kind: BlockKind::Stonecutter,
+    name: "stonecutter",
+    display_name: "Stonecutter",
+    hardness: 3.5,
+    resistance: 3.5,
+    mineable: Some(ToolKind::Pickaxe),
+    requires_tool: true,
+    ..BlockRow::SOLID
   },
 ];
 
