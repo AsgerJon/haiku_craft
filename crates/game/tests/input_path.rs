@@ -12,11 +12,13 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use haiku_content::ItemKind;
+use haiku_audio::Audio;
 use haiku_content::{BlockKind, Content, RockKind};
+use haiku_content::{ItemId, ItemKind, ToolKind, ToolMaterial};
 use haiku_core::{BlockPos, Vec3};
 use haiku_game::{CreateWorldOptions, Game, GameConfig, InputEvent, Key};
-use haiku_items::{Hand, ItemStack};
+use haiku_items::{Hand, ItemStack, MenuKind};
+use haiku_player::GameMode;
 use haiku_world::SetBlockFlags;
 
 // --------------------------------------------------------------------------
@@ -43,7 +45,8 @@ fn scratch(tag: &str) -> PathBuf {
 
 fn open(tag: &str) -> Game {
   let config = GameConfig::in_game_dir(scratch(tag), 1);
-  let mut game = Game::new(config, Content::get()).expect("game starts");
+  let mut game =
+    Game::new(config, Content::get(), Audio::silent()).expect("game starts");
   let mut options = CreateWorldOptions::defaults();
   options.seed_text = "haiku".to_string();
   game.create_world(options).expect("world created");
@@ -313,6 +316,55 @@ fn right_click_places_a_block_held_in_the_off_hand() {
   );
 }
 
+#[test]
+fn r334_right_click_on_an_enchanting_table_opens_its_menu() {
+  // [L5525] the table opens its Enchant menu, with the session's seed.
+  let mut game = open("table");
+  wait_for_control(&mut game);
+  clear_stage(&mut game);
+  let c = Content::get();
+  let table = c.blocks.default_state(BlockKind::EnchantingTable);
+  let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+  let (cx, fy, cz) = {
+    let feet = game.session().expect("world").player.body.pos;
+    (
+      feet.x.floor() as i32,
+      feet.y.floor() as i32,
+      feet.z.floor() as i32,
+    )
+  };
+  {
+    let session = game.session_mut().expect("world");
+    for x in cx - 4..=cx + 4 {
+      for y in fy..=fy + 2 {
+        session
+          .world
+          .set_block(BlockPos::new(x, y, cz + 5), stone, SetBlockFlags::RAW)
+          .expect("wall");
+      }
+    }
+    session
+      .world
+      .set_block(
+        BlockPos::new(cx, fy + 1, cz + 5),
+        table,
+        SetBlockFlags::RAW,
+      )
+      .expect("table");
+    session.player.body.pos =
+      Vec3::new(cx as f64 + 0.5, fy as f64, cz as f64 + 2.5);
+  }
+  for _ in 0..20 {
+    game.tick().expect("settle");
+  }
+  right_click(&mut game);
+  let session = game.session().expect("world");
+  let menu = session.player.menu.as_ref().expect("the table opens a menu");
+  assert_eq!(menu.kind, MenuKind::EnchantingTable);
+  let seed = Some(session.enchant_seed);
+  assert_eq!(menu.enchant_seed(), seed, "the table takes the session seed");
+}
+
 /// The signed angle, in degrees, from `from` to `to` on the ground plane.
 fn angle_between(from: (f64, f64), to: (f64, f64)) -> f64 {
   let cross = from.0 * to.1 - from.1 * to.0;
@@ -491,4 +543,186 @@ fn moving_the_mouse_right_turns_the_view_right() {
     toward_right > 0.0,
     "a mouse move right turned the view away from the right"
   );
+}
+
+/// Turns the view straight down, tick by tick, so the look ray hits the
+/// floor cell under the player.
+fn look_down(game: &mut Game) {
+  let mut looks = 0;
+  while game.session().expect("world").player.look().y > -0.95 && looks < 400
+  {
+    game
+      .handle_input(InputEvent::MouseMove { dx: 0.0, dy: 40.0 })
+      .expect("look");
+    game.tick().expect("tick");
+    looks += 1;
+  }
+}
+
+/// One right click: the button goes down, one tick runs, and it goes up.
+fn right_click(game: &mut Game) {
+  game
+    .handle_input(InputEvent::KeyDown {
+      key: Key::MouseRight,
+      repeat: false,
+    })
+    .expect("button down");
+  game.tick().expect("tick");
+  game
+    .handle_input(InputEvent::KeyUp(Key::MouseRight))
+    .expect("button up");
+}
+
+#[test]
+fn r216_a_hoe_and_an_off_hand_shovel_swing_the_hand_that_used_them() {
+  let mut game = open("use_swing");
+  wait_for_control(&mut game);
+  let floor = clear_stage(&mut game);
+  for _ in 0..40 {
+    game.tick().expect("settle");
+  }
+  look_down(&mut game);
+  let c = Content::get();
+  let tool = |kind: ToolKind| {
+    ItemStack::of(ItemKind::Tool(kind, ToolMaterial::Wood), 1, c)
+  };
+  let cases = [
+    (Hand::Main, ToolKind::Hoe, BlockKind::Dirt),
+    (Hand::Off, ToolKind::Shovel, BlockKind::GrassBlock),
+  ];
+  for (hand, kind, ground) in cases {
+    let to = match kind {
+      ToolKind::Hoe => c.tilled(ground),
+      _ => c.flattened(ground),
+    }
+    .expect("the tool converts the ground");
+    {
+      let session = game.session_mut().expect("world");
+      session
+        .world
+        .set_block(floor, c.blocks.default_state(ground), SetBlockFlags::RAW)
+        .expect("ground");
+      let player = &mut session.player;
+      *player.inventory.hand_mut(Hand::Main) = None;
+      *player.inventory.hand_mut(Hand::Off) = None;
+      *player.inventory.hand_mut(hand) = Some(tool(kind));
+      player.ticks_since_swing = 100;
+      player.ticks_since_hand_swing = 100;
+      player.swing_hand = match hand {
+        Hand::Main => Hand::Off,
+        Hand::Off => Hand::Main,
+      };
+    }
+    right_click(&mut game);
+    let session = game.session().expect("world");
+    let state = session.world.block(floor).expect("loaded");
+    assert_eq!(c.blocks.kind_of(state), to, "{kind:?} converted the ground");
+    let player = &session.player;
+    assert_eq!(player.swing_hand, hand, "{kind:?} swings its own hand");
+    assert!(
+      player.ticks_since_hand_swing <= 1,
+      "{kind:?} started a swing, {} ticks ago",
+      player.ticks_since_hand_swing
+    );
+    assert!(
+      player.ticks_since_swing >= 100,
+      "{kind:?} kept the attack cooldown, {}",
+      player.ticks_since_swing
+    );
+  }
+}
+
+/// One middle click: the button goes down, one tick runs, and it goes up.
+fn middle_click(game: &mut Game) {
+  game
+    .handle_input(InputEvent::KeyDown {
+      key: Key::MouseMiddle,
+      repeat: false,
+    })
+    .expect("button down");
+  game.tick().expect("tick");
+  game
+    .handle_input(InputEvent::KeyUp(Key::MouseMiddle))
+    .expect("button up");
+}
+
+/// Empties the inventory, then puts `dirt` in the selected hotbar slot and
+/// stone in main slot 20, with the floor under the player as stone.
+fn prepare_pick(game: &mut Game) -> (ItemId, ItemId) {
+  let c = Content::get();
+  let session = game.session_mut().expect("world");
+  let inv = &mut session.player.inventory;
+  for i in 0..41 {
+    *inv.slot_mut(i) = None;
+  }
+  let dirt = c.items.id(ItemKind::Block(BlockKind::Dirt));
+  let stone = c.items.id(ItemKind::Block(BlockKind::Rock(RockKind::Stone)));
+  *inv.slot_mut(0) = Some(ItemStack::new(dirt, 4, c));
+  *inv.slot_mut(20) = Some(ItemStack::new(stone, 9, c));
+  (dirt, stone)
+}
+
+#[test]
+fn r217_middle_click_brings_the_aimed_block_from_the_inventory() {
+  let mut game = open("pick_swap");
+  wait_for_control(&mut game);
+  clear_stage(&mut game);
+  for _ in 0..40 {
+    game.tick().expect("settle");
+  }
+  look_down(&mut game);
+  let (dirt, stone) = prepare_pick(&mut game);
+  middle_click(&mut game);
+  let session = game.session().expect("world");
+  let held = session.player.inventory.hand(Hand::Main).map(|s| s.item);
+  assert_eq!(held, Some(stone), "the stone is in the selected slot");
+  let moved = session.player.inventory.slot(20).map(|s| s.item);
+  assert_eq!(moved, Some(dirt), "the dirt went to the main slot");
+}
+
+#[test]
+fn r217_middle_click_selects_the_hotbar_slot_holding_the_block() {
+  let mut game = open("pick_select");
+  wait_for_control(&mut game);
+  clear_stage(&mut game);
+  for _ in 0..40 {
+    game.tick().expect("settle");
+  }
+  look_down(&mut game);
+  let (_, stone) = prepare_pick(&mut game);
+  {
+    let session = game.session_mut().expect("world");
+    let c = Content::get();
+    *session.player.inventory.slot_mut(6) =
+      Some(ItemStack::new(stone, 3, c));
+    *session.player.inventory.slot_mut(20) = None;
+  }
+  middle_click(&mut game);
+  let session = game.session().expect("world");
+  assert_eq!(session.player.inventory.selected, 6);
+}
+
+#[test]
+fn r217_middle_click_in_creative_makes_a_full_stack_when_none_is_held() {
+  let mut game = open("pick_creative");
+  wait_for_control(&mut game);
+  clear_stage(&mut game);
+  for _ in 0..40 {
+    game.tick().expect("settle");
+  }
+  look_down(&mut game);
+  let c = Content::get();
+  let stone = c.items.id(ItemKind::Block(BlockKind::Rock(RockKind::Stone)));
+  {
+    let session = game.session_mut().expect("world");
+    session.player.set_game_mode(GameMode::Creative);
+    for i in 0..41 {
+      *session.player.inventory.slot_mut(i) = None;
+    }
+  }
+  middle_click(&mut game);
+  let session = game.session().expect("world");
+  let held = session.player.inventory.hand(Hand::Main);
+  let max = c.items.def(stone).max_stack;
+  assert_eq!(held.map(|s| (s.item, s.count)), Some((stone, max)));
 }

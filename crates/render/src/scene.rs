@@ -4,6 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_items::BlockEntities;
 use haiku_mobs::EntityStore;
 use haiku_player::Player;
 use haiku_world::{BlockHit, World};
@@ -28,6 +29,9 @@ pub struct Scene<'a> {
   pub player: &'a Player,
   /// The entities, drawn in id order.
   pub entities: &'a EntityStore,
+  /// The block entities, whose chest lids are drawn open by their lid
+  /// state (R223).
+  pub block_entities: &'a BlockEntities,
   /// The partial tick from 0 to 1, for interpolated positions.
   pub partial_tick: f32,
   /// The block under the crosshair. The outline of it (13.4.4) is a
@@ -42,6 +46,9 @@ pub struct Scene<'a> {
   pub hide_hand: bool,
   /// Monotonic seconds since the game started, for timed effects.
   pub seconds: f64,
+  /// How far the player has gone toward a portal trip, from 0 to 1. The
+  /// overlay and warp grow with it (R254).
+  pub portal: f32,
 }
 
 // --------------------------------------------------------------------------

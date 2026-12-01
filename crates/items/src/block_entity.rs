@@ -1,13 +1,14 @@
-//! BlockEntity: chest or furnace contents.
+//! BlockEntity: chest, furnace, dispenser, dropper, crafter, or hopper
+//! contents.
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Content, ContentCodec, DecodeContext};
+use haiku_content::{BlockKind, Content, ContentCodec, DecodeContext};
 use haiku_core::{BinReader, BinWriter, CodecError};
 
-use crate::{Container, Furnace};
+use crate::{BrewingStand, Container, Furnace, Hopper, ItemStack};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -21,9 +22,36 @@ const CHEST_TAG: u8 = 0;
 /// crate README's Disk layout note (decision R83).
 const FURNACE_TAG: u8 = 1;
 
+/// Disk tag of a dispenser record: 2, after the chest and furnace tags
+/// (R307). Its layout is the chest's (`Container`).
+const DISPENSER_TAG: u8 = 2;
+
+/// Disk tag of a dropper record: 3 (R307). Its layout is the chest's.
+const DROPPER_TAG: u8 = 3;
+
+/// Disk tag of a crafter record: 4 (R307). Its layout is the chest's.
+const CRAFTER_TAG: u8 = 4;
+
+/// Disk tag of a hopper record: 5, after the crafter's tag (R308). Its
+/// layout is the store's `Container`, then the cooldown byte (`Hopper`).
+const HOPPER_TAG: u8 = 5;
+
+/// Disk tag of a brewing stand record: 6, after the hopper's tag (R402).
+/// Its layout is `BrewingStand::encode`.
+const BREWING_TAG: u8 = 6;
+
 /// Field name for an unknown block entity tag (crate README, Disk
 /// layout; decision R83).
 const TAG_FIELD: &str = "block entity tag";
+
+/// Slots of a chest, barrel, or shulker box (Spec 12.4, L5521).
+const CHEST_SLOTS: usize = 27;
+
+/// Slots of a dispenser or dropper, a 3 by 3 grid (Spec 5.10, L5522; R307).
+pub(crate) const DISPENSER_SLOTS: usize = 9;
+
+/// Slots of a crafter, a 3 by 3 grid (Spec 5.8.11, L5523; R307).
+pub(crate) const CRAFTER_SLOTS: usize = 9;
 
 // --------------------------------------------------------------------------
 // Types
@@ -35,13 +63,112 @@ const TAG_FIELD: &str = "block entity tag";
 pub enum BlockEntity {
   /// A chest's 27 slots; a large chest is two of these.
   Chest(Container),
-  /// A Furnace, Blast Furnace, or Smoker.
-  Furnace(Furnace),
+  /// A Furnace, Blast Furnace, or Smoker. Boxed, since a furnace is
+  /// far larger than the other variants (clippy large_enum_variant).
+  Furnace(Box<Furnace>),
+  /// A Dispenser's 9 slots, a 3 by 3 grid (R307).
+  Dispenser(Container),
+  /// A Dropper's 9 slots, a 3 by 3 grid (R307).
+  Dropper(Container),
+  /// A Crafter's 9 slots, its 3 by 3 grid of ingredients (R307). The
+  /// result is ejected, not kept, so the grid is the only store.
+  Crafter(Container),
+  /// A Hopper's 5 slots and its transfer cooldown (Spec 5.11; R308).
+  Hopper(Hopper),
+  /// A Brewing Stand's bottles, ingredient, fuel, and brew (Spec 7.6;
+  /// R402). Boxed, since it is larger than the containers.
+  BrewingStand(Box<BrewingStand>),
 }
 
 // --------------------------------------------------------------------------
 // Implementation
 // --------------------------------------------------------------------------
+
+impl BlockEntity {
+  /// The empty block entity a block of `kind` keeps, or `None` when the
+  /// kind keeps none of these containers (R307).
+  ///
+  /// A furnace is not here, since its station is chosen by its kind at
+  /// its screen. A chest, barrel, and shulker box all keep a chest's 27
+  /// slots (R223, R237).
+  pub fn empty_for(kind: BlockKind) -> Option<BlockEntity> {
+    match kind {
+      BlockKind::Dispenser => {
+        Some(BlockEntity::Dispenser(Container::new(DISPENSER_SLOTS)))
+      }
+      BlockKind::Dropper => {
+        Some(BlockEntity::Dropper(Container::new(DISPENSER_SLOTS)))
+      }
+      BlockKind::Crafter => {
+        Some(BlockEntity::Crafter(Container::new(CRAFTER_SLOTS)))
+      }
+      BlockKind::Hopper => Some(BlockEntity::Hopper(Hopper::new())),
+      BlockKind::BrewingStand => {
+        Some(BlockEntity::BrewingStand(Box::default()))
+      }
+      BlockKind::Barrel
+      | BlockKind::ShulkerBox
+      | BlockKind::DyedShulkerBox(_) => {
+        Some(BlockEntity::Chest(Container::new(CHEST_SLOTS)))
+      }
+      kind if kind.is_chest() => {
+        Some(BlockEntity::Chest(Container::new(CHEST_SLOTS)))
+      }
+      _ => None,
+    }
+  }
+
+  /// The container of a chest, barrel, shulker box, dispenser, dropper, or
+  /// crafter, or `None` for a furnace, whose slots are its input, fuel,
+  /// and output.
+  pub fn container(&self) -> Option<&Container> {
+    match self {
+      BlockEntity::Chest(c)
+      | BlockEntity::Dispenser(c)
+      | BlockEntity::Dropper(c)
+      | BlockEntity::Crafter(c) => Some(c),
+      BlockEntity::Hopper(h) => Some(h.store()),
+      BlockEntity::Furnace(_) | BlockEntity::BrewingStand(_) => None,
+    }
+  }
+
+  /// The container for writing, as `container` gives it.
+  pub fn container_mut(&mut self) -> Option<&mut Container> {
+    match self {
+      BlockEntity::Chest(c)
+      | BlockEntity::Dispenser(c)
+      | BlockEntity::Dropper(c)
+      | BlockEntity::Crafter(c) => Some(c),
+      BlockEntity::Hopper(h) => Some(h.store_mut()),
+      BlockEntity::Furnace(_) | BlockEntity::BrewingStand(_) => None,
+    }
+  }
+
+  /// The analog reading of this block entity, from 0 to 15 (L2128, L2153;
+  /// R364). A furnace reads its input, fuel, and output slots, and a
+  /// hopper reads its store.
+  pub fn fullness(&self, c: &Content) -> u8 {
+    match self {
+      BlockEntity::Furnace(f) => {
+        signal(&[f.input.as_ref(), f.fuel.as_ref(), f.output.as_ref()], c)
+      }
+      BlockEntity::Chest(s)
+      | BlockEntity::Dispenser(s)
+      | BlockEntity::Dropper(s)
+      | BlockEntity::Crafter(s) => container_signal(s, c),
+      BlockEntity::Hopper(h) => container_signal(h.store(), c),
+      BlockEntity::BrewingStand(b) => {
+        let slots: Vec<Option<&ItemStack>> = b
+          .bottles
+          .iter()
+          .map(Option::as_ref)
+          .chain([b.ingredient.as_ref(), b.fuel.as_ref()])
+          .collect();
+        signal(&slots, c)
+      }
+    }
+  }
+}
 
 impl ContentCodec for BlockEntity {
   fn encode(&self, w: &mut BinWriter, content: &Content) {
@@ -54,6 +181,26 @@ impl ContentCodec for BlockEntity {
         w.u8(FURNACE_TAG);
         furnace.encode(w, content);
       }
+      BlockEntity::Dispenser(c) => {
+        w.u8(DISPENSER_TAG);
+        c.encode(w, content);
+      }
+      BlockEntity::Dropper(c) => {
+        w.u8(DROPPER_TAG);
+        c.encode(w, content);
+      }
+      BlockEntity::Crafter(c) => {
+        w.u8(CRAFTER_TAG);
+        c.encode(w, content);
+      }
+      BlockEntity::Hopper(h) => {
+        w.u8(HOPPER_TAG);
+        h.encode(w, content);
+      }
+      BlockEntity::BrewingStand(b) => {
+        w.u8(BREWING_TAG);
+        b.encode(w, content);
+      }
     }
   }
 
@@ -63,13 +210,52 @@ impl ContentCodec for BlockEntity {
   ) -> Result<BlockEntity, CodecError> {
     match r.u8()? {
       CHEST_TAG => Ok(BlockEntity::Chest(Container::decode(r, ctx)?)),
-      FURNACE_TAG => Ok(BlockEntity::Furnace(Furnace::decode(r, ctx)?)),
+      FURNACE_TAG => {
+        let furnace = Furnace::decode(r, ctx)?;
+        Ok(BlockEntity::Furnace(Box::new(furnace)))
+      }
+      DISPENSER_TAG => {
+        Ok(BlockEntity::Dispenser(Container::decode(r, ctx)?))
+      }
+      DROPPER_TAG => Ok(BlockEntity::Dropper(Container::decode(r, ctx)?)),
+      CRAFTER_TAG => Ok(BlockEntity::Crafter(Container::decode(r, ctx)?)),
+      HOPPER_TAG => Ok(BlockEntity::Hopper(Hopper::decode(r, ctx)?)),
+      BREWING_TAG => {
+        let stand = BrewingStand::decode(r, ctx)?;
+        Ok(BlockEntity::BrewingStand(Box::new(stand)))
+      }
       tag => Err(CodecError::InvalidValue {
         what: TAG_FIELD,
         value: u64::from(tag),
       }),
     }
   }
+}
+
+/// The reading of a container of `slots` (L2128; R364). APPROX: the spec
+/// gives the range 0 to 15 and no formula. This is the standard fill
+/// rule: each held stack counts its count over its item's largest stack,
+/// the sum is averaged over every slot, the mean is scaled to 14 and
+/// floored, and 1 is added when anything is held. Empty reads 0 and full
+/// reads 15. A container with no slots reads 0, and none is built.
+fn signal(slots: &[Option<&ItemStack>], c: &Content) -> u8 {
+  if slots.is_empty() {
+    return 0;
+  }
+  let mut fill = 0.0_f64;
+  for stack in slots.iter().flatten() {
+    fill += f64::from(stack.count) / f64::from(stack.max_stack(c));
+  }
+  let mean = fill / slots.len() as f64;
+  let level = ((mean * 14.0).floor() as u8).min(14);
+  level + u8::from(fill > 0.0)
+}
+
+/// The reading of a container's slots, as `signal` gives it (R364).
+fn container_signal(container: &Container, c: &Content) -> u8 {
+  let slots: Vec<Option<&ItemStack>> =
+    (0..container.len()).map(|i| container.slot(i)).collect();
+  signal(&slots, c)
 }
 
 // --------------------------------------------------------------------------
@@ -108,13 +294,59 @@ mod tests {
   }
 
   #[test]
+  fn r402_a_brewing_stand_round_trips_with_its_brew() {
+    use haiku_content::{PotionBase, PotionTier, PotionType};
+    let c = content();
+    let awkward = PotionType::new(PotionBase::Awkward, PotionTier::Normal);
+    let bottle =
+      ItemStack::of(ItemKind::Potion, 1, c).with_potion(awkward, c);
+    let mut stand = BrewingStand::new();
+    stand.bottles[1] = Some(bottle);
+    stand.ingredient = Some(ItemStack::of(ItemKind::Sugar, 4, c));
+    stand.fuel = Some(ItemStack::of(ItemKind::BlazePowder, 2, c));
+    stand.fuel_uses = 7;
+    stand.brew_reagent = Some(ItemStack::of(ItemKind::Sugar, 1, c));
+    stand.brew_left = 120;
+    let e = BlockEntity::BrewingStand(Box::new(stand));
+    assert_eq!(round_trip(&e), e);
+  }
+
+  #[test]
+  fn r402_a_brewing_stand_is_empty_and_has_no_container() {
+    let c = content();
+    let e = BlockEntity::empty_for(BlockKind::BrewingStand)
+      .expect("a brewing stand keeps a stand");
+    assert!(matches!(e, BlockEntity::BrewingStand(_)));
+    assert!(e.container().is_none(), "its slots are not a chest's");
+    assert_eq!(e.fullness(c), 0, "an empty stand reads 0");
+    let mut stand = BrewingStand::new();
+    stand.fuel = Some(ItemStack::of(ItemKind::BlazePowder, 1, c));
+    let full = BlockEntity::BrewingStand(Box::new(stand));
+    assert!(full.fullness(c) > 0, "a held powder reads above 0");
+  }
+
+  #[test]
+  fn r402_a_brew_timer_without_a_brew_is_refused() {
+    let c = content();
+    let mut stand = BrewingStand::new();
+    stand.brew_left = 5;
+    let e = BlockEntity::BrewingStand(Box::new(stand));
+    let mut w = BinWriter::new();
+    e.encode(&mut w, c);
+    let bytes = w.into_bytes();
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(c);
+    assert!(BlockEntity::decode(&mut r, &mut ctx).is_err());
+  }
+
+  #[test]
   fn furnace_round_trips() {
     let c = content();
     let mut f = Furnace::new(CookingStation::BlastFurnace);
     f.fuel = Some(ItemStack::of(ItemKind::Charcoal, 9, c));
     f.burn_left = 12;
     f.burn_total = 800;
-    let e = BlockEntity::Furnace(f);
+    let e = BlockEntity::Furnace(Box::new(f));
     assert_eq!(round_trip(&e), e);
   }
 
@@ -125,17 +357,19 @@ mod tests {
     w.u8(CHEST_TAG);
     w.u32(2);
     w.bool(true);
-    w.str("resin_clump");
+    w.str("no_such_item");
     w.u8(3);
     w.u16(0);
     w.bool(false);
     w.bool(false);
+    w.u32(0);
+    w.u8(0);
     let bytes = w.into_bytes();
     let mut r = BinReader::new(&bytes);
     let mut ctx = DecodeContext::new(c);
     let e = BlockEntity::decode(&mut r, &mut ctx).expect("decodes");
     assert_eq!(e, BlockEntity::Chest(Container::new(2)));
-    assert_eq!(ctx.unknown_items, vec!["resin_clump".to_string()]);
+    assert_eq!(ctx.unknown_items, vec!["no_such_item".to_string()]);
   }
 
   #[test]
@@ -150,5 +384,155 @@ mod tests {
         value: 7,
       })
     );
+  }
+
+  #[test]
+  fn r307_dispenser_dropper_and_crafter_round_trip() {
+    let c = content();
+    let mut grid = Container::new(DISPENSER_SLOTS);
+    *grid.slot_mut(4) = Some(ItemStack::of(ItemKind::Arrow, 7, c));
+    for e in [
+      BlockEntity::Dispenser(grid.clone()),
+      BlockEntity::Dropper(grid.clone()),
+      BlockEntity::Crafter(grid.clone()),
+    ] {
+      assert_eq!(round_trip(&e), e, "{e:?}");
+    }
+  }
+
+  #[test]
+  fn r307_the_new_tags_follow_the_chest_and_furnace_tags() {
+    let c = content();
+    let bytes_of = |e: &BlockEntity| {
+      let mut w = BinWriter::new();
+      e.encode(&mut w, c);
+      w.into_bytes()
+    };
+    let grid = Container::new(DISPENSER_SLOTS);
+    assert_eq!(bytes_of(&BlockEntity::Dispenser(grid.clone()))[0], 2);
+    assert_eq!(bytes_of(&BlockEntity::Dropper(grid.clone()))[0], 3);
+    assert_eq!(bytes_of(&BlockEntity::Crafter(grid))[0], 4);
+  }
+
+  #[test]
+  fn r307_empty_for_gives_the_grid_stores_and_the_chest_stores() {
+    let dispenser = BlockEntity::empty_for(BlockKind::Dispenser);
+    let dropper = BlockEntity::empty_for(BlockKind::Dropper);
+    let crafter = BlockEntity::empty_for(BlockKind::Crafter);
+    let barrel = BlockEntity::empty_for(BlockKind::Barrel);
+    let shulker = BlockEntity::empty_for(BlockKind::ShulkerBox);
+    let chest = BlockEntity::empty_for(BlockKind::Chest);
+    assert_eq!(dispenser, Some(BlockEntity::Dispenser(Container::new(9))));
+    assert_eq!(dropper, Some(BlockEntity::Dropper(Container::new(9))));
+    assert_eq!(crafter, Some(BlockEntity::Crafter(Container::new(9))));
+    assert_eq!(barrel, Some(BlockEntity::Chest(Container::new(27))));
+    assert_eq!(shulker, Some(BlockEntity::Chest(Container::new(27))));
+    assert_eq!(chest, Some(BlockEntity::Chest(Container::new(27))));
+    assert_eq!(BlockEntity::empty_for(BlockKind::Furnace), None);
+    assert_eq!(BlockEntity::empty_for(BlockKind::Air), None);
+  }
+
+  #[test]
+  fn r307_a_furnace_has_no_container_and_a_grid_store_has_nine_slots() {
+    let station = CookingStation::Furnace;
+    let mut furnace =
+      BlockEntity::Furnace(Box::new(Furnace::new(station)));
+    assert!(furnace.container().is_none());
+    assert!(furnace.container_mut().is_none());
+    let mut crafter = BlockEntity::Crafter(Container::new(CRAFTER_SLOTS));
+    assert_eq!(crafter.container().map(Container::len), Some(9));
+    assert!(crafter.container_mut().is_some());
+  }
+
+  #[test]
+  fn r308_a_hopper_round_trips_with_its_store_and_cooldown() {
+    let c = content();
+    let mut hopper = Hopper::new();
+    *hopper.store_mut().slot_mut(1) =
+      Some(ItemStack::of(ItemKind::Stick, 9, c));
+    hopper.start_cooldown();
+    let e = BlockEntity::Hopper(hopper);
+    assert_eq!(round_trip(&e), e);
+  }
+
+  #[test]
+  fn r308_the_hopper_tag_follows_the_crafter_tag() {
+    let c = content();
+    let mut w = BinWriter::new();
+    BlockEntity::Hopper(Hopper::new()).encode(&mut w, c);
+    assert_eq!(w.into_bytes()[0], 5);
+  }
+
+  #[test]
+  fn r308_empty_for_a_hopper_gives_five_slots_and_no_cooldown() {
+    let hopper = BlockEntity::empty_for(BlockKind::Hopper);
+    assert_eq!(hopper, Some(BlockEntity::Hopper(Hopper::new())));
+    let mut e = BlockEntity::Hopper(Hopper::new());
+    assert_eq!(e.container().map(Container::len), Some(5));
+    assert!(e.container_mut().is_some(), "a hopper keeps a store");
+  }
+
+  /// A full stack of sticks, the largest stack of this test's item.
+  fn full_stick(c: &Content) -> ItemStack {
+    let max = ItemStack::of(ItemKind::Stick, 1, c).max_stack(c);
+    ItemStack::of(ItemKind::Stick, max, c)
+  }
+
+  #[test]
+  fn r364_an_empty_chest_reads_0() {
+    let e = BlockEntity::Chest(Container::new(27));
+    assert_eq!(e.fullness(content()), 0, "nothing held reads 0");
+  }
+
+  #[test]
+  fn r364_a_full_chest_reads_15() {
+    let c = content();
+    let mut chest = Container::new(27);
+    for i in 0..27 {
+      *chest.slot_mut(i) = Some(full_stick(c));
+    }
+    assert_eq!(BlockEntity::Chest(chest).fullness(c), 15, "full is 15");
+  }
+
+  #[test]
+  fn r364_a_half_full_chest_reads_8() {
+    let c = content();
+    let mut chest = Container::new(27);
+    for i in 0..14 {
+      *chest.slot_mut(i) = Some(full_stick(c));
+    }
+    // Mean fill 14 over 27, scaled to 14 and floored: 7, plus 1 held.
+    assert_eq!(BlockEntity::Chest(chest).fullness(c), 8);
+  }
+
+  #[test]
+  fn r364_any_held_item_reads_at_least_1() {
+    let c = content();
+    let mut chest = Container::new(27);
+    *chest.slot_mut(26) = Some(ItemStack::of(ItemKind::Stick, 1, c));
+    assert_eq!(BlockEntity::Chest(chest).fullness(c), 1);
+  }
+
+  #[test]
+  fn r364_a_furnace_reads_its_input_fuel_and_output_slots() {
+    let c = content();
+    let mut f = Furnace::new(CookingStation::Furnace);
+    f.fuel = Some(full_stick(c));
+    // One full slot of three: mean 1 over 3, scaled: 4, plus 1 held.
+    assert_eq!(BlockEntity::Furnace(Box::new(f)).fullness(c), 5);
+  }
+
+  #[test]
+  fn r364_a_hopper_reads_its_store() {
+    let c = content();
+    let mut hopper = Hopper::new();
+    *hopper.store_mut().slot_mut(0) = Some(full_stick(c));
+    // One full slot of five: mean 1 over 5, scaled: 2, plus 1 held.
+    assert_eq!(BlockEntity::Hopper(hopper).fullness(c), 3);
+  }
+
+  #[test]
+  fn r364_a_container_with_no_slots_reads_0() {
+    assert_eq!(BlockEntity::Chest(Container::new(0)).fullness(content()), 0);
   }
 }

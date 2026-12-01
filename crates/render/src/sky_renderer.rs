@@ -96,6 +96,19 @@ pub(crate) const KEY_Z: u64 = 0xC2B2_AE3D_27D4_EB4F;
 /// R123).
 const FRACTION_DIVISOR: f64 = 9_007_199_254_740_992.0;
 
+/// The End sky colour at the zenith, black (Spec 1.2.3 [L106], 13.1.5
+/// [L6030]).
+pub(crate) const END_SKY_COLOUR: Rgb = Rgb::from_hex(0x00_00_00);
+
+/// The End fog colour at the horizon, a very dark purple-black (APPROX:
+/// the spec names the hue, "very dark purple-black" [L106] and "near-
+/// black with a purple tint" [L6030], but gives no value; R394).
+pub(crate) const END_FOG_COLOUR: Rgb = Rgb::from_hex(0x0C_06_14);
+
+/// The star level of the End sky, full and fixed (APPROX: the spec gives
+/// a fixed star-field sky texture [L324, L6030] but no brightness; R394).
+pub(crate) const END_STAR_LEVEL: f32 = 1.0;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -243,6 +256,32 @@ impl SkyRenderer {
     let mut clock = Clock::new();
     clock.set(PANORAMA_TICK);
     self.draw(fb, &cam, &clock, 0.0, colours, 0.0);
+  }
+
+  /// Draws the End sky of one frame into `fb`: a black sky over purple
+  /// fog, with the star field and nothing else (Spec 1.8.3 [L324],
+  /// 13.1.5 [L6030], R394).
+  ///
+  /// The clock and the rain are not taken, since the End has a fixed
+  /// time and no weather (Spec 1.2.3 [L105]). Every pixel is written,
+  /// and its depth is 0 as the open sky has none.
+  pub(crate) fn draw_end(&self, fb: &mut Framebuffer, cam: &Camera) {
+    let basis = view_basis(cam);
+    let tangents = half_tangents(cam, fb.width, fb.height);
+    let width = fb.width as usize;
+    let height = fb.height as usize;
+    for py in 0..height {
+      for px in 0..width {
+        let idx = py * width + px;
+        let nx = (px as f64 + 0.5) / width as f64 * 2.0 - 1.0;
+        let ny = 1.0 - (py as f64 + 0.5) / height as f64 * 2.0;
+        let dir = pixel_ray(basis, tangents, nx, ny).normalized();
+        let t = dir.y.max(0.0).sqrt() as f32;
+        fb.color[idx] = END_FOG_COLOUR.lerp(END_SKY_COLOUR, t).to_u32();
+        fb.depth[idx] = 0.0;
+      }
+    }
+    self.draw_stars(fb, cam, basis, tangents, END_STAR_LEVEL);
   }
 
   /// Splats every star that is in view and not behind a cloud.
@@ -489,5 +528,59 @@ mod tests {
   fn cloud_cells_are_stable_for_a_point() {
     let p = Vec3::new(13.0, CLOUD_HEIGHT, -7.0);
     assert_eq!(cloud_cell_present(p), cloud_cell_present(p));
+  }
+
+  /// A camera at the origin looking along +z, for the End sky tests.
+  fn end_camera() -> Camera {
+    Camera {
+      eye: Vec3::new(0.0, 0.0, 0.0),
+      yaw: 0.0,
+      pitch: 0.0,
+      roll: 0.0,
+      fov_y_degrees: 70.0,
+      near: 0.05,
+      far: 512.0,
+    }
+  }
+
+  #[test]
+  fn r394_the_end_sky_is_black_over_purple_black_fog() {
+    // Spec 1.2.3 [L106] and 13.1.5 [L6030]: the sky is black and the
+    // fog is a very dark purple-black (the value is APPROX).
+    assert_eq!(END_SKY_COLOUR, Rgb::from_hex(0x00_00_00));
+    let fog = END_FOG_COLOUR;
+    assert!(fog.r > fog.g && fog.b > fog.g, "the End fog is not purple");
+    assert!(fog.r.max(fog.g).max(fog.b) <= 0x1F, "the End fog is bright");
+  }
+
+  #[test]
+  fn r394_the_end_sky_pixels_are_fog_to_black_or_star_white() {
+    // No sun, moon, glow, cloud, or daylight blue can show: every
+    // pixel is a star or no brighter than the fog.
+    let mut fb = Framebuffer::new(64, 36);
+    SkyRenderer::new(false).draw_end(&mut fb, &end_camera());
+    let fog = END_FOG_COLOUR;
+    let mut stars = 0;
+    for &px in &fb.color {
+      let c = Rgb::from_hex(px & 0x00_FF_FF_FF);
+      if c == WHITE {
+        stars += 1;
+      } else {
+        assert!(
+          c.r <= fog.r && c.g <= fog.g && c.b <= fog.b,
+          "pixel {:06X} is brighter than the End fog",
+          px & 0x00_FF_FF_FF
+        );
+      }
+    }
+    assert!(stars > 0, "the End sky shows no stars");
+  }
+
+  #[test]
+  fn r394_the_end_sky_writes_no_depth() {
+    // The open sky has no depth, so terrain drawn later covers it.
+    let mut fb = Framebuffer::new(32, 18);
+    SkyRenderer::new(true).draw_end(&mut fb, &end_camera());
+    assert!(fb.depth.iter().all(|&d| d == 0.0));
   }
 }

@@ -16,6 +16,10 @@ crate gates pass; DEFER rows are `deferred`; Reference-only rows and
 rows with owner "-" are `n/a`. The table is complete when no row is
 `pending`.
 
+> **2026-12-01, user ruling:** every DEFER family is lifted (R360), and the
+> wave order below (W1 to W6) is set aside. Work follows dependencies. A row
+> marked DEFER is planned work now.
+
 ## Section 1: world, time, weather, light
 
 | Spec sections | Scope label | Owning crate | Wave | Status |
@@ -36,7 +40,8 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 1.10.5 (game rules relevant to world creation) | MUST | haiku_world | W2 | done |
 | 1.9 (world border, simple clamp) | SHOULD | haiku_content, haiku_world, haiku_player, haiku_save, haiku_game | W5 | pending |
 | 1.11 (interactions summary; its rules are owned by the rows they summarize, R62) | Reference only | - | - | n/a |
-| 1.2.2 to 1.2.5; 1.3.1 to 1.3.7; 1.8.3, 1.8.4; 1.10.2 to 1.10.4 and 2.1.2 (presets, superflat; R43) | DEFER | - | - | deferred |
+| 1.2.2 (the Nether); 1.3.1 to 1.3.5 (Nether Portal travel, R249) | MUST (user request, R249) | haiku_core, haiku_content, haiku_world, haiku_gen, haiku_save, haiku_game, haiku_render | W6 | done |
+| 1.2.3 to 1.2.5; 1.3.6, 1.3.7; 1.8.3, 1.8.4; 1.10.2 to 1.10.4 and 2.1.2 (presets, superflat; R43) | DEFER | - | - | deferred |
 
 ## Section 2: terrain generation
 
@@ -54,13 +59,14 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 2.10.1 to 2.10.4 (grass, flowers, plants, mushrooms, trees) | MUST (APPROX allowed) | haiku_gen | W3 | pending |
 | 2.12 (placement order) | MUST | haiku_gen | W3 | pending |
 | 2.9.2 (ravines, carvers); 2.10.5 (lakes, springs, disks, boulders); 2.11 (underground features) | SHOULD | haiku_gen | W3 | pending |
-| 2.13 (Nether and End generation) | DEFER | - | - | deferred |
+| 2.13 (Nether generation, R249) | MUST (user request, R249) | haiku_gen | W6 | done |
+| 2.13 (End generation) | DEFER | - | - | deferred |
 
 ## Section 3: generated structures
 
 | Spec sections | Scope label | Owning crate | Wave | Status |
 |---|---|---|---|---|
-| 3.1 to 3.19 (all structures) | DEFER | - | - | deferred |
+| 3.1 to 3.19 (all structures) | LIFTED (user request, the structure deferral is lifted; each structure is planned in its own unit, and rows that need mobs, villagers, or the End stay DEFER) | haiku_gen, haiku_world, haiku_content | W6 | in progress |
 
 ## Section 4: blocks
 
@@ -99,7 +105,8 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 5.13.3 (powder snow) | MUST | haiku_player | W3 | pending |
 | 5.13.5 (magma block and soul sand) | MUST | haiku_player | W3 | pending |
 | 5.3.5 (bubble columns); 5.13.1 (sponge); 5.13.4 (cauldrons, campfires) | SHOULD | haiku_content, haiku_world, haiku_player, haiku_mobs, haiku_render | W5 | pending |
-| 5.7 to 5.12 (signals, pistons, dispensers, hoppers, rails); 5.13.6; 5.14 (read only) | DEFER | - | - | deferred |
+| 5.7 to 5.12 (signals, pistons, dispensers, hoppers, rails) | LIFTED (user request); built in R300 to R311 with gaps stated in each row (sculk, lightning, targets, geysers, doors, and the entity-driven parts not yet wired) | haiku_world, haiku_game, haiku_content, haiku_items, haiku_player | W6 | in progress |
+| 5.13.6; 5.14 (read only) | DEFER | - | - | deferred |
 
 ## Section 6: items
 
@@ -131,7 +138,8 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 7.4.1, 7.4.4 (furnace, blast furnace, smoker behaviour) | MUST | haiku_items | W2 | done |
 | 7.4.2, 7.4.3 (fuel values, smelting recipes) | MUST | haiku_content | W1 | done |
 | 7.7.1 to 7.7.3 (anvil combining and repairing) | SHOULD | haiku_items, haiku_player, haiku_game | W5 | pending |
-| 7.2.4; 7.3; 7.4.4 (campfire); 7.5; 7.6; 7.7 (renaming); 7.8; 7.9; 7.10; 7.11, 7.12; 7.13 (read only) | DEFER | - | - | deferred |
+| 7.9 (enchanting table, bookshelf power, offers, purchase; enchantments R330 to R335) | LIFTED (user request); built with the effects listed as gaps in R335 | haiku_items, haiku_game, haiku_player | W6 | in progress |
+| 7.2.4; 7.3; 7.4.4 (campfire); 7.5; 7.6; 7.7 (renaming); 7.8; 7.10; 7.11, 7.12; 7.13 (read only) | DEFER | - | - | deferred |
 
 ## Section 8: creatures and entities
 
@@ -250,7 +258,7 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 13.4.1 to 13.4.3, 13.4.5, 13.4.6 (primitive entity models, damage flash, built-in bitmap font) | MUST | haiku_render | W5 | pending |
 | 13.6.1 (sky, fog, lighting code paths) | MUST | haiku_render | W5 | pending |
 | 13.2 (slab, stair models); 13.3; 13.4.4; 13.5 (break, smoke, flame); 13.6.2 (underwater tint) | SHOULD | haiku_world, haiku_render, haiku_craft | W6 | pending |
-| 13.5 (other particles); 13.6.2 (other post-processing); 13.7 (all audio) | DEFER | - | - | deferred |
+| 13.5 (other particles); 13.6.2 (other post-processing); 13.7 (all audio except the sounds of R378 to R380: volumes, attenuation, captions, music, loops, device picker, other sound events) | DEFER | - | - | deferred |
 
 ## Section 14: glossary and front matter
 

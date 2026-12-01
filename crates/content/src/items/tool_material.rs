@@ -93,6 +93,16 @@ impl ToolMaterial {
     self.def().speed
   }
 
+  /// Enchantability of the material's tools and swords (Spec 6.1.4,
+  /// 6.2.1).
+  ///
+  /// # Panics
+  ///
+  /// When the table has no row for the material.
+  pub fn enchantability(self) -> u8 {
+    self.def().enchantability
+  }
+
   /// Attack damage bonus (Spec 6.2.1).
   ///
   /// # Panics

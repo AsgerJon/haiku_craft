@@ -27,6 +27,11 @@ pub enum SlotRef {
   /// The stonecutter output: one use of the chosen conversion; take
   /// only (Spec 7.3, L5531).
   StonecutterOutput,
+  /// The enchanting table's item slot: one enchantable item, not a
+  /// stack (Spec 7.9.2). Not an output.
+  EnchantItem,
+  /// The enchanting table's Lapis Lazuli slot: Lapis only (Spec 7.9.3).
+  EnchantLapis,
   /// A chest slot.
   Container {
     /// Index into `Menu::targets`; 0 is the top chest.
@@ -34,12 +39,50 @@ pub enum SlotRef {
     /// Slot of that chest, 0 to 26.
     index: usize,
   },
+  /// The anvil's left input: the item worked on (Spec 7.7; R401).
+  AnvilLeft,
+  /// The anvil's right input: the material, the sacrifice, or an
+  /// enchanted book (Spec 7.7; R401).
+  AnvilRight,
+  /// The anvil's result; take only (Spec 7.7; R401).
+  AnvilResult,
+  /// The smithing table's template slot (Spec 7.5; R401).
+  SmithTemplate,
+  /// The smithing table's base slot: the item upgraded (Spec 7.5; R401).
+  SmithBase,
+  /// The smithing table's addition slot: the Netherite Ingot (Spec 7.5;
+  /// R401).
+  SmithAddition,
+  /// The smithing table's result; take only (Spec 7.5; R401).
+  SmithResult,
   /// The furnace input slot.
   FurnaceInput,
   /// The furnace fuel slot; fuel items only.
   FurnaceFuel,
   /// The furnace output slot; take only.
   FurnaceOutput,
+  /// One bottle slot of a brewing stand, 0 to 2 (Spec 7.6.1; R402). It
+  /// takes a potion.
+  BrewBottle(usize),
+  /// The brewing stand's ingredient slot: one reagent (Spec 7.6.1; R402).
+  BrewIngredient,
+  /// The brewing stand's fuel slot: Blaze Powder only (Spec 7.6.1; R402).
+  BrewFuel,
+  /// The grindstone's top input: an item to combine or disenchant (Spec
+  /// 7.8, L5527; R403).
+  GrindTop,
+  /// The grindstone's bottom input (Spec 7.8, L5527; R403).
+  GrindBottom,
+  /// The grindstone's result; take only (Spec 7.8; R403).
+  GrindResult,
+  /// The cartography table's map input: one filled map (Spec L5530,
+  /// L2867; R403).
+  CartMap,
+  /// The cartography table's other input: blank maps, or paper (Spec
+  /// L5530; R403).
+  CartOther,
+  /// The cartography table's result; take only (Spec L5530; R403).
+  CartResult,
 }
 
 // --------------------------------------------------------------------------

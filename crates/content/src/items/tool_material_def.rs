@@ -30,6 +30,8 @@ pub struct ToolMaterialDef {
   pub attack_bonus: f32,
   /// The highest tier the material harvests (L2415-L2418).
   pub tier: HarvestTier,
+  /// Enchantability of the material's tools and swords (L2405-L2411).
+  pub enchantability: u8,
 }
 
 // --------------------------------------------------------------------------

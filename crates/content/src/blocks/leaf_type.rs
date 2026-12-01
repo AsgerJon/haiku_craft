@@ -16,7 +16,9 @@ use crate::WoodType;
 
 /// One leaf block of Spec 4.4.6 (L1675).
 ///
-/// Poplar has three leaf colours; Azalea leaves are absent (R75).
+/// Poplar has three leaf colours. Azalea and Flowering Azalea leaves came
+/// with the azalea trees of the underground (L818), which grow from an Oak
+/// log (R218).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LeafType {
   /// Oak Leaves (L1675).
@@ -43,6 +45,10 @@ pub enum LeafType {
   OrangePoplar,
   /// Yellow Poplar Leaves (L1675).
   YellowPoplar,
+  /// Azalea Leaves (L1675, L818). The azalea tree grows from an Oak log.
+  Azalea,
+  /// Flowering Azalea Leaves (L1675, L818).
+  FloweringAzalea,
 }
 
 // --------------------------------------------------------------------------
@@ -51,7 +57,7 @@ pub enum LeafType {
 
 impl LeafType {
   /// Every member in declaration order.
-  pub const ALL: [LeafType; 12] = [
+  pub const ALL: [LeafType; 14] = [
     LeafType::Oak,
     LeafType::Spruce,
     LeafType::Birch,
@@ -64,6 +70,8 @@ impl LeafType {
     LeafType::RedPoplar,
     LeafType::OrangePoplar,
     LeafType::YellowPoplar,
+    LeafType::Azalea,
+    LeafType::FloweringAzalea,
   ];
 
   /// The snake_case name used in block and item names.
@@ -81,6 +89,8 @@ impl LeafType {
       LeafType::RedPoplar => "red_poplar",
       LeafType::OrangePoplar => "orange_poplar",
       LeafType::YellowPoplar => "yellow_poplar",
+      LeafType::Azalea => "azalea",
+      LeafType::FloweringAzalea => "flowering_azalea",
     }
   }
 
@@ -101,6 +111,7 @@ impl LeafType {
       LeafType::RedPoplar
       | LeafType::OrangePoplar
       | LeafType::YellowPoplar => WoodType::Poplar,
+      LeafType::Azalea | LeafType::FloweringAzalea => WoodType::Oak,
     }
   }
 }
@@ -115,7 +126,7 @@ mod tests {
 
   #[test]
   fn spec_4_4_6_every_wood_has_leaves() {
-    for wood in WoodType::ALL {
+    for wood in WoodType::WITH_LEAVES {
       assert!(LeafType::ALL.iter().any(|l| l.wood() == wood), "{wood:?}");
     }
   }

@@ -101,8 +101,7 @@ impl MiningState {
   ///
   /// APPROX: the spec gives the haste, fatigue, submerged and airborne
   /// constants but infers their use (L1818). The submerged exception
-  /// for suitable gear is absent because enchantments are deferred
-  /// (architecture R6).
+  /// for suitable gear is absent: Aqua Affinity is a gap (R335).
   ///
   /// # Panics
   ///

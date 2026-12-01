@@ -1,15 +1,18 @@
 //! Arrow: a flying or stuck arrow (Spec 8.10.6, 10.6.1, 6.6.2).
 //!
-//! `tick` flies the arrow. It returns the entity the arrow struck this
-//! tick; the store then hurts that entity with `impact_damage`, and
-//! removes the arrow. A stuck arrow stays in its block and `tick` only
-//! counts it. The store removes a stuck arrow once `expired` is true,
-//! and removes it when `try_pickup` returns true.
+//! `tick` flies the arrow on the shared projectile body (R366, `projectile`
+//! module), under `ARROW_RULES`. It returns what the arrow met this tick.
+//! An entity struck is hurt by the store with `impact_damage`, and the
+//! arrow is removed. A block hit sticks the arrow, and the store reports
+//! the block to the world (`World::projectile_hit`). A stuck arrow stays
+//! in its block and `tick` only counts it. The store removes a stuck arrow
+//! once `expired` is true, and removes it when `try_pickup` returns true.
 //!
-//! The arrow point is the centre of its box. Enchantments are absent:
-//! Power, Punch, Piercing, and Flame do not change damage, pierce, or
-//! fire (enchanting is out of v1, R98). Tipped arrows (potions) and the
-//! Breeze deflection are absent too, since neither is in v1 (R98).
+//! The arrow point is the centre of its box. Power is applied from the
+//! `power` level the shot carries (R335), but no bow in the game fires
+//! yet, so every shot carries 0. Punch, Piercing, and Flame do not
+//! change the arrow (R335 gaps). Tipped arrows (potions) and the Breeze
+//! deflection are absent too, since neither is in v1 (R98).
 //! Spec 6.6.2 says arrows vanish 1200 ticks after spawning, while 8.10.6
 //! says 1200 ticks after landing; we follow 8.10.6 (R99).
 
@@ -17,13 +20,14 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockKind, Content, ItemKind};
-use haiku_core::{Aabb, BlockPos, EntityId, Rng, Vec3};
+use haiku_content::{BlockKind, Content, Enchantment, ItemKind};
+use haiku_core::{Aabb, BlockPos, EntityId, Rng};
 use haiku_items::ItemStack;
 use haiku_player::{Body, BodyParams, GameMode, Player};
-use haiku_world::{FluidMode, World};
+use haiku_world::World;
 
 use crate::item_entity::kind_at;
+use crate::projectile::{fly, Ballistics, FlightStep};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -40,6 +44,16 @@ const WATER_DRAG: f64 = 0.6;
 
 /// Ticks a stuck arrow stays after it lands (L3838).
 pub const STUCK_LIFE: u32 = 1_200;
+
+/// The flight rules of an arrow (L3838, L2211; R366). An arrow is
+/// pickup-style, so a target it hits stays powered for 20 ticks (L2211).
+pub(crate) const ARROW_RULES: Ballistics = Ballistics {
+  gravity: GRAVITY,
+  air_drag: AIR_DRAG,
+  water_drag: WATER_DRAG,
+  pickup_style: true,
+  stuck_life: STUCK_LIFE,
+};
 
 /// Base damage per unit of speed (L2604).
 pub const BASE_DAMAGE: f64 = 2.0;
@@ -77,6 +91,8 @@ pub struct Arrow {
   pub pickup: bool,
   /// Whether the arrow sets its victim alight (L4755).
   pub burning: bool,
+  /// The Power level the shot carries, 0 for none (L4854, R335).
+  pub power: u8,
 }
 
 // --------------------------------------------------------------------------
@@ -100,7 +116,21 @@ impl Arrow {
       stuck_ticks: 0,
       pickup,
       burning,
+      power: 0,
     }
+  }
+
+  /// The arrow with the Power level `level` (L4854, R335). A bow passes
+  /// its Power on the shot; level 0 is no Power.
+  ///
+  /// # Panics
+  ///
+  /// When `level` is above the maximum of Power, 5 (L4854).
+  pub fn with_power(mut self, level: u8) -> Arrow {
+    let max = Enchantment::Power.max_level();
+    assert!(level <= max, "Power has levels 1 to {max}, not {level}");
+    self.power = level;
+    self
   }
 
   /// The body parameters of an arrow (L3838, R97).
@@ -118,11 +148,14 @@ impl Arrow {
 
   /// The damage of a hit at the arrow's current speed (L2604, L4753).
   ///
-  /// It is the speed in blocks per tick times 2, rounded up. A critical
-  /// arrow adds a whole number from 0 up to, but not including,
-  /// `damage / 2 + 2` (L4754).
+  /// It is the speed in blocks per tick times the base damage, 2 plus
+  /// the Power points (L4753, L4854), rounded up. A critical arrow adds
+  /// a whole number from 0 up to, but not including, `damage / 2 + 2`
+  /// (L4754).
   pub fn impact_damage(&self, body: &Body, rng: &mut Rng) -> f32 {
-    let base = (body.velocity.length() * BASE_DAMAGE).ceil();
+    let base_points = BASE_DAMAGE
+      + f64::from(Enchantment::power_points(self.power));
+    let base = (body.velocity.length() * base_points).ceil();
     let total = if self.critical {
       let spread = ((base / 2.0) + 2.0).ceil() as u32;
       base + f64::from(rng.below(spread))
@@ -133,70 +166,41 @@ impl Arrow {
   }
 
   /// Whether a stuck arrow has outlived its life and must be removed
-  /// (L3838).
+  /// (L3838; the life is `ARROW_RULES.stuck_life`, R366).
   pub fn expired(&self) -> bool {
-    self.stuck.is_some() && self.stuck_ticks > STUCK_LIFE
+    self.stuck.is_some() && self.stuck_ticks > ARROW_RULES.stuck_life
   }
 
-  /// Flies the arrow by one tick and returns the entity it struck.
+  /// Flies the arrow by one tick and reports what it met (R366).
   ///
   /// `targets` lists the boxes of entities that can be hit, with their
-  /// ids. The owner is never hit. A struck entity returns `Some` and the
-  /// arrow must then be removed by the store after the hit. A block hit
-  /// sticks the arrow and returns `None`. Otherwise the arrow moves,
-  /// drags (L3838, L4757), and falls (L3838).
+  /// ids. The owner is never hit. A struck entity returns `Struck`, and
+  /// the arrow must then be removed by the store after the hit. A block
+  /// hit sticks the arrow at the hit point and returns `Blocked`, and the
+  /// store then reports the block to the world. A stuck arrow only counts
+  /// its time and returns `Flying`. Otherwise the arrow moves, drags
+  /// (L3838, L4757), and falls (L3838).
   pub(crate) fn tick(
     &mut self,
     body: &mut Body,
     w: &World,
     targets: &[(EntityId, Aabb)],
-  ) -> Option<EntityId> {
+  ) -> FlightStep {
     if self.stuck.is_some() {
       self.stuck_ticks += 1;
-      return None;
+      return FlightStep::Flying;
     }
     body.update_fluids(w);
-    let from = body.aabb().center();
-    let velocity = body.velocity;
-    let to = from + velocity;
-    let len = velocity.length();
-    let cell = BlockPos::containing(from);
+    let cell = BlockPos::containing(body.aabb().center());
     if matches!(kind_at(w, cell), Some(BlockKind::Fire)) {
       self.burning = true;
     }
-    let block = w.raycast(from, to, FluidMode::Ignore);
-    let block_dist = block.as_ref().map(|hit| (hit.point - from).length());
-    let mut struck: Option<(f64, EntityId)> = None;
-    for &(id, aabb) in targets {
-      if self.owner == Some(id) {
-        continue;
-      }
-      if let Some((t, _)) = aabb.ray(from, to) {
-        let d = t * len;
-        if struck.is_none_or(|(best, _)| d < best) {
-          struck = Some((d, id));
-        }
-      }
-    }
-    if let Some((d, id)) = struck {
-      if block_dist.is_none_or(|b| d <= b) {
-        return Some(id);
-      }
-    }
-    if let Some(hit) = block {
-      body.pos = body.pos + (hit.point - from);
-      body.velocity = Vec3::ZERO;
+    let step = fly(body, w, &ARROW_RULES, self.owner, targets);
+    if let FlightStep::Blocked(hit) = step {
       self.stuck = Some(hit.pos);
       self.stuck_ticks = 0;
-      return None;
     }
-    body.prev_pos = body.pos;
-    body.pos = body.pos + velocity;
-    let drag = if body.in_water { WATER_DRAG } else { AIR_DRAG };
-    let v = velocity * drag;
-    body.velocity = Vec3::new(v.x, v.y - GRAVITY, v.z);
-    orient(body);
-    None
+    step
   }
 
   /// Gives the arrow to a player who touches it, and returns true when
@@ -225,17 +229,6 @@ impl Arrow {
   }
 }
 
-/// Points the body along its velocity (rendering only).
-///
-/// The angles follow `Vec3::from_angles`, so a body facing its velocity
-/// reads back the same direction.
-fn orient(body: &mut Body) {
-  let v = body.velocity;
-  let horizontal = v.horizontal_length();
-  body.yaw = (-v.x).atan2(v.z).to_degrees() as f32;
-  body.pitch = (-v.y).atan2(horizontal).to_degrees() as f32;
-}
-
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -245,7 +238,20 @@ mod tests {
   use haiku_core::{Rng, Vec3};
   use haiku_player::Body;
 
-  use super::Arrow;
+  use super::{Arrow, ARROW_RULES};
+
+  #[test]
+  fn r366_an_arrow_flies_on_the_spec_rules() {
+    // [L3838]: gravity 0.05, drag 0.99 in air and 0.6 in water.
+    assert_eq!(ARROW_RULES.gravity, 0.05);
+    assert_eq!(ARROW_RULES.air_drag, 0.99);
+    assert_eq!(ARROW_RULES.water_drag, 0.6);
+    assert_eq!(ARROW_RULES.stuck_life, 1_200);
+    // [L2211]: an arrow holds a target for the pickup-style 20 ticks.
+    // The flag is a compile-time constant, so it is checked at compile
+    // time; a false flag stops the build rather than the test.
+    const { assert!(ARROW_RULES.pickup_style, "an arrow is pickup-style") };
+  }
 
   fn moving(speed: f64) -> Body {
     let mut body = Body::new(Vec3::ZERO, Arrow::body_params());
@@ -259,6 +265,23 @@ mod tests {
     let mut rng = Rng::new(3);
     let dmg = arrow.impact_damage(&moving(3.0), &mut rng);
     assert_eq!(dmg, 6.0);
+  }
+
+  #[test]
+  fn r335_power_adds_to_the_base_before_the_speed_multiplies_it() {
+    // [L4753]: Power V at speed 3 is (2 + 3) times 3, i.e. 15.
+    let arrow = Arrow::new(None, false, false, false, false).with_power(5);
+    let mut rng = Rng::new(3);
+    assert_eq!(arrow.impact_damage(&moving(3.0), &mut rng), 15.0);
+    // Power I adds 1: (2 + 1) times 3 is 9.
+    let one = Arrow::new(None, false, false, false, false).with_power(1);
+    assert_eq!(one.impact_damage(&moving(3.0), &mut rng), 9.0);
+  }
+
+  #[test]
+  #[should_panic(expected = "Power has levels 1 to 5, not 6")]
+  fn r335_a_power_above_five_is_refused() {
+    Arrow::new(None, false, false, false, false).with_power(6);
   }
 
   #[test]

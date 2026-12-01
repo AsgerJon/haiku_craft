@@ -30,7 +30,7 @@ Supporting rules for rows other crates own (labels from coverage):
 | 10.2.3 step A | MUST | `ArmorStats::reduce`, `ArmorStats::wear` (max(1, floor(a / 4))) | haiku_player |
 | 11.9 | MUST | `decode_slot` removes stacks of unknown items and records the name in `DecodeContext::unknown_items` (R13) | haiku_save |
 | 12.4 | MUST | `Menu`: slot order, slot rules, every gesture of [L5516] | haiku_game |
-| 4.4.12 | MUST | chest and furnace contents; `Container::take_all` and `BlockEntities::remove` for the spill ([L1743], inferred) | haiku_content (data); haiku_game routes the spill |
+| 4.4.12 | MUST | shulker box contents ride on the dropped item (L1712, L1741, R247; `drops_with_contents`), and a placed box restores them (APPROX, R247); chest and furnace contents still spill (`Container::take_all` and `BlockEntities::remove`, [L1743], inferred) | haiku_content (data); haiku_game routes the spill and the explosion; haiku_player places the box |
 
 ## APPROX deviations and own rules
 
@@ -87,15 +87,38 @@ The spec is silent on these details; each rule is ours.
 - Armor wear rounds the quarter down ([L4672] calls the conversion
   inferred).
 - Disk layout (architecture section 7 leaves it to the crate): a
-  slot is a presence flag, the item name, count `u8`, damage `u16`,
-  and an optional stew effect (a fixed per-effect code `u8` plus
-  ticks `u32`). Decoding rejects a count of 0 or above the max
-  stack, damage on an item without durability or at its durability,
-  and a stew effect on any item but Suspicious Stew. A container is
+  slot is a tag (0 empty, 1 stack, 2 stack with shulker contents,
+  R247; tags 0 and 1 are the old presence flag; 3 stack with
+  enchantments, R331), the item name, count `u8`, damage `u16`, and an
+  optional stew effect (a fixed per-effect code `u8` plus ticks `u32`).
+  Every non-empty slot then carries an optional custom name (a `bool`,
+  and a string of 1 to 50 characters when set) and the prior-work value
+  (a `u32`, zero for a fresh item; R401), before any contents or
+  enchantments. Tag 2 adds the contents: a `u32` count of 27 and 27
+  slots, read as no
+  contents when all are empty. Tag 3 adds the enchantments (R331): a
+  `u8` count of at least 1, then that many pairs of an enchantment code
+  `u8` (the 7.7 table order, 0 to 42, fixed by `enchant_code`) and a
+  level `u8`. Tag 4 is a potion (R402): the plain layout, then one
+  `u8` potion type code (base index times 3 plus tier index, APPROX,
+  `PotionType::code`) after any enchantments. A potion item needs tag 4
+  and a potion type, and no other item takes one. Decoding rejects a tag
+  outside 0 to 4, a count of 0 or
+  above the max stack, damage on an item without durability or at its
+  durability, a stew effect on any item but Suspicious Stew, contents
+  on an item that is not a shulker box, and an enchanted slot that
+  lists no enchantment, an unknown code, a level outside 1 to the
+  maximum, an enchantment the item cannot take, or a repeat or a
+  conflict. A container is
   a `u32` slot count (at most 54) and its slots; a furnace is a
   station code, three slots, `burn_left`, `burn_total`, `progress`,
-  and `xp_credit`; a block entity is a tag (0 chest, 1 furnace) and
-  its record.
+  and `xp_credit`; a block entity is a tag (0 chest, 1 furnace, 2
+  dispenser, 3 dropper, 4 crafter, 5 hopper, 6 brewing stand; R307,
+  R308, R402) and its record. The three R307 tags hold a chest's
+  container layout. A brewing stand is three bottle slots, the
+  ingredient, the fuel, `fuel_uses` as a `u8`, the running brew's
+  reagent (a slot, or none), and `brew_left` as a `u32`; it is refused
+  when its brew time is above 400 or disagrees with its reagent.
 
 ## DEFER and absent items
 
@@ -109,8 +132,10 @@ The spec is silent on these details; each rule is ours.
   recipes, including grid repair (7.2.4); campfire cooking (7.4.4):
   DEFER.
 - Screens of 12.4 other than inventory, crafting table, furnace
-  family, and chest; the recipe book (12.4.3); locked and named
-  containers: DEFER.
+  family, and chest; locked and named containers: DEFER.
+- The recipe book (12.4.3, 7.10): the unlock state and the listing
+  are built (R404, `recipe_book_state.rs`). Its widget, the category
+  tabs, and the unlock toast (12.5.10) are DEFER.
 - SHOULD members of section 3.12 are not added yet: the anvil
   (`MenuKind::Anvil`, `Menu::anvil`, `SlotRef::AnvilLeft`,
   `AnvilRight`, `AnvilResult`; 7.7) and the creative inventory
@@ -122,12 +147,17 @@ The spec is silent on these details; each rule is ours.
 All items are re-exported from the crate root; no item beyond
 section 3.5 is public.
 
-- Stacks: `ItemStack` (new, of, def, max_stack, stacks_with, split,
-  wear, encode_slot, decode_slot).
+- Stacks: `ItemStack` (new, of, def, max_stack, is_shulker_box,
+  stacks_with, split, with_contents, take_contents, with_enchants
+  (R331), wear, encode_slot,
+  decode_slot).
+- Breaks: `drops_with_contents` (the drops of a broken block with its
+  block entity's contents; R247).
 - Inventories: `PlayerInventory` (HOTBAR 0..9, MAIN 9..36, ARMOR
   36..40 head to feet, OFFHAND 40; slot, slot_mut, hand, hand_mut,
   equipment, insert, count, find, remove, take_all; `ContentCodec`),
-  `Container` (new, len, is_empty, slot, slot_mut, take_all),
+  `Container` (new, from_slots, into_slots, len, is_empty, slot,
+  slot_mut, take_all),
   `EquipmentSlot::for_piece`, `Hand`.
 - Crafting: `CraftingGrid` (new, cell, cell_mut, find_match, consume,
   take_all), `CraftMatch`.
@@ -139,6 +169,21 @@ section 3.5 is public.
 - Menus: `Menu` (inventory, crafting_table, furnace, chest, slots,
   stack, click, close), `MenuKind`, `SlotRef`, `ClickAction`,
   `ClickResult`.
+- Enchanting table (Spec 7.9, R333): `Menu::enchanting(shelves,
+  seed)` with `EnchantState` (the item slot, the Lapis slot, and the
+  three offers from R332). `ClickAction::Enchant { offer }` buys an
+  offer: it spends the Lapis and enchants the item. The levels are
+  paid by the game (`buy_enchant`, crates/game/src/container_input.rs).
+  The enchantment seed moves on each purchase; it lives on the session.
+- Anvil (Spec 7.7, R401): `Menu::anvil(pos)` with left and right inputs,
+  a result, and a name box (`Menu::set_anvil_name`). `plan_anvil`
+  (`anvil_plan.rs`) gives the cost and the result: repair with the
+  material, combine, enchantment merge, rename, prior work, and the 40
+  limit. A take (`ClickResult::levels`, paid by the game) consumes the
+  inputs; `anvil_wear` asks the game to wear the anvil.
+- Smithing Table (Spec 7.5, R401): `Menu::smithing_table(pos)` with a
+  template, base, and addition; `SmithState::result` gives the netherite
+  upgrade only. Trims are not built.
 - Armor: `ArmorStats` (of, reduce, wear).
 
 Fail-fast rules: a stack of 0 or above its max stack, a split that

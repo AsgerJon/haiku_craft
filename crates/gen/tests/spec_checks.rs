@@ -763,18 +763,30 @@ fn spec_2_8_2_emerald_mountain_only() {
       emerald = true;
     }
   });
-  // Spec lists Windswept biomes among emerald hosts; v1 has one of
-  // them, Windswept Hills, which is the only host this checker allows.
-  let mut windswept = false;
+  // L750: emerald occurs only in the mountain biomes, which are the ten
+  // this checker allows (R370 widened the list from Windswept Hills).
+  let mountain = [
+    Biome::Meadow,
+    Biome::CherryGrove,
+    Biome::Grove,
+    Biome::SnowySlopes,
+    Biome::FrozenPeaks,
+    Biome::JaggedPeaks,
+    Biome::StonyPeaks,
+    Biome::WindsweptHills,
+    Biome::WindsweptGravellyHills,
+    Biome::WindsweptForest,
+  ];
+  let mut has_mountain = false;
   for lx in 0..16u8 {
     for lz in 0..16u8 {
-      if chunk.biome(lx, lz) == Biome::WindsweptHills {
-        windswept = true;
+      if mountain.contains(&chunk.biome(lx, lz)) {
+        has_mountain = true;
       }
     }
   }
   let mut bad = Vec::new();
-  if emerald && !windswept {
+  if emerald && !has_mountain {
     bad.push("emerald in a chunk with no mountain biome".to_string());
   }
   check("2.8.2 emerald only in mountain biomes", 1, &bad);

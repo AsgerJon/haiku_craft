@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockStateId, MobKind};
+use haiku_content::{BlockStateId, MobKind, ThrownKind};
 use haiku_core::{BlockPos, EntityId, Vec3};
 use haiku_items::{Hand, ItemStack};
 
@@ -22,6 +22,23 @@ use crate::melee_hit::MeleeHit;
 /// step 10). Events come out in emission order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerEvent {
+  /// A thrown item of `kind` was thrown from `pos` at `velocity` (L2610;
+  /// R367). The launch speed is the pearl's (APPROX).
+  Thrown {
+    /// The item thrown.
+    kind: ThrownKind,
+    /// Where the item starts: the player's eye.
+    pos: Vec3,
+    /// The launch velocity in blocks per tick.
+    velocity: Vec3,
+  },
+  /// An ender pearl was thrown from `pos` at `velocity` (L3843).
+  PearlThrown {
+    /// Where the pearl starts: the player's eye.
+    pos: Vec3,
+    /// The launch velocity in blocks per tick.
+    velocity: Vec3,
+  },
   /// A block was broken. `drops` include the contents of a block
   /// entity the player removed (R48).
   BlockBroken {
@@ -32,7 +49,8 @@ pub enum PlayerEvent {
     /// The experience points it releases.
     xp: u32,
   },
-  /// A block was placed; the session needs no route for it.
+  /// A block was placed from the held item (R380). The session plays its
+  /// sound and routes nothing else.
   BlockPlaced {
     /// The position of the new block.
     pos: BlockPos,

@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 
 use haiku_content::Content;
 
+use crate::lod::Lod;
 use crate::mesh_builder::MeshBuilder;
 use crate::section_mesh::SectionMesh;
 use crate::section_snapshot::SectionSnapshot;
@@ -34,8 +35,9 @@ const MAX_THREADS: usize = 4;
 // Types
 // --------------------------------------------------------------------------
 
-/// One snapshot to mesh, with its smooth lighting setting.
-type Job = (SectionSnapshot, bool);
+/// One snapshot to mesh, with its smooth lighting setting and its level of
+/// detail (R365).
+type Job = (SectionSnapshot, bool, Lod);
 
 /// A pool of mesh threads fed from one job channel (architecture 6).
 ///
@@ -105,7 +107,8 @@ impl MeshWorkers {
     self.in_flight
   }
 
-  /// Queues `snapshot` for meshing with the given smooth lighting setting.
+  /// Queues `snapshot` for meshing with the given smooth lighting setting
+  /// and level of detail (R365).
   ///
   /// # Panics
   ///
@@ -114,10 +117,11 @@ impl MeshWorkers {
     &mut self,
     snapshot: SectionSnapshot,
     smooth_lighting: bool,
+    lod: Lod,
   ) {
     let jobs = self.jobs.as_ref().expect("the job channel is open");
     jobs
-      .send((snapshot, smooth_lighting))
+      .send((snapshot, smooth_lighting, lod))
       .expect("the mesh threads stopped before the job was sent");
     self.in_flight += 1;
   }
@@ -170,10 +174,11 @@ fn run(
       let receiver = queue.lock().expect("the mesh job queue is poisoned");
       receiver.recv()
     };
-    let Ok((snapshot, smooth)) = job else {
+    let Ok((snapshot, smooth, lod)) = job else {
       return;
     };
-    let mesh = MeshBuilder::new(content, &atlas, &snapshot, smooth).build();
+    let mesh =
+      MeshBuilder::new(content, &atlas, &snapshot, smooth).build_lod(lod);
     if results.send(mesh).is_err() {
       return;
     }
@@ -188,7 +193,7 @@ fn run(
 mod tests {
   use super::*;
   use crate::section_snapshot::SIDE;
-  use haiku_content::{Biome, BlockStateId};
+  use haiku_content::{Biome, BlockKind, BlockStateId, RockKind};
   use haiku_core::SectionPos;
   use std::time::Duration;
 
@@ -208,7 +213,7 @@ mod tests {
       vec![15; count],
       vec![Biome::Plains; SIDE * SIDE],
     );
-    workers.submit(snap, true);
+    workers.submit(snap, true, Lod::Near);
     assert_eq!(workers.in_flight(), 1);
     let mut got = Vec::new();
     for _ in 0..5000 {
@@ -222,5 +227,39 @@ mod tests {
     assert!(got[0].is_empty());
     assert_eq!(got[0].revision(), 9);
     assert_eq!(workers.in_flight(), 0);
+  }
+
+  #[test]
+  fn r365_workers_return_the_level_they_were_given() {
+    let content = Content::get();
+    let atlas = Arc::new(TextureAtlas::build(content));
+    let mut workers = MeshWorkers::new(content, atlas);
+    let count = SIDE * SIDE * SIDE;
+    let stone = content
+      .blocks
+      .default_state(BlockKind::Rock(RockKind::Stone));
+    let mut states = vec![BlockStateId::AIR; count];
+    states[(2 * SIDE + 2) * SIDE + 2] = stone;
+    let snap = SectionSnapshot::from_parts(
+      SectionPos { x: 0, y: 0, z: 0 },
+      4,
+      states,
+      vec![0; count],
+      vec![15; count],
+      vec![Biome::Plains; SIDE * SIDE],
+    );
+    workers.submit(snap, false, Lod::Far);
+    let mut got = Vec::new();
+    for _ in 0..5000 {
+      got.extend(workers.take_finished());
+      if !got.is_empty() {
+        break;
+      }
+      thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(got.len(), 1, "the mesh thread did not answer");
+    assert_eq!(got[0].lod(), Lod::Far);
+    assert_eq!(got[0].revision(), 4);
+    assert_eq!(got[0].triangle_count(), 12, "one lone block at LOD 2");
   }
 }

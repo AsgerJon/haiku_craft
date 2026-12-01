@@ -14,9 +14,9 @@ use haiku_content::{
 use haiku_core::{
   Aabb, BlockPos, ChunkPos, Rgb, SectionPos, Vec3, CHUNK_WIDTH, SECTION_SIZE,
 };
-use haiku_items::Hand;
+use haiku_items::{Hand, ItemStack};
 use haiku_mobs::EntityKind;
-use haiku_player::{Perspective, SleepState};
+use haiku_player::{MainHand, Perspective, SleepState};
 use haiku_world::{ChunkStatus, World};
 
 use crate::adapter_report::AdapterReport;
@@ -33,7 +33,9 @@ use crate::gpu_world_frame::WorldFrame;
 use crate::gui_painter::GuiPainter;
 use crate::hud::draw as draw_hud_overlay;
 use crate::hud_state::HudState;
-use crate::light_map::LightMap;
+use crate::light_map::{LightMap, NETHER_AMBIENT};
+use crate::lod::{chunk_reach, Lod};
+use crate::lod_cache::LodCache;
 use crate::mesh_workers::MeshWorkers;
 use crate::rasterizer::Rasterizer;
 use crate::render_settings::RenderSettings;
@@ -43,11 +45,13 @@ use crate::section_mesh::SectionMesh;
 use crate::section_snapshot::SectionSnapshot;
 use crate::skin::Skin;
 use crate::sky_input::SkyInput;
-use crate::sky_renderer::{fog_colour, SkyRenderer};
+use crate::sky_renderer::{fog_colour, SkyRenderer, END_FOG_COLOUR};
 use crate::texture_atlas::TextureAtlas;
 use crate::texture_id::TextureId;
 use crate::textured_batch::TexturedBatch;
 use crate::textured_draw::draw_textured;
+use crate::chest_lid::push_chest_lid;
+use crate::shulker_lid::push_shulker_lid;
 use crate::textured_items::{
   block_boxes, block_face_tiles, is_box_model, light_at, push_crack,
   push_dropped_item,
@@ -93,6 +97,24 @@ const NAUSEA_FREQUENCY: f64 = 0.05;
 /// The nausea wobble speed in radians per second (R62, own tunable).
 const NAUSEA_SPEED: f64 = 2.0;
 
+/// The violet of the Nether Portal overlay, 0x00RRGGBB (APPROX, R254).
+const PORTAL_RGB: Rgb = Rgb::from_hex(0x8E_3C_FF);
+
+/// The overlay's alpha at full portal time (APPROX, R254). The spec's
+/// swirl overlay has alpha at least 0.2 (Spec 12.5.13 (L5625)); this one
+/// grows from 0, so that it builds up as the trip nears.
+const PORTAL_TINT_MAX: f32 = 0.4;
+
+/// The portal warp in pixels at full portal time (APPROX, R254).
+const PORTAL_WARP_PX: f64 = 10.0;
+
+/// The portal ripple's spatial frequency, in radians per pixel (APPROX,
+/// R254).
+const RIPPLE_FREQUENCY: f64 = 0.045;
+
+/// The portal ripple's speed in radians per second (APPROX, R254).
+const RIPPLE_SPEED: f64 = 3.0;
+
 /// The ticks a hand swing takes to finish (own art, R21).
 const HAND_SWING_TICKS: f64 = 6.0;
 
@@ -120,6 +142,14 @@ const MAX_RENDER_SCALE: u32 = 8;
 
 /// The highest light level, 15, of the light map (L5999).
 const MAX_LIGHT: f32 = 15.0;
+
+/// Where the Nether's fog starts, in blocks from the eye (Spec 13.1.5
+/// (L6035)).
+const NETHER_FOG_START: f64 = 10.0;
+
+/// Where the Nether's fog is full, in blocks from the eye (Spec 13.1.5
+/// (L6035)).
+const NETHER_FOG_END: f64 = 96.0;
 
 /// Sky light levels a rainy sky loses at full rain (R10, own rounding).
 const RAIN_DARKENING: f32 = 3.0;
@@ -184,14 +214,17 @@ pub struct Renderer {
   textured: TexturedBatch,
   /// Counters and timing of the last frame.
   stats: RenderStats,
-  /// The procedural texture sheet, shared with the mesh threads.
-  atlas: Arc<TextureAtlas>,
+  /// The procedural texture sheet. The mesh threads hold their own copy,
+  /// since the Nether Portal's swirl repaints this one each frame (R254).
+  atlas: TextureAtlas,
   /// The threads that mesh sections off the main thread.
   workers: MeshWorkers,
-  /// The finished section meshes, each with the second it first drew.
-  meshes: HashMap<SectionPos, (SectionMesh, f64)>,
-  /// The revision of each section submitted and not yet taken back.
-  pending: HashMap<SectionPos, u32>,
+  /// The section meshes of every level of detail, and the level each
+  /// section draws with the second its fade began (R365).
+  meshes: LodCache,
+  /// The revision of each section and level submitted and not yet taken
+  /// back (R365).
+  pending: HashMap<(SectionPos, Lod), u32>,
   /// The window size in pixels, which the framebuffer scales down.
   window: (u32, u32),
   /// The GPU world, when the window draws on the GPU (R135).
@@ -243,7 +276,7 @@ impl Renderer {
   ) -> Renderer {
     assert!(width > 0 && height > 0, "the window must not be empty");
     let (fw, fh) = frame_size((width, height), s.render_scale);
-    let atlas = Arc::new(atlas);
+    let mesh_atlas = Arc::new(atlas.clone());
     Renderer {
       content: c,
       sky: SkyRenderer::new(s.fancy_clouds),
@@ -264,9 +297,9 @@ impl Renderer {
         entities_drawn: 0,
         frame_ms: 0.0,
       },
-      workers: MeshWorkers::new(c, Arc::clone(&atlas)),
+      workers: MeshWorkers::new(c, mesh_atlas),
       atlas,
-      meshes: HashMap::new(),
+      meshes: LodCache::default(),
       pending: HashMap::new(),
       gpu: None,
       terrain_idle: false,
@@ -323,20 +356,47 @@ impl Renderer {
   /// range (see `Camera::of`), or the GPU frame cannot be read back.
   pub fn draw_world(&mut self, scene: &Scene<'_>) {
     let started = Instant::now();
+    // The Nether Portal's swirl moves with time, so its tiles are repainted
+    // every frame and sent to the GPU (R254).
+    self.atlas.animate_portal(scene.seconds);
+    if let Some(gpu) = self.gpu.as_mut() {
+      gpu.write_tiles(&self.atlas, &self.atlas.portal_tiles());
+    }
     let cam = Camera::of(scene, &self.settings);
     let biome = eye_biome(scene.world, cam.eye, self.content);
     let partial = scene.partial_tick;
     let rain = scene.world.weather.rain(partial);
     let thunder = scene.world.weather.thunder(partial);
     let (light_colour, tint_factor) = scene.world.clock.light_tint();
-    let light = LightMap::build(
-      tint_factor * weather_factor(rain, thunder),
-      light_colour,
-      self.settings.gamma,
-    );
+    // A dimension with no sky (the Nether) has no daylight, a warm light
+    // floor, a fixed fog colour, and its own fog band (Spec 13.1.3,
+    // 13.1.5, R249).
+    let plain = !scene.world.dimension.has_skylight;
+    // The End has a fixed black sky over purple fog and no day cycle, so
+    // its fog is the End fog whatever the clock says (Spec 1.8.3 [L324],
+    // R394).
+    let end_sky = scene.world.dimension.end_sky;
+    let light = if plain {
+      let gamma = self.settings.gamma;
+      LightMap::build_in(0.0, light_colour, gamma, NETHER_AMBIENT)
+    } else {
+      LightMap::build(
+        tint_factor * weather_factor(rain, thunder),
+        light_colour,
+        self.settings.gamma,
+      )
+    };
     let factor = scene.world.clock.sky_color_factor();
-    let overworld = fog_colour(biome.fog_color, factor);
-    let fog = Fog::for_view(&scene.player.body, biome, overworld);
+    let overworld = if plain {
+      biome.fog_color
+    } else if end_sky {
+      END_FOG_COLOUR
+    } else {
+      fog_colour(biome.fog_color, factor)
+    };
+    let ramp = plain.then_some((NETHER_FOG_START, NETHER_FOG_END));
+    let fog = Fog::for_view(&scene.player.body, biome, overworld)
+      .with_dimension_ramp(ramp);
     let render_blocks =
       f64::from(self.settings.render_distance) * f64::from(CHUNK_WIDTH);
     let eye_chunk = BlockPos::containing(cam.eye).chunk();
@@ -381,6 +441,17 @@ impl Renderer {
       }
       triangles += drawn;
     }
+    // The lids of the chests and shulker boxes in the visible sections,
+    // drawn apart from their bodies (R223, R237).
+    for (pos, _) in &order {
+      let Some((mesh, _)) = self.meshes.shown(*pos) else {
+        continue;
+      };
+      for &chest in mesh.chests() {
+        push_chest_lid(&mut self.textured, scene, chest, partial);
+        push_shulker_lid(&mut self.textured, scene, chest, partial);
+      }
+    }
     let first_person = scene.player.perspective == Perspective::FirstPerson;
     if !first_person {
       let time = scene.world.game_time as f64 + f64::from(partial);
@@ -399,6 +470,7 @@ impl Renderer {
         &self.models,
         &self.atlas,
         &cam,
+        self.settings.main_hand,
         scene,
       );
     }
@@ -430,6 +502,8 @@ impl Renderer {
       colours: (biome.sky_color, biome.fog_color),
       partial,
       size: (self.frame.width, self.frame.height),
+      plain,
+      end_sky,
     };
     let sections_drawn =
       u32::try_from(order.len()).expect("the section count fits in a u32");
@@ -439,8 +513,8 @@ impl Renderer {
         .map(|&(pos, _)| {
           self
             .meshes
-            .get(&pos)
-            .map_or(0, |entry| entry.0.triangle_count() as u32)
+            .shown(pos)
+            .map_or(0, |(mesh, _)| mesh.triangle_count() as u32)
         })
         .sum();
       triangles += section_tris;
@@ -468,15 +542,23 @@ impl Renderer {
         .draw(&world, &sky, &mut self.frame)
         .expect("the GPU frame could not be read back");
     } else {
-      self.frame.clear(BLACK);
-      self.sky.draw(
-        &mut self.frame,
-        &cam,
-        &scene.world.clock,
-        rain,
-        (biome.sky_color, biome.fog_color),
-        partial,
-      );
+      if plain {
+        self.frame.clear(biome.fog_color);
+      } else {
+        self.frame.clear(BLACK);
+        if end_sky {
+          self.sky.draw_end(&mut self.frame, &cam);
+        } else {
+          self.sky.draw(
+            &mut self.frame,
+            &cam,
+            &scene.world.clock,
+            rain,
+            (biome.sky_color, biome.fog_color),
+            partial,
+          );
+        }
+      }
       let (_, section_tris) =
         self.draw_sections(&cam, &light, overworld, &order);
       triangles += section_tris;
@@ -520,7 +602,7 @@ impl Renderer {
     let device = GpuDevice::new()?;
     let mut gpu =
       GpuWorld::new(device, &self.atlas, self.settings.fancy_clouds);
-    for (mesh, _) in self.meshes.values() {
+    for mesh in self.meshes.shown_meshes() {
       gpu.upload_section(mesh);
     }
     self.gpu = Some(gpu);
@@ -587,7 +669,7 @@ impl Renderer {
       &self.models,
       &self.atlas,
     );
-    draw_hud_overlay(&mut gui, scene, hud);
+    draw_hud_overlay(&mut gui, scene, hud, self.settings.main_hand);
   }
 
   /// A painter over the framebuffer for the game's screens.
@@ -678,37 +760,45 @@ impl Renderer {
   /// The game calls this when a chunk unloads. A mesh still being built
   /// for the chunk is dropped when it arrives.
   pub fn forget_chunk(&mut self, pos: ChunkPos) {
-    self.meshes.retain(|section, _| section.chunk() != pos);
+    self.meshes.forget_chunk(pos);
     if let Some(gpu) = self.gpu.as_mut() {
       gpu.forget_chunk(pos);
     }
-    self.pending.retain(|section, _| section.chunk() != pos);
+    self
+      .pending
+      .retain(|(section, _), _| section.chunk() != pos);
   }
 
   /// Takes the finished meshes, then submits the nearest stale sections.
   ///
-  /// At most `SUBMIT_BUDGET` sections are submitted per frame. A section
-  /// whose chunk border is not loaded yet is retried on a later frame.
+  /// Each section asks for the level of detail its distance gives (R365).
+  /// It draws that level once its mesh is current, and until then it keeps
+  /// drawing the level it has. At most `SUBMIT_BUDGET` meshes are
+  /// submitted per frame. A section whose chunk border is not loaded yet
+  /// is retried on a later frame.
   fn refresh_meshes(
     &mut self,
     scene: &Scene<'_>,
     eye: Vec3,
     sections: &[SectionPos],
   ) {
+    let eye_chunk = BlockPos::containing(eye).chunk();
+    let radius = self.settings.render_distance;
     for mesh in self.workers.take_finished() {
-      let pos = mesh.pos();
+      let key = (mesh.pos(), mesh.lod());
       // A mesh whose revision is no longer pending was superseded or
       // forgotten, so it is dropped here.
-      if self.pending.get(&pos) != Some(&mesh.revision()) {
+      if self.pending.get(&key) != Some(&mesh.revision()) {
         continue;
       }
-      self.pending.remove(&pos);
-      let first =
-        self.meshes.get(&pos).map_or(scene.seconds, |entry| entry.1);
-      if let Some(gpu) = self.gpu.as_mut() {
-        gpu.upload_section(&mesh);
+      self.pending.remove(&key);
+      // A replaced mesh that is drawn is uploaded again (R365).
+      if self.meshes.shows(key.0, key.1) {
+        if let Some(gpu) = self.gpu.as_mut() {
+          gpu.upload_section(&mesh);
+        }
       }
-      self.meshes.insert(pos, (mesh, first));
+      self.meshes.store(mesh);
     }
     let mut wanted = Vec::new();
     let mut done = 0;
@@ -716,34 +806,45 @@ impl Renderer {
       let Some(revision) = scene.world.section_revision(pos) else {
         continue;
       };
-      let current = self
-        .meshes
-        .get(&pos)
-        .is_some_and(|entry| entry.0.revision() == revision);
-      if current {
+      let distance = chunk_reach(pos.chunk(), eye_chunk);
+      let lod = Lod::for_distance(distance, radius);
+      if self.meshes.is_current(pos, lod, revision) {
         done += 1;
+        self.show_level(pos, lod, scene.seconds);
         continue;
       }
-      if self.pending.get(&pos) == Some(&revision) {
+      if self.pending.get(&(pos, lod)) == Some(&revision) {
         continue;
       }
-      wanted.push(((section_centre(pos) - eye).length_sq(), pos));
+      wanted.push(((section_centre(pos) - eye).length_sq(), pos, lod));
     }
     self.terrain_done = done;
-    self.terrain_expected =
-      expected_sections(scene.world, self.settings.render_distance);
+    self.terrain_expected = expected_sections(scene.world, radius);
     let backlog = wanted.len();
     wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, pos) in wanted.into_iter().take(SUBMIT_BUDGET) {
+    for (_, pos, lod) in wanted.into_iter().take(SUBMIT_BUDGET) {
       if let Some(snapshot) = SectionSnapshot::capture(scene.world, pos) {
-        self.pending.insert(pos, snapshot.revision());
-        self.workers.submit(snapshot, self.settings.smooth_lighting);
+        self.pending.insert((pos, lod), snapshot.revision());
+        let smooth = self.settings.smooth_lighting;
+        self.workers.submit(snapshot, smooth, lod);
       }
     }
-    let chunks_ready =
-      chunks_full_within(scene.world, eye, self.settings.render_distance);
+    let chunks_ready = chunks_full_within(scene.world, eye, radius);
     self.terrain_idle =
       chunks_ready && backlog == 0 && self.pending.is_empty();
+  }
+
+  /// Makes `lod` the level section `pos` draws, uploading its mesh to the
+  /// GPU when the level changes (R365).
+  fn show_level(&mut self, pos: SectionPos, lod: Lod, now: f64) {
+    if !self.meshes.show(pos, lod, now) {
+      return;
+    }
+    if let Some(gpu) = self.gpu.as_mut() {
+      if let Some((mesh, _)) = self.meshes.shown(pos) {
+        gpu.upload_section(mesh);
+      }
+    }
   }
 
   /// Draws the section meshes in view and returns the section and
@@ -767,7 +868,7 @@ impl Renderer {
     let fade_seconds = self.settings.chunk_fade_seconds;
     let mut order: Vec<(f64, SectionPos, f32)> = Vec::new();
     for &pos in sections {
-      let Some((mesh, first)) = self.meshes.get(&pos) else {
+      let Some((mesh, first)) = self.meshes.shown(pos) else {
         continue;
       };
       if mesh.is_empty() {
@@ -777,7 +878,7 @@ impl Renderer {
       if !in_frustum(&corners, cam, tangents) {
         continue;
       }
-      let amount = fade_amount(now, *first, fade_seconds);
+      let amount = fade_amount(now, first, fade_seconds);
       let distance = (section_centre(pos) - cam.eye).length_sq();
       order.push((distance, pos, amount));
     }
@@ -804,7 +905,7 @@ impl Renderer {
     let meshes = &self.meshes;
     let mut triangles = 0;
     for &(pos, amount) in order {
-      let mesh = &meshes[&pos].0;
+      let (mesh, _) = meshes.shown(pos).expect("a visible section is shown");
       let origin = section_origin(pos);
       let fade = (fog, amount);
       triangles += draw_layer(
@@ -830,7 +931,7 @@ impl Renderer {
       );
     }
     for &(pos, amount) in order.iter().rev() {
-      let mesh = &meshes[&pos].0;
+      let (mesh, _) = meshes.shown(pos).expect("a visible section is shown");
       let origin = section_origin(pos);
       let fade = (fog, amount);
       triangles += draw_layer(
@@ -890,6 +991,14 @@ impl Renderer {
         scene.seconds,
         NAUSEA_AMPLITUDE_PX * strength,
       );
+    }
+    // Standing in a portal: the frame ripples and turns violet as the
+    // portal time fills, so the trip reads as coming (R254).
+    if scene.portal > 0.0 {
+      let progress = scene.portal.clamp(0.0, 1.0);
+      let amplitude = f64::from(progress) * PORTAL_WARP_PX;
+      ripple(&mut self.frame, scene.seconds, amplitude);
+      tint_frame(&mut self.frame, PORTAL_RGB, PORTAL_TINT_MAX * progress);
     }
   }
 }
@@ -1223,24 +1332,65 @@ pub(crate) fn project(
   Some((sx, sy, 1.0 / z))
 }
 
-/// Records the first-person hand and its item, with the swing of the
-/// player's last attack.
+/// Records the first-person hands (R216): the main hand's item, or its arm
+/// when it is empty, and the off hand's item on the other side when it
+/// holds one. An empty off hand is not drawn. Only the hand that made the
+/// player's last first-person swing swings. `side` is the main hand's side
+/// (R211). Returns the number of flat triangles recorded.
 fn draw_hand(
   batch: &mut FlatBatch,
   textured: &mut TexturedBatch,
   models: &EntityModel,
   atlas: &TextureAtlas,
   cam: &Camera,
+  side: MainHand,
   scene: &Scene<'_>,
 ) -> u32 {
   let player = scene.player;
-  let since =
-    f64::from(player.ticks_since_swing) + f64::from(scene.partial_tick);
+  let since = f64::from(player.ticks_since_hand_swing)
+    + f64::from(scene.partial_tick);
   let progress = (since / HAND_SWING_TICKS).min(1.0);
   let swing = (progress * std::f64::consts::PI).sin();
-  let Some(stack) = player.inventory.hand(Hand::Main) else {
-    return models.draw_hand(batch, cam, None, swing);
+  let swing_of = |hand: Hand| {
+    if player.swing_hand == hand {
+      swing
+    } else {
+      0.0
+    }
   };
+  let main_swing = swing_of(Hand::Main);
+  let mut triangles = match player.inventory.hand(Hand::Main) {
+    Some(stack) => draw_held(
+      batch,
+      textured,
+      models,
+      atlas,
+      cam,
+      scene,
+      (stack, side, main_swing),
+    ),
+    None => models.draw_hand(batch, cam, side, None, main_swing),
+  };
+  if let Some(stack) = player.inventory.hand(Hand::Off) {
+    let held = (stack, side.opposite(), swing_of(Hand::Off));
+    triangles += draw_held(batch, textured, models, atlas, cam, scene, held);
+  }
+  triangles
+}
+
+/// Records one held item in first person, on `side`, at the swing `swing`
+/// (R216): a block with box geometry as its textured boxes, an item with a
+/// sprite as its extruded model, and anything else as a plain box. Returns
+/// the number of flat triangles recorded.
+fn draw_held(
+  batch: &mut FlatBatch,
+  textured: &mut TexturedBatch,
+  models: &EntityModel,
+  atlas: &TextureAtlas,
+  cam: &Camera,
+  scene: &Scene<'_>,
+  (stack, side, swing): (&ItemStack, MainHand, f64),
+) -> u32 {
   let content = scene.world.content();
   let light = light_at(scene.world, BlockPos::containing(cam.eye));
   let kind = stack.def(content).kind;
@@ -1249,17 +1399,24 @@ fn draw_hand(
     if is_box_model(content.blocks.def(block).model) {
       let tiles = block_face_tiles(block);
       let boxes = block_boxes(content, block);
-      models.push_held_boxes(textured, cam, boxes, tiles, light, swing);
+      models.push_held_boxes(
+        textured,
+        cam,
+        boxes,
+        tiles,
+        light,
+        (side, swing),
+      );
       return 0;
     }
   }
   match atlas.item_model(content.items.id(kind)) {
     Some(model) => {
-      models.push_held_model(textured, cam, model, light, swing)
+      models.push_held_model(textured, cam, side, model, light, swing);
+      0
     }
-    None => return models.draw_hand(batch, cam, Some(stack), swing),
+    None => models.draw_hand(batch, cam, side, Some(stack), swing),
   }
-  0
 }
 
 /// Records the outline of the block the player looks at (architecture
@@ -1302,6 +1459,36 @@ fn tint_frame(frame: &mut Framebuffer, colour: Rgb, amount: f32) {
   for c in frame.color.iter_mut() {
     let current = Rgb::from_hex(*c & 0x00FF_FFFF);
     *c = current.lerp(colour, amount).to_u32();
+  }
+}
+
+/// Moves the frame by a ripple (R254): each row shifts sideways by a sine
+/// of its row and the time, and each column shifts up or down by a cosine
+/// of its column and the time. Both shifts are at most `amplitude` pixels,
+/// so an amplitude of 0 leaves the frame as it is.
+fn ripple(frame: &mut Framebuffer, seconds: f64, amplitude: f64) {
+  let width = frame.width as usize;
+  let height = frame.height as usize;
+  let source = frame.color.clone();
+  let across: Vec<i64> = (0..height)
+    .map(|y| {
+      let phase = y as f64 * RIPPLE_FREQUENCY + seconds * RIPPLE_SPEED;
+      (amplitude * phase.sin()).round() as i64
+    })
+    .collect();
+  let down: Vec<i64> = (0..width)
+    .map(|x| {
+      let phase =
+        x as f64 * RIPPLE_FREQUENCY * 1.3 - seconds * RIPPLE_SPEED * 0.7;
+      (amplitude * phase.cos()).round() as i64
+    })
+    .collect();
+  for y in 0..height {
+    for x in 0..width {
+      let sx = (x as i64 + across[y]).clamp(0, width as i64 - 1) as usize;
+      let sy = (y as i64 + down[x]).clamp(0, height as i64 - 1) as usize;
+      frame.color[y * width + x] = source[sy * width + sx];
+    }
   }
 }
 
@@ -1397,6 +1584,27 @@ mod tests {
     assert_eq!(fade_amount(5.0, 4.0, 0.0), 1.0);
     assert!((fade_amount(4.375, 4.0, 0.75) - 0.5).abs() < 1e-6);
     assert_eq!(fade_amount(9.0, 4.0, 0.75), 1.0);
+  }
+
+  #[test]
+  fn r254_the_portal_ripple_grows_with_its_amplitude() {
+    let moved = |amplitude: f64| {
+      let mut frame = Framebuffer::new(64, 48);
+      for (i, c) in frame.color.iter_mut().enumerate() {
+        *c = i as u32;
+      }
+      let before = frame.color.clone();
+      ripple(&mut frame, 1.5, amplitude);
+      frame
+        .color
+        .iter()
+        .zip(&before)
+        .filter(|(after, before)| after != before)
+        .count()
+    };
+    assert_eq!(moved(0.0), 0, "no portal, no warp");
+    assert!(moved(2.0) > 0, "a small warp moves some pixels");
+    assert!(moved(8.0) > moved(2.0), "more progress moves more pixels");
   }
 
   #[test]

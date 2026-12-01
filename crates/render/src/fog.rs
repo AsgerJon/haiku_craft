@@ -109,6 +109,16 @@ impl Fog {
     }
   }
 
+  /// The fog with the dimension's own environmental ramp `ramp` where
+  /// no fluid or powder snow sets one: the Nether's 10 to 96 blocks
+  /// (Spec 13.1.5 (L6035), R249).
+  pub(crate) fn with_dimension_ramp(self, ramp: Option<(f64, f64)>) -> Fog {
+    Fog {
+      environment: self.environment.or(ramp),
+      ..self
+    }
+  }
+
   /// Blends every drawn pixel of `fb` toward the fog colour.
   ///
   /// Pixels with no depth, the open sky, are left alone. The render

@@ -21,6 +21,7 @@ mod ui_bridge;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use haiku_audio::Audio;
 use haiku_content::Content;
 use haiku_game::{Game, GameConfig};
 
@@ -70,7 +71,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), AppError> {
   let cli = Cli::parse(std::env::args().skip(1))?;
   match cli.into_mode() {
-    CliMode::Window => run_window(),
+    CliMode::Window { no_audio } => run_window(no_audio),
     CliMode::Help => {
       println!("{USAGE}");
       Ok(())
@@ -105,20 +106,41 @@ fn run() -> Result<(), AppError> {
 
 /// Runs the window game, with the working directory as the game folder.
 ///
+/// The sound handle is opened first, so a missing device stops the run at
+/// start (R379).
+///
 /// # Errors
 ///
-/// `AppError::Io` when the working directory cannot be read,
+/// `AppError::Audio` when the sound output does not open and `no_audio` is
+/// false, `AppError::Io` when the working directory cannot be read,
 /// `AppError::Game` when the game cannot start, and the errors of the
 /// window and its frame loop.
-fn run_window() -> Result<(), AppError> {
+fn run_window(no_audio: bool) -> Result<(), AppError> {
+  let audio = open_audio(no_audio)?;
   let game_dir = std::env::current_dir().map_err(|source| AppError::Io {
     path: PathBuf::from("."),
     source,
   })?;
   let threads = GameConfig::default_gen_threads()?;
   let config = GameConfig::in_game_dir(game_dir.clone(), threads);
-  let game = Game::new(config, Content::get())?;
+  // The game and its sessions hold the handle until the run ends, since
+  // dropping it closes the device (R380).
+  let game = Game::new(config, Content::get(), audio)?;
   App::run(game, Content::get(), game_dir)
+}
+
+/// The sound handle of the window: the silent handle with `--no-audio`,
+/// otherwise the default output device.
+///
+/// # Errors
+///
+/// `AppError::Audio` when the default device does not open and `no_audio`
+/// is false. There is no silent fallback (R379).
+fn open_audio(no_audio: bool) -> Result<Audio, AppError> {
+  if no_audio {
+    return Ok(Audio::silent());
+  }
+  Audio::open_default().map_err(AppError::Audio)
 }
 
 // --------------------------------------------------------------------------

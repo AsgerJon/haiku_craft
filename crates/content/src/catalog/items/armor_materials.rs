@@ -24,6 +24,7 @@ pub(crate) const ARMOR_MATERIALS: &[ArmorMaterialDef] = &[
     defense: [1, 3, 2, 1],
     toughness: 0.0,
     knockback_resistance: 0.0,
+    enchantability: 15,
   },
   // [L2564] Copper 11 / 2 / 4 / 3 / 1; toughness 0, knockback 0.
   ArmorMaterialDef {
@@ -32,6 +33,7 @@ pub(crate) const ARMOR_MATERIALS: &[ArmorMaterialDef] = &[
     defense: [2, 4, 3, 1],
     toughness: 0.0,
     knockback_resistance: 0.0,
+    enchantability: 8,
   },
   // [L2565] Chainmail 15 / 2 / 5 / 4 / 1; toughness 0, knockback 0.
   ArmorMaterialDef {
@@ -40,6 +42,7 @@ pub(crate) const ARMOR_MATERIALS: &[ArmorMaterialDef] = &[
     defense: [2, 5, 4, 1],
     toughness: 0.0,
     knockback_resistance: 0.0,
+    enchantability: 12,
   },
   // [L2566] Iron 15 / 2 / 6 / 5 / 2; toughness 0, knockback 0.
   ArmorMaterialDef {
@@ -48,6 +51,7 @@ pub(crate) const ARMOR_MATERIALS: &[ArmorMaterialDef] = &[
     defense: [2, 6, 5, 2],
     toughness: 0.0,
     knockback_resistance: 0.0,
+    enchantability: 9,
   },
   // [L2567] Golden 7 / 2 / 5 / 3 / 1; toughness 0, knockback 0.
   ArmorMaterialDef {
@@ -56,6 +60,7 @@ pub(crate) const ARMOR_MATERIALS: &[ArmorMaterialDef] = &[
     defense: [2, 5, 3, 1],
     toughness: 0.0,
     knockback_resistance: 0.0,
+    enchantability: 25,
   },
   // [L2568] Diamond 33 / 3 / 8 / 6 / 3; toughness 2, knockback 0.
   ArmorMaterialDef {
@@ -64,6 +69,7 @@ pub(crate) const ARMOR_MATERIALS: &[ArmorMaterialDef] = &[
     defense: [3, 8, 6, 3],
     toughness: 2.0,
     knockback_resistance: 0.0,
+    enchantability: 10,
   },
   // [L2569] Turtle Shell 25 / 2, helmet only; toughness 0, knockback 0.
   ArmorMaterialDef {
@@ -72,6 +78,7 @@ pub(crate) const ARMOR_MATERIALS: &[ArmorMaterialDef] = &[
     defense: [2, 0, 0, 0],
     toughness: 0.0,
     knockback_resistance: 0.0,
+    enchantability: 9,
   },
   // [L2570] Netherite 37 / 3 / 8 / 6 / 3; toughness 3, knockback 0.1.
   ArmorMaterialDef {
@@ -80,6 +87,7 @@ pub(crate) const ARMOR_MATERIALS: &[ArmorMaterialDef] = &[
     defense: [3, 8, 6, 3],
     toughness: 3.0,
     knockback_resistance: 0.1,
+    enchantability: 15,
   },
 ];
 

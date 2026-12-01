@@ -7,6 +7,7 @@
 // --------------------------------------------------------------------------
 
 use crate::block_updates::vegetation_ground;
+use crate::copper_wax::is_waxed;
 use crate::{fluid_flow, World, WorldEvent};
 use haiku_content::{
   BlockKind, BlockStateId, BlockTag, Content, CopperStage, CropKind,
@@ -90,6 +91,9 @@ const CROWDED_DIVISOR: f32 = 2.0;
 
 /// Ripe age of a beetroot (Spec 4.4.7 (L1689): ages 0 to 3).
 const BEETROOT_MAX_AGE: u8 = 3;
+
+/// Ripe age of Nether Wart (Spec 4.4.7 (L1687): ages 0 to 3). R256.
+const NETHER_WART_MAX_AGE: u8 = 3;
 
 /// Ripe age of the other crops and stems (Spec 4.4.7 (L1689): ages 0
 /// to 7).
@@ -200,15 +204,15 @@ const FROSTED_AGES: u32 = 4;
 // --------------------------------------------------------------------------
 
 /// Whether state `s` receives random ticks: the row flag (Spec 4.1.8),
-/// lava (Spec 5.2.5 (L1907)), and copper that can still weather (Spec
-/// 4.4.10 (L1719)).
+/// lava (Spec 5.2.5 (L1907)), and copper that can still weather and is
+/// not waxed (Spec 4.4.10 (L1719); R421).
 pub(crate) fn ticks_randomly(c: &Content, s: BlockStateId) -> bool {
   if c.blocks.info(s).flags.contains(StateFlags::RANDOM_TICKS) {
     return true;
   }
   match c.blocks.kind_of(s) {
     BlockKind::Lava => true,
-    k => weathered(k).is_some(),
+    k => weathered(k).is_some() && !is_waxed(c, s),
   }
 }
 
@@ -260,7 +264,9 @@ pub(crate) fn random_tick(
     }
     BlockKind::Lava => fluid_flow::lava_random_tick(w, pos, players),
     k => {
-      if let Some(next) = weathered(k) {
+      // Waxed copper keeps its stage (Spec 4.4.10; R421).
+      let waxed = is_waxed(w.content(), s);
+      if let Some(next) = weathered(k).filter(|_| !waxed) {
         weather_copper(w, pos, s, next);
       }
     }
@@ -401,10 +407,12 @@ fn advance_sapling(w: &mut World, pos: BlockPos, s: BlockStateId) {
   }
 }
 
-/// The ripe age of a crop or stem (Spec 4.4.7 (L1689)).
+/// The ripe age of a crop or stem (Spec 4.4.7 (L1689), and L1687 for
+/// Nether Wart, R256).
 fn max_age(kind: BlockKind) -> u8 {
   match kind {
     BlockKind::Crop(CropKind::Beetroots) => BEETROOT_MAX_AGE,
+    BlockKind::Crop(CropKind::NetherWart) => NETHER_WART_MAX_AGE,
     _ => CROP_MAX_AGE,
   }
 }
@@ -587,12 +595,14 @@ pub(crate) fn weathered(k: BlockKind) -> Option<BlockKind> {
     BlockKind::CopperChain(s) => BlockKind::CopperChain(next(s)?),
     BlockKind::LightningRod(s) => BlockKind::LightningRod(next(s)?),
     BlockKind::CopperLantern(s) => BlockKind::CopperLantern(next(s)?),
+    BlockKind::CopperBulb(s) => BlockKind::CopperBulb(next(s)?),
+    BlockKind::CopperChest(s) => BlockKind::CopperChest(next(s)?),
     _ => return None,
   })
 }
 
 /// The weathering stage of a copper kind (oxidized included).
-fn copper_stage(k: BlockKind) -> Option<CopperStage> {
+pub(crate) fn copper_stage(k: BlockKind) -> Option<CopperStage> {
   match k {
     BlockKind::CopperBlock(s)
     | BlockKind::CutCopper(s)
@@ -603,13 +613,15 @@ fn copper_stage(k: BlockKind) -> Option<CopperStage> {
     | BlockKind::CopperBars(s)
     | BlockKind::CopperChain(s)
     | BlockKind::LightningRod(s)
+    | BlockKind::CopperBulb(s)
+    | BlockKind::CopperChest(s)
     | BlockKind::CopperLantern(s) => Some(s),
     _ => None,
   }
 }
 
 /// The order of a stage, 0 for unaffected.
-fn stage_rank(s: CopperStage) -> usize {
+pub(crate) fn stage_rank(s: CopperStage) -> usize {
   CopperStage::ALL
     .iter()
     .position(|&x| x == s)
@@ -639,10 +651,14 @@ fn weather_copper(
         if manhattan == 0 || manhattan > r {
           continue;
         }
-        let Some(k) = w.kind_at(pos.add(dx, dy, dz)) else {
+        let Some(n) = w.block(pos.add(dx, dy, dz)) else {
           continue;
         };
-        let Some(stage) = copper_stage(k) else {
+        // Waxed neighbours are not weathering blocks (APPROX; R421).
+        if is_waxed(w.content(), n) {
+          continue;
+        }
+        let Some(stage) = copper_stage(w.kind_of(n)) else {
           continue;
         };
         let rank = stage_rank(stage);
@@ -664,8 +680,13 @@ fn weather_copper(
   }
 }
 
-/// The state of `kind` with the property values of `s` it shares.
-fn convert(w: &World, s: BlockStateId, kind: BlockKind) -> BlockStateId {
+/// The state of `kind` with the property values of `s` it shares. Used by
+/// the random ticks and by the coral death (R376).
+pub(crate) fn convert(
+  w: &World,
+  s: BlockStateId,
+  kind: BlockKind,
+) -> BlockStateId {
   let blocks = &w.content().blocks;
   let old = blocks.def(blocks.block_of(s));
   let mut out = blocks.default_state(kind);
@@ -828,7 +849,7 @@ mod tests {
   use super::*;
   use crate::world::tests::{flat_world, put_kind, SURFACE};
   use crate::SetBlockFlags;
-  use haiku_content::{LeafType, RockKind, WoodType};
+  use haiku_content::{ChestType, LeafType, RockKind, WoodType};
 
   fn ground() -> BlockPos {
     BlockPos::new(1, SURFACE, 1)
@@ -878,6 +899,50 @@ mod tests {
     }
     // 0.0569 of 2,000 is about 114.
     assert!((70..=160).contains(&changed), "{changed}");
+  }
+
+  #[test]
+  fn r240_copper_bulbs_weather_to_the_next_stage_and_keep_their_lit_state() {
+    let first = BlockKind::CopperBulb(CopperStage::Unaffected);
+    let exposed = BlockKind::CopperBulb(CopperStage::Exposed);
+    assert_eq!(weathered(first), Some(exposed), "L1718");
+    let oxidized = BlockKind::CopperBulb(CopperStage::Oxidized);
+    assert_eq!(weathered(oxidized), None, "oxidized is the last stage");
+    let mut w = flat_world();
+    let p = ground().offset(Direction::Up);
+    let lit = w.with(w.state_of(first), PropertyKey::Lit, 1);
+    w.set_block(p, lit, SetBlockFlags::RAW).expect("loaded");
+    let next = convert(&w, lit, exposed);
+    assert_eq!(w.kind_of(next), exposed);
+    assert_eq!(w.value(next, PropertyKey::Lit), 1, "lit is kept");
+    assert_eq!(w.value(next, PropertyKey::Powered), 0, "unpowered");
+  }
+
+  #[test]
+  fn r242_copper_chests_weather_and_keep_their_chest_state() {
+    let first = BlockKind::CopperChest(CopperStage::Unaffected);
+    let exposed = BlockKind::CopperChest(CopperStage::Exposed);
+    assert_eq!(weathered(first), Some(exposed), "L1718");
+    let oxidized = BlockKind::CopperChest(CopperStage::Oxidized);
+    assert_eq!(weathered(oxidized), None, "oxidized is the last stage");
+    let c = Content::get();
+    assert!(ticks_randomly(c, c.blocks.default_state(first)));
+    assert!(!ticks_randomly(c, c.blocks.default_state(oxidized)));
+    let mut w = flat_world();
+    let p = ground().offset(Direction::Up);
+    let left = w.with(
+      w.state_of(first),
+      PropertyKey::ChestType,
+      ChestType::Left.index(),
+    );
+    w.set_block(p, left, SetBlockFlags::RAW).expect("loaded");
+    let next = convert(&w, left, exposed);
+    assert_eq!(w.kind_of(next), exposed);
+    assert_eq!(
+      w.value(next, PropertyKey::ChestType),
+      ChestType::Left.index(),
+      "the half of a double chest is kept"
+    );
   }
 
   #[test]
@@ -1052,6 +1117,27 @@ mod tests {
     let ripe = w.with(wheat, PropertyKey::Age, 7);
     w.set_block(p, ripe, SetBlockFlags::RAW).expect("loaded");
     assert!(!w.apply_bone_meal(p));
+  }
+
+  #[test]
+  fn r256_nether_wart_ripens_at_age_3_and_bone_meal_stops_there() {
+    assert_eq!(max_age(BlockKind::Crop(CropKind::NetherWart)), 3);
+    let mut w = flat_world();
+    put_kind(&mut w, ground(), BlockKind::SoulSand);
+    let p = ground().offset(Direction::Up);
+    let wart = w.state_of(BlockKind::Crop(CropKind::NetherWart));
+    let mut seen = [false; 4];
+    for _ in 0..200 {
+      w.set_block(p, wart, SetBlockFlags::RAW).expect("loaded");
+      assert!(w.apply_bone_meal(p));
+      let age = w.value(w.block(p).expect("loaded"), PropertyKey::Age);
+      assert!((2..=3).contains(&age), "{age}");
+      seen[age as usize] = true;
+    }
+    assert!(seen[2] && seen[3]);
+    let ripe = w.with(wart, PropertyKey::Age, 3);
+    w.set_block(p, ripe, SetBlockFlags::RAW).expect("loaded");
+    assert!(!w.apply_bone_meal(p), "ripe Nether Wart takes no more");
   }
 
   #[test]

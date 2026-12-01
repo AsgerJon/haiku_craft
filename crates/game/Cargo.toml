@@ -11,6 +11,9 @@ workspace = true
 
 [dependencies]
 haiku_core.workspace = true
+# The sound handle the events play through (R380). This crate names no
+# rodio type: the handle is the only thing it takes from haiku_audio.
+haiku_audio.workspace = true
 haiku_content.workspace = true
 haiku_world.workspace = true
 haiku_gen.workspace = true

@@ -23,6 +23,8 @@ haiku_mobs = { path = "crates/mobs" }
 haiku_save = { path = "crates/save" }
 haiku_render = { path = "crates/render" }
 haiku_game = { path = "crates/game" }
+# The sound handle of the window (R379). Its rodio types stay in the crate.
+haiku_audio = { path = "crates/audio" }
 # External crates. Nothing else without a reason recorded under Risks.
 png = "0.17"
 wgpu = "30"

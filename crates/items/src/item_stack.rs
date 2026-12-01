@@ -5,9 +5,11 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  Content, DecodeContext, FoodKind, ItemDef, ItemId, ItemKind, StatusEffect,
+  enchantability, Content, DecodeContext, Enchantment, FoodKind, ItemDef,
+  ItemId, ItemKind, PotionBase, PotionForm, PotionTier, PotionType,
+  StatusEffect,
 };
-use haiku_core::{BinReader, BinWriter, CodecError};
+use haiku_core::{BinReader, BinWriter, CodecError, Rng};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -58,15 +60,75 @@ const EFFECT_CODE_HUNGER: u8 = 5;
 /// README, Disk layout; decision R83).
 const EFFECT_CODE_NAUSEA: u8 = 6;
 
+/// Number of slots a shulker box carries on its item (Spec 4.4.12,
+/// L1741; R247).
+const SHULKER_SLOTS: usize = 27;
+
+/// Slot tag of an empty slot in an item slot record (R247).
+const SLOT_TAG_EMPTY: u8 = 0;
+
+/// Slot tag of a stack that carries no shulker contents (R247).
+const SLOT_TAG_PLAIN: u8 = 1;
+
+/// Slot tag of a stack that carries shulker contents (R247).
+const SLOT_TAG_CONTENTS: u8 = 2;
+
+/// Field name for a slot tag outside 0 to 3 (R247, R331).
+const SLOT_TAG_FIELD: &str = "slot tag";
+
+/// Slot tag of a stack that carries enchantments (R331).
+const SLOT_TAG_ENCHANTED: u8 = 3;
+
+/// Slot tag of a potion stack, which carries its potion type after the
+/// other fields (R402). APPROX: our own tag, after the enchanted tag.
+const SLOT_TAG_POTION: u8 = 4;
+
+/// Field name for a potion type code no potion type has (R402).
+const POTION_CODE_FIELD: &str = "potion type";
+
+/// Field name for a potion type on an item that is not a potion (R402).
+const POTION_ITEM_FIELD: &str = "potion type on a non-potion item";
+
+/// Field name for an enchantment code no enchantment has (R331).
+const ENCHANT_CODE_FIELD: &str = "enchantment code";
+
+/// Field name for an enchantment level outside 1 to its maximum (R331).
+const ENCHANT_LEVEL_FIELD: &str = "enchantment level";
+
+/// Field name for an enchantment the item cannot take (R331).
+const ENCHANT_TARGET_FIELD: &str = "enchantment target";
+
+/// Field name for an enchantment repeated on one stack, or one that
+/// conflicts with another on it (R331).
+const ENCHANT_CONFLICT_FIELD: &str = "enchantment conflict";
+
+/// Field name for an enchanted slot that lists no enchantment (R331).
+const ENCHANT_COUNT_FIELD: &str = "enchantment count";
+
+/// Field name for shulker contents that do not hold 27 slots (R247).
+const CONTENTS_FIELD: &str = "shulker contents";
+
+/// Field name for shulker contents on an item that is not a shulker
+/// box (R247).
+const CONTENTS_ITEM_FIELD: &str = "shulker contents on a non-shulker item";
+
+/// Longest custom item name, in characters (Spec 7.7.1, L2994, L5526).
+pub(crate) const ITEM_NAME_CHARS: usize = 50;
+
+/// Field name for a custom name that is blank or longer than
+/// `ITEM_NAME_CHARS` (R401).
+const NAME_FIELD: &str = "item name";
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
 
 /// A count of one item kind plus its per-stack properties (Spec 6.1.1).
 ///
-/// v1 stacks carry two of the spec's components: durability damage
-/// (6.1.2) and the Suspicious Stew effect (7.2.3, R23).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// v1 stacks carry four of the spec's components: durability damage
+/// (6.1.2), the Suspicious Stew effect (7.2.3, R23), shulker box
+/// contents (4.4.12, R247), and enchantments (7.7, 10.8, R331).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ItemStack {
   /// The item.
   pub item: ItemId,
@@ -76,6 +138,31 @@ pub struct ItemStack {
   pub damage: u16,
   /// Effect and duration in ticks a Suspicious Stew grants (R23).
   pub stew_effect: Option<(StatusEffect, u32)>,
+  /// The slots a shulker box carries on its item (Spec 4.4.12, R247).
+  ///
+  /// `None` for every other item and for an empty shulker box. When
+  /// `Some`, the vector holds exactly 27 slots and at least one stack.
+  pub contents: Option<Vec<Option<ItemStack>>>,
+  /// The enchantments on the stack with their levels (Spec 7.7, 10.8;
+  /// R331).
+  ///
+  /// Empty when there are none. Each enchantment appears once, applies
+  /// to the item, is at a level from 1 to its maximum, and conflicts
+  /// with no other on the stack. `with_enchants` and `decode_slot`
+  /// check this, and `encode_slot` checks it before writing.
+  pub enchants: Vec<(Enchantment, u8)>,
+  /// The custom name given on an anvil (Spec 7.7.1; R401), at most
+  /// `ITEM_NAME_CHARS` characters and never blank. `None` when unnamed.
+  pub name: Option<String>,
+  /// The prior-work penalty of the stack (Spec 7.7.2; R401). Zero for a
+  /// fresh item. Each anvil operation sets it to twice the larger input
+  /// value plus one, except a pure rename, which leaves it unchanged.
+  /// APPROX: the spec sets no cap, so it saturates at `u32::MAX`.
+  pub prior_work: u32,
+  /// The potion type of a Potion, Splash Potion, or Lingering Potion
+  /// (Spec 10.11; R402). `None` for every other item. A potion item
+  /// carries one, and `with_potion` and `decode_slot` check it.
+  pub potion: Option<PotionType>,
 }
 
 // --------------------------------------------------------------------------
@@ -83,7 +170,10 @@ pub struct ItemStack {
 // --------------------------------------------------------------------------
 
 impl ItemStack {
-  /// A fresh stack of `count` items: no damage, no stew effect.
+  /// A fresh stack of `count` items: no damage, no stew effect, no
+  /// shulker contents, no enchantments, no name, no prior work. A potion
+  /// item starts as a Water potion, the base of every chain (Spec 10.10;
+  /// R402), so a potion always carries a type.
   ///
   /// # Panics
   ///
@@ -97,11 +187,18 @@ impl ItemStack {
       def.name,
       def.max_stack
     );
+    let water = PotionType::new(PotionBase::Water, PotionTier::Normal);
+    let potion = PotionForm::of_item(def.kind).map(|_| water);
     ItemStack {
       item,
       count,
       damage: 0,
       stew_effect: None,
+      contents: None,
+      enchants: Vec::new(),
+      name: None,
+      prior_work: 0,
+      potion,
     }
   }
 
@@ -132,17 +229,32 @@ impl ItemStack {
     self.def(c).max_stack
   }
 
-  /// Whether the two stacks may merge: same item and same properties.
+  /// Whether this stack is a shulker box, plain or dyed (L1741; R247).
+  ///
+  /// # Panics
+  ///
+  /// When the item is not registered.
+  pub fn is_shulker_box(&self, c: &Content) -> bool {
+    is_shulker_item(self.def(c).kind)
+  }
+
+  /// Whether the two stacks may merge: same item and same properties,
+  /// names and prior work included (R401).
   ///
   /// Room in the target stack is the caller's check.
   pub fn stacks_with(&self, other: &ItemStack) -> bool {
     self.item == other.item
       && self.damage == other.damage
       && self.stew_effect == other.stew_effect
+      && self.contents == other.contents
+      && same_enchants(&self.enchants, &other.enchants)
+      && self.name == other.name
+      && self.prior_work == other.prior_work
+      && self.potion == other.potion
   }
 
   /// Takes `n` items off this stack into a new stack with the same
-  /// properties.
+  /// properties, shulker contents included.
   ///
   /// # Panics
   ///
@@ -154,10 +266,111 @@ impl ItemStack {
       self.count
     );
     self.count -= n;
-    ItemStack { count: n, ..*self }
+    ItemStack {
+      count: n,
+      ..self.clone()
+    }
+  }
+
+  /// The same stack holding `slots` as its shulker box contents (R247).
+  ///
+  /// Slots that are all empty give no contents, so the result matches
+  /// an empty shulker box.
+  ///
+  /// # Panics
+  ///
+  /// When the item is not a shulker box, or `slots` does not hold
+  /// exactly 27 slots.
+  pub fn with_contents(
+    mut self,
+    slots: Vec<Option<ItemStack>>,
+    c: &Content,
+  ) -> ItemStack {
+    let def = self.def(c);
+    assert!(
+      is_shulker_item(def.kind),
+      "{} is not a shulker box and holds no contents",
+      def.name
+    );
+    assert!(
+      slots.len() == SHULKER_SLOTS,
+      "a shulker box holds {SHULKER_SLOTS} slots, not {}",
+      slots.len()
+    );
+    self.contents = slots.iter().any(Option::is_some).then_some(slots);
+    self
+  }
+
+  /// Takes the shulker box contents off this stack, leaving none.
+  pub fn take_contents(&mut self) -> Option<Vec<Option<ItemStack>>> {
+    self.contents.take()
+  }
+
+  /// The same stack holding `enchants` with their levels (R331).
+  ///
+  /// An empty list gives no enchantments. An Enchanted Book takes every
+  /// enchantment (`Enchantment::applies_to`); a plain Book takes none.
+  ///
+  /// # Panics
+  ///
+  /// When the item cannot take an enchantment on the list, a level is
+  /// outside 1 to the enchantment's maximum, or an enchantment repeats
+  /// or conflicts with another on the list.
+  pub fn with_enchants(
+    mut self,
+    enchants: Vec<(Enchantment, u8)>,
+    c: &Content,
+  ) -> ItemStack {
+    let def = self.def(c);
+    expect_valid_enchants(def.name, def.kind, &enchants);
+    self.enchants = enchants;
+    self
+  }
+
+  /// The same stack holding the potion type `potion` (R402).
+  ///
+  /// # Panics
+  ///
+  /// When the item is not a Potion, Splash Potion, or Lingering Potion.
+  pub fn with_potion(
+    mut self,
+    potion: PotionType,
+    c: &Content,
+  ) -> ItemStack {
+    let def = self.def(c);
+    assert!(
+      PotionForm::of_item(def.kind).is_some(),
+      "{} is not a potion item",
+      def.name
+    );
+    self.potion = Some(potion);
+    self
+  }
+
+  /// The level of `e` on the stack, or 0 when the stack lacks it (L3001).
+  pub fn level_of(&self, e: Enchantment) -> u8 {
+    self
+      .enchants
+      .iter()
+      .find(|&&(x, _)| x == e)
+      .map_or(0, |&(_, level)| level)
+  }
+
+  /// Whether the stack may go in the enchanting table's item slot (Spec
+  /// 7.9.2): one item, of a kind with an enchantability rating (L2378,
+  /// L3080), and with no enchantment yet. APPROX: the spec does not say
+  /// how the table treats an enchanted item, so one is refused (R333).
+  pub fn takes_enchants(&self, c: &Content) -> bool {
+    self.count == 1
+      && self.enchants.is_empty()
+      && enchantability(self.def(c).kind).is_some()
   }
 
   /// Adds `amount` durability damage; true when the item breaks.
+  ///
+  /// Unbreaking ignores each point of the loss with its chance (L4877),
+  /// drawn from `rng` once per point. A stack without Unbreaking draws
+  /// nothing.
   ///
   /// An item breaks when its damage reaches its durability (Spec
   /// 6.1.2, 6.2.1); the damage then equals the durability and the
@@ -166,10 +379,15 @@ impl ItemStack {
   /// # Panics
   ///
   /// When the item has no durability.
-  pub fn wear(&mut self, amount: u16, c: &Content) -> bool {
+  pub fn wear(&mut self, amount: u16, c: &Content, rng: &mut Rng) -> bool {
     let def = self.def(c);
     assert!(def.max_damage > 0, "{} has no durability to wear", def.name);
-    let total = u32::from(self.damage) + u32::from(amount);
+    let chance = Enchantment::unbreaking_ignore_chance(
+      self.level_of(Enchantment::Unbreaking),
+      def.armor.is_some(),
+    );
+    let taken = landed(amount, chance, rng);
+    let total = u32::from(self.damage) + taken;
     if total >= u32::from(def.max_damage) {
       self.damage = def.max_damage;
       return true;
@@ -178,22 +396,55 @@ impl ItemStack {
     false
   }
 
-  /// Writes one slot: a presence flag, then the item name, count,
-  /// damage, and stew effect (architecture 4.2, section 7).
+  /// Writes one slot: a tag (0 empty, 1 stack, 2 stack with shulker
+  /// contents, 3 stack with enchantments), then the item name, count,
+  /// damage, and stew effect. Tag 2 then writes the contents as a length
+  /// and that many slots (architecture 4.2, section 7; R247). Tag 3 then
+  /// writes the enchantment count and that many pairs of an enchantment
+  /// code and a level, each a `u8` (R331).
   ///
   /// # Panics
   ///
-  /// When the item is not registered.
+  /// When the item is not registered, its shulker contents do not hold
+  /// exactly 27 slots, its enchantments are not valid on its kind, or
+  /// it carries both contents and enchantments.
   pub fn encode_slot(
     slot: &Option<ItemStack>,
     w: &mut BinWriter,
     c: &Content,
   ) {
     let Some(stack) = slot else {
-      w.bool(false);
+      w.u8(SLOT_TAG_EMPTY);
       return;
     };
-    w.bool(true);
+    let potion_item = PotionForm::of_item(stack.def(c).kind).is_some();
+    assert!(
+      stack.potion.is_some() == potion_item,
+      "{} holds a potion type only when it is a potion item",
+      stack.def(c).name
+    );
+    let tag = if stack.contents.is_some() {
+      assert!(
+        stack.is_shulker_box(c),
+        "{} carries contents but is not a shulker box",
+        stack.def(c).name
+      );
+      assert!(
+        stack.enchants.is_empty(),
+        "{} carries contents and enchantments, which no slot holds",
+        stack.def(c).name
+      );
+      SLOT_TAG_CONTENTS
+    } else if !stack.enchants.is_empty() {
+      let def = stack.def(c);
+      expect_valid_enchants(def.name, def.kind, &stack.enchants);
+      SLOT_TAG_ENCHANTED
+    } else if stack.potion.is_some() {
+      SLOT_TAG_POTION
+    } else {
+      SLOT_TAG_PLAIN
+    };
+    w.u8(tag);
     w.str(stack.def(c).name);
     w.u8(stack.count);
     w.u16(stack.damage);
@@ -205,26 +456,73 @@ impl ItemStack {
         w.u32(ticks);
       }
     }
+    match &stack.name {
+      None => w.bool(false),
+      Some(name) => {
+        w.bool(true);
+        w.str(name);
+      }
+    }
+    w.u32(stack.prior_work);
+    if let Some(inner) = &stack.contents {
+      assert!(
+        inner.len() == SHULKER_SLOTS,
+        "shulker contents hold {SHULKER_SLOTS} slots, not {}",
+        inner.len()
+      );
+      let len = u32::try_from(inner.len()).expect("27 slots fit a u32");
+      w.u32(len);
+      for slot in inner {
+        ItemStack::encode_slot(slot, w, c);
+      }
+    }
+    if tag == SLOT_TAG_ENCHANTED {
+      let n = u8::try_from(stack.enchants.len())
+        .expect("at most 43 enchantments fit a u8");
+      w.u8(n);
+      for &(e, level) in &stack.enchants {
+        w.u8(enchant_code(e));
+        w.u8(level);
+      }
+    }
+    if let Some(potion) = stack.potion {
+      w.u8(potion.code());
+    }
   }
 
   /// Reads one slot written by `encode_slot`.
   ///
   /// An item name the catalog lacks is recorded in
   /// `ctx.unknown_items` and the slot comes back empty (Spec 11.9,
-  /// R13).
+  /// R13). Its enchantments are read with it and dropped with it.
+  ///
+  /// Shulker contents that hold no stack are read as no contents, as
+  /// an empty shulker box carries none (R247).
   ///
   /// # Errors
   ///
-  /// Any reader error; `InvalidValue` for a count of 0 or above the
-  /// max stack, damage the item cannot carry (a broken or
-  /// non-durable item), or a stew effect that is unknown or on an
-  /// item other than Suspicious Stew.
+  /// Any reader error; `InvalidValue` for a tag outside 0 to 4, a
+  /// count of 0 or above the max stack, damage the item cannot carry
+  /// (a broken or non-durable item), a stew effect that is unknown or
+  /// on an item other than Suspicious Stew, shulker contents that do
+  /// not hold 27 slots, shulker contents on an item that is not a
+  /// shulker box, an enchanted slot with no enchantment, an enchantment
+  /// code no enchantment has, a level outside 1 to the enchantment's
+  /// maximum, an enchantment the item cannot take, or an enchantment
+  /// repeated or conflicting with another on the stack (R331).
   pub fn decode_slot(
     r: &mut BinReader<'_>,
     ctx: &mut DecodeContext,
   ) -> Result<Option<ItemStack>, CodecError> {
-    if !r.bool()? {
+    let tag = r.u8()?;
+    if tag == SLOT_TAG_EMPTY {
       return Ok(None);
+    }
+    if !(SLOT_TAG_PLAIN..=SLOT_TAG_POTION).contains(&tag) {
+      return Err(CodecError::InvalidValue {
+        what: SLOT_TAG_FIELD,
+        value: u64::from(tag),
+      });
     }
     let name = r.str(MAX_NAME_BYTES)?;
     let count = r.u8()?;
@@ -241,6 +539,68 @@ impl ItemStack {
     } else {
       None
     };
+    let custom = if r.bool()? {
+      Some(r.str(MAX_NAME_BYTES)?.to_string())
+    } else {
+      None
+    };
+    if let Some(text) = &custom {
+      let chars = text.chars().count();
+      if chars == 0 || chars > ITEM_NAME_CHARS {
+        return Err(CodecError::InvalidValue {
+          what: NAME_FIELD,
+          value: chars as u64,
+        });
+      }
+    }
+    let prior_work = r.u32()?;
+    let slots = if tag == SLOT_TAG_CONTENTS {
+      let len = usize::try_from(r.u32()?)
+        .expect("a u32 length fits in usize on supported targets");
+      if len != SHULKER_SLOTS {
+        return Err(CodecError::InvalidValue {
+          what: CONTENTS_FIELD,
+          value: len as u64,
+        });
+      }
+      let mut out = Vec::with_capacity(len);
+      for _ in 0..len {
+        out.push(ItemStack::decode_slot(r, ctx)?);
+      }
+      Some(out)
+    } else {
+      None
+    };
+    let raw_enchants = if tag == SLOT_TAG_ENCHANTED {
+      let n = r.u8()?;
+      if n == 0 {
+        return Err(CodecError::InvalidValue {
+          what: ENCHANT_COUNT_FIELD,
+          value: 0,
+        });
+      }
+      let mut pairs = Vec::with_capacity(usize::from(n));
+      for _ in 0..n {
+        let code = r.u8()?;
+        let level = r.u8()?;
+        pairs.push((code, level));
+      }
+      pairs
+    } else {
+      Vec::new()
+    };
+    let potion = if tag == SLOT_TAG_POTION {
+      let code = r.u8()?;
+      let potion = PotionType::from_code(code).ok_or(
+        CodecError::InvalidValue {
+          what: POTION_CODE_FIELD,
+          value: u64::from(code),
+        },
+      )?;
+      Some(potion)
+    } else {
+      None
+    };
     let item = match ctx.content.items.by_name(name) {
       Ok(id) => id,
       Err(unknown) => {
@@ -249,6 +609,12 @@ impl ItemStack {
       }
     };
     let def = ctx.content.items.def(item);
+    if slots.is_some() && !is_shulker_item(def.kind) {
+      return Err(CodecError::InvalidValue {
+        what: CONTENTS_ITEM_FIELD,
+        value: u64::from(SLOT_TAG_CONTENTS),
+      });
+    }
     if count == 0 || count > def.max_stack {
       return Err(CodecError::InvalidValue {
         what: COUNT_FIELD,
@@ -269,12 +635,34 @@ impl ItemStack {
         });
       }
     }
+    if potion.is_some() != PotionForm::of_item(def.kind).is_some() {
+      return Err(CodecError::InvalidValue {
+        what: POTION_ITEM_FIELD,
+        value: u64::from(tag),
+      });
+    }
+    let enchants = enchants_from_codes(&raw_enchants)?;
+    check_enchants(def.kind, &enchants)?;
+    let contents = slots.filter(|s| s.iter().any(Option::is_some));
     Ok(Some(ItemStack {
       item,
       count,
       damage,
       stew_effect,
+      contents,
+      enchants,
+      name: custom,
+      prior_work,
+      potion,
     }))
+  }
+}
+
+/// Whether an item of `kind` may carry shulker box contents (R247).
+fn is_shulker_item(kind: ItemKind) -> bool {
+  match kind {
+    ItemKind::Block(block) => block.is_shulker_box(),
+    _ => false,
   }
 }
 
@@ -300,6 +688,167 @@ fn effect_from_code(code: u8) -> Option<StatusEffect> {
     .find(|&e| effect_code(e) == code)
 }
 
+/// The stable disk code of an enchantment in a slot record (R331).
+///
+/// The codes follow the 7.7 table order, 0 to 42, and are never reused.
+/// One arm per enchantment, so a new `Enchantment` fails to compile
+/// until it has a code.
+fn enchant_code(e: Enchantment) -> u8 {
+  match e {
+    Enchantment::Protection => 0,
+    Enchantment::FireProtection => 1,
+    Enchantment::FeatherFalling => 2,
+    Enchantment::BlastProtection => 3,
+    Enchantment::ProjectileProtection => 4,
+    Enchantment::Respiration => 5,
+    Enchantment::AquaAffinity => 6,
+    Enchantment::Thorns => 7,
+    Enchantment::DepthStrider => 8,
+    Enchantment::FrostWalker => 9,
+    Enchantment::SoulSpeed => 10,
+    Enchantment::SwiftSneak => 11,
+    Enchantment::Sharpness => 12,
+    Enchantment::Smite => 13,
+    Enchantment::BaneOfArthropods => 14,
+    Enchantment::Knockback => 15,
+    Enchantment::FireAspect => 16,
+    Enchantment::Looting => 17,
+    Enchantment::SweepingEdge => 18,
+    Enchantment::Efficiency => 19,
+    Enchantment::SilkTouch => 20,
+    Enchantment::Unbreaking => 21,
+    Enchantment::Fortune => 22,
+    Enchantment::Power => 23,
+    Enchantment::Punch => 24,
+    Enchantment::Flame => 25,
+    Enchantment::Infinity => 26,
+    Enchantment::LuckOfTheSea => 27,
+    Enchantment::Lure => 28,
+    Enchantment::Loyalty => 29,
+    Enchantment::Impaling => 30,
+    Enchantment::Riptide => 31,
+    Enchantment::Channeling => 32,
+    Enchantment::Multishot => 33,
+    Enchantment::QuickCharge => 34,
+    Enchantment::Piercing => 35,
+    Enchantment::Density => 36,
+    Enchantment::Breach => 37,
+    Enchantment::WindBurst => 38,
+    Enchantment::Lunge => 39,
+    Enchantment::Mending => 40,
+    Enchantment::CurseOfBinding => 41,
+    Enchantment::CurseOfVanishing => 42,
+  }
+}
+
+/// The enchantment whose disk code is `code`, or `None`.
+fn enchant_from_code(code: u8) -> Option<Enchantment> {
+  Enchantment::ALL
+    .iter()
+    .copied()
+    .find(|&e| enchant_code(e) == code)
+}
+
+/// The enchantments of raw (code, level) pairs read from a slot (R331).
+///
+/// # Errors
+///
+/// `InvalidValue` for a code that no enchantment has.
+fn enchants_from_codes(
+  pairs: &[(u8, u8)],
+) -> Result<Vec<(Enchantment, u8)>, CodecError> {
+  pairs
+    .iter()
+    .map(|&(code, level)| {
+      let e = enchant_from_code(code).ok_or(CodecError::InvalidValue {
+        what: ENCHANT_CODE_FIELD,
+        value: u64::from(code),
+      })?;
+      Ok((e, level))
+    })
+    .collect()
+}
+
+/// Checks the enchantments of a stack of `kind` (R331).
+///
+/// Each level must be from 1 to the enchantment's maximum (L3001 to
+/// L3043), each enchantment must apply to `kind`, and no enchantment may
+/// repeat or conflict with one before it on the list (L2993, L4803 to
+/// L4809).
+///
+/// # Errors
+///
+/// `InvalidValue` naming the first rule the list breaks.
+fn check_enchants(
+  kind: ItemKind,
+  enchants: &[(Enchantment, u8)],
+) -> Result<(), CodecError> {
+  for (i, &(e, level)) in enchants.iter().enumerate() {
+    if level == 0 || level > e.max_level() {
+      return Err(CodecError::InvalidValue {
+        what: ENCHANT_LEVEL_FIELD,
+        value: u64::from(level),
+      });
+    }
+    if !e.applies_to(kind) {
+      return Err(CodecError::InvalidValue {
+        what: ENCHANT_TARGET_FIELD,
+        value: u64::from(enchant_code(e)),
+      });
+    }
+    for &(earlier, _) in &enchants[..i] {
+      if earlier == e || earlier.conflicts_with(e) {
+        return Err(CodecError::InvalidValue {
+          what: ENCHANT_CONFLICT_FIELD,
+          value: u64::from(enchant_code(e)),
+        });
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Panics when `enchants` cannot sit on a stack of `kind` (R331).
+///
+/// # Panics
+///
+/// When `check_enchants` refuses the list; the message names `name` and
+/// the rule.
+fn expect_valid_enchants(
+  name: &str,
+  kind: ItemKind,
+  enchants: &[(Enchantment, u8)],
+) {
+  if let Err(err) = check_enchants(kind, enchants) {
+    panic!("{name} cannot carry {enchants:?}: {err:?}");
+  }
+}
+
+/// Whether two enchantment lists hold the same enchantments at the same
+/// levels, in any order (R331).
+///
+/// Both lists hold no repeats, since every path that builds one checks
+/// it.
+fn same_enchants(a: &[(Enchantment, u8)], b: &[(Enchantment, u8)]) -> bool {
+  a.len() == b.len() && a.iter().all(|pair| b.contains(pair))
+}
+
+/// The points of `amount` that land when each point is ignored with
+/// `chance` (L4877). Draws once per point when `chance` is above 0.
+///
+/// # Panics
+///
+/// When the count of landed points does not fit a u32, which cannot
+/// happen for a u16 amount.
+fn landed(amount: u16, chance: f64, rng: &mut Rng) -> u32 {
+  if chance <= 0.0 {
+    return u32::from(amount);
+  }
+  let ignored = (0..amount).filter(|_| rng.chance(chance)).count();
+  let kept = usize::from(amount) - ignored;
+  u32::try_from(kept).expect("a u16 amount fits a u32")
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -311,6 +860,10 @@ mod tests {
     ArmorMaterial, ArmorPiece, BlockKind, DyeColor, RockKind, ToolKind,
     ToolMaterial, WoodType,
   };
+
+  fn rng() -> Rng {
+    Rng::new(0)
+  }
 
   fn content() -> &'static Content {
     Content::get()
@@ -428,11 +981,11 @@ mod tests {
     assert!(!a.stacks_with(&ItemStack::of(ItemKind::Flint, 3, c)));
     let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Iron);
     let fresh = ItemStack::of(pick, 1, c);
-    let mut worn = fresh;
+    let mut worn = fresh.clone();
     worn.damage = 5;
     assert!(!fresh.stacks_with(&worn));
     let stew = ItemStack::of(ItemKind::Food(FoodKind::SuspiciousStew), 1, c);
-    let mut poison = stew;
+    let mut poison = stew.clone();
     poison.stew_effect = Some((StatusEffect::Poison, 220));
     assert!(!stew.stacks_with(&poison));
   }
@@ -464,10 +1017,10 @@ mod tests {
     let kind = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Wood);
     let mut s = ItemStack::of(kind, 1, c);
     for used in 1..59_u16 {
-      assert!(!s.wear(1, c));
+      assert!(!s.wear(1, c, &mut rng()));
       assert_eq!(s.damage, used);
     }
-    assert!(s.wear(1, c));
+    assert!(s.wear(1, c, &mut rng()));
     assert_eq!(s.damage, 59);
   }
 
@@ -477,10 +1030,10 @@ mod tests {
     let kind = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Gold);
     let mut s = ItemStack::of(kind, 1, c);
     for _ in 0..15 {
-      assert!(!s.wear(2, c));
+      assert!(!s.wear(2, c, &mut rng()));
     }
     assert_eq!(s.damage, 30);
-    assert!(s.wear(2, c));
+    assert!(s.wear(2, c, &mut rng()));
     assert_eq!(s.damage, 32);
   }
 
@@ -489,8 +1042,8 @@ mod tests {
     let c = content();
     let kind = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Diamond);
     let mut s = ItemStack::of(kind, 1, c);
-    assert!(!s.wear(362, c));
-    assert!(s.wear(1, c));
+    assert!(!s.wear(362, c, &mut rng()));
+    assert!(s.wear(1, c, &mut rng()));
   }
 
   #[test]
@@ -498,7 +1051,7 @@ mod tests {
     let c = content();
     let kind = ItemKind::Shears;
     let mut s = ItemStack::of(kind, 1, c);
-    assert!(!s.wear(0, c));
+    assert!(!s.wear(0, c, &mut rng()));
     assert_eq!(s.damage, 0);
   }
 
@@ -506,7 +1059,91 @@ mod tests {
   #[should_panic(expected = "stick has no durability")]
   fn wear_rejects_items_without_durability() {
     let c = content();
-    ItemStack::of(ItemKind::Stick, 1, c).wear(1, c);
+    ItemStack::of(ItemKind::Stick, 1, c).wear(1, c, &mut rng());
+  }
+
+  /// Wears `s` by `amount` on a stream of `seed` and returns the damage.
+  fn damage_after(
+    mut s: ItemStack,
+    amount: u16,
+    seed: u64,
+    c: &Content,
+  ) -> u16 {
+    s.wear(amount, c, &mut Rng::new(seed));
+    s.damage
+  }
+
+  #[test]
+  fn r335_unbreaking_three_ignores_three_quarters_of_a_tool_loss() {
+    // [L4877]: non-armour at level 3 ignores 3/4 of each point, so about
+    // a quarter of 1200 points lands. The seed fixes the count.
+    let c = content();
+    let kind = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Diamond);
+    let tool = ItemStack::of(kind, 1, c)
+      .with_enchants(vec![(Enchantment::Unbreaking, 3)], c);
+    let first = damage_after(tool.clone(), 1200, 7, c);
+    assert_eq!(first, damage_after(tool.clone(), 1200, 7, c), "seeded");
+    assert!((250..=350).contains(&first), "about 300, got {first}");
+    let plain = ItemStack::of(kind, 1, c);
+    assert_eq!(damage_after(plain, 1200, 7, c), 1200, "no Unbreaking");
+  }
+
+  #[test]
+  fn r335_unbreaking_one_on_armour_ignores_a_fifth() {
+    // [L4877]: armour at level 1 ignores 20 percent of each point, so
+    // about 80 percent of 300 points lands (a diamond helmet lasts 363).
+    let c = content();
+    let kind = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Diamond);
+    let helmet = ItemStack::of(kind, 1, c)
+      .with_enchants(vec![(Enchantment::Unbreaking, 1)], c);
+    let landed = damage_after(helmet, 300, 11, c);
+    assert!((200..=280).contains(&landed), "about 240, got {landed}");
+  }
+
+  #[test]
+  fn r335_a_stack_without_unbreaking_draws_nothing() {
+    // The stream is only read by Unbreaking, so a plain stack leaves it
+    // where it was.
+    let c = content();
+    let mut used = Rng::new(3);
+    let mut fresh = Rng::new(3);
+    let mut s = ItemStack::of(ItemKind::Shears, 1, c);
+    s.wear(5, c, &mut used);
+    assert_eq!(used.next_u64(), fresh.next_u64());
+  }
+
+  #[test]
+  fn r335_level_of_reads_the_stack_and_is_zero_when_absent() {
+    let c = content();
+    let kind = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Iron);
+    let tool = ItemStack::of(kind, 1, c)
+      .with_enchants(vec![(Enchantment::Efficiency, 3)], c);
+    assert_eq!(tool.level_of(Enchantment::Efficiency), 3);
+    assert_eq!(tool.level_of(Enchantment::Unbreaking), 0);
+  }
+
+  #[test]
+  fn r402_a_potion_slot_round_trips_with_its_type() {
+    use haiku_content::{PotionBase, PotionTier};
+    let c = content();
+    let regen =
+      PotionType::new(PotionBase::Regeneration, PotionTier::Strong);
+    let bottle =
+      ItemStack::of(ItemKind::Potion, 1, c).with_potion(regen, c);
+    assert_eq!(bottle.potion, Some(regen));
+    assert_eq!(round_trip(&Some(bottle.clone())), Some(bottle));
+    let splash = ItemStack::of(ItemKind::SplashPotion, 1, c);
+    let splash = splash.with_potion(regen, c);
+    assert_eq!(round_trip(&Some(splash.clone())), Some(splash));
+  }
+
+  #[test]
+  #[should_panic(expected = "is not a potion item")]
+  fn r402_a_potion_type_on_a_stick_is_refused() {
+    use haiku_content::{PotionBase, PotionTier};
+    let c = content();
+    let water = PotionType::new(PotionBase::Water, PotionTier::Normal);
+    let _stick = ItemStack::of(ItemKind::Stick, 1, c).with_potion(water, c);
   }
 
   #[test]
@@ -518,11 +1155,11 @@ mod tests {
     let kind = ItemKind::Tool(ToolKind::Axe, ToolMaterial::Stone);
     let mut worn = ItemStack::of(kind, 1, c);
     worn.damage = 100;
-    assert_eq!(round_trip(&Some(worn)), Some(worn));
+    assert_eq!(round_trip(&Some(worn.clone())), Some(worn.clone()));
     let mut stew =
       ItemStack::of(ItemKind::Food(FoodKind::SuspiciousStew), 1, c);
     stew.stew_effect = Some((StatusEffect::FireResistance, 60));
-    assert_eq!(round_trip(&Some(stew)), Some(stew));
+    assert_eq!(round_trip(&Some(stew.clone())), Some(stew));
   }
 
   #[test]
@@ -552,6 +1189,8 @@ mod tests {
         w.u32(100);
       }
     }
+    w.bool(false);
+    w.u32(0);
     w.into_bytes()
   }
 
@@ -623,5 +1262,491 @@ mod tests {
     );
     let misplaced = decode(&raw_slot("stick", 1, 0, Some(4))).0;
     assert!(misplaced.is_err());
+  }
+
+  fn shulker_kind() -> ItemKind {
+    ItemKind::Block(BlockKind::ShulkerBox)
+  }
+
+  fn empty_slots() -> Vec<Option<ItemStack>> {
+    vec![None; SHULKER_SLOTS]
+  }
+
+  /// A record head with tag `tag`, a count of 1, no damage, and no stew
+  /// effect: the bytes before any shulker contents.
+  fn raw_head(tag: u8, name: &str) -> BinWriter {
+    let mut w = BinWriter::new();
+    w.u8(tag);
+    w.str(name);
+    w.u8(1);
+    w.u16(0);
+    w.bool(false);
+    w.bool(false);
+    w.u32(0);
+    w
+  }
+
+  /// A tag 2 record of `name` whose contents claim `len` empty slots.
+  fn raw_contents(name: &str, len: u32) -> Vec<u8> {
+    let mut w = raw_head(SLOT_TAG_CONTENTS, name);
+    w.u32(len);
+    for _ in 0..len {
+      w.u8(SLOT_TAG_EMPTY);
+    }
+    w.into_bytes()
+  }
+
+  #[test]
+  fn r247_a_shulker_with_two_stacks_round_trips_as_tag_2() {
+    let c = content();
+    let mut slots = empty_slots();
+    slots[0] = Some(ItemStack::of(ItemKind::Stick, 5, c));
+    slots[26] = Some(ItemStack::of(ItemKind::Bucket, 16, c));
+    let shulker =
+      ItemStack::of(shulker_kind(), 1, c).with_contents(slots, c);
+    let mut w = BinWriter::new();
+    ItemStack::encode_slot(&Some(shulker.clone()), &mut w, c);
+    assert_eq!(w.into_bytes()[0], SLOT_TAG_CONTENTS);
+    assert_eq!(round_trip(&Some(shulker.clone())), Some(shulker));
+  }
+
+  #[test]
+  fn r247_tags_zero_and_one_still_decode() {
+    assert_eq!(decode(&[SLOT_TAG_EMPTY]).0, Ok(None));
+    let stick = decode(&raw_slot("stick", 3, 0, None)).0;
+    let stick = stick.expect("valid").expect("present");
+    assert_eq!((stick.count, stick.contents.is_none()), (3, true));
+  }
+
+  #[test]
+  fn r247_an_unknown_tag_is_rejected() {
+    assert_eq!(
+      decode(&[7]).0,
+      Err(CodecError::InvalidValue {
+        what: SLOT_TAG_FIELD,
+        value: 7,
+      })
+    );
+  }
+
+  #[test]
+  fn r247_contents_on_a_non_shulker_item_are_rejected() {
+    let bad = decode(&raw_contents("stick", 27)).0;
+    assert_eq!(
+      bad,
+      Err(CodecError::InvalidValue {
+        what: CONTENTS_ITEM_FIELD,
+        value: u64::from(SLOT_TAG_CONTENTS),
+      })
+    );
+  }
+
+  #[test]
+  fn r247_contents_of_the_wrong_length_are_rejected() {
+    let bad = decode(&raw_contents("shulker_box", 26)).0;
+    assert_eq!(
+      bad,
+      Err(CodecError::InvalidValue {
+        what: CONTENTS_FIELD,
+        value: 26,
+      })
+    );
+  }
+
+  #[test]
+  fn r247_an_unknown_shulker_item_consumes_its_contents() {
+    let (out, unknown) = decode(&raw_contents("netherrack_wand", 27));
+    assert_eq!(out, Ok(None));
+    assert_eq!(unknown, vec!["netherrack_wand".to_string()]);
+  }
+
+  #[test]
+  fn r247_all_empty_contents_decode_as_an_empty_box() {
+    let shulker = decode(&raw_contents("shulker_box", 27)).0;
+    let shulker = shulker.expect("valid").expect("present");
+    assert_eq!(shulker.contents, None);
+  }
+
+  #[test]
+  #[should_panic(expected = "stick is not a shulker box")]
+  fn r247_with_contents_rejects_a_non_shulker() {
+    let c = content();
+    ItemStack::of(ItemKind::Stick, 1, c).with_contents(empty_slots(), c);
+  }
+
+  #[test]
+  #[should_panic(expected = "a shulker box holds 27 slots, not 26")]
+  fn r247_with_contents_rejects_the_wrong_slot_count() {
+    let c = content();
+    ItemStack::of(shulker_kind(), 1, c).with_contents(vec![None; 26], c);
+  }
+
+  #[test]
+  fn r247_all_empty_contents_normalise_to_none() {
+    let c = content();
+    let shulker =
+      ItemStack::of(shulker_kind(), 1, c).with_contents(empty_slots(), c);
+    assert_eq!(shulker.contents, None);
+  }
+
+  #[test]
+  fn r247_take_contents_leaves_the_box_empty() {
+    let c = content();
+    let mut slots = empty_slots();
+    slots[3] = Some(ItemStack::of(ItemKind::Flint, 2, c));
+    let mut shulker =
+      ItemStack::of(shulker_kind(), 1, c).with_contents(slots.clone(), c);
+    assert_eq!(shulker.take_contents(), Some(slots));
+    assert_eq!(shulker.contents, None);
+    assert_eq!(shulker.take_contents(), None);
+  }
+
+  #[test]
+  fn r247_stacks_with_needs_equal_contents() {
+    let c = content();
+    let empty = ItemStack::of(shulker_kind(), 1, c);
+    let mut slots = empty_slots();
+    slots[4] = Some(ItemStack::of(ItemKind::Stick, 1, c));
+    let full = empty.clone().with_contents(slots.clone(), c);
+    assert!(!empty.stacks_with(&full));
+    assert!(!full.stacks_with(&empty));
+    slots[4] = Some(ItemStack::of(ItemKind::Stick, 2, c));
+    let other = empty.clone().with_contents(slots, c);
+    assert!(!full.stacks_with(&other));
+    assert!(full.stacks_with(&full.clone()));
+  }
+
+  /// A tag 3 record of `name` with `count`, no damage, no stew effect,
+  /// and the raw enchantment pairs `pairs` (R331).
+  fn raw_enchanted(name: &str, count: u8, pairs: &[(u8, u8)]) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u8(SLOT_TAG_ENCHANTED);
+    w.str(name);
+    w.u8(count);
+    w.u16(0);
+    w.bool(false);
+    w.bool(false);
+    w.u32(0);
+    w.u8(u8::try_from(pairs.len()).expect("a short test list"));
+    for &(code, level) in pairs {
+      w.u8(code);
+      w.u8(level);
+    }
+    w.into_bytes()
+  }
+
+  #[test]
+  fn r331_a_fresh_stack_has_no_enchantments() {
+    let c = content();
+    assert!(ItemStack::of(ItemKind::Stick, 1, c).enchants.is_empty());
+    assert!(ItemStack::of(ItemKind::Book, 1, c).enchants.is_empty());
+  }
+
+  #[test]
+  fn r331_a_tag_3_stack_round_trips() {
+    let c = content();
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let blade = ItemStack::of(sword, 1, c).with_enchants(
+      vec![(Enchantment::Sharpness, 3), (Enchantment::Unbreaking, 2)],
+      c,
+    );
+    let mut w = BinWriter::new();
+    ItemStack::encode_slot(&Some(blade.clone()), &mut w, c);
+    assert_eq!(w.into_bytes()[0], SLOT_TAG_ENCHANTED);
+    assert_eq!(round_trip(&Some(blade.clone())), Some(blade));
+    let book = ItemStack::of(ItemKind::EnchantedBook, 1, c).with_enchants(
+      vec![(Enchantment::Mending, 1), (Enchantment::Protection, 4)],
+      c,
+    );
+    assert_eq!(round_trip(&Some(book.clone())), Some(book));
+  }
+
+  #[test]
+  fn r331_tags_zero_to_two_read_as_before() {
+    let c = content();
+    assert_eq!(decode(&[SLOT_TAG_EMPTY]).0, Ok(None));
+    let stick = decode(&raw_slot("stick", 3, 0, None)).0;
+    let stick = stick.expect("valid").expect("present");
+    assert!(stick.enchants.is_empty());
+    let shulker = decode(&raw_contents("shulker_box", 27)).0;
+    let shulker = shulker.expect("valid").expect("present");
+    assert!(shulker.enchants.is_empty());
+    let mut w = BinWriter::new();
+    let plain = Some(ItemStack::of(ItemKind::Stick, 1, c));
+    ItemStack::encode_slot(&plain, &mut w, c);
+    assert_eq!(w.into_bytes()[0], SLOT_TAG_PLAIN);
+  }
+
+  #[test]
+  fn r331_an_unknown_enchantment_code_is_refused() {
+    let bytes = raw_enchanted("iron_sword", 1, &[(43, 1)]);
+    assert_eq!(
+      decode(&bytes).0,
+      Err(CodecError::InvalidValue {
+        what: ENCHANT_CODE_FIELD,
+        value: 43,
+      })
+    );
+  }
+
+  #[test]
+  fn r331_a_level_outside_1_to_the_maximum_is_refused() {
+    let sharp = code_of(Enchantment::Sharpness);
+    assert_eq!(
+      decode(&raw_enchanted("iron_sword", 1, &[(sharp, 6)])).0,
+      Err(CodecError::InvalidValue {
+        what: ENCHANT_LEVEL_FIELD,
+        value: 6,
+      })
+    );
+    assert_eq!(
+      decode(&raw_enchanted("iron_sword", 1, &[(sharp, 0)])).0,
+      Err(CodecError::InvalidValue {
+        what: ENCHANT_LEVEL_FIELD,
+        value: 0,
+      })
+    );
+    let top = raw_enchanted("iron_sword", 1, &[(sharp, 5)]);
+    assert!(decode(&top).0.is_ok(), "level 5 is the maximum");
+  }
+
+  #[test]
+  fn r331_an_enchantment_the_item_cannot_take_is_refused() {
+    let protection = code_of(Enchantment::Protection);
+    assert_eq!(
+      decode(&raw_enchanted("iron_sword", 1, &[(protection, 1)])).0,
+      Err(CodecError::InvalidValue {
+        what: ENCHANT_TARGET_FIELD,
+        value: u64::from(protection),
+      })
+    );
+    // A plain Book takes no enchantment (L3090): it is not enchanted.
+    let mending = code_of(Enchantment::Mending);
+    assert_eq!(
+      decode(&raw_enchanted("book", 1, &[(mending, 1)])).0,
+      Err(CodecError::InvalidValue {
+        what: ENCHANT_TARGET_FIELD,
+        value: u64::from(mending),
+      })
+    );
+  }
+
+  #[test]
+  fn r331_conflicting_or_repeated_enchantments_are_refused() {
+    // [L4803] Damage group: Sharpness and Smite exclude each other.
+    let smite = code_of(Enchantment::Smite);
+    let sharp = code_of(Enchantment::Sharpness);
+    assert_eq!(
+      decode(&raw_enchanted("iron_sword", 1, &[(sharp, 1), (smite, 1)])).0,
+      Err(CodecError::InvalidValue {
+        what: ENCHANT_CONFLICT_FIELD,
+        value: u64::from(smite),
+      })
+    );
+    // [L4803] Armour protection: Protection and Fire Protection.
+    let fire = code_of(Enchantment::FireProtection);
+    let protection = code_of(Enchantment::Protection);
+    let bad = raw_enchanted("iron_boots", 1, &[(protection, 1), (fire, 1)]);
+    assert!(matches!(
+      decode(&bad).0,
+      Err(CodecError::InvalidValue { what, .. })
+        if what == ENCHANT_CONFLICT_FIELD
+    ));
+    // A repeat is refused even where the pair alone would be fine.
+    let repeat = raw_enchanted("iron_sword", 1, &[(sharp, 1), (sharp, 2)]);
+    assert_eq!(
+      decode(&repeat).0,
+      Err(CodecError::InvalidValue {
+        what: ENCHANT_CONFLICT_FIELD,
+        value: u64::from(sharp),
+      })
+    );
+  }
+
+  #[test]
+  fn r331_a_slot_with_no_enchantment_is_refused() {
+    assert_eq!(
+      decode(&raw_enchanted("iron_sword", 1, &[])).0,
+      Err(CodecError::InvalidValue {
+        what: ENCHANT_COUNT_FIELD,
+        value: 0,
+      })
+    );
+  }
+
+  #[test]
+  fn r331_an_unknown_enchanted_item_is_dropped_with_its_enchantments() {
+    let bytes = raw_enchanted("netherrack_wand", 1, &[(200, 1)]);
+    let (out, unknown) = decode(&bytes);
+    assert_eq!(out, Ok(None));
+    assert_eq!(unknown, vec!["netherrack_wand".to_string()]);
+  }
+
+  #[test]
+  fn r331_the_enchanted_book_stacks_to_1() {
+    let c = content();
+    assert_eq!(max_of(ItemKind::EnchantedBook), 1);
+    let one = ItemStack::of(ItemKind::EnchantedBook, 1, c);
+    assert_eq!(one.count, 1);
+    let mending = vec![(Enchantment::Mending, 1)];
+    let other = vec![(Enchantment::Protection, 1)];
+    let a = one.clone().with_enchants(mending.clone(), c);
+    let b = one.clone().with_enchants(other, c);
+    assert!(!a.stacks_with(&b), "different enchantments do not merge");
+    assert!(a.stacks_with(&a.clone()));
+  }
+
+  #[test]
+  #[should_panic(expected = "holds 1 to 1 items, not 2")]
+  fn r331_two_enchanted_books_do_not_fit_one_stack() {
+    ItemStack::of(ItemKind::EnchantedBook, 2, content());
+  }
+
+  #[test]
+  fn r331_a_stack_of_two_enchanted_books_is_refused_on_decode() {
+    let bytes = raw_enchanted("enchanted_book", 2, &[(40, 1)]);
+    assert_eq!(
+      decode(&bytes).0,
+      Err(CodecError::InvalidValue {
+        what: COUNT_FIELD,
+        value: 2,
+      })
+    );
+  }
+
+  #[test]
+  #[should_panic(expected = "enchantment target")]
+  fn r331_a_plain_book_cannot_take_an_enchantment() {
+    let c = content();
+    let book = ItemStack::of(ItemKind::Book, 1, c);
+    book.with_enchants(vec![(Enchantment::Mending, 1)], c);
+  }
+
+  #[test]
+  #[should_panic(expected = "enchantment target")]
+  fn r331_encode_refuses_a_hand_built_bad_enchantment() {
+    let c = content();
+    let mut stick = ItemStack::of(ItemKind::Stick, 1, c);
+    stick.enchants = vec![(Enchantment::Mending, 1)];
+    let mut w = BinWriter::new();
+    ItemStack::encode_slot(&Some(stick), &mut w, c);
+  }
+
+  #[test]
+  fn r331_stacks_with_compares_the_enchantments_in_any_order() {
+    let c = content();
+    let kind = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let plain = ItemStack::of(kind, 1, c);
+    let sharp = |level| vec![(Enchantment::Sharpness, level)];
+    let sharp2 = plain.clone().with_enchants(sharp(2), c);
+    let sharp3 = plain.clone().with_enchants(sharp(3), c);
+    let both_a = plain.clone().with_enchants(
+      vec![(Enchantment::Sharpness, 2), (Enchantment::Unbreaking, 1)],
+      c,
+    );
+    let both_b = plain.clone().with_enchants(
+      vec![(Enchantment::Unbreaking, 1), (Enchantment::Sharpness, 2)],
+      c,
+    );
+    assert!(!plain.stacks_with(&sharp2));
+    assert!(!sharp2.stacks_with(&sharp3));
+    assert!(both_a.stacks_with(&both_b));
+    assert!(!both_a.stacks_with(&sharp2));
+  }
+
+  #[test]
+  fn r331_enchant_codes_follow_the_table_order() {
+    for (i, e) in Enchantment::ALL.iter().enumerate() {
+      assert_eq!(usize::from(enchant_code(*e)), i, "{e:?} (R331)");
+      assert_eq!(enchant_from_code(enchant_code(*e)), Some(*e));
+    }
+    assert_eq!(enchant_from_code(43), None);
+  }
+
+  #[test]
+  fn r333_takes_enchants_is_one_enchantable_unenchanted_item() {
+    // [L2378][L3080] a rating is needed; one item; no enchantment yet.
+    let c = Content::get();
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let one = ItemStack::of(sword, 1, c);
+    assert!(one.takes_enchants(c));
+    // A Book stacks, so a stack of two can be built (a sword cannot).
+    let two = ItemStack::of(ItemKind::Book, 2, c);
+    assert!(!two.takes_enchants(c), "a stack of two (R333)");
+    let stick = ItemStack::of(ItemKind::Stick, 1, c);
+    assert!(!stick.takes_enchants(c), "no rating");
+    let enchanted = one.clone().with_enchants(
+      vec![(Enchantment::Sharpness, 1)],
+      c,
+    );
+    assert!(!enchanted.takes_enchants(c), "already enchanted (R333)");
+    let book = ItemStack::of(ItemKind::Book, 1, c);
+    assert!(book.takes_enchants(c), "a book has rating 1 (L2378)");
+  }
+
+  fn code_of(e: Enchantment) -> u8 {
+    enchant_code(e)
+  }
+
+  fn iron_sword(c: &Content) -> ItemStack {
+    use haiku_content::{ToolKind, ToolMaterial};
+    let kind = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    ItemStack::of(kind, 1, c)
+  }
+
+  /// A plain stick record whose name box holds `custom` (R401).
+  fn named_record(custom: &str) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u8(SLOT_TAG_PLAIN);
+    w.str("stick");
+    w.u8(1);
+    w.u16(0);
+    w.bool(false);
+    w.bool(true);
+    w.str(custom);
+    w.u32(0);
+    w.into_bytes()
+  }
+
+  #[test]
+  fn r401_a_name_and_prior_work_round_trip() {
+    let c = content();
+    let mut named = iron_sword(c);
+    named.name = Some("Blade".to_string());
+    named.prior_work = 7;
+    assert_eq!(round_trip(&Some(named.clone())), Some(named));
+  }
+
+  #[test]
+  fn r401_a_name_on_an_enchanted_stack_round_trips_with_both() {
+    let c = content();
+    let mut sword =
+      iron_sword(c).with_enchants(vec![(Enchantment::Sharpness, 2)], c);
+    sword.name = Some("Edge".to_string());
+    sword.prior_work = 1;
+    assert_eq!(round_trip(&Some(sword.clone())), Some(sword));
+  }
+
+  #[test]
+  fn r401_a_blank_or_long_name_is_rejected_on_decode() {
+    let blank = decode(&named_record("")).0;
+    assert!(blank.is_err(), "a blank name is not a name");
+    let long = "x".repeat(ITEM_NAME_CHARS + 1);
+    let too_long = decode(&named_record(&long)).0;
+    assert!(too_long.is_err(), "51 characters is too long");
+    let fits = "x".repeat(ITEM_NAME_CHARS);
+    assert!(decode(&named_record(&fits)).0.is_ok(), "50 is the limit");
+  }
+
+  #[test]
+  fn r401_names_and_prior_work_keep_a_stack_apart() {
+    let c = content();
+    let plain = ItemStack::of(ItemKind::Stick, 1, c);
+    let mut named = plain.clone();
+    named.name = Some("Wand".to_string());
+    assert!(!plain.stacks_with(&named), "a name keeps stacks apart");
+    let mut worked = plain.clone();
+    worked.prior_work = 3;
+    assert!(!plain.stacks_with(&worked), "prior work keeps them apart");
   }
 }

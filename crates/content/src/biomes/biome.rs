@@ -124,6 +124,16 @@ pub enum Biome {
   DeepLukewarmOcean,
   /// Warm Ocean (Spec 2.6.2, L674).
   WarmOcean,
+  /// Nether Wastes, the Nether's default biome (Spec 2.13 (L910), R249).
+  NetherWastes,
+  /// Soul Sand Valley (Spec 2.13 (L910), R249).
+  SoulSandValley,
+  /// Crimson Forest (Spec 2.13 (L910), R249).
+  CrimsonForest,
+  /// Warped Forest (Spec 2.13 (L910), R249).
+  WarpedForest,
+  /// Basalt Deltas (Spec 2.13 (L910), R249).
+  BasaltDeltas,
 }
 
 // --------------------------------------------------------------------------
@@ -131,8 +141,9 @@ pub enum Biome {
 // --------------------------------------------------------------------------
 
 impl Biome {
-  /// Every member in declaration order.
-  pub const ALL: [Biome; 52] = [
+  /// Every member in declaration order: the 52 Overworld biomes, then
+  /// the 5 Nether biomes (R249).
+  pub const ALL: [Biome; 57] = [
     Biome::Plains,
     Biome::Forest,
     Biome::BirchForest,
@@ -185,7 +196,34 @@ impl Biome {
     Biome::LukewarmOcean,
     Biome::DeepLukewarmOcean,
     Biome::WarmOcean,
+    Biome::NetherWastes,
+    Biome::SoulSandValley,
+    Biome::CrimsonForest,
+    Biome::WarpedForest,
+    Biome::BasaltDeltas,
   ];
+
+  /// The 5 Nether biomes of Spec 2.13 (L910), R249.
+  pub const NETHER: [Biome; 5] = [
+    Biome::NetherWastes,
+    Biome::SoulSandValley,
+    Biome::CrimsonForest,
+    Biome::WarpedForest,
+    Biome::BasaltDeltas,
+  ];
+
+  /// The 52 Overworld surface biomes of Spec 2.6.2, the first 52 of
+  /// `ALL`.
+  pub fn overworld() -> [Biome; 52] {
+    let mut out = [Biome::Plains; 52];
+    out.copy_from_slice(&Biome::ALL[..52]);
+    out
+  }
+
+  /// Whether the biome is one of the Nether's (R249).
+  pub fn is_nether(self) -> bool {
+    Biome::NETHER.contains(&self)
+  }
 
   /// The snake_case name used in block and item names.
   pub fn name(self) -> &'static str {
@@ -242,6 +280,11 @@ impl Biome {
       Biome::LukewarmOcean => "lukewarm_ocean",
       Biome::DeepLukewarmOcean => "deep_lukewarm_ocean",
       Biome::WarmOcean => "warm_ocean",
+      Biome::NetherWastes => "nether_wastes",
+      Biome::SoulSandValley => "soul_sand_valley",
+      Biome::CrimsonForest => "crimson_forest",
+      Biome::WarpedForest => "warped_forest",
+      Biome::BasaltDeltas => "basalt_deltas",
     }
   }
 }
@@ -314,7 +357,10 @@ mod tests {
 
   #[test]
   fn spec_2_6_2_all_has_52_biomes() {
-    assert_eq!(Biome::ALL.len(), 52);
+    assert_eq!(Biome::overworld().len(), 52);
+    assert_eq!(Biome::ALL.len(), 57);
+    assert!(Biome::overworld().iter().all(|b| !b.is_nether()));
+    assert!(Biome::NETHER.iter().all(|b| b.is_nether()));
     assert_eq!(SPEC_SURFACE.len(), 52);
   }
 
@@ -322,7 +368,7 @@ mod tests {
   fn spec_2_6_2_every_surface_name_has_a_variant() {
     for name in SPEC_SURFACE {
       assert!(
-        Biome::ALL.iter().any(|b| b.name() == name),
+        Biome::overworld().iter().any(|b| b.name() == name),
         "no variant named {name}"
       );
     }
@@ -331,7 +377,8 @@ mod tests {
   #[test]
   fn spec_2_6_2_every_variant_is_a_surface_name() {
     let spec: HashSet<&str> = SPEC_SURFACE.into_iter().collect();
-    let names: HashSet<&str> = Biome::ALL.iter().map(|b| b.name()).collect();
+    let names: HashSet<&str> =
+      Biome::overworld().iter().map(|b| b.name()).collect();
     assert_eq!(names.len(), 52, "two variants share a name");
     assert_eq!(names, spec);
   }

@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{ArmorPiece, Content};
+use haiku_content::{ArmorPiece, Content, DamageType};
 
 use crate::{EquipmentSlot, PlayerInventory};
 
@@ -39,6 +39,13 @@ const WEAR_DIVISOR: f32 = 4.0;
 
 /// At least 1 point of wear per piece (L4672).
 const MIN_WEAR: u16 = 1;
+
+/// Most protection points the worn armour counts (L4682, 10.7).
+const PROTECTION_CAP: f32 = 20.0;
+
+/// Protection points over which the damage is scaled: the damage is
+/// multiplied by 1 minus points / 25 (L4682).
+const PROTECTION_SCALE: f32 = 25.0;
 
 // --------------------------------------------------------------------------
 // Types
@@ -106,6 +113,56 @@ impl ArmorStats {
     amount * (1.0 - effective / ARMOR_SCALE)
   }
 
+  /// The enchantment protection the worn armour gives against `kind`,
+  /// capped at 20 (Spec 10.7, L4682).
+  ///
+  /// Each worn piece counts only in its own slot (L2553), and each
+  /// enchantment on it adds its points for `kind` (`protection_points`).
+  /// The points are summed over the pieces before the cap.
+  ///
+  /// # Panics
+  ///
+  /// When a worn item is not registered, or an enchantment on a worn
+  /// piece has a level outside its range.
+  pub fn protection(
+    inv: &PlayerInventory,
+    kind: DamageType,
+    c: &Content,
+  ) -> f32 {
+    let mut points = 0.0_f32;
+    for piece in ArmorPiece::ALL {
+      let slot = EquipmentSlot::for_piece(piece);
+      let Some(stack) = inv.equipment(slot) else {
+        continue;
+      };
+      let Some((worn, _)) = stack.def(c).armor else {
+        continue;
+      };
+      if worn != piece {
+        continue;
+      }
+      for &(e, level) in &stack.enchants {
+        points += e.protection_points(level, kind);
+      }
+    }
+    points.min(PROTECTION_CAP)
+  }
+
+  /// The damage left after enchantment protection of `points` (Spec
+  /// 10.2.3 step C): the amount multiplied by 1 - points / 25.
+  ///
+  /// # Panics
+  ///
+  /// When `amount` is negative or NaN, or `points` is outside 0 to 20.
+  pub fn protect(amount: f32, points: f32) -> f32 {
+    assert!(amount >= 0.0, "damage to protect is {amount}, not >= 0");
+    assert!(
+      (0.0..=PROTECTION_CAP).contains(&points),
+      "protection is {points}, not 0 to {PROTECTION_CAP}"
+    );
+    amount * (1.0 - points / PROTECTION_SCALE)
+  }
+
   /// Durability each worn piece loses from a hit of `amount`: the
   /// amount / 4, rounded down, at least 1 (Spec 10.2.3 (L4672); the
   /// rounding is inferred there).
@@ -144,7 +201,7 @@ fn capped(
 mod tests {
   use super::*;
   use crate::ItemStack;
-  use haiku_content::{ArmorMaterial, ItemKind};
+  use haiku_content::{ArmorMaterial, Enchantment, ItemKind};
 
   fn content() -> &'static Content {
     Content::get()
@@ -173,6 +230,62 @@ mod tests {
       }
     }
     inv
+  }
+
+  #[test]
+  fn r335_protect_scales_the_damage_by_points_over_25() {
+    // [L4682]: 16 points leave 9/25 of the damage; 20 leave 1/5.
+    assert!(close(ArmorStats::protect(10.0, 16.0), 3.6));
+    assert!(close(ArmorStats::protect(10.0, 20.0), 2.0));
+    assert!(close(ArmorStats::protect(10.0, 0.0), 10.0));
+  }
+
+  #[test]
+  #[should_panic(expected = "not 0 to 20")]
+  fn r335_protect_refuses_points_above_the_cap() {
+    ArmorStats::protect(10.0, 21.0);
+  }
+
+  #[test]
+  fn r335_protection_sums_the_worn_pieces_then_caps_at_20() {
+    // [L4682]: Fire Protection IV is 8 points per piece against fire.
+    let c = content();
+    let mut inv = PlayerInventory::new();
+    let pieces = [
+      ArmorPiece::Helmet,
+      ArmorPiece::Chestplate,
+      ArmorPiece::Leggings,
+    ];
+    for (i, piece) in pieces.into_iter().enumerate() {
+      let kind = ItemKind::Armor(piece, ArmorMaterial::Leather);
+      let stack = ItemStack::of(kind, 1, c)
+        .with_enchants(vec![(Enchantment::FireProtection, 4)], c);
+      *inv.slot_mut(PlayerInventory::ARMOR.start + i) = Some(stack);
+    }
+    // Three pieces give 24 points, which the cap holds at 20.
+    let fire = ArmorStats::protection(&inv, DamageType::InFire, c);
+    assert!(close(fire, 20.0));
+    // Fire Protection is only for the fire category (L4784).
+    assert_eq!(ArmorStats::protection(&inv, DamageType::Arrow, c), 0.0);
+  }
+
+  #[test]
+  fn r335_protection_below_the_cap_is_the_plain_sum() {
+    // [L4783]: Protection IV on two pieces gives 8 against any type.
+    let c = content();
+    let mut inv = PlayerInventory::new();
+    // Each piece sits in the slot at its index in ArmorPiece::ALL.
+    for (i, piece) in ArmorPiece::ALL.into_iter().enumerate() {
+      if !matches!(piece, ArmorPiece::Helmet | ArmorPiece::Boots) {
+        continue;
+      }
+      let kind = ItemKind::Armor(piece, ArmorMaterial::Iron);
+      let stack = ItemStack::of(kind, 1, c)
+        .with_enchants(vec![(Enchantment::Protection, 4)], c);
+      *inv.slot_mut(PlayerInventory::ARMOR.start + i) = Some(stack);
+    }
+    assert!(close(ArmorStats::protection(&inv, DamageType::Arrow, c), 8.0));
+    assert!(close(ArmorStats::protection(&inv, DamageType::Fall, c), 8.0));
   }
 
   #[test]

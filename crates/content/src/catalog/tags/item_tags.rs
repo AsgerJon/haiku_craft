@@ -145,7 +145,8 @@ pub(crate) const ITEM_TAGS: &[ItemTagRow] = &[
       ItemKind::Block(BlockKind::Sapling(WoodType::Poplar)),
     ],
   },
-  // [L2797][L1685] Any small flower: the 13 v1 kinds.
+  // [L2797][L1685] Any small flower: the 14 v1 kinds listed here (R259
+  // adds the Wither Rose).
   ItemTagRow {
     tag: ItemTag::SmallFlowers,
     members: &[
@@ -162,6 +163,7 @@ pub(crate) const ITEM_TAGS: &[ItemTagRow] = &[
       ItemKind::Block(BlockKind::Flower(SmallFlower::Cornflower)),
       ItemKind::Block(BlockKind::Flower(SmallFlower::LilyOfTheValley)),
       ItemKind::Block(BlockKind::Flower(SmallFlower::GoldenDandelion)),
+      ItemKind::Block(BlockKind::Flower(SmallFlower::WitherRose)),
     ],
   },
   // [L2797][L1703] Any wool carpet: 16 colours.

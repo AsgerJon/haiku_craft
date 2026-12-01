@@ -5,7 +5,10 @@ survival voxel game, built only from the description in
 `cleanroom-game-description.md` (game version 26.3). v1 covers the
 Overworld survival loop: generated terrain, mining, crafting,
 smelting, food, combat, day and night, weather, sleep, and saving.
-All visuals are procedural; there is no audio in v1.
+All visuals and sounds are procedural. Sounds are generated in code
+(`crates/audio`) and play on the default output device, or not at all
+with `--no-audio`. Music, looping ambience, and the other sound events
+are not built yet (`docs/coverage.md`, section 13.7).
 
 ## Layout
 

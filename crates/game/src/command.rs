@@ -941,7 +941,9 @@ fn kill(
   let removed = match target {
     KillTarget::Sender => {
       let src = DamageSource::new(DamageType::GenericKill);
-      let outcome = session.player.hurt(&src, f32::MAX, &mut session.world);
+      let outcome = session
+        .player
+        .hurt(&src, f32::MAX, &mut session.world, &mut session.rng);
       usize::from(outcome.killed)
     }
     KillTarget::Entities => {

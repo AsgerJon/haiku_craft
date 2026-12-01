@@ -4,7 +4,9 @@
 // Imports
 // --------------------------------------------------------------------------
 
+pub(crate) mod banners;
 pub(crate) mod containers_and_stations;
+pub(crate) mod corals;
 pub(crate) mod decorative_and_misc;
 pub(crate) mod dyed_blocks;
 pub(crate) mod glass;
@@ -13,6 +15,8 @@ pub(crate) mod lighting;
 pub(crate) mod metal_and_copper;
 pub(crate) mod ores_and_minerals;
 pub(crate) mod plants_and_crops;
+pub(crate) mod potted_plants;
+pub(crate) mod signs;
 pub(crate) mod soil_sand_snow_ice;
 pub(crate) mod stairs_slabs_walls;
 pub(crate) mod stone_and_rock;

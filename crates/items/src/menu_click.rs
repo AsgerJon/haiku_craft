@@ -6,13 +6,14 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::Content;
+use haiku_content::{Content, ItemKind, PotionForm};
 use haiku_core::Rng;
 
 use crate::player_inventory::armor_slot;
+use crate::brewing_stand::BOTTLE_SLOTS;
 use crate::{
   BlockEntities, ClickAction, ClickResult, CraftMatch, ItemStack, Menu,
-  MenuKind, PlayerInventory, SlotRef,
+  MenuKind, PlayerInventory, SlotRef, grind_xp,
 };
 
 // --------------------------------------------------------------------------
@@ -21,6 +22,10 @@ use crate::{
 
 /// Hotbar keys reach slots 0 to 8 (Spec 12.4 (L5516)).
 const HOTBAR_KEYS: u8 = 9;
+
+/// Chance that one take from an anvil wears the anvil (Spec 7.7.3,
+/// L3059; R401).
+const ANVIL_WEAR_CHANCE: f64 = 0.12;
 
 // --------------------------------------------------------------------------
 // Types
@@ -43,6 +48,8 @@ pub(crate) fn click(
     dropped: Vec::new(),
     xp: 0,
     crafted: None,
+    levels: 0,
+    anvil_wear: false,
   };
   let output_before = menu.output_count(e);
   match a {
@@ -79,10 +86,20 @@ pub(crate) fn click(
     ClickAction::SpreadOne(slots) => spread(menu, &slots, true, inv, e, c),
     ClickAction::DropCursor { whole } => drop_cursor(menu, whole, &mut out),
     ClickAction::Choose { index } => choose(menu, index, c),
+    ClickAction::Enchant { offer } => enchant(menu, offer, inv, e, c),
+    ClickAction::Trade { index } => {
+      trade(menu, index, inv, c, rng, &mut out);
+    }
   }
   menu.refresh(c);
   if menu.output_count(e) < output_before {
     out.xp = menu.furnace_mut(e).take_xp(rng);
+  }
+  if menu.kind == MenuKind::Grindstone {
+    out.xp = grind_xp(out.xp, rng);
+  }
+  if out.levels > 0 && rng.chance(ANVIL_WEAR_CHANCE) {
+    out.anvil_wear = true;
   }
   out
 }
@@ -101,11 +118,27 @@ fn primary(
     craft_to_cursor(menu, inv, c, out);
     return;
   }
+  if s == SlotRef::AnvilResult {
+    anvil_to_cursor(menu, c, out);
+    return;
+  }
+  if s == SlotRef::SmithResult {
+    smith_to_cursor(menu, c);
+    return;
+  }
+  if s == SlotRef::GrindResult {
+    grind_to_cursor(menu, c, out);
+    return;
+  }
+  if s == SlotRef::CartResult {
+    cart_to_cursor(menu, c);
+    return;
+  }
   if s == SlotRef::StonecutterOutput {
     stonecut_to_cursor(menu, inv, e, c, out);
     return;
   }
-  match (menu.cursor, menu.read(s, inv, e, c)) {
+  match (menu.cursor.clone(), menu.read(s, inv, e, c)) {
     (None, None) => {}
     (None, Some(st)) => {
       menu.write(s, inv, e, None);
@@ -150,7 +183,7 @@ fn secondary(
   if s == SlotRef::StonecutterOutput {
     return;
   }
-  match (menu.cursor, menu.read(s, inv, e, c)) {
+  match (menu.cursor.clone(), menu.read(s, inv, e, c)) {
     (None, None) => {}
     (None, Some(st)) => {
       let half = take(menu, s, st.count.div_ceil(2), inv, e, c);
@@ -191,12 +224,28 @@ fn quick_move(
     stonecut_quick(menu, inv, e, c, out);
     return;
   }
+  if s == SlotRef::AnvilResult {
+    anvil_quick(menu, inv, c, out);
+    return;
+  }
+  if s == SlotRef::SmithResult {
+    smith_quick(menu, inv, c);
+    return;
+  }
+  if s == SlotRef::GrindResult {
+    grind_quick(menu, inv, c, out);
+    return;
+  }
+  if s == SlotRef::CartResult {
+    cart_quick(menu, inv, c);
+    return;
+  }
   let Some(st) = menu.read(s, inv, e, c) else {
     return;
   };
   for stage in quick_targets(menu, s, &st, inv, c) {
-    let left = move_into(menu, st, &stage, inv, e, c);
-    if left != Some(st) {
+    let left = move_into(menu, st.clone(), &stage, inv, e, c);
+    if left != Some(st.clone()) {
       menu.write(s, inv, e, left);
       return;
     }
@@ -217,11 +266,11 @@ fn swap_with(
   if s == SlotRef::Player(pi) {
     return;
   }
-  let held = inv.slot(pi).copied();
+  let held = inv.slot(pi).cloned();
   match s {
     SlotRef::GridResult => {
       if let (None, Some(m)) = (held, menu.result()) {
-        *inv.slot_mut(pi) = Some(m.result);
+        *inv.slot_mut(pi) = Some(m.result.clone());
         finish_craft(menu, &m, inv, c, out);
       }
     }
@@ -238,8 +287,8 @@ fn swap_with(
       }
     }
     _ => {
-      if let Some(h) = held {
-        if !menu.accepts(s, &h, c) || h.count > menu.limit(s, &h, c) {
+      if let Some(h) = &held {
+        if !menu.accepts(s, h, c) || h.count > menu.limit(s, h, c) {
           return;
         }
       }
@@ -267,7 +316,7 @@ fn drop_from(
   }
   if s == SlotRef::GridResult {
     if let Some(m) = menu.result() {
-      out.dropped.push(m.result);
+      out.dropped.push(m.result.clone());
       finish_craft(menu, &m, inv, c, out);
     }
     return;
@@ -295,7 +344,7 @@ fn gather(
   e: &mut BlockEntities,
   c: &Content,
 ) {
-  let Some(mut cur) = menu.cursor else {
+  let Some(mut cur) = menu.cursor.clone() else {
     return;
   };
   if menu.read(s, inv, e, c).is_some() {
@@ -339,7 +388,7 @@ fn spread(
   for &s in slots {
     menu.check(s);
   }
-  let Some(cur) = menu.cursor else {
+  let Some(cur) = menu.cursor.clone() else {
     return;
   };
   let mut eligible: Vec<SlotRef> = Vec::new();
@@ -367,13 +416,13 @@ fn spread(
   let mut left = cur.count;
   for s in eligible {
     let have = menu.read(s, inv, e, c);
-    let base = have.map_or(0, |st| st.count);
+    let base = have.as_ref().map_or(0, |st| st.count);
     let add = share.min(menu.limit(s, &cur, c) - base).min(left);
     if add == 0 {
       continue;
     }
     let placed = match have {
-      None => ItemStack { count: add, ..cur },
+      None => ItemStack { count: add, ..cur.clone() },
       Some(st) => ItemStack {
         count: st.count + add,
         ..st
@@ -387,7 +436,7 @@ fn spread(
 
 /// A click outside the window: drops one item or the whole cursor.
 fn drop_cursor(menu: &mut Menu, whole: bool, out: &mut ClickResult) {
-  let Some(mut cur) = menu.cursor else {
+  let Some(mut cur) = menu.cursor.clone() else {
     return;
   };
   if whole || cur.count == 1 {
@@ -410,8 +459,8 @@ fn craft_to_cursor(
   let Some(m) = menu.result() else {
     return;
   };
-  let merged = match menu.cursor {
-    None => m.result,
+  let merged = match menu.cursor.clone() {
+    None => m.result.clone(),
     Some(cur) => {
       let total = u16::from(cur.count) + u16::from(m.result.count);
       if !cur.stacks_with(&m.result) || total > u16::from(cur.max_stack(c)) {
@@ -449,7 +498,7 @@ fn craft_all(
     {
       break;
     }
-    let left = move_into(menu, m.result, &dests, inv, e, c);
+    let left = move_into(menu, m.result.clone(), &dests, inv, e, c);
     assert!(left.is_none(), "the room check found space for the result");
     finish_craft(menu, &m, inv, c, out);
   }
@@ -488,6 +537,196 @@ fn choose(menu: &mut Menu, index: usize, c: &Content) {
   }
 }
 
+/// Buys offer `offer` of the enchanting table (Spec 7.9.3). `offer`
+/// Lapis Lazuli are spent, and the item slot takes the offer's
+/// enchantments. A Book becomes an Enchanted Book. The levels are paid
+/// by the game, before this click (`buy_enchant`). Nothing happens on
+/// another menu, for an offer that is blank or out of range, without
+/// `offer` Lapis, or with no item in the slot.
+/// Buys offer `index` of the trading screen (Spec 7.11.5). The trade
+/// takes the payment from `inv` and gives the result, and the experience
+/// orbs it earns go to the caller as `out.xp`. A refused trade, and a
+/// menu that is not the trading screen, change nothing.
+fn trade(
+  menu: &mut Menu,
+  index: usize,
+  inv: &mut PlayerInventory,
+  c: &Content,
+  rng: &mut Rng,
+  out: &mut ClickResult,
+) {
+  if menu.kind != MenuKind::Trading {
+    return;
+  }
+  let Some(list) = menu.trade_mut() else {
+    return;
+  };
+  if let Ok(done) = list.trade(index, inv, c, rng) {
+    out.xp = done.orbs;
+  }
+}
+
+fn enchant(
+  menu: &mut Menu,
+  offer: u8,
+  inv: &mut PlayerInventory,
+  e: &mut BlockEntities,
+  c: &Content,
+) {
+  if menu.kind != MenuKind::EnchantingTable {
+    return;
+  }
+  let Some(plan) = menu.enchant_offer(offer) else {
+    return;
+  };
+  let lapis = menu.read(SlotRef::EnchantLapis, inv, e, c);
+  let item = menu.read(SlotRef::EnchantItem, inv, e, c);
+  let (Some(lapis), Some(item)) = (lapis, item) else {
+    return;
+  };
+  if lapis.count < plan.slot() {
+    return;
+  }
+  let base = if item.def(c).kind == ItemKind::Book {
+    ItemStack::of(ItemKind::EnchantedBook, 1, c)
+  } else {
+    item
+  };
+  let enchanted = base.with_enchants(plan.enchantments().to_vec(), c);
+  take(menu, SlotRef::EnchantLapis, plan.slot(), inv, e, c);
+  menu.write(SlotRef::EnchantItem, inv, e, Some(enchanted));
+  menu.enchant_mut().advance_seed();
+}
+
+/// Primary click on the anvil result: takes the result onto an empty
+/// cursor, consumes the left item and the right units the plan used, and
+/// records the levels the take costs (Spec 7.7.3; R401). Nothing happens
+/// while the cursor holds an item or when no result is offered.
+fn anvil_to_cursor(menu: &mut Menu, c: &Content, out: &mut ClickResult) {
+  if menu.cursor.is_some() {
+    return;
+  }
+  let Some(plan) = menu.anvil_plan(c) else {
+    return;
+  };
+  let Some(result) = plan.result().cloned() else {
+    return;
+  };
+  menu.cursor = Some(result);
+  out.levels = plan.cost();
+  menu.anvil_mut().consume(&plan);
+}
+
+/// Shift-click on the anvil result: moves the result into the player
+/// slots when it fits, then consumes the inputs as `anvil_to_cursor`
+/// does (Spec 7.7.3; R401). Nothing happens when it does not fit.
+fn anvil_quick(
+  menu: &mut Menu,
+  inv: &mut PlayerInventory,
+  c: &Content,
+  out: &mut ClickResult,
+) {
+  let Some(plan) = menu.anvil_plan(c) else {
+    return;
+  };
+  let Some(result) = plan.result().cloned() else {
+    return;
+  };
+  if inv.insert(result, c).is_some() {
+    return;
+  }
+  out.levels = plan.cost();
+  menu.anvil_mut().consume(&plan);
+}
+
+/// Primary click on the grindstone result: takes the item onto an empty
+/// cursor and consumes both inputs. The experience base of the plan is
+/// recorded for the take (Spec 7.8, L3066; R403). Nothing happens while
+/// the cursor holds an item or when no result is offered.
+fn grind_to_cursor(menu: &mut Menu, c: &Content, out: &mut ClickResult) {
+  if menu.cursor.is_some() {
+    return;
+  }
+  let Some(plan) = menu.grind_plan(c) else {
+    return;
+  };
+  menu.cursor = Some(plan.result().clone());
+  out.xp = plan.xp_base();
+  menu.pair_mut().take_all();
+}
+
+/// Shift-click on the grindstone result: moves the item into the player
+/// slots when it fits, then consumes both inputs as `grind_to_cursor`
+/// does (Spec 7.8; R403). Nothing happens when it does not fit.
+fn grind_quick(
+  menu: &mut Menu,
+  inv: &mut PlayerInventory,
+  c: &Content,
+  out: &mut ClickResult,
+) {
+  let Some(plan) = menu.grind_plan(c) else {
+    return;
+  };
+  if inv.insert(plan.result().clone(), c).is_some() {
+    return;
+  }
+  out.xp = plan.xp_base();
+  menu.pair_mut().take_all();
+}
+
+/// Primary click on the cartography result: takes the copy onto an empty
+/// cursor and consumes the filled map and the blank maps the copy used
+/// (Spec L2867; R403). Nothing happens while the cursor holds an item or
+/// when no copy is offered.
+fn cart_to_cursor(menu: &mut Menu, c: &Content) {
+  if menu.cursor.is_some() {
+    return;
+  }
+  let Some(plan) = menu.cart_plan(c) else {
+    return;
+  };
+  menu.cursor = Some(plan.result().clone());
+  menu.pair_mut().consume(1, plan.blanks());
+}
+
+/// Shift-click on the cartography result: moves the copy into the player
+/// slots when it fits, then consumes the inputs as `cart_to_cursor` does
+/// (Spec L2867; R403). Nothing happens when it does not fit.
+fn cart_quick(menu: &mut Menu, inv: &mut PlayerInventory, c: &Content) {
+  let Some(plan) = menu.cart_plan(c) else {
+    return;
+  };
+  if inv.insert(plan.result().clone(), c).is_some() {
+    return;
+  }
+  menu.pair_mut().consume(1, plan.blanks());
+}
+
+/// Primary click on the smithing result: takes the upgrade onto an empty
+/// cursor and consumes its three inputs (Spec 7.5; R401). Nothing happens
+/// while the cursor holds an item or when no upgrade is offered.
+fn smith_to_cursor(menu: &mut Menu, c: &Content) {
+  if menu.cursor.is_some() {
+    return;
+  }
+  let Some(result) = menu.smith_result(c) else {
+    return;
+  };
+  menu.cursor = Some(result);
+  menu.smith_mut().consume();
+}
+
+/// Shift-click on the smithing result: moves the upgrade into the player
+/// slots when it fits, then consumes the inputs (Spec 7.5; R401).
+fn smith_quick(menu: &mut Menu, inv: &mut PlayerInventory, c: &Content) {
+  let Some(result) = menu.smith_result(c) else {
+    return;
+  };
+  if inv.insert(result, c).is_none() {
+    menu.smith_mut().consume();
+  }
+}
+
 /// Primary click on the stonecutter output: one use gives its result
 /// onto the cursor while the cursor is empty or holds the same stack,
 /// up to the stack size. The rest goes to the player slots, and what
@@ -503,7 +742,7 @@ fn stonecut_to_cursor(
   let Some(result) = menu.read(SlotRef::StonecutterOutput, inv, e, c) else {
     return;
   };
-  let room = match menu.cursor {
+  let room = match menu.cursor.clone() {
     None => result.max_stack(c),
     Some(cur) if cur.stacks_with(&result) => {
       cur.max_stack(c) - cur.count
@@ -512,10 +751,10 @@ fn stonecut_to_cursor(
   };
   let onto = result.count.min(room);
   if onto > 0 {
-    menu.cursor = Some(match menu.cursor {
+    menu.cursor = Some(match menu.cursor.clone() {
       None => ItemStack {
         count: onto,
-        ..result
+        ..result.clone()
       },
       Some(cur) => ItemStack {
         count: cur.count + onto,
@@ -575,9 +814,12 @@ fn put(
   e: &mut BlockEntities,
   c: &Content,
 ) {
-  let cur = menu.cursor.expect("put moves items off a filled cursor");
+  let cur = menu
+    .cursor
+    .clone()
+    .expect("put moves items off a filled cursor");
   let placed = match menu.read(s, inv, e, c) {
-    None => ItemStack { count: n, ..cur },
+    None => ItemStack { count: n, ..cur.clone() },
     Some(st) => ItemStack {
       count: st.count + n,
       ..st
@@ -618,7 +860,10 @@ fn pull_to_cursor(
   e: &mut BlockEntities,
   c: &Content,
 ) {
-  let cur = menu.cursor.expect("pull_to_cursor needs a cursor stack");
+  let cur = menu
+    .cursor
+    .clone()
+    .expect("pull_to_cursor needs a cursor stack");
   let n = st.count.min(cur.max_stack(c) - cur.count);
   if n == 0 {
     return;
@@ -690,7 +935,7 @@ fn move_into(
       continue;
     }
     let n = menu.limit(d, &rest, c).min(rest.count);
-    menu.write(d, inv, e, Some(ItemStack { count: n, ..rest }));
+    menu.write(d, inv, e, Some(ItemStack { count: n, ..rest.clone() }));
     rest.count -= n;
     if rest.count == 0 {
       return None;
@@ -736,8 +981,9 @@ fn quick_targets(
   c: &Content,
 ) -> Vec<Vec<SlotRef>> {
   let SlotRef::Player(i) = s else {
-    let reverse =
-      matches!(s, SlotRef::Container { .. }) || s == SlotRef::FurnaceOutput;
+    let reverse = matches!(s, SlotRef::Container { .. })
+      || s == SlotRef::FurnaceOutput
+      || matches!(s, SlotRef::BrewBottle(_));
     return vec![to_player(reverse)];
   };
   let storage = PlayerInventory::HOTBAR.start..PlayerInventory::MAIN.end;
@@ -774,6 +1020,28 @@ fn quick_targets(
         vec![vec![SlotRef::StonecutterInput]]
       }
     }
+    MenuKind::Trading => vec![other_row],
+    MenuKind::EnchantingTable => {
+      if st.def(c).kind == ItemKind::LapisLazuli {
+        vec![vec![SlotRef::EnchantLapis]]
+      } else if st.takes_enchants(c) {
+        vec![vec![SlotRef::EnchantItem]]
+      } else {
+        vec![other_row]
+      }
+    }
+    MenuKind::BrewingStand => {
+      let kind = st.def(c).kind;
+      if kind == ItemKind::BlazePowder {
+        vec![vec![SlotRef::BrewFuel]]
+      } else if PotionForm::of_item(kind).is_some() {
+        vec![(0..BOTTLE_SLOTS).map(SlotRef::BrewBottle).collect()]
+      } else if c.brewing.is_reagent(kind) {
+        vec![vec![SlotRef::BrewIngredient]]
+      } else {
+        vec![other_row]
+      }
+    }
     MenuKind::Furnace(station) => {
       if c.cooking.find(station.kind(), st.item).is_some() {
         vec![vec![SlotRef::FurnaceInput]]
@@ -783,7 +1051,30 @@ fn quick_targets(
         vec![other_row]
       }
     }
-    MenuKind::Chest { .. } => {
+    MenuKind::Anvil => {
+      vec![vec![SlotRef::AnvilLeft, SlotRef::AnvilRight], other_row]
+    }
+    MenuKind::Grindstone => {
+      vec![vec![SlotRef::GrindTop, SlotRef::GrindBottom], other_row]
+    }
+    MenuKind::CartographyTable => {
+      vec![vec![SlotRef::CartMap, SlotRef::CartOther], other_row]
+    }
+    MenuKind::SmithingTable => vec![
+      vec![
+        SlotRef::SmithTemplate,
+        SlotRef::SmithAddition,
+        SlotRef::SmithBase,
+      ],
+      other_row,
+    ],
+    MenuKind::Chest { .. }
+    | MenuKind::Barrel
+    | MenuKind::ShulkerBox
+    | MenuKind::Dispenser
+    | MenuKind::Dropper
+    | MenuKind::Crafter
+    | MenuKind::Hopper => {
       let chest: Vec<SlotRef> = menu
         .slots()
         .into_iter()
@@ -822,10 +1113,13 @@ fn to_player(reverse: bool) -> Vec<SlotRef> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{BlockEntity, Container, Furnace};
+  use crate::{plan_offer, BlockEntity, Container, Furnace};
+  use crate::TradeList;
+  use haiku_content::{FoodKind, Profession};
+  use haiku_core::EntityId;
   use haiku_content::{
     ArmorMaterial, ArmorPiece, BlockKind, CookingStation, ItemKind, RockKind,
-    WoodType,
+    ToolKind, ToolMaterial, WoodType,
   };
   use haiku_core::BlockPos;
 
@@ -896,7 +1190,7 @@ mod tests {
   fn furnace_menu(e: &mut BlockEntities, f: Furnace) -> Menu {
     let p = BlockPos::new(5, 64, 5);
     let station = f.station;
-    e.insert(p, BlockEntity::Furnace(f));
+    e.insert(p, BlockEntity::Furnace(Box::new(f)));
     Menu::furnace(station, p)
   }
 
@@ -916,7 +1210,7 @@ mod tests {
       &mut rng,
       ClickAction::Primary(SlotRef::Player(9)),
     );
-    assert_eq!(m.cursor.map(|s| s.count), Some(20));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(20));
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(9)), None);
     run(
       &mut m,
@@ -943,7 +1237,7 @@ mod tests {
       ClickAction::Primary(SlotRef::Player(0)),
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(0)), Some(64));
-    assert_eq!(m.cursor.map(|s| s.count), Some(16));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(16));
   }
 
   #[test]
@@ -960,7 +1254,8 @@ mod tests {
       ClickAction::Primary(SlotRef::Player(0)),
     );
     let c = content();
-    assert_eq!(m.cursor.map(|s| s.def(c).kind), Some(ItemKind::Stick));
+    let held = m.cursor.as_ref().map(|s| s.def(c).kind);
+    assert_eq!(held, Some(ItemKind::Stick));
     assert_eq!(
       m.stack(SlotRef::Player(0), &inv, &e, c).map(|s| s.def(c).kind),
       Some(ItemKind::Flint)
@@ -979,7 +1274,7 @@ mod tests {
       &mut rng,
       ClickAction::Secondary(SlotRef::Player(3)),
     );
-    assert_eq!(m.cursor.map(|s| s.count), Some(4));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(4));
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(3)), Some(3));
   }
 
@@ -1003,7 +1298,7 @@ mod tests {
       ClickAction::Secondary(SlotRef::Player(3)),
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(3)), Some(2));
-    assert_eq!(m.cursor.map(|s| s.count), Some(1));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(1));
     run(
       &mut m,
       &mut inv,
@@ -1070,7 +1365,7 @@ mod tests {
     );
     assert!(r.crafted.is_some());
     assert_eq!(
-      m.cursor.map(|s| (s.def(c).kind, s.count)),
+      m.cursor.as_ref().map(|s| (s.def(c).kind, s.count)),
       Some((PLANKS, 4))
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::Grid(0)), Some(1));
@@ -1081,7 +1376,7 @@ mod tests {
       &mut rng,
       ClickAction::Primary(SlotRef::GridResult),
     );
-    assert_eq!(m.cursor.map(|s| s.count), Some(8));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(8));
     assert_eq!(count(&m, &inv, &e, SlotRef::GridResult), None);
     let none = run(
       &mut m,
@@ -1203,7 +1498,7 @@ mod tests {
     );
     let left = m.stack(SlotRef::Grid(0), &inv, &e, c).expect("bottle");
     assert_eq!(left.def(c).kind, ItemKind::GlassBottle);
-    assert_eq!(m.cursor.map(|s| s.count), Some(6));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(6));
   }
 
   #[test]
@@ -1365,6 +1660,58 @@ mod tests {
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(9)), Some(2));
   }
 
+  /// A brewing stand menu over an empty stand (R402).
+  fn brewing_menu(e: &mut BlockEntities) -> Menu {
+    let p = BlockPos::new(6, 64, 6);
+    e.insert(p, BlockEntity::BrewingStand(Box::default()));
+    Menu::brewing_stand(p)
+  }
+
+  #[test]
+  fn r402_shift_click_sends_potions_to_bottles_and_powder_to_fuel() {
+    use haiku_content::{PotionBase, PotionTier, PotionType};
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = brewing_menu(&mut e);
+    let water = PotionType::new(PotionBase::Water, PotionTier::Normal);
+    let potion = stack(ItemKind::Potion, 1).with_potion(water, content());
+    *inv.slot_mut(9) = Some(potion);
+    *inv.slot_mut(10) = Some(stack(ItemKind::BlazePowder, 3));
+    run(
+      &mut m,
+      &mut inv,
+      &mut e,
+      &mut rng,
+      ClickAction::QuickMove(SlotRef::Player(9)),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::BrewBottle(0)), Some(1));
+    assert!(inv.slot(9).is_none(), "the potion left the inventory");
+    run(
+      &mut m,
+      &mut inv,
+      &mut e,
+      &mut rng,
+      ClickAction::QuickMove(SlotRef::Player(10)),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::BrewFuel), Some(3));
+    assert!(inv.slot(10).is_none(), "the powder left the inventory");
+  }
+
+  #[test]
+  fn r402_a_bottle_slot_refuses_a_cursor_that_is_not_a_potion() {
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = brewing_menu(&mut e);
+    m.cursor = Some(stack(ItemKind::Stick, 1));
+    run(
+      &mut m,
+      &mut inv,
+      &mut e,
+      &mut rng,
+      ClickAction::Primary(SlotRef::BrewBottle(2)),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::BrewBottle(2)), None);
+    assert!(m.cursor.is_some(), "the stick stays on the cursor");
+  }
+
   #[test]
   fn spec_7_4_2_fuel_slot_refuses_non_fuel() {
     let (mut inv, mut e, mut rng) = fixture();
@@ -1415,7 +1762,7 @@ mod tests {
       ClickAction::Secondary(SlotRef::FurnaceOutput),
     );
     assert_eq!(r.xp, 2);
-    assert_eq!(m.cursor.map(|s| s.count), Some(2));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(2));
     let again = run(
       &mut m,
       &mut inv,
@@ -1424,7 +1771,7 @@ mod tests {
       ClickAction::Primary(SlotRef::FurnaceOutput),
     );
     assert_eq!(again.xp, 0);
-    assert_eq!(m.cursor.map(|s| s.count), Some(3));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(3));
     assert_eq!(count(&m, &inv, &e, SlotRef::FurnaceOutput), None);
   }
 
@@ -1448,7 +1795,7 @@ mod tests {
       ClickAction::Secondary(SlotRef::FurnaceOutput),
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::FurnaceOutput), None);
-    assert_eq!(m.cursor.map(|s| s.count), Some(4));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(4));
   }
 
   #[test]
@@ -1467,7 +1814,7 @@ mod tests {
       &mut rng,
       ClickAction::Gather(SlotRef::Player(2)),
     );
-    assert_eq!(m.cursor.map(|s| s.count), Some(64));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(64));
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(9)), Some(60));
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(10)), None);
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(0)), None);
@@ -1495,7 +1842,7 @@ mod tests {
       ClickAction::Gather(SlotRef::Player(5)),
     );
     assert_eq!(r.crafted, None);
-    assert_eq!(m.cursor.map(|s| s.count), Some(1));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(1));
     assert_eq!(count(&m, &inv, &e, SlotRef::Grid(0)), Some(1));
   }
 
@@ -1524,7 +1871,7 @@ mod tests {
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(1)), Some(3));
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(2)), Some(64));
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(3)), Some(1));
-    assert_eq!(m.cursor.map(|s| s.count), Some(2));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(2));
   }
 
   #[test]
@@ -1741,7 +2088,7 @@ mod tests {
       ClickAction::DropCursor { whole: false },
     );
     assert_eq!(one.dropped[0].count, 1);
-    assert_eq!(m.cursor.map(|s| s.count), Some(2));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(2));
     let all = run(
       &mut m,
       &mut inv,
@@ -1789,7 +2136,7 @@ mod tests {
     assert_eq!(r.crafted, None);
     assert!(r.dropped.is_empty());
     assert_eq!(
-      m.cursor.map(|s| (s.def(c).kind, s.count)),
+      m.cursor.as_ref().map(|s| (s.def(c).kind, s.count)),
       Some((STONE_SLAB, 2))
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), None);
@@ -1814,7 +2161,7 @@ mod tests {
       ClickAction::Primary(SlotRef::StonecutterOutput),
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), Some(1));
-    assert_eq!(m.cursor.map(|s| s.count), Some(2));
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(2));
     // The choice survives while the input still holds stone.
     assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterOutput), Some(2));
   }
@@ -1874,7 +2221,7 @@ mod tests {
       ClickAction::Primary(SlotRef::StonecutterInput),
     );
     assert_eq!(
-      m.cursor.map(|s| s.def(c).kind),
+      m.cursor.as_ref().map(|s| s.def(c).kind),
       Some(STONE),
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterOutput), None);
@@ -1907,14 +2254,14 @@ mod tests {
     let mut m = Menu::stonecutter();
     let stick = stack(ItemKind::Stick, 1);
     assert!(!m.accepts(SlotRef::StonecutterInput, &stick, c));
-    m.cursor = Some(stick);
+    m.cursor = Some(stick.clone());
     act(
       &mut m,
       &mut inv,
       &mut e,
       ClickAction::Primary(SlotRef::StonecutterInput),
     );
-    assert_eq!(m.cursor, Some(stick));
+    assert_eq!(m.cursor, Some(stick.clone()));
     assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), None);
   }
 
@@ -1942,5 +2289,376 @@ mod tests {
     assert_eq!(m.cursor, None);
     assert_eq!(count(&m, &inv, &e, SlotRef::StonecutterInput), Some(1));
     assert_eq!(inv.count(c.items.id(STONE_SLAB)), 2);
+  }
+
+  /// An iron sword, the enchantable stack of the table tests.
+  fn sword() -> ItemStack {
+    stack(ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron), 1)
+  }
+
+  /// The first seed from 0 whose offer `slot` shows for `kind` at
+  /// `shelves` bookshelves.
+  fn seed_showing(slot: u8, kind: ItemKind, shelves: u8) -> u64 {
+    (0..10_000_u64)
+      .find(|&s| plan_offer(s, slot, kind, shelves).is_some())
+      .expect("some seed shows the offer")
+  }
+
+  /// A table with `shelves` shelves, `item` in its item slot, and
+  /// `lapis` Lapis Lazuli in its Lapis slot, placed by the cursor.
+  fn table_with(
+    item: ItemStack,
+    lapis: u8,
+    shelves: u8,
+    seed: u64,
+  ) -> (Menu, PlayerInventory, BlockEntities) {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::enchanting(shelves, seed);
+    m.cursor = Some(item);
+    let put_item = ClickAction::Primary(SlotRef::EnchantItem);
+    act(&mut m, &mut inv, &mut e, put_item);
+    m.cursor = Some(stack(ItemKind::LapisLazuli, lapis));
+    let put_lapis = ClickAction::Primary(SlotRef::EnchantLapis);
+    act(&mut m, &mut inv, &mut e, put_lapis);
+    (m, inv, e)
+  }
+
+  #[test]
+  fn r333_buying_an_offer_spends_n_lapis_and_enchants_the_item() {
+    // [L3086] N lapis is spent; [L3091] the result is the offer's.
+    let c = content();
+    let item = sword();
+    let seed = seed_showing(2, item.def(c).kind, 15);
+    let (mut m, mut inv, mut e) = table_with(item, 2, 15, seed);
+    let plan = m.enchant_offer(2).expect("offer 2 is shown");
+    act(&mut m, &mut inv, &mut e, ClickAction::Enchant { offer: 2 });
+    assert_eq!(count(&m, &inv, &e, SlotRef::EnchantLapis), None);
+    let held = m
+      .stack(SlotRef::EnchantItem, &inv, &e, c)
+      .expect("the item stays in its slot");
+    assert_eq!(held.enchants, plan.enchantments().to_vec());
+    let sword_kind = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    assert_eq!(held.def(c).kind, sword_kind);
+    assert_ne!(m.enchant_seed(), Some(seed), "a purchase moves the seed");
+  }
+
+  #[test]
+  fn r333_a_book_becomes_an_enchanted_book_with_one_enchantment() {
+    // [L3090] a book keeps one enchantment; the Enchanted Book holds it.
+    let c = content();
+    let book = stack(ItemKind::Book, 1);
+    let seed = seed_showing(1, ItemKind::Book, 15);
+    let (mut m, mut inv, mut e) = table_with(book, 1, 15, seed);
+    act(&mut m, &mut inv, &mut e, ClickAction::Enchant { offer: 1 });
+    let held = m
+      .stack(SlotRef::EnchantItem, &inv, &e, c)
+      .expect("the book stays in its slot");
+    assert_eq!(held.def(c).kind, ItemKind::EnchantedBook);
+    assert_eq!(held.enchants.len(), 1, "one enchantment (L3090)");
+    assert_eq!(count(&m, &inv, &e, SlotRef::EnchantLapis), None);
+  }
+
+  #[test]
+  fn r333_too_little_lapis_changes_nothing() {
+    // [L3086] offer 2 needs 2 lapis; with 1 nothing is bought.
+    let c = content();
+    let item = sword();
+    let seed = seed_showing(2, item.def(c).kind, 15);
+    let (mut m, mut inv, mut e) = table_with(item, 1, 15, seed);
+    let before = m.clone();
+    act(&mut m, &mut inv, &mut e, ClickAction::Enchant { offer: 2 });
+    assert_eq!(m, before);
+    assert_eq!(count(&m, &inv, &e, SlotRef::EnchantLapis), Some(1));
+  }
+
+  #[test]
+  fn r333_a_blank_offer_is_not_bought() {
+    // [L3078] with no shelves, offer 3 is blank for some seeds.
+    let c = content();
+    let item = sword();
+    let kind = item.def(c).kind;
+    let seed = (0..10_000_u64)
+      .find(|&s| plan_offer(s, 3, kind, 0).is_none())
+      .expect("some seed leaves offer 3 blank");
+    let (mut m, mut inv, mut e) = table_with(item, 3, 0, seed);
+    assert_eq!(m.enchant_offer(3), None);
+    let before = m.clone();
+    act(&mut m, &mut inv, &mut e, ClickAction::Enchant { offer: 3 });
+    assert_eq!(m, before, "a blank offer changes nothing");
+  }
+
+  #[test]
+  fn r333_offers_outside_one_to_three_do_nothing() {
+    let c = content();
+    let item = sword();
+    let seed = seed_showing(1, item.def(c).kind, 15);
+    let (mut m, mut inv, mut e) = table_with(item, 3, 15, seed);
+    let before = m.clone();
+    for offer in [0, 4] {
+      act(&mut m, &mut inv, &mut e, ClickAction::Enchant { offer });
+    }
+    assert_eq!(m, before, "offers 0 and 4 are not offers");
+  }
+
+  #[test]
+  fn r333_an_enchanted_item_has_no_offers_after_a_purchase() {
+    let c = content();
+    let item = sword();
+    let seed = seed_showing(1, item.def(c).kind, 15);
+    let (mut m, mut inv, mut e) = table_with(item, 1, 15, seed);
+    act(&mut m, &mut inv, &mut e, ClickAction::Enchant { offer: 1 });
+    for slot in 1..=3 {
+      assert_eq!(m.enchant_offer(slot), None, "offer {slot} after buying");
+    }
+  }
+
+  #[test]
+  fn r333_a_stack_of_two_items_is_refused_by_the_item_slot() {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::enchanting(15, 1);
+    // A Book stacks, so a stack of two can be built (a sword cannot).
+    m.cursor = Some(stack(ItemKind::Book, 2));
+    let put = ClickAction::Primary(SlotRef::EnchantItem);
+    act(&mut m, &mut inv, &mut e, put);
+    assert_eq!(count(&m, &inv, &e, SlotRef::EnchantItem), None);
+    assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(2));
+  }
+
+  #[test]
+  fn r333_quick_move_sends_lapis_and_an_item_to_their_slots() {
+    let (mut inv, mut e, _) = fixture();
+    *inv.slot_mut(0) = Some(stack(ItemKind::LapisLazuli, 3));
+    *inv.slot_mut(1) = Some(sword());
+    let mut m = Menu::enchanting(15, 1);
+    let lapis = ClickAction::QuickMove(SlotRef::Player(0));
+    act(&mut m, &mut inv, &mut e, lapis);
+    let item = ClickAction::QuickMove(SlotRef::Player(1));
+    act(&mut m, &mut inv, &mut e, item);
+    assert_eq!(count(&m, &inv, &e, SlotRef::EnchantLapis), Some(3));
+    assert_eq!(count(&m, &inv, &e, SlotRef::EnchantItem), Some(1));
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(0)), None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(1)), None);
+  }
+
+  #[test]
+  fn r333_the_purchase_is_refused_on_another_menu() {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::stonecutter();
+    let before = m.clone();
+    act(&mut m, &mut inv, &mut e, ClickAction::Enchant { offer: 1 });
+    assert_eq!(m, before);
+  }
+
+  /// Moves the stack in player slot `from` onto `to` by two left clicks.
+  fn move_to(
+    m: &mut Menu,
+    inv: &mut PlayerInventory,
+    e: &mut BlockEntities,
+    from: usize,
+    to: SlotRef,
+  ) {
+    act(m, inv, e, ClickAction::Primary(SlotRef::Player(from)));
+    act(m, inv, e, ClickAction::Primary(to));
+  }
+
+  fn anvil_menu() -> Menu {
+    Menu::anvil(BlockPos::new(0, 64, 0))
+  }
+
+  #[test]
+  fn r403_the_grindstone_take_removes_enchantments_and_releases_xp() {
+    use haiku_content::Enchantment;
+    let mut m = Menu::grindstone();
+    let (mut inv, mut e, _) = fixture();
+    let c = content();
+    let cursed = sword().with_enchants(
+      vec![(Enchantment::Sharpness, 1), (Enchantment::CurseOfVanishing, 1)],
+      c,
+    );
+    *inv.slot_mut(0) = Some(cursed);
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::GrindTop);
+    let offered = m.stack(SlotRef::GrindResult, &inv, &e, c);
+    let offered = offered.expect("a grindstone result is offered");
+    assert_eq!(offered.enchants, vec![(Enchantment::CurseOfVanishing, 1)]);
+    let taken = act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::GrindResult),
+    );
+    let held = m.cursor.clone().expect("the result is on the cursor");
+    assert_eq!(held.enchants, vec![(Enchantment::CurseOfVanishing, 1)]);
+    assert_eq!(count(&m, &inv, &e, SlotRef::GrindTop), None);
+    let base = Enchantment::Sharpness.min_cost(1).div_ceil(2);
+    assert!(taken.xp >= base, "the base is paid (L3066)");
+    assert!(taken.xp < 2 * base, "a random 0 to base minus 1 is added");
+  }
+
+  #[test]
+  fn r403_the_cartography_table_copies_a_map_into_its_output() {
+    let mut m = Menu::cartography_table();
+    let (mut inv, mut e, _) = fixture();
+    let c = content();
+    *inv.slot_mut(0) = Some(stack(ItemKind::FilledMap, 1));
+    *inv.slot_mut(1) = Some(stack(ItemKind::EmptyMap, 2));
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::CartMap);
+    move_to(&mut m, &mut inv, &mut e, 1, SlotRef::CartOther);
+    let offered = m.stack(SlotRef::CartResult, &inv, &e, c);
+    let offered = offered.expect("a copy is offered");
+    assert_eq!(offered.count, 3, "the map and two blanks give three");
+    act(
+      &mut m,
+      &mut inv,
+      &mut e,
+      ClickAction::Primary(SlotRef::CartResult),
+    );
+    let held = m.cursor.clone().expect("the copy is on the cursor");
+    assert_eq!(held.item, offered.item);
+    assert_eq!(held.count, 3);
+    assert_eq!(count(&m, &inv, &e, SlotRef::CartMap), None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::CartOther), None);
+  }
+
+  #[test]
+  fn r401_the_anvil_repair_uses_the_material_and_takes_the_result() {
+    let mut m = anvil_menu();
+    let (mut inv, mut e, _) = fixture();
+    let mut damaged = sword();
+    damaged.damage = 100;
+    *inv.slot_mut(0) = Some(damaged);
+    *inv.slot_mut(1) = Some(stack(ItemKind::IronIngot, 2));
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::AnvilLeft);
+    move_to(&mut m, &mut inv, &mut e, 1, SlotRef::AnvilRight);
+    let offered = m.stack(SlotRef::AnvilResult, &inv, &e, content());
+    assert_eq!(offered.expect("a repair is offered").damage, 0);
+    let taken = act(&mut m, &mut inv, &mut e, ClickAction::Primary(
+      SlotRef::AnvilResult,
+    ));
+    assert_eq!(taken.levels, 2, "two units cost two levels (L2991)");
+    let held = m.cursor.clone().expect("the result is on the cursor");
+    assert_eq!(held.damage, 0);
+    assert_eq!(count(&m, &inv, &e, SlotRef::AnvilLeft), None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::AnvilRight), None);
+  }
+
+  #[test]
+  fn r401_the_anvil_name_box_sets_the_name_of_the_result() {
+    let mut m = anvil_menu();
+    let (mut inv, mut e, _) = fixture();
+    *inv.slot_mut(0) = Some(sword());
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::AnvilLeft);
+    m.set_anvil_name("Blade");
+    let result = m.stack(SlotRef::AnvilResult, &inv, &e, content());
+    let named = result.expect("a rename is offered");
+    assert_eq!(named.name.as_deref(), Some("Blade"));
+    act(&mut m, &mut inv, &mut e, ClickAction::Primary(
+      SlotRef::AnvilResult,
+    ));
+    let held = m.cursor.clone().expect("the named item is taken");
+    assert_eq!(held.name.as_deref(), Some("Blade"));
+  }
+
+  #[test]
+  fn r401_the_anvil_shows_nothing_while_the_cursor_blocks_the_take() {
+    let mut m = anvil_menu();
+    let (mut inv, mut e, _) = fixture();
+    *inv.slot_mut(0) = Some(sword());
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::AnvilLeft);
+    m.set_anvil_name("Blade");
+    m.cursor = Some(stack(ItemKind::Stick, 1));
+    let taken = act(&mut m, &mut inv, &mut e, ClickAction::Primary(
+      SlotRef::AnvilResult,
+    ));
+    assert_eq!(taken.levels, 0, "a held cursor takes nothing");
+    assert_eq!(count(&m, &inv, &e, SlotRef::AnvilLeft), Some(1));
+  }
+
+  #[test]
+  fn r401_a_take_wears_the_anvil_on_a_twelve_percent_roll() {
+    let mut worn = false;
+    for seed in 0..200 {
+      let mut m = anvil_menu();
+      let (mut inv, mut e, _) = fixture();
+      *inv.slot_mut(0) = Some(sword());
+      move_to(&mut m, &mut inv, &mut e, 0, SlotRef::AnvilLeft);
+      m.set_anvil_name("Blade");
+      let mut rng = Rng::new(seed);
+      let taken = run(
+        &mut m,
+        &mut inv,
+        &mut e,
+        &mut rng,
+        ClickAction::Primary(SlotRef::AnvilResult),
+      );
+      worn |= taken.anvil_wear;
+    }
+    assert!(worn, "some seed of 200 wears the anvil (L3059)");
+  }
+
+  #[test]
+  fn r401_the_smithing_upgrade_needs_its_template_in_the_menu() {
+    let pos = BlockPos::new(0, 64, 0);
+    let mut m = Menu::smithing_table(pos);
+    let (mut inv, mut e, _) = fixture();
+    let diamond = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Diamond);
+    let pick = stack(diamond, 1);
+    *inv.slot_mut(0) = Some(pick);
+    *inv.slot_mut(1) = Some(stack(ItemKind::NetheriteIngot, 1));
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::SmithBase);
+    move_to(&mut m, &mut inv, &mut e, 1, SlotRef::SmithAddition);
+    assert_eq!(
+      m.stack(SlotRef::SmithResult, &inv, &e, content()),
+      None,
+      "no template, no upgrade"
+    );
+    let template = ItemKind::NetheriteUpgradeSmithingTemplate;
+    *inv.slot_mut(2) = Some(stack(template, 1));
+    move_to(&mut m, &mut inv, &mut e, 2, SlotRef::SmithTemplate);
+    let taken = act(&mut m, &mut inv, &mut e, ClickAction::Primary(
+      SlotRef::SmithResult,
+    ));
+    assert_eq!(taken.levels, 0, "the smithing table costs no levels");
+    let held = m.cursor.clone().expect("the upgrade is on the cursor");
+    assert_eq!(
+      held.def(content()).kind,
+      ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Netherite)
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::SmithTemplate), None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::SmithBase), None);
+  }
+
+  #[test]
+  fn r431_a_trade_click_moves_the_items_and_gives_orbs() {
+    // [L3172] 32 Rotten Flesh for 1 Emerald, and the orbs of the trade
+    // (L3128, 3 to 6).
+    let c = content();
+    let list = TradeList::new(Profession::Cleric, &mut Rng::new(3));
+    let rotten = ItemKind::Food(FoodKind::RottenFlesh);
+    let index = list
+      .offers()
+      .iter()
+      .position(|o| o.trade().pay[0].0 == rotten)
+      .expect("the Cleric's first pool holds the trade");
+    let mut m = Menu::trading(EntityId(7), list);
+    let mut inv = PlayerInventory::new();
+    assert!(inv.insert(stack(rotten, 32), c).is_none());
+    let mut e = BlockEntities::new();
+    let result =
+      act(&mut m, &mut inv, &mut e, ClickAction::Trade { index });
+    assert!((3..=6).contains(&result.xp), "orbs {}", result.xp);
+    assert_eq!(inv.count(c.items.id(rotten)), 0);
+    assert_eq!(inv.count(c.items.id(ItemKind::Emerald)), 1);
+  }
+
+  #[test]
+  fn r431_a_trade_click_on_another_menu_does_nothing() {
+    let mut m = Menu::crafting_table();
+    let mut inv = PlayerInventory::new();
+    let mut e = BlockEntities::new();
+    let before = m.clone();
+    let result =
+      act(&mut m, &mut inv, &mut e, ClickAction::Trade { index: 0 });
+    assert_eq!(result.xp, 0);
+    assert_eq!(m, before);
   }
 }

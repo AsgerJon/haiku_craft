@@ -9,14 +9,14 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockKind, BlockStateId, Content, DamageSource, DamageType, DyeColor,
-  ItemKind, LootCondition, LootItem, MobAttack, MobDef, MobKind,
-  StatusEffect, XpReward,
+  horse_food, BlockKind, BlockStateId, Content, DamageSource, DamageType,
+  DyeColor, ItemKind, LootCondition, LootItem, MobAttack, MobDef, MobKind,
+  StatusEffect, TameRule, XpReward,
 };
 use haiku_core::{
   BinReader, BinWriter, BlockPos, Codec, CodecError, EntityId, Rng, Vec3,
 };
-use haiku_items::ItemStack;
+use haiku_items::{ItemStack, TradeList};
 use haiku_player::{
   ActiveEffects, Body, BodyParams, DamageWindow, EffectInstance, HurtOutcome,
 };
@@ -25,6 +25,7 @@ use haiku_world::{
   World,
 };
 
+use crate::ambient_timer::AmbientTimer;
 use crate::entity::{decode_index, encode_index};
 use crate::entity_event::EntityEvent;
 use crate::kill_context::KillContext;
@@ -141,6 +142,31 @@ const EGG_MIN: i32 = 6000;
 /// Longest chicken egg timer, in ticks (R103).
 const EGG_MAX: i32 = 11999;
 
+/// Ticks a fed animal stays in Love mode [L3611; R432].
+const LOVE_TICKS: i32 = 600;
+
+/// Ticks a parent waits after breeding before it can breed again [L3611].
+const BREED_COOLDOWN: i32 = 6000;
+
+/// Ticks a baby needs to grow up, as its negative age [L3611].
+const BABY_TICKS: i32 = 24000;
+
+/// Ticks of childhood one feeding takes off a baby. APPROX: the spec says
+/// feeding shortens the time but gives no amount, so 10 percent of
+/// `BABY_TICKS` is ours (R432).
+const FEED_GROWTH: i32 = 2400;
+
+/// The most temper a horse can have (Spec 8.5.2, a maximum of 100; R433).
+pub(crate) const HORSE_TEMPER_MAX: i32 = 100;
+
+/// Temper a horse gains per ride attempt. APPROX: the spec says riding
+/// raises temper but gives no amount, so 5 is ours (R433).
+const RIDE_TEMPER: i32 = 5;
+
+/// Distance to the owner, in blocks, at which a tamed animal stops. APPROX:
+/// the spec gives no follow rule, so this is ours (R433).
+const OWNER_STOP: f64 = 2.0;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -196,6 +222,32 @@ pub struct Mob {
   egg: bool,
   /// The current strafing side of a skeleton, true for left.
   strafe_left: bool,
+  /// Ticks until the next ambient voice (APPROX, R386). Runtime state:
+  /// the save does not hold it, so a loaded mob starts a fresh interval.
+  ambient: AmbientTimer,
+  /// The trades of a villager, once its trading screen has opened (R431).
+  /// `None` for other mobs, and for a villager that has not traded yet.
+  /// APPROX: not saved, so a reload draws the trades again (a gap).
+  pub trades: Option<TradeList>,
+  /// Ticks left of Love mode, `LOVE_TICKS` after a breeding food, and 0
+  /// when the animal is not in love [L3611]. Not saved (a gap, R432).
+  pub love_ticks: i32,
+  /// Ticks left before this animal can breed again, 0 when it is ready
+  /// [L3611]. Not saved (a gap, R432).
+  pub breed_cooldown: i32,
+  /// The age of a baby, from `-BABY_TICKS` up to 0 when it grows up
+  /// [L3611]. 0 for an adult. Not saved (a gap, R432).
+  pub growth: i32,
+  /// Whether a player has tamed this animal, so it follows the player
+  /// (Spec 8.5.2; R433). The one player is the owner. Not saved (a gap,
+  /// R433), so a reload makes it wild again.
+  pub tamed: bool,
+  /// The temper of a horse, 0 to `HORSE_TEMPER_MAX` (Spec 8.5.2; R433).
+  /// 0 for other mobs. Not saved (a gap, R433).
+  pub temper: i32,
+  /// Whether a horse wears a saddle (Spec 8.5.4; R433). Not saved (a gap,
+  /// R433).
+  pub saddled: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -250,6 +302,14 @@ impl Mob {
       arrow: None,
       egg: false,
       strafe_left: false,
+      ambient: AmbientTimer::new(),
+      trades: None,
+      love_ticks: 0,
+      breed_cooldown: 0,
+      growth: 0,
+      tamed: false,
+      temper: 0,
+      saddled: false,
     }
   }
 
@@ -394,7 +454,147 @@ impl Mob {
       arrow: None,
       egg: false,
       strafe_left,
+      ambient: AmbientTimer::new(),
+      trades: None,
+      love_ticks: 0,
+      breed_cooldown: 0,
+      growth: 0,
+      tamed: false,
+      temper: 0,
+      saddled: false,
     })
+  }
+
+  /// Writes the trades back from the trading screen (R431). Each level the
+  /// villager rose gives it Regeneration for 200 ticks (L3126).
+  ///
+  /// APPROX: the effect is given when the screen closes, not at the trade
+  /// that raised the level, since the list is written back then.
+  pub fn set_trades(&mut self, list: TradeList) {
+    let before = self.trades.as_ref().map_or(1, TradeList::level);
+    for _ in before..list.level() {
+      self.effects.add(villager_regeneration());
+    }
+    self.trades = Some(list);
+  }
+
+  /// Whether the mob is a baby, which has not grown up yet [L3611].
+  pub fn is_baby(&self) -> bool {
+    self.growth < 0
+  }
+
+  /// Whether the mob is in Love mode [L3611].
+  pub fn in_love(&self) -> bool {
+    self.love_ticks > 0
+  }
+
+  /// Feeds the mob `food`, which it takes only when `foods` lists it
+  /// [L3611; R432]. A baby takes `FEED_GROWTH` ticks off its childhood.
+  /// An adult that is not on cooldown enters Love mode for `LOVE_TICKS`.
+  /// Returns false, and the food is kept, when nothing happens.
+  ///
+  /// APPROX: an animal already in love keeps its timer, and the food is
+  /// kept, since the spec gives no rule for a second feeding. A baby takes
+  /// the same foods as its parents, since the spec gives one list per kind.
+  pub(crate) fn feed(&mut self, food: ItemKind, foods: &[ItemKind]) -> bool {
+    if !foods.contains(&food) {
+      return false;
+    }
+    if self.is_baby() {
+      self.growth = (self.growth + FEED_GROWTH).min(0);
+      return true;
+    }
+    if self.in_love() || self.breed_cooldown > 0 {
+      return false;
+    }
+    self.love_ticks = LOVE_TICKS;
+    true
+  }
+
+  /// Makes this mob a newborn baby with the full childhood [L3611].
+  pub(crate) fn make_baby(&mut self) {
+    self.growth = -BABY_TICKS;
+  }
+
+  /// Ends Love mode and starts the cooldown of a parent once a baby is
+  /// born [L3611; R432].
+  pub(crate) fn mate(&mut self) {
+    self.love_ticks = 0;
+    self.breed_cooldown = BREED_COOLDOWN;
+  }
+
+  /// Runs the breeding timers for one tick: Love mode, the cooldown, and
+  /// a baby's growth up to adulthood [L3611; R432].
+  fn tick_breeding(&mut self) {
+    self.love_ticks = (self.love_ticks - 1).max(0);
+    self.breed_cooldown = (self.breed_cooldown - 1).max(0);
+    if self.growth < 0 {
+      self.growth += 1;
+    }
+  }
+
+  /// Tames the mob when the taming roll is 0, which is one use in
+  /// `rule.one_in` (Spec 8.5.2; R433). The store draws `roll` from
+  /// `0..one_in` and uses the item whatever the roll. A tamed mob has the
+  /// rule's health, and a mob that is already tamed is left as it is.
+  /// Returns whether the mob is tamed now.
+  ///
+  /// APPROX: the health is set to the full tamed value, since the spec
+  /// gives only the maximum.
+  pub(crate) fn try_tame(&mut self, rule: &TameRule, roll: u32) -> bool {
+    if roll != 0 {
+      return self.tamed;
+    }
+    self.tamed = true;
+    self.max_health = rule.tamed_health;
+    self.health = rule.tamed_health;
+    true
+  }
+
+  /// One attempt to ride an untamed horse (Spec 8.5.2; R433). The temper
+  /// rises by `RIDE_TEMPER`, and the horse is tamed when the temper passes
+  /// `roll`, a random number below `HORSE_TEMPER_MAX`. Returns false, and
+  /// changes nothing, for another mob or a horse that is tamed.
+  ///
+  /// APPROX: the rise per attempt is ours, and the spec's riding seat and
+  /// movement are a gap (Spec 8.5.4).
+  pub(crate) fn ride_attempt(&mut self, roll: u32) -> bool {
+    if self.kind != MobKind::Horse || self.tamed {
+      return false;
+    }
+    self.temper = (self.temper + RIDE_TEMPER).min(HORSE_TEMPER_MAX);
+    if self.temper > roll as i32 {
+      self.tamed = true;
+    }
+    true
+  }
+
+  /// Puts a saddle on a horse that has none (Spec 8.5.4; R433). Returns
+  /// false for another mob or a horse that is saddled already.
+  ///
+  /// APPROX: the spec gives no taming requirement for a saddle, so any
+  /// horse takes one.
+  pub(crate) fn saddle(&mut self) -> bool {
+    if self.kind != MobKind::Horse || self.saddled {
+      return false;
+    }
+    self.saddled = true;
+    true
+  }
+
+  /// Feeds a horse `food` from the horse table (Spec 8.5.3; R433): it
+  /// restores health and adds temper, up to the maximum. Returns false,
+  /// and changes nothing, for another mob or a food the table lacks.
+  pub(crate) fn feed_horse(&mut self, food: ItemKind) -> bool {
+    if self.kind != MobKind::Horse {
+      return false;
+    }
+    let Some(effect) = horse_food(food) else {
+      return false;
+    };
+    self.health = (self.health + effect.heal).min(self.max_health);
+    self.temper = (self.temper + effect.temper).min(HORSE_TEMPER_MAX);
+    true
   }
 
   /// The arrow a skeleton loosed this tick, as (start, velocity).
@@ -464,6 +664,7 @@ impl Mob {
     } else {
       self.idle_ticks = self.idle_ticks.saturating_add(1);
     }
+    self.tick_breeding();
     if self.kind == MobKind::Chicken {
       self.egg_timer -= 1;
       if self.egg_timer <= 0 {
@@ -472,8 +673,19 @@ impl Mob {
       }
     }
     let mut events = Vec::new();
+    // R386: a living mob makes its ambient voice when its timer is due.
+    if self.ambient.tick() {
+      events.push(EntityEvent::MobAmbient {
+        kind: self.kind,
+        pos: body.pos,
+      });
+    }
     let (input, speed) = if def.category.is_friendly() {
-      self.roam(body, ctx.rng, def.movement_speed)
+      if self.tamed {
+        self.follow(body, ctx, def.movement_speed)
+      } else {
+        self.roam(body, ctx.rng, def.movement_speed)
+      }
     } else {
       self.hostile(id, body, ctx, def, &mut events)
     };
@@ -743,6 +955,21 @@ impl Mob {
     }
   }
 
+  /// The goal step of a tamed animal: it walks toward the player, its
+  /// owner, and stands once within `OWNER_STOP` blocks (R433).
+  fn follow(
+    &self,
+    body: &mut Body,
+    ctx: &MobTickContext<'_>,
+    speed: f64,
+  ) -> (Vec3, f64) {
+    let to = gap(body, ctx);
+    if Vec3::new(to.x, 0.0, to.z).length() <= OWNER_STOP {
+      return stand();
+    }
+    walk(body, to.x, to.z, speed)
+  }
+
   /// The goal step of a hostile mob, which may hunt the player.
   fn hostile(
     &mut self,
@@ -826,9 +1053,17 @@ impl Mob {
       }
       MobKind::Skeleton => self.shoot_or_hold(body, ctx, def, to),
       MobKind::Creeper => self.swell_toward(id, body, ctx, def, to, events),
-      MobKind::Pig | MobKind::Cow | MobKind::Sheep | MobKind::Chicken => {
-        stand()
-      }
+      // Friendly mobs roam or follow in `tick` and never reach `hunt`, so
+      // these arms stand. A Villager (R430) and the Wolf, Cat, and Horse
+      // (R433) are friendly Creatures.
+      MobKind::Pig
+      | MobKind::Cow
+      | MobKind::Sheep
+      | MobKind::Chicken
+      | MobKind::Villager
+      | MobKind::Wolf
+      | MobKind::Cat
+      | MobKind::Horse => stand(),
     }
   }
 
@@ -858,7 +1093,7 @@ impl Mob {
       let src = DamageSource::new(DamageType::MobAttack)
         .by(id, false)
         .at(body.pos);
-      ctx.player.hurt(&src, damage, ctx.world);
+      ctx.player.hurt(&src, damage, ctx.world, ctx.rng);
       self.attack_cooldown = MELEE_COOLDOWN;
     }
     motion
@@ -1085,6 +1320,21 @@ fn decode_effects(
 }
 
 /// Reads one effect instance, including a hidden one behind it.
+/// The Regeneration a villager gets when it levels up: 200 ticks, which is
+/// 10 seconds (L3126).
+fn villager_regeneration() -> EffectInstance {
+  EffectInstance {
+    effect: StatusEffect::Regeneration,
+    amplifier: 0,
+    duration: Some(200),
+    ambient: false,
+    show_particles: true,
+    show_icon: true,
+    hidden: None,
+    elapsed: 0,
+  }
+}
+
 fn decode_effect(
   r: &mut BinReader<'_>,
 ) -> Result<EffectInstance, CodecError> {
@@ -1120,6 +1370,8 @@ fn decode_effect(
 mod tests {
   use super::*;
   use haiku_content::FoodKind;
+  use haiku_content::{Profession, StatusEffect as Effect};
+  use haiku_items::{PlayerInventory, TradeList};
   use haiku_player::{BodyParams, GameMode, Player};
 
   fn sample(kind: MobKind, seed: u64) -> Mob {
@@ -1310,5 +1562,300 @@ mod tests {
         target: EntityId::PLAYER
       }
     );
+  }
+
+  #[test]
+  fn r431_a_new_villager_has_no_trades_yet() {
+    let villager = sample(MobKind::Villager, 4);
+    assert_eq!(villager.trades, None);
+  }
+
+  #[test]
+  fn r431_writing_trades_back_keeps_them_on_the_villager() {
+    let mut villager = sample(MobKind::Villager, 4);
+    let list = TradeList::new(Profession::Armorer, &mut Rng::new(2));
+    villager.set_trades(list.clone());
+    assert_eq!(villager.trades, Some(list));
+    assert!(villager.effects.get(Effect::Regeneration).is_none());
+  }
+
+  #[test]
+  fn r431_a_level_gained_gives_regeneration_for_200_ticks() {
+    // [L3126] Ten redstone trades (1 experience each) reach level 2, and
+    // the level gives Regeneration for 200 ticks.
+    let c = Content::get();
+    let mut list = TradeList::new(Profession::Cleric, &mut Rng::new(2));
+    let redstone = list
+      .offers()
+      .iter()
+      .position(|o| o.trade().gives.0 == ItemKind::Redstone)
+      .expect("the Cleric's first pool holds redstone");
+    let mut inv = PlayerInventory::new();
+    let emeralds = ItemStack::of(ItemKind::Emerald, 10, c);
+    assert!(inv.insert(emeralds, c).is_none());
+    for _ in 0..10 {
+      list
+        .trade(redstone, &mut inv, c, &mut Rng::new(1))
+        .expect("each trade has its emerald");
+    }
+    assert_eq!(list.level(), 2);
+    let mut villager = sample(MobKind::Villager, 4);
+    villager.set_trades(list);
+    let regen = villager.effects.get(Effect::Regeneration);
+    assert_eq!(regen.and_then(|e| e.duration), Some(200));
+  }
+
+  #[test]
+  fn r432_the_right_food_puts_a_cow_in_love() {
+    // [L3611] An adult cow fed wheat enters Love mode for 600 ticks.
+    let foods = Content::get().mob(MobKind::Cow).breed_foods;
+    let mut cow = sample(MobKind::Cow, 1);
+    assert!(cow.feed(ItemKind::Wheat, foods));
+    assert!(cow.in_love());
+    assert_eq!(cow.love_ticks, 600);
+  }
+
+  #[test]
+  fn r432_the_wrong_food_does_nothing() {
+    // [L3618] A pig takes carrot, potato, and beetroot, not wheat.
+    let foods = Content::get().mob(MobKind::Pig).breed_foods;
+    let mut pig = sample(MobKind::Pig, 2);
+    assert!(!pig.feed(ItemKind::Wheat, foods));
+    assert!(!pig.in_love());
+    assert_eq!(pig.love_ticks, 0);
+    let carrot = ItemKind::Food(FoodKind::Carrot);
+    assert!(pig.feed(carrot, foods));
+    assert!(pig.in_love());
+  }
+
+  #[test]
+  fn r432_an_animal_in_love_or_on_cooldown_keeps_its_food() {
+    // APPROX: a second feeding in love is refused (the spec gives no rule).
+    let foods = Content::get().mob(MobKind::Cow).breed_foods;
+    let mut cow = sample(MobKind::Cow, 3);
+    assert!(cow.feed(ItemKind::Wheat, foods));
+    assert!(!cow.feed(ItemKind::Wheat, foods), "already in love");
+    assert_eq!(cow.love_ticks, 600);
+    cow.mate();
+    assert!(!cow.feed(ItemKind::Wheat, foods), "on cooldown");
+    assert!(!cow.in_love());
+  }
+
+  #[test]
+  fn r432_love_lasts_600_ticks() {
+    let foods = Content::get().mob(MobKind::Cow).breed_foods;
+    let mut cow = sample(MobKind::Cow, 4);
+    assert!(cow.feed(ItemKind::Wheat, foods));
+    for _ in 0..599 {
+      cow.tick_breeding();
+    }
+    assert!(cow.in_love(), "599 ticks in");
+    cow.tick_breeding();
+    assert!(!cow.in_love(), "600 ticks in");
+  }
+
+  #[test]
+  fn r432_a_parent_waits_6000_ticks_after_breeding() {
+    // [L3611] Both parents wait 6,000 ticks before they breed again.
+    let mut cow = sample(MobKind::Cow, 5);
+    cow.mate();
+    assert_eq!(cow.breed_cooldown, 6000);
+    for _ in 0..5999 {
+      cow.tick_breeding();
+    }
+    assert_eq!(cow.breed_cooldown, 1);
+    cow.tick_breeding();
+    assert_eq!(cow.breed_cooldown, 0);
+  }
+
+  #[test]
+  fn r432_a_baby_grows_up_after_24000_ticks() {
+    // [L3611] A baby starts at minus 24,000 ticks and grows up at 0.
+    let mut baby = sample(MobKind::Cow, 6);
+    baby.make_baby();
+    assert!(baby.is_baby());
+    for _ in 0..23_999 {
+      baby.tick_breeding();
+    }
+    assert!(baby.is_baby(), "one tick short of adulthood");
+    baby.tick_breeding();
+    assert!(!baby.is_baby());
+    assert_eq!(baby.growth, 0);
+  }
+
+  #[test]
+  fn r432_feeding_a_baby_shortens_its_childhood() {
+    // APPROX: a feeding takes 2,400 ticks off the childhood.
+    let foods = Content::get().mob(MobKind::Cow).breed_foods;
+    let mut baby = sample(MobKind::Cow, 7);
+    baby.make_baby();
+    assert!(baby.feed(ItemKind::Wheat, foods));
+    assert_eq!(baby.growth, -21_600);
+    assert!(!baby.in_love(), "a baby does not enter love");
+    baby.growth = -100;
+    assert!(baby.feed(ItemKind::Wheat, foods));
+    assert_eq!(baby.growth, 0, "a feeding never passes adulthood");
+    assert!(!baby.is_baby());
+  }
+
+  #[test]
+  fn r432_the_wrong_food_does_not_feed_a_baby() {
+    let foods = Content::get().mob(MobKind::Pig).breed_foods;
+    let mut baby = sample(MobKind::Pig, 8);
+    baby.make_baby();
+    assert!(!baby.feed(ItemKind::Wheat, foods));
+    assert_eq!(baby.growth, -24_000);
+  }
+
+  #[test]
+  fn r433_a_wolf_tamed_on_a_zero_roll_has_forty_health() {
+    // [L3642] A bone tames a wolf on a roll of 0, one use in three, and a
+    // tamed wolf has 40 health.
+    let rule = Content::get().mob(MobKind::Wolf).tame.expect("a rule");
+    let mut wolf = sample(MobKind::Wolf, 1);
+    assert!(wolf.try_tame(&rule, 0));
+    assert!(wolf.tamed);
+    assert_eq!(wolf.max_health(), 40.0);
+    assert_eq!(wolf.health, 40.0);
+  }
+
+  #[test]
+  fn r433_a_wolf_stays_wild_on_the_other_rolls() {
+    // [L3642] Rolls 1 and 2 of the three fail, so the wolf stays wild.
+    let rule = Content::get().mob(MobKind::Wolf).tame.expect("a rule");
+    assert_eq!(rule.one_in, 3, "one use in three");
+    let mut wolf = sample(MobKind::Wolf, 1);
+    assert!(!wolf.try_tame(&rule, 1));
+    assert!(!wolf.try_tame(&rule, 2));
+    assert!(!wolf.tamed);
+    assert_eq!(wolf.max_health(), 8.0, "the wild wolf (L3491)");
+  }
+
+  #[test]
+  fn r433_a_cat_is_tamed_by_its_first_raw_fish() {
+    // [L3643] Raw fish tames a cat. No chance is given, so a roll of 0 of
+    // one in one tames it (APPROX).
+    let rule = Content::get().mob(MobKind::Cat).tame.expect("a rule");
+    assert_eq!(rule.one_in, 1);
+    let mut cat = sample(MobKind::Cat, 2);
+    assert!(cat.try_tame(&rule, 0));
+    assert!(cat.tamed);
+    assert_eq!(cat.max_health(), 10.0);
+  }
+
+  #[test]
+  fn r433_a_horse_is_tamed_when_its_temper_passes_the_roll() {
+    // [L3645] Each ride raises temper, and the horse is tamed when the
+    // temper passes a random number below 100. APPROX: 5 per ride.
+    let mut horse = sample(MobKind::Horse, 3);
+    assert!(horse.ride_attempt(99), "the attempt is made");
+    assert_eq!(horse.temper, 5);
+    assert!(!horse.tamed, "5 does not pass 99");
+    assert!(horse.ride_attempt(4), "the second attempt is made");
+    assert_eq!(horse.temper, 10);
+    assert!(horse.tamed, "10 passes 4");
+    assert!(!horse.ride_attempt(0), "a tamed horse takes no ride");
+    assert_eq!(horse.temper, 10);
+  }
+
+  #[test]
+  fn r433_a_ride_is_not_made_on_another_mob() {
+    let mut cow = sample(MobKind::Cow, 4);
+    assert!(!cow.ride_attempt(0));
+    assert_eq!(cow.temper, 0);
+    assert!(!cow.tamed);
+  }
+
+  #[test]
+  fn r433_temper_stops_at_the_maximum() {
+    // [L3645] The maximum temper is 100.
+    let mut horse = sample(MobKind::Horse, 5);
+    horse.temper = 98;
+    assert!(horse.ride_attempt(99), "the attempt is made");
+    assert_eq!(horse.temper, HORSE_TEMPER_MAX);
+    assert!(horse.tamed, "100 passes 99");
+  }
+
+  #[test]
+  fn r433_a_saddle_goes_on_a_horse_once() {
+    // [L2590] A saddle equips a mount, and a saddled horse takes no
+    // second one.
+    let mut horse = sample(MobKind::Horse, 6);
+    assert!(horse.saddle());
+    assert!(horse.saddled);
+    assert!(!horse.saddle(), "a saddled horse takes no second saddle");
+    let mut cow = sample(MobKind::Cow, 6);
+    assert!(!cow.saddle(), "a cow takes no saddle");
+  }
+
+  #[test]
+  fn r433_horse_food_restores_health_and_adds_temper() {
+    // [L3654] Wheat restores 2 health and adds 3 temper.
+    let mut horse = sample(MobKind::Horse, 7);
+    horse.health = 20.0;
+    assert!(horse.feed_horse(ItemKind::Wheat));
+    assert_eq!(horse.health, 22.0);
+    assert_eq!(horse.temper, 3);
+    assert!(
+      !horse.feed_horse(ItemKind::Bone),
+      "bone is not in the table"
+    );
+    assert_eq!(horse.temper, 3);
+    let mut cow = sample(MobKind::Cow, 7);
+    assert!(!cow.feed_horse(ItemKind::Wheat), "only a horse takes it");
+  }
+
+  #[test]
+  fn r433_a_golden_apple_is_capped_at_full_health() {
+    // [L3660] A golden apple restores 10 and adds 10 temper, and the
+    // health does not pass the maximum.
+    let mut horse = sample(MobKind::Horse, 8);
+    horse.health = 50.0;
+    assert!(horse.feed_horse(ItemKind::Food(FoodKind::GoldenApple)));
+    assert_eq!(horse.health, 53.0);
+    assert_eq!(horse.temper, 10);
+  }
+
+  #[test]
+  fn r433_a_tamed_wolf_walks_toward_its_owner() {
+    // [L3642] A tamed wolf has an owner and follows it. APPROX: it walks
+    // whenever it is more than 2 blocks from the player.
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let mut player =
+      Player::new(Vec3::new(10.5, 0.0, 0.5), GameMode::Survival, content);
+    let mut rng = Rng::new(5);
+    let mut wolf = sample(MobKind::Wolf, 5);
+    wolf.tamed = true;
+    let mut body = body_of(MobKind::Wolf, Vec3::new(0.5, 0.0, 0.5), content);
+    let ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      rng: &mut rng,
+    };
+    let (_, speed) = wolf.follow(&mut body, &ctx, 0.3);
+    assert_eq!(speed, 0.3, "ten blocks away, so it walks");
+  }
+
+  #[test]
+  fn r433_a_tamed_wolf_stands_beside_its_owner() {
+    // APPROX: within 2 blocks of the owner, the wolf stands.
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let mut player =
+      Player::new(Vec3::new(1.5, 0.0, 0.5), GameMode::Survival, content);
+    let mut rng = Rng::new(5);
+    let mut wolf = sample(MobKind::Wolf, 5);
+    wolf.tamed = true;
+    let mut body = body_of(MobKind::Wolf, Vec3::new(0.5, 0.0, 0.5), content);
+    let ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      rng: &mut rng,
+    };
+    let (_, speed) = wolf.follow(&mut body, &ctx, 0.3);
+    assert_eq!(speed, 0.0, "one block away, so it stands");
   }
 }

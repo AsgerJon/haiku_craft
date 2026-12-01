@@ -4,14 +4,22 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Biome, BlockKind, BlockStateId, RockKind};
+use haiku_content::{
+  Biome, BlockKind, BlockStateId, FluidKind, RockKind,
+};
 use haiku_core::{BlockPos, DimensionHeights, Direction, Rng, CHUNK_WIDTH};
 use haiku_world::ChunkRegion;
 
+use crate::carver::Carver;
+use crate::carver_kind::CarverKind;
 use crate::feature::Feature;
 use crate::igloo;
+use crate::lake;
 use crate::large_vein::LargeVein;
+use crate::monster_room;
 use crate::ore_feature::OreFeature;
+use crate::structure_start::StructureStart;
+use crate::structure_starts;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -64,16 +72,37 @@ const MAGMA_SALT: u64 = 10_100;
 /// One of the decoration steps of Spec 2.12 that v1 runs.
 ///
 /// The variants are listed in spec order, so iterating `ALL` runs the
-/// steps in placement order. Steps 0 to 3, 5 and 7 to 8 are SHOULD or
-/// DEFER (architecture section 3.12) and join this enum with their
-/// features. Step 4 holds the igloo alone, since structures are DEFER
-/// in the v1 scope and the igloo is the one set the user asked for.
+/// steps in placement order. Step 2 (local modifications), the strongholds,
+/// and the fluid springs are SHOULD or DEFER (architecture section 3.12) and
+/// join this enum with their features. The two structure steps (Spec 3.1.4,
+/// L1052 to L1054) take the starts of their own step (R351). The igloo is
+/// built by `SurfaceStructures` on its own confined placement (R192).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FeatureStep {
-  /// Surface structures: the igloo (step 4, Spec 3.1.4, L1046 to L1058).
+  /// The classic carvers: caves, the extra underground cave and ravines
+  /// (Spec 2.9.2, L777 to L783). Spec 2.12 places them after the surface
+  /// rules and before every feature step (L895), so this step comes
+  /// first. Built by R368 (`carver.rs`).
+  Carving,
+  /// Lakes, step 1 (Spec 2.12, L897): the surface and underground lava
+  /// lakes of Spec 2.10.5 (L875). Built by R369 (`lake.rs`). The water
+  /// lakes and the sulfur pools are not built (`lake.rs` notes).
+  Lakes,
+  /// Underground structures: the monster rooms (Spec 2.11, L899), then the
+  /// starts of Buried Treasure, Mineshafts, Trail Ruins and Trial Chambers
+  /// (Spec 3.1.4, L1052). Built so far: the monster rooms (R352), the
+  /// Buried Treasure (R352), and the Mineshaft and Mesa Mineshaft (R355).
+  /// The other types write nothing (R351).
+  UndergroundStructures,
+  /// Surface structures: the igloo (Spec 3.1.4, L1046 to L1058), then the
+  /// starts of the surface types (L1053).
   SurfaceStructures,
   /// Underground ores, large veins and underwater magma (step 6, L902).
   UndergroundOres,
+  /// Underground decoration: Ancient City, Nether Fortress and Nether
+  /// Fossil (Spec 3.1.4, L1054). No type is built yet, so the step writes
+  /// nothing (R351).
+  UndergroundDecoration,
   /// Trees, flowers, grass, mushrooms and plants (step 9, L905).
   VegetalDecoration,
   /// The freeze-top-layer pass (step 10, L906).
@@ -85,10 +114,14 @@ pub(crate) enum FeatureStep {
 // --------------------------------------------------------------------------
 
 impl FeatureStep {
-  /// The v1 steps in the order of Spec 2.12.
-  pub(crate) const ALL: [FeatureStep; 4] = [
+  /// The v1 steps in the order of Spec 2.9.2, 2.12 and 3.1.4.
+  pub(crate) const ALL: [FeatureStep; 8] = [
+    FeatureStep::Carving,
+    FeatureStep::Lakes,
+    FeatureStep::UndergroundStructures,
     FeatureStep::SurfaceStructures,
     FeatureStep::UndergroundOres,
+    FeatureStep::UndergroundDecoration,
     FeatureStep::VegetalDecoration,
     FeatureStep::TopLayerModification,
   ];
@@ -99,17 +132,42 @@ impl FeatureStep {
   /// the top layer reads. `vegetal` places the trees and plants of step
   /// 9 (section 2.10): their types TreeKind and PlantPatch are not this
   /// file's, so the caller supplies that placement and this step only
-  /// fixes its place in the order.
+  /// fixes its place in the order. `starts` are the structure starts of
+  /// the chunk, fixed before any step ran (Spec 3.1.4, L1048), and `ground`
+  /// gives the raw ground height at a column, for terrain adaptation and for
+  /// the lake surfaces (Spec 2.3.3). `fluid` is the aquifer answer for a
+  /// block of the centre chunk, which the carvers read for the fluid of the
+  /// space they cut (Spec 2.4).
+  #[allow(clippy::too_many_arguments)]
   pub(crate) fn run(
     self,
     region: &mut ChunkRegion,
     seed: i64,
     temperature: &dyn Fn(BlockPos) -> f64,
     vegetal: &dyn Fn(&mut ChunkRegion, i64),
+    starts: &[StructureStart<'_>],
+    ground: &dyn Fn(i32, i32) -> i32,
+    fluid: &dyn Fn(BlockPos) -> Option<Option<FluidKind>>,
   ) {
     match self {
-      FeatureStep::SurfaceStructures => igloo::place(region, seed),
+      FeatureStep::Carving => {
+        for kind in CarverKind::ALL {
+          Carver::new(kind).carve(region, seed, fluid);
+        }
+      }
+      FeatureStep::Lakes => lake::place(region, seed, ground),
+      FeatureStep::UndergroundStructures => {
+        monster_room::place(region, seed);
+        structure_starts::write_step(region, starts, self, ground);
+      }
+      FeatureStep::SurfaceStructures => {
+        igloo::place(region, seed);
+        structure_starts::write_step(region, starts, self, ground);
+      }
       FeatureStep::UndergroundOres => place_underground_ores(region, seed),
+      FeatureStep::UndergroundDecoration => {
+        structure_starts::write_step(region, starts, self, ground);
+      }
       FeatureStep::VegetalDecoration => vegetal(region, seed),
       FeatureStep::TopLayerModification => {
         freeze_top_layer(region, temperature);
@@ -278,7 +336,9 @@ fn kind_at(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
 mod tests {
   use super::{FeatureStep, MAGMA_BIOMES};
   use crate::biome_source::STAGE_A_FOLD;
-  use haiku_content::{BlockKind, Content, RockKind};
+  use crate::lake::Lake;
+  use crate::lake_kind::LakeKind;
+  use haiku_content::{BlockKind, Content, FluidKind, RockKind};
   use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng};
   use haiku_world::{Chunk, ChunkRegion, World};
 
@@ -321,19 +381,163 @@ mod tests {
     region.content().blocks.kind_of(region.block(pos))
   }
 
+  /// The fluid answer of a world without aquifers: air everywhere.
+  fn air(_: BlockPos) -> Option<Option<FluidKind>> {
+    Some(None)
+  }
+
   /// Runs the top layer with a constant temperature and no vegetation.
   fn run_top_layer(region: &mut ChunkRegion, temperature: f64) {
     let warm = |_: BlockPos| temperature;
     let no_plants = |_: &mut ChunkRegion, _: i64| {};
-    FeatureStep::TopLayerModification.run(region, 1, &warm, &no_plants);
+    let ground = |_: i32, _: i32| 64;
+    FeatureStep::TopLayerModification.run(
+      region,
+      1,
+      &warm,
+      &no_plants,
+      &[],
+      &ground,
+      &air,
+    );
   }
 
   #[test]
   fn steps_run_in_spec_order() {
-    assert_eq!(FeatureStep::ALL[0], FeatureStep::SurfaceStructures);
-    assert_eq!(FeatureStep::ALL[1], FeatureStep::UndergroundOres);
-    assert_eq!(FeatureStep::ALL[2], FeatureStep::VegetalDecoration);
-    assert_eq!(FeatureStep::ALL[3], FeatureStep::TopLayerModification);
+    assert_eq!(FeatureStep::ALL.len(), 8);
+    assert_eq!(FeatureStep::ALL[0], FeatureStep::Carving);
+    assert_eq!(FeatureStep::ALL[1], FeatureStep::Lakes);
+    assert_eq!(FeatureStep::ALL[2], FeatureStep::UndergroundStructures);
+    assert_eq!(FeatureStep::ALL[3], FeatureStep::SurfaceStructures);
+    assert_eq!(FeatureStep::ALL[4], FeatureStep::UndergroundOres);
+    assert_eq!(FeatureStep::ALL[5], FeatureStep::UndergroundDecoration);
+    assert_eq!(FeatureStep::ALL[6], FeatureStep::VegetalDecoration);
+    assert_eq!(FeatureStep::ALL[7], FeatureStep::TopLayerModification);
+  }
+
+  #[test]
+  fn r368_the_carvers_come_before_every_other_step() {
+    assert_eq!(FeatureStep::ALL.first(), Some(&FeatureStep::Carving));
+  }
+
+  #[test]
+  fn r369_the_lakes_come_after_the_carvers() {
+    let lakes = FeatureStep::ALL
+      .iter()
+      .position(|s| *s == FeatureStep::Lakes);
+    let carving = FeatureStep::ALL
+      .iter()
+      .position(|s| *s == FeatureStep::Carving);
+    assert_eq!(lakes, Some(1), "the lakes are not the second step");
+    assert!(carving < lakes, "the lakes run before the carvers");
+  }
+
+  #[test]
+  fn r369_the_lake_step_writes_lava_into_the_centre() {
+    let source = ChunkPos::new(0, 0);
+    let seed = (1..=1_000_000_i64)
+      .find(|&seed| {
+        let mut rng = Rng::for_chunk(seed, LakeKind::Surface.salt(), source);
+        Lake::draw(LakeKind::Surface, &mut rng, source, &flat_70).is_some()
+      })
+      .expect("a seed starts a surface lake in the centre chunk");
+    let mut region = region_with_pool();
+    let warm = |_: BlockPos| 0.5_f64;
+    let no_plants = |_: &mut ChunkRegion, _: i64| {};
+    let ground = |_: i32, _: i32| 70;
+    FeatureStep::Lakes.run(
+      &mut region,
+      seed,
+      &warm,
+      &no_plants,
+      &[],
+      &ground,
+      &air,
+    );
+    let mut lava = 0_u32;
+    for y in DimensionHeights::OVERWORLD.min_y..=70 {
+      for z in 0..16 {
+        for x in 0..16 {
+          if kind(&region, BlockPos::new(x, y, z)) == BlockKind::Lava {
+            lava += 1;
+          }
+        }
+      }
+    }
+    assert!(lava > 0, "the lake step placed no lava in the centre");
+  }
+
+  /// Flat ground at Y 70, for the lake tests of this module.
+  fn flat_70(_: i32, _: i32) -> i32 {
+    70
+  }
+
+  #[test]
+  fn r368_the_carving_step_cuts_the_centre_stone() {
+    let carved = (1..=8_i64).any(|seed| {
+      let mut region = region_with_pool();
+      let warm = |_: BlockPos| 0.5_f64;
+      let no_plants = |_: &mut ChunkRegion, _: i64| {};
+      let ground = |_: i32, _: i32| 64;
+      FeatureStep::Carving.run(
+        &mut region,
+        seed,
+        &warm,
+        &no_plants,
+        &[],
+        &ground,
+        &air,
+      );
+      let heights = DimensionHeights::OVERWORLD;
+      (heights.min_y..=60).any(|y| {
+        (0..16).any(|z| {
+          (0..16).any(|x| {
+            kind(&region, BlockPos::new(x, y, z)) == BlockKind::Air
+          })
+        })
+      })
+    });
+    assert!(carved, "no seed of 1 to 8 cut the centre chunk's stone");
+  }
+
+  #[test]
+  fn r351_the_underground_structures_come_before_the_surface() {
+    let under = FeatureStep::ALL
+      .iter()
+      .position(|s| *s == FeatureStep::UndergroundStructures);
+    let surface = FeatureStep::ALL
+      .iter()
+      .position(|s| *s == FeatureStep::SurfaceStructures);
+    assert!(under < surface, "underground runs after the surface");
+  }
+
+  #[test]
+  fn r352_the_monster_rooms_are_written_in_the_underground_step() {
+    let mut region = region_with_pool();
+    let warm = |_: BlockPos| 0.5_f64;
+    let no_plants = |_: &mut ChunkRegion, _: i64| {};
+    let ground = |_: i32, _: i32| 64;
+    FeatureStep::UndergroundStructures.run(
+      &mut region,
+      1,
+      &warm,
+      &no_plants,
+      &[],
+      &ground,
+      &air,
+    );
+    let heights = DimensionHeights::OVERWORLD;
+    let mut spawners = 0_u32;
+    for y in heights.min_y..=60 {
+      for z in 0..16 {
+        for x in 0..16 {
+          if kind(&region, BlockPos::new(x, y, z)) == BlockKind::Spawner {
+            spawners += 1;
+          }
+        }
+      }
+    }
+    assert!(spawners > 0, "no monster room in the underground step");
   }
 
   #[test]

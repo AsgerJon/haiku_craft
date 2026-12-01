@@ -59,9 +59,13 @@ const PASSIVE_NAMES: &[&str] = &[
   "snow_golem",
 ];
 
-/// The passive creatures v1 holds: the MUST row of 8.3.1 (coverage.md).
-/// The SHOULD row (rabbit) and the DEFER rows stay absent (R76, R79).
-const PASSIVE_MUST: &[&str] = &["pig", "cow", "sheep", "chicken"];
+/// The passive creatures v1 holds: the MUST row of 8.3.1 (coverage.md),
+/// the Villager of the 8.3 row (R430), and the Wolf, Cat, and Horse of
+/// the 8.3.1 table (R433). The SHOULD row (rabbit) and the DEFER rows
+/// stay absent (R76, R79).
+const PASSIVE_MUST: &[&str] = &[
+  "pig", "cow", "sheep", "chicken", "villager", "wolf", "cat", "horse",
+];
 
 /// Hostile Overworld creature names from spec 8.3.3, snake_case. Only the
 /// names in `HOSTILE_MUST` are members; the others are absent.
@@ -247,6 +251,30 @@ fn spec_8_3_1_passive_spawn_health() {
   check_spawn_health(&mut bad, MobKind::Cow, 10.0);
   check_spawn_health(&mut bad, MobKind::Sheep, 8.0);
   check_spawn_health(&mut bad, MobKind::Chicken, 4.0);
+  settle(bad);
+}
+
+#[test]
+fn r430_villager_is_a_passive_member_with_no_attack() {
+  let mut bad = Vec::new();
+  check_member(&mut bad, "villager", true);
+  check_stats(&mut bad, MobKind::Villager, 20.0, 0.5, 16.0);
+  check_attack(&mut bad, MobKind::Villager, MobAttack::None);
+  check_spawn_health(&mut bad, MobKind::Villager, 20.0);
+  settle(bad);
+}
+
+#[test]
+fn r433_wolf_cat_and_horse_are_passive_members() {
+  // [L3489][L3491][L3482] Health, speed, and follow of the three rows. No
+  // attack is checked: the spec gives attacks the v1 mob does not use.
+  let mut bad = Vec::new();
+  check_member(&mut bad, "wolf", true);
+  check_member(&mut bad, "cat", true);
+  check_member(&mut bad, "horse", true);
+  check_stats(&mut bad, MobKind::Wolf, 8.0, 0.3, 16.0);
+  check_stats(&mut bad, MobKind::Cat, 10.0, 0.3, 16.0);
+  check_stats(&mut bad, MobKind::Horse, 53.0, 0.225, 16.0);
   settle(bad);
 }
 

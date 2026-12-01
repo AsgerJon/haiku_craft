@@ -21,6 +21,18 @@ pub(crate) const WATER_DELAY: u32 = 5;
 /// Lava tick delay in the Overworld in ticks (Spec 5.2.2 (L1871)).
 pub(crate) const LAVA_DELAY: u32 = 30;
 
+/// Lava tick delay in the Nether in ticks, its "fast lava" (Spec 5.2.2
+/// (L1871, L1876), R249).
+const FAST_LAVA_DELAY: u32 = 10;
+
+/// Amount Nether lava loses per block, as water (Spec 5.2.2 (L1872),
+/// R249).
+const FAST_LAVA_DROP: u8 = 1;
+
+/// Distance Nether lava searches for a drop, as water (Spec 5.2.2
+/// (L1874), R249).
+const FAST_LAVA_SLOPE: u32 = 4;
+
 /// Amount water loses per block of horizontal travel (Spec 5.2.2
 /// (L1872)).
 const WATER_DROP: u8 = 1;
@@ -67,26 +79,30 @@ const LAVA_FIRE_SAMPLES: u32 = 3;
 // Implementation
 // --------------------------------------------------------------------------
 
-/// The tick delay of a fluid.
-pub(crate) fn delay(kind: FluidKind) -> u32 {
+/// The tick delay of a fluid; `fast` is the dimension's fast lava (the
+/// Nether, Spec 5.2.2 (L1876)).
+pub(crate) fn delay(kind: FluidKind, fast: bool) -> u32 {
   match kind {
     FluidKind::Water => WATER_DELAY,
+    FluidKind::Lava if fast => FAST_LAVA_DELAY,
     FluidKind::Lava => LAVA_DELAY,
   }
 }
 
 /// The amount a fluid loses per block of sideways travel.
-fn drop_off(kind: FluidKind) -> u8 {
+fn drop_off(kind: FluidKind, fast: bool) -> u8 {
   match kind {
     FluidKind::Water => WATER_DROP,
+    FluidKind::Lava if fast => FAST_LAVA_DROP,
     FluidKind::Lava => LAVA_DROP,
   }
 }
 
 /// How far a fluid looks for a drop.
-fn slope(kind: FluidKind) -> u32 {
+fn slope(kind: FluidKind, fast: bool) -> u32 {
   match kind {
     FluidKind::Water => WATER_SLOPE,
+    FluidKind::Lava if fast => FAST_LAVA_SLOPE,
     FluidKind::Lava => LAVA_SLOPE,
   }
 }
@@ -100,7 +116,8 @@ pub(crate) fn schedule(w: &mut World, pos: BlockPos, s: BlockStateId) {
     .fluid
     .expect("schedule a fluid cell")
     .kind;
-  w.schedule_state(pos, s, delay(kind));
+  let fast = w.dimension.ultrawarm;
+  w.schedule_state(pos, s, delay(kind, fast));
 }
 
 /// One fluid update (Spec 5.2.3): recompute a flowing cell, then flow
@@ -126,7 +143,8 @@ pub(crate) fn fluid_tick(w: &mut World, pos: BlockPos) {
           && rising
           && w.rng().below(LAVA_SLOWDOWN_ROLL) != 0
         {
-          w.schedule_state(pos, s, LAVA_DELAY * LAVA_SLOWDOWN);
+          let wait = delay(FluidKind::Lava, w.dimension.ultrawarm);
+          w.schedule_state(pos, s, wait * LAVA_SLOWDOWN);
           return;
         }
         let new = fluid_block(w, f);
@@ -181,7 +199,7 @@ fn incoming(
       falling: true,
     });
   }
-  let amount = best.saturating_sub(drop_off(kind));
+  let amount = best.saturating_sub(drop_off(kind, w.dimension.ultrawarm));
   (amount > 0).then_some(FluidState {
     kind,
     amount,
@@ -222,7 +240,7 @@ fn spread(w: &mut World, pos: BlockPos, f: FluidState) {
     }
   }
   let amount = if f.falling { FULL } else { f.amount };
-  let next = amount.saturating_sub(drop_off(f.kind));
+  let next = amount.saturating_sub(drop_off(f.kind, w.dimension.ultrawarm));
   if next == 0 {
     return;
   }
@@ -275,7 +293,8 @@ fn downhill(w: &World, pos: BlockPos, kind: FluidKind) -> Vec<Direction> {
       continue;
     }
     open.push(d);
-    let dist = drop_distance(w, n, d, 0, slope(kind), kind);
+    let reach = slope(kind, w.dimension.ultrawarm);
+    let dist = drop_distance(w, n, d, 0, reach, kind);
     if dist < best {
       best = dist;
       dirs.clear();
@@ -539,8 +558,10 @@ mod tests {
 
   #[test]
   fn spec_5_2_2_tick_delays() {
-    assert_eq!(delay(FluidKind::Water), 5);
-    assert_eq!(delay(FluidKind::Lava), 30);
+    assert_eq!(delay(FluidKind::Water, false), 5);
+    assert_eq!(delay(FluidKind::Lava, false), 30);
+    assert_eq!(delay(FluidKind::Water, true), 5);
+    assert_eq!(delay(FluidKind::Lava, true), 10);
   }
 
   #[test]
@@ -664,10 +685,13 @@ mod tests {
 
   #[test]
   fn spec_5_2_2_drop_off_and_slope_distances() {
-    assert_eq!(drop_off(FluidKind::Water), 1);
-    assert_eq!(drop_off(FluidKind::Lava), 2);
-    assert_eq!(slope(FluidKind::Water), 4);
-    assert_eq!(slope(FluidKind::Lava), 2);
+    assert_eq!(drop_off(FluidKind::Water, false), 1);
+    assert_eq!(drop_off(FluidKind::Lava, false), 2);
+    assert_eq!(slope(FluidKind::Water, false), 4);
+    assert_eq!(slope(FluidKind::Lava, false), 2);
+    // The Nether's fast lava travels as water does (L1872, L1874).
+    assert_eq!(drop_off(FluidKind::Lava, true), 1);
+    assert_eq!(slope(FluidKind::Lava, true), 4);
   }
 
   #[test]

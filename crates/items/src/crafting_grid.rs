@@ -123,14 +123,14 @@ impl CraftingGrid {
     assert!(held.is_some(), "the grid no longer holds {:?}", m.recipe);
     let mut leftovers = Vec::new();
     for cell in self.cells.iter_mut() {
-      let Some(stack) = *cell else {
+      let Some(stack) = cell.clone() else {
         continue;
       };
       *cell = match stack.count {
         1 => None,
         n => Some(ItemStack {
           count: n - 1,
-          ..stack
+          ..stack.clone()
         }),
       };
       if let Some(kind) = stack.def(c).craft_remainder {
@@ -249,6 +249,18 @@ impl CraftingGrid {
     if out.def(c).kind == ItemKind::Food(FoodKind::SuspiciousStew) {
       out.stew_effect = Some(self.stew_effect(c));
     }
+    if out.is_shulker_box(c) {
+      // Dyeing a shulker box keeps the contents of the box put in (L2862,
+      // R247).
+      let kept = self
+        .cells
+        .iter()
+        .flatten()
+        .find_map(|stack| stack.contents.clone());
+      if let Some(slots) = kept {
+        out = out.with_contents(slots, c);
+      }
+    }
     out
   }
 
@@ -295,7 +307,7 @@ fn assign(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::{ToolKind, ToolMaterial, WoodType};
+  use haiku_content::{DyeColor, ToolKind, ToolMaterial, WoodType};
 
   fn content() -> &'static Content {
     Content::get()
@@ -309,6 +321,24 @@ mod tests {
     let c = content();
     g.find_match(c)
       .map(|m| (m.result.def(c).kind, m.result.count))
+  }
+
+  #[test]
+  fn r247_dyeing_a_shulker_box_keeps_its_contents() {
+    let c = content();
+    let mut slots = vec![None; 27];
+    slots[0] = Some(ItemStack::of(ItemKind::Stick, 5, c));
+    let boxed = ItemStack::of(ItemKind::Block(BlockKind::ShulkerBox), 1, c);
+    let mut g = CraftingGrid::new(3);
+    *g.cell_mut(0) = Some(boxed.with_contents(slots.clone(), c));
+    put(&mut g, 1, ItemKind::Dye(DyeColor::White), 1);
+    let found = g.find_match(c).expect("a plain box and white dye dye");
+    let kind = found.result.def(c).kind;
+    assert_eq!(
+      kind,
+      ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::White))
+    );
+    assert_eq!(found.result.contents, Some(slots));
   }
 
   /// Oak log item kind, a grid input that crafts to oak planks.
@@ -466,7 +496,10 @@ mod tests {
     assert_eq!(g.consume(&m, c), Vec::new());
     assert_eq!(g.cell(1).map(|s| s.count), Some(4));
     assert!(g.cell(4).is_none());
-    assert_eq!(g.find_match(c), None);
+    // The leftover planks fit the one-plank oak button (L2834), not the
+    // sticks: cell 4 is empty, so the two-plank pattern no longer fits.
+    let button = ItemKind::Block(BlockKind::WoodButton(WoodType::Oak));
+    assert_eq!(result_kind(&g), Some((button, 1)));
   }
 
   #[test]

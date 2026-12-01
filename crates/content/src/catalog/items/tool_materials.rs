@@ -24,6 +24,7 @@ pub(crate) const TOOL_MATERIALS: &[ToolMaterialDef] = &[
     speed: 2.0,
     attack_bonus: 0.0,
     tier: HarvestTier::None,
+    enchantability: 15,
   },
   // [L2406][L2416] Stone: durability 131, tier Stone.
   ToolMaterialDef {
@@ -32,6 +33,7 @@ pub(crate) const TOOL_MATERIALS: &[ToolMaterialDef] = &[
     speed: 4.0,
     attack_bonus: 1.0,
     tier: HarvestTier::Stone,
+    enchantability: 5,
   },
   // [L2407][L2416] Copper: durability 190, tier Stone.
   ToolMaterialDef {
@@ -40,6 +42,7 @@ pub(crate) const TOOL_MATERIALS: &[ToolMaterialDef] = &[
     speed: 5.0,
     attack_bonus: 1.0,
     tier: HarvestTier::Stone,
+    enchantability: 13,
   },
   // [L2408][L2417] Iron: durability 250, tier Iron.
   ToolMaterialDef {
@@ -48,6 +51,7 @@ pub(crate) const TOOL_MATERIALS: &[ToolMaterialDef] = &[
     speed: 6.0,
     attack_bonus: 2.0,
     tier: HarvestTier::Iron,
+    enchantability: 14,
   },
   // [L2410][L2415] Gold: durability 32, tier None.
   ToolMaterialDef {
@@ -56,6 +60,7 @@ pub(crate) const TOOL_MATERIALS: &[ToolMaterialDef] = &[
     speed: 12.0,
     attack_bonus: 0.0,
     tier: HarvestTier::None,
+    enchantability: 22,
   },
   // [L2409][L2418] Diamond: durability 1561, tier Diamond.
   ToolMaterialDef {
@@ -64,6 +69,7 @@ pub(crate) const TOOL_MATERIALS: &[ToolMaterialDef] = &[
     speed: 8.0,
     attack_bonus: 3.0,
     tier: HarvestTier::Diamond,
+    enchantability: 10,
   },
   // [L2411][L2418] Netherite: durability 2031, tier Diamond.
   ToolMaterialDef {
@@ -72,6 +78,7 @@ pub(crate) const TOOL_MATERIALS: &[ToolMaterialDef] = &[
     speed: 9.0,
     attack_bonus: 4.0,
     tier: HarvestTier::Diamond,
+    enchantability: 15,
   },
 ];
 

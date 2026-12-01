@@ -7,10 +7,12 @@
 pub(crate) mod biomes;
 pub(crate) mod blocks;
 pub(crate) mod combat;
+pub(crate) mod enchantments;
 pub(crate) mod items;
 pub(crate) mod mobs;
 pub(crate) mod recipes;
 pub(crate) mod tags;
+pub(crate) mod trades;
 
 // --------------------------------------------------------------------------
 // Constants

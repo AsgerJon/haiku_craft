@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::{ChestLoot, Chunk, HeightmapKind};
+use crate::{ArrowFill, ChestLoot, Chunk, HeightmapKind};
 use haiku_content::{Biome, BlockStateId, Content};
 use haiku_core::{BlockPos, ChunkPos, CHUNK_WIDTH};
 
@@ -31,6 +31,7 @@ pub struct ChunkRegion {
   chunks: Vec<Chunk>,
   content: &'static Content,
   pending_chests: Vec<(BlockPos, ChestLoot)>,
+  pending_arrows: Vec<(BlockPos, ArrowFill)>,
 }
 
 // --------------------------------------------------------------------------
@@ -58,6 +59,7 @@ impl ChunkRegion {
       chunks,
       content,
       pending_chests: Vec::new(),
+      pending_arrows: Vec::new(),
     }
   }
 
@@ -159,6 +161,19 @@ impl ChunkRegion {
     std::mem::take(&mut self.pending_chests)
   }
 
+  /// Records the fixed arrows of the dispenser at `pos`, which the session
+  /// writes once its chunk finishes (R359). A fixed content is not loot:
+  /// the fill names the arrows, and no table rolls them.
+  pub fn push_pending_arrows(&mut self, pos: BlockPos, fill: ArrowFill) {
+    self.pending_arrows.push((pos, fill));
+  }
+
+  /// Takes every pending arrow fill, in the order they were recorded, and
+  /// leaves the region with none (R359).
+  pub fn take_pending_arrows(&mut self) -> Vec<(BlockPos, ArrowFill)> {
+    std::mem::take(&mut self.pending_arrows)
+  }
+
   /// The slot of chunk `c`, or `None` outside the region.
   fn slot(&self, c: ChunkPos) -> Option<usize> {
     let dx = c.x - self.center.x + 1;
@@ -220,6 +235,20 @@ mod tests {
       .map(|p| Chunk::new(p, DimensionHeights::OVERWORLD))
       .collect();
     ChunkRegion::new(center, chunks, Content::get())
+  }
+
+  #[test]
+  fn r359_pending_arrows_are_taken_once_in_order() {
+    let mut r = region();
+    let (a, b) = (BlockPos::new(1, 2, 3), BlockPos::new(4, 5, 6));
+    r.push_pending_arrows(a, ArrowFill::new(2, 4));
+    r.push_pending_arrows(b, ArrowFill::new(1, 7));
+    let taken = r.take_pending_arrows();
+    assert_eq!(
+      taken,
+      vec![(a, ArrowFill::new(2, 4)), (b, ArrowFill::new(1, 7))]
+    );
+    assert!(r.take_pending_arrows().is_empty(), "taken once");
   }
 
   #[test]

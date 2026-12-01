@@ -48,13 +48,14 @@ pub(crate) const BLASTING_AND_SMOKING: &[CookingRow] = &[
     xp: 0.7,
     ticks: 200,
   },
-  // [L2932][L2940] Gold Ore, Deepslate Gold Ore, Raw Gold give Gold
-  // Ingot (1.0). Nether Gold Ore has no variant, so it is left out.
+  // [L2932][L2940] Gold Ore, Deepslate Gold Ore, Raw Gold, and Nether
+  // Gold Ore give Gold Ingot (1.0). R400 adds the Nether Gold Ore.
   CookingRow {
     kind: CookingKind::Blasting,
     input: IngredientRow::AnyOf(&[
       ItemKind::Block(BlockKind::Ore(OreKind::Gold)),
       ItemKind::Block(BlockKind::DeepslateOre(OreKind::Gold)),
+      ItemKind::Block(BlockKind::NetherGoldOre),
       ItemKind::RawGold,
     ]),
     result: ItemKind::GoldIngot,
@@ -118,6 +119,22 @@ pub(crate) const BLASTING_AND_SMOKING: &[CookingRow] = &[
     ]),
     result: ItemKind::Emerald,
     xp: 1.0,
+    ticks: 200,
+  },
+  // [L2932][L2940] Nether Quartz Ore gives Quartz (0.2). R400 lifts R255.
+  CookingRow {
+    kind: CookingKind::Blasting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::NetherQuartzOre)),
+    result: ItemKind::NetherQuartz,
+    xp: 0.2,
+    ticks: 200,
+  },
+  // [L2932][L2940] Ancient Debris gives Netherite Scrap (2.0). R400.
+  CookingRow {
+    kind: CookingKind::Blasting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::AncientDebris)),
+    result: ItemKind::NetheriteScrap,
+    xp: 2.0,
     ticks: 200,
   },
   // [L2933][L2940] Copper tools and armor give Copper Nugget (0.1).

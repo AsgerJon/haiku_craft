@@ -6,12 +6,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use haiku_content::{BlockKind, Content, ItemId, WoodType};
+use haiku_content::{
+  BlockKind, BlockModel, Content, CopperStage, ItemId, PropertyKey, RockKind,
+  WoodType,
+};
 
 use crate::pack_image::PackImage;
 use crate::resource_pack_stack::ResourcePackStack;
-use crate::texture_atlas::DESTROY_STAGES;
-use crate::texture_id::{ROLES_PER_BLOCK, ROLE_BOTTOM, ROLE_SIDE, ROLE_TOP};
+use crate::texture_atlas::{DESTROY_STAGES, TILE_SIDE};
+use crate::texture_id::{
+  has_six_way_front, ROLES_PER_BLOCK, ROLE_BASE, ROLE_BOTTOM,
+  ROLE_CRACKED_SLIGHT, ROLE_CRACKED_VERY, ROLE_FILLED_SIDE, ROLE_FRONT,
+  ROLE_FRONT_LIT, ROLE_FRONT_VERTICAL, ROLE_HYDRATION_FIRST, ROLE_INNER,
+  ROLE_INSIDE, ROLE_LID_FRONT, ROLE_LID_SIDE, ROLE_LIT, ROLE_RAIL_CORNER,
+  ROLE_SIDE, ROLE_SPELEOTHEM_FIRST, ROLE_TOP, ROLE_TOP_FILLED,
+};
 use crate::texture_pack_error::TexturePackError;
 use crate::texture_pack_image::{decode_image, decode_tile};
 use crate::texture_pack_source::{layer_file, read_pack_files, PackFiles};
@@ -27,14 +36,376 @@ const DESTROY_PREFIX: &str = "destroy_stage_";
 /// The suffix of a texture file name (R149).
 const PNG_SUFFIX: &str = ".png";
 
+/// The folder of the chest sheets in a pack (R198, R242).
+const CHEST_FOLDER: &str = "assets/minecraft/textures/entity/chest";
+
+/// The pack folder of the decorated pot's pictures (R253). They are entity
+/// pictures, not block files, so the loader reads them from here.
+const POT_FOLDER: &str = "assets/minecraft/textures/entity/decorated_pot";
+
+/// The chest sheet each chest kind cuts its tiles from, as `(kind, file
+/// name in CHEST_FOLDER)`. Each sheet is the 64 by 64 UV picture of the
+/// chest model (R198, R242). A kind whose sheet the pack lacks keeps no
+/// tiles from it.
+const CHEST_SHEETS: [(BlockKind, &str); 6] = [
+  (BlockKind::Chest, "normal.png"),
+  (BlockKind::TrappedChest, "trapped.png"),
+  (
+    BlockKind::CopperChest(CopperStage::Unaffected),
+    "copper.png",
+  ),
+  (
+    BlockKind::CopperChest(CopperStage::Exposed),
+    "copper_exposed.png",
+  ),
+  (
+    BlockKind::CopperChest(CopperStage::Weathered),
+    "copper_weathered.png",
+  ),
+  (
+    BlockKind::CopperChest(CopperStage::Oxidized),
+    "copper_oxidized.png",
+  ),
+];
+
+/// The side of the chest sheet at the vanilla size, in texels (R198). A
+/// pack of a larger size gives a sheet whose side is a multiple of this.
+const CHEST_SHEET_SIDE: u32 = 64;
+
+/// The part of the chest sheet each chest tile is cut from, as `(role, (x,
+/// y, width, height))` (R198, R200, R223). The side is the base's west
+/// face, the front is its north face, the top is the lid's top, and the
+/// bottom is the base's underside. The lid's sides and front are the strips
+/// under its top, and the inside is the base's top, seen when the lid is
+/// open. All are in vanilla's chest layout.
+const CHEST_REGIONS: [(usize, (u32, u32, u32, u32)); 7] = [
+  (ROLE_SIDE, (0, 33, 14, 10)),
+  (ROLE_FRONT, (14, 33, 14, 10)),
+  (ROLE_TOP, (14, 0, 14, 14)),
+  (ROLE_BOTTOM, (28, 19, 14, 14)),
+  (ROLE_LID_SIDE, (0, 14, 14, 5)),
+  (ROLE_LID_FRONT, (14, 14, 14, 5)),
+  (ROLE_INSIDE, (14, 19, 14, 14)),
+];
+
 /// The face role of each file suffix a block texture may carry, in role
 /// order (R149). The plain `<block>.png` serves every role that has no
 /// suffixed file.
-const FACE_FILES: [(usize, &str); 3] = [
+const FACE_FILES: [(usize, &str); 5] = [
   (ROLE_SIDE, "side"),
   (ROLE_TOP, "top"),
   (ROLE_BOTTOM, "bottom"),
+  (ROLE_FRONT, "front"),
+  (ROLE_FRONT_LIT, "front_on"),
 ];
+
+/// The items whose pack file has another stem, as `(item, stem)` pairs
+/// (R196). The enchanted golden apple takes the golden apple's sprite, as
+/// the game has no enchantment glint, and the pack names Redstone Dust and
+/// the turtle shell helmet `redstone` and `turtle_helmet`. The spec gives no
+/// pack file names, so these are our own choice. The shield has no 2D icon
+/// in the pack (its folder holds a UV sheet), so it stays a disc. The
+/// Nether Quartz takes the pack's `quartz` picture (R255, APPROX): the pack
+/// has no `nether_quartz.png`. The Disc Fragment takes the pack's
+/// `disc_fragment_5` picture (R257, APPROX): the pack has no
+/// `disc_fragment.png`, and the spec names the item only as Disc Fragment.
+const ITEM_FILE_ALIASES: [(&str, &str); 5] = [
+  ("enchanted_golden_apple", "golden_apple"),
+  ("redstone_dust", "redstone"),
+  ("turtle_shell_helmet", "turtle_helmet"),
+  ("nether_quartz", "quartz"),
+  ("disc_fragment", "disc_fragment_5"),
+];
+
+/// The blocks whose pack file has another stem, as `(block, stem)` pairs
+/// (R196). A block of metal takes its metal's stem, such as `gold_block`
+/// for `block_of_gold`, and the lapis ores take `lapis_ore` and
+/// `deepslate_lapis_ore`. Own choice: the spec gives no pack file names.
+/// Each wood takes its log's stem, and its bark covers every face (R205,
+/// `plain_file`). Snow and magma take `snow` and `magma` (R205). The
+/// infested blocks look like their host, so they take its stem (R220).
+/// The Shelf Mushroom takes `shelf_mushroom_stage1`, the grown form (R226,
+/// APPROX): the pack has no `shelf_mushroom.png`, and growth is not built.
+/// The Creaking Heart takes its dormant side, the form the block is built
+/// in (R227); its top is in `TOP_FILE_ALIASES`. The Calibrated Sculk Sensor
+/// takes `calibrated_sculk_sensor_input`, so its side is the pack's
+/// `calibrated_sculk_sensor_input_side.png` (R228); its top is in
+/// `TOP_FILE_ALIASES`. The amethyst overlay is not built. Suspicious Sand
+/// and Suspicious Gravel take their stage 0 files (APPROX, R241): the
+/// dusted stages 1 to 3 are not built, so those pack files stay unmatched.
+/// A Campfire's plain roles are its unlit logs, `campfire_log` (R253). A
+/// Soul Campfire has no unlit log file, so its plain roles take its only
+/// log file, `soul_campfire_log_lit` (APPROX, R253). The flame pictures
+/// `campfire_fire` and `soul_campfire_fire` are animated and not drawn.
+const BLOCK_FILE_ALIASES: [(&str, &str); 48] = [
+  ("smooth_quartz", "quartz_block_bottom"),
+  ("azalea", "azalea_plant"),
+  ("flowering_azalea", "flowering_azalea_top"),
+  ("block_of_coal", "coal_block"),
+  ("block_of_copper", "copper_block"),
+  ("block_of_diamond", "diamond_block"),
+  ("block_of_emerald", "emerald_block"),
+  ("block_of_gold", "gold_block"),
+  ("block_of_iron", "iron_block"),
+  ("block_of_lapis_lazuli", "lapis_block"),
+  ("block_of_netherite", "netherite_block"),
+  ("block_of_redstone", "redstone_block"),
+  ("redstone_wire", "redstone_dust_dot"),
+  ("redstone_torch", "redstone_torch_off"),
+  ("exposed_block_of_copper", "exposed_copper"),
+  ("weathered_block_of_copper", "weathered_copper"),
+  ("oxidized_block_of_copper", "oxidized_copper"),
+  ("lapis_lazuli_ore", "lapis_ore"),
+  ("deepslate_lapis_lazuli_ore", "deepslate_lapis_ore"),
+  ("hay_bale", "hay_block"),
+  ("dried_kelp_block", "dried_kelp"),
+  ("snow_block", "snow"),
+  ("magma_block", "magma"),
+  ("oak_wood", "oak_log"),
+  ("spruce_wood", "spruce_log"),
+  ("birch_wood", "birch_log"),
+  ("jungle_wood", "jungle_log"),
+  ("acacia_wood", "acacia_log"),
+  ("dark_oak_wood", "dark_oak_log"),
+  ("mangrove_wood", "mangrove_log"),
+  ("cherry_wood", "cherry_log"),
+  ("pale_oak_wood", "pale_oak_log"),
+  ("poplar_wood", "poplar_log"),
+  ("stripped_oak_wood", "stripped_oak_log"),
+  ("infested_stone", "stone"),
+  ("infested_cobblestone", "cobblestone"),
+  ("infested_stone_bricks", "stone_bricks"),
+  ("infested_mossy_stone_bricks", "mossy_stone_bricks"),
+  ("infested_cracked_stone_bricks", "cracked_stone_bricks"),
+  ("infested_chiseled_stone_bricks", "chiseled_stone_bricks"),
+  ("infested_deepslate", "deepslate"),
+  ("shelf_mushroom", "shelf_mushroom_stage1"),
+  ("creaking_heart", "creaking_heart_dormant"),
+  ("calibrated_sculk_sensor", "calibrated_sculk_sensor_input"),
+  ("suspicious_sand", "suspicious_sand_0"),
+  ("suspicious_gravel", "suspicious_gravel_0"),
+  ("campfire", "campfire_log"),
+  ("soul_campfire", "soul_campfire_log_lit"),
+];
+
+/// The top file of the blocks whose top does not follow their stem, as
+/// `(block, file stem)` pairs (R227). The Creaking Heart's dormant top is
+/// `creaking_heart_top_dormant`, which `<stem>_top` cannot reach from the
+/// dormant stem. Only the top takes it; the bottom copies the top (R200).
+/// The Calibrated Sculk Sensor's top is `calibrated_sculk_sensor_top`,
+/// which its input stem cannot reach (R228). A Beehive's ends are
+/// `beehive_end`, which its top takes; its bottom copies the top (R232).
+/// The Grindstone's top is its pivot (APPROX, R233): the spec gives no
+/// model, so the cube takes the pack's pivot file on top. A Respawn Anchor
+/// shows its uncharged top, `respawn_anchor_top_off`, as charging is not
+/// built (APPROX, R240); its bottom is `respawn_anchor_bottom` by the bottom
+/// rule. A Candle Cake's top is its candle's plain picture,
+/// `<colour>candle.png` (R260, APPROX): the candle stands on that top, and
+/// the pack has no picture of its own for it.
+const TOP_FILE_ALIASES: [(&str, &str); 24] = [
+  // A plain piston head's plate is the piston's top picture (R309).
+  ("piston_head", "piston_top"),
+  ("creaking_heart", "creaking_heart_top_dormant"),
+  ("calibrated_sculk_sensor", "calibrated_sculk_sensor_top"),
+  ("trial_spawner", "trial_spawner_top_inactive"),
+  ("beehive", "beehive_end"),
+  ("grindstone", "grindstone_pivot"),
+  ("respawn_anchor", "respawn_anchor_top_off"),
+  ("candle_cake", "candle"),
+  ("white_candle_cake", "white_candle"),
+  ("orange_candle_cake", "orange_candle"),
+  ("magenta_candle_cake", "magenta_candle"),
+  ("light_blue_candle_cake", "light_blue_candle"),
+  ("yellow_candle_cake", "yellow_candle"),
+  ("lime_candle_cake", "lime_candle"),
+  ("pink_candle_cake", "pink_candle"),
+  ("gray_candle_cake", "gray_candle"),
+  ("light_gray_candle_cake", "light_gray_candle"),
+  ("cyan_candle_cake", "cyan_candle"),
+  ("purple_candle_cake", "purple_candle"),
+  ("blue_candle_cake", "blue_candle"),
+  ("brown_candle_cake", "brown_candle"),
+  ("green_candle_cake", "green_candle"),
+  ("red_candle_cake", "red_candle"),
+  ("black_candle_cake", "black_candle"),
+];
+
+/// The side file of the blocks whose side does not follow their stem, as
+/// `(block, file stem)` pairs (R229, R233). A Trial Spawner shows its
+/// inactive side and a Vault its off side, the files of its resting state
+/// (APPROX: the states are not built, so the block never changes). A
+/// Cartography Table shows `cartography_table_side1` on every side, as a
+/// cube has one side tile (APPROX, R233); its side2 and side3 files are not
+/// drawn. A Grindstone shows its wheel, `grindstone_round`, on its sides
+/// (APPROX, R233); `grindstone_side` is not drawn. A Respawn Anchor shows
+/// its side at charge 0, `respawn_anchor_side0`, on every side (APPROX,
+/// R240); the side1 to side4 charge files are not drawn, as charging is not
+/// built.
+const SIDE_FILE_ALIASES: [(&str, &str); 9] = [
+  ("trial_spawner", "trial_spawner_side_inactive"),
+  ("vault", "vault_side_off"),
+  ("cartography_table", "cartography_table_side1"),
+  ("grindstone", "grindstone_round"),
+  ("respawn_anchor", "respawn_anchor_side0"),
+  // A hopper's side is its outside picture, and its bottom takes that side
+  // (`bottom_is_side`). A lectern's side is its sides picture (R246).
+  ("hopper", "hopper_outside"),
+  ("lectern", "lectern_sides"),
+  // A sticky piston's sides are the piston's, and a piston head's plate and
+  // pole sides too (R309). The piston's own sides are its `piston_side`.
+  ("sticky_piston", "piston_side"),
+  ("piston_head", "piston_side"),
+];
+
+/// The bottom file of the blocks whose bottom does not follow their stem, as
+/// `(block, file stem)` pairs (R246, APPROX). A Lectern shows `lectern_base`
+/// on its bottom, the base's picture; the spec names no bottom picture, so
+/// the choice is ours. Without the file, the bottom is the bottom rule's.
+/// A sticky piston's back is `piston_bottom`, and a piston head's pole is
+/// `piston_inner` (R309, APPROX: the spec names no picture).
+const BOTTOM_FILE_ALIASES: [(&str, &str); 3] = [
+  ("lectern", "lectern_base"),
+  ("sticky_piston", "piston_bottom"),
+  ("piston_head", "piston_inner"),
+];
+
+/// The lit file of the blocks that are lit as a whole, as `(block, file
+/// stem)` pairs (R233). A lit Redstone Lamp shows `redstone_lamp_on` on
+/// every face, in the lit role (`ROLE_LIT`). The 17 candles show their
+/// `_lit` file the same way (R235); a candle with no lit file shows its
+/// side tile. The four Copper Bulbs show their `_lit` file in the lit role
+/// (R240). Their `_powered` and `_lit_powered` files are not drawn: the
+/// powered state comes from redstone, which is not built. The two Cave
+/// Vines show their `_lit` files, which are the berried form (R251). A
+/// Candle Cake shows its candle's `_lit` file in the lit role, where its
+/// candle stands (R260); its cake faces keep their own files. A powered
+/// Repeater or Comparator shows its `_on` file in the lit role (R304); the
+/// plain file is the picture of the unpowered diode. A powered, detector, or
+/// activator rail shows its `_on` file while its `Powered` flag is set
+/// (R310).
+const LIT_FILE_ALIASES: [(&str, &str); 49] = [
+  ("cave_vines", "cave_vines_lit"),
+  ("cave_vines_plant", "cave_vines_plant_lit"),
+  ("redstone_lamp", "redstone_lamp_on"),
+  ("redstone_torch", "redstone_torch"),
+  ("repeater", "repeater_on"),
+  ("comparator", "comparator_on"),
+  ("powered_rail", "powered_rail_on"),
+  ("detector_rail", "detector_rail_on"),
+  ("activator_rail", "activator_rail_on"),
+  ("copper_bulb", "copper_bulb_lit"),
+  ("exposed_copper_bulb", "exposed_copper_bulb_lit"),
+  ("weathered_copper_bulb", "weathered_copper_bulb_lit"),
+  ("oxidized_copper_bulb", "oxidized_copper_bulb_lit"),
+  ("candle", "candle_lit"),
+  ("white_candle", "white_candle_lit"),
+  ("orange_candle", "orange_candle_lit"),
+  ("magenta_candle", "magenta_candle_lit"),
+  ("light_blue_candle", "light_blue_candle_lit"),
+  ("yellow_candle", "yellow_candle_lit"),
+  ("lime_candle", "lime_candle_lit"),
+  ("pink_candle", "pink_candle_lit"),
+  ("gray_candle", "gray_candle_lit"),
+  ("light_gray_candle", "light_gray_candle_lit"),
+  ("cyan_candle", "cyan_candle_lit"),
+  ("purple_candle", "purple_candle_lit"),
+  ("blue_candle", "blue_candle_lit"),
+  ("brown_candle", "brown_candle_lit"),
+  ("green_candle", "green_candle_lit"),
+  ("red_candle", "red_candle_lit"),
+  ("black_candle", "black_candle_lit"),
+  ("candle_cake", "candle_lit"),
+  ("white_candle_cake", "white_candle_lit"),
+  ("orange_candle_cake", "orange_candle_lit"),
+  ("magenta_candle_cake", "magenta_candle_lit"),
+  ("light_blue_candle_cake", "light_blue_candle_lit"),
+  ("yellow_candle_cake", "yellow_candle_lit"),
+  ("lime_candle_cake", "lime_candle_lit"),
+  ("pink_candle_cake", "pink_candle_lit"),
+  ("gray_candle_cake", "gray_candle_lit"),
+  ("light_gray_candle_cake", "light_gray_candle_lit"),
+  ("cyan_candle_cake", "cyan_candle_lit"),
+  ("purple_candle_cake", "purple_candle_lit"),
+  ("blue_candle_cake", "blue_candle_lit"),
+  ("brown_candle_cake", "brown_candle_lit"),
+  ("green_candle_cake", "green_candle_lit"),
+  ("red_candle_cake", "red_candle_lit"),
+  ("black_candle_cake", "black_candle_lit"),
+  ("campfire", "campfire_log_lit"),
+  ("soul_campfire", "soul_campfire_log_lit"),
+];
+
+/// The filled top of the blocks whose top changes while a part is in, as
+/// `(block, file stem)` pairs (R229, R231). An End Portal Frame with its eye
+/// in shows `end_portal_frame_eye`, and a Composter at level 8 shows
+/// `composter_ready`. An inverted Daylight Detector shows its inverted top,
+/// `daylight_detector_inverted_top`, in the same role (R306).
+const FILLED_TOP_ALIASES: [(&str, &str); 3] = [
+  ("end_portal_frame", "end_portal_frame_eye"),
+  ("composter", "composter_ready"),
+  ("daylight_detector", "daylight_detector_inverted_top"),
+];
+
+/// The honey front of the blocks that hold honey, as `(block, file stem)`
+/// pairs (R232). A Bee Nest or Beehive at honey level 5 shows this front,
+/// drawn in the lit front role, as a barrel shows its open front (R223).
+/// APPROX: the spec names the honey level but no honey front.
+const HONEY_FRONT_ALIASES: [(&str, &str); 2] = [
+  ("beehive", "beehive_front_honey"),
+  ("bee_nest", "bee_nest_front_honey"),
+];
+
+/// The vertical front of the blocks whose front shows on a top or bottom
+/// face, as `(block, file stem)` pairs (R234). A Dispenser or Dropper facing
+/// up or down shows its `_front_vertical` file in the vertical front role.
+/// Without that file, the vertical front is the front file.
+const VERTICAL_FRONT_ALIASES: [(&str, &str); 2] = [
+  ("dispenser", "dispenser_front_vertical"),
+  ("dropper", "dropper_front_vertical"),
+];
+
+/// The part picture of the blocks with a part of their own, as `(block, file
+/// stem, role)` triples (R245, APPROX). A Cauldron's inside floor shows
+/// `cauldron_inner`, and a Brewing Stand's base shows `brewing_stand_base`.
+/// A Hopper's tops that face its bowl show `hopper_inside` (R246).
+/// Their other faces use the pack's `cauldron_*` and `brewing_stand` files.
+/// A pack without the part file shows the side tile in that role.
+/// A rail's curve takes `rail_corner` in the rail corner role (R310). The
+/// powered, detector, and activator rails have no curve file, so their
+/// curves show their own pictures.
+const PART_FILE_ALIASES: [(&str, &str, usize); 4] = [
+  ("cauldron", "cauldron_inner", ROLE_INNER),
+  ("brewing_stand", "brewing_stand_base", ROLE_BASE),
+  ("hopper", "hopper_inside", ROLE_INNER),
+  ("rail", "rail_corner", ROLE_RAIL_CORNER),
+];
+
+/// The front file of the blocks whose pack front is a named picture, as
+/// `(block, file stem)` pairs (R244). A Crafter shows `crafter_north` on its
+/// front, since the pack has no crafter front file. Its four horizontal
+/// files are each a picture for one facing, so one front tile cannot show
+/// each facing: the north picture serves every facing, and the side keeps
+/// the built-in look (APPROX).
+/// A piston's front is its top picture, and a sticky piston's is the sticky
+/// one (R309). A piston head's plate is the sticky picture while it is
+/// sticky (R309), so its front alias is the sticky file, and its plain plate
+/// takes `TOP_FILE_ALIASES`.
+const FRONT_FILE_ALIASES: [(&str, &str); 4] = [
+  ("crafter", "crafter_north"),
+  ("piston", "piston_top"),
+  ("sticky_piston", "piston_top_sticky"),
+  ("piston_head", "piston_top_sticky"),
+];
+
+/// The cracked files of the blocks whose hatch stage shows a crack, as
+/// `(block, [stem for stage 1, stem for stage 2])` pairs (R238). A Turtle
+/// Egg at hatch stage 1 shows the slightly cracked file, and at stage 2 the
+/// very cracked one. Own choice: the spec gives no pack file names, and the
+/// stages follow the file names.
+const CRACKED_FILE_ALIASES: [(&str, [&str; 2]); 1] = [(
+  "turtle_egg",
+  ["turtle_egg_slightly_cracked", "turtle_egg_very_cracked"],
+)];
 
 // --------------------------------------------------------------------------
 // Types
@@ -88,7 +459,108 @@ impl TexturePack {
     let (blocks, items) = read_pack_files(stack)?;
     let mut pack = TexturePack::from_files(content, blocks, items)?;
     pack.ui = read_ui(stack)?;
+    pack.bake_chest(content, stack)?;
+    pack.bake_decorated_pot(content, stack)?;
     Ok(pack)
+  }
+
+  /// Cuts the decorated pot's side and top tiles from its entity pictures,
+  /// `decorated_pot_side` for the sides and `decorated_pot_base` for the top
+  /// and bottom (R253, APPROX). The whole picture is sampled to one tile, as
+  /// the pot's UV layout is not read. A pack without these files keeps the
+  /// built-in look, and a block file of the pack takes precedence.
+  ///
+  /// # Errors
+  ///
+  /// `Io` when a read fails, and `Png` or `Shape` for a picture the loader
+  /// cannot read.
+  fn bake_decorated_pot(
+    &mut self,
+    content: &Content,
+    stack: &ResourcePackStack,
+  ) -> Result<(), TexturePackError> {
+    let block = content.blocks.id(BlockKind::DecoratedPot).index();
+    let faces = [
+      (ROLE_SIDE, "decorated_pot_side"),
+      (ROLE_TOP, "decorated_pot_base"),
+      (ROLE_BOTTOM, "decorated_pot_base"),
+    ];
+    for (role, name) in faces {
+      let file = format!("{POT_FOLDER}/{name}.png");
+      let Some(bytes) = layer_file(stack, &file)? else {
+        continue;
+      };
+      let index = block * ROLES_PER_BLOCK + role;
+      if self.tiles[index].is_none() {
+        self.tiles[index] = Some(decode_tile(&file, &bytes)?);
+      }
+    }
+    Ok(())
+  }
+
+  /// Cuts the tiles of each chest kind from its chest sheet (R198, R242).
+  ///
+  /// # Errors
+  ///
+  /// The errors of `bake_chest_sheet` for any sheet.
+  fn bake_chest(
+    &mut self,
+    content: &Content,
+    stack: &ResourcePackStack,
+  ) -> Result<(), TexturePackError> {
+    for (kind, name) in CHEST_SHEETS {
+      self.bake_chest_sheet(content, stack, kind, name)?;
+    }
+    Ok(())
+  }
+
+  /// Cuts the tiles of `kind` from its sheet `name` in the chest folder,
+  /// unless the pack gives a block file of its own (R198, R242).
+  ///
+  /// # Errors
+  ///
+  /// `Io` when the read fails, and `Shape` when the sheet is not a square
+  /// whose side is a multiple of 64.
+  fn bake_chest_sheet(
+    &mut self,
+    content: &Content,
+    stack: &ResourcePackStack,
+    kind: BlockKind,
+    name: &str,
+  ) -> Result<(), TexturePackError> {
+    let file = format!("{CHEST_FOLDER}/{name}");
+    let Some(bytes) = layer_file(stack, &file)? else {
+      return Ok(());
+    };
+    let sheet = decode_image(&file, &bytes)?;
+    let side = sheet.width();
+    if sheet.height() != side || side % CHEST_SHEET_SIDE != 0 {
+      return Err(TexturePackError::Shape {
+        file,
+        width: sheet.width(),
+        height: sheet.height(),
+      });
+    }
+    let scale = side / CHEST_SHEET_SIDE;
+    let block = content.blocks.id(kind).index();
+    for (role, (x0, y0, w, h)) in CHEST_REGIONS {
+      let index = block * ROLES_PER_BLOCK + role;
+      if self.tiles[index].is_some() {
+        continue;
+      }
+      let (x0, y0) = (x0 * scale, y0 * scale);
+      let (w, h) = (w * scale, h * scale);
+      let mut texels = Vec::with_capacity((TILE_SIDE * TILE_SIDE) as usize);
+      for ty in 0..TILE_SIDE {
+        for tx in 0..TILE_SIDE {
+          texels.push(
+            sheet.texel(x0 + tx * w / TILE_SIDE, y0 + ty * h / TILE_SIDE),
+          );
+        }
+      }
+      self.tiles[index] = Some(texels);
+    }
+    Ok(())
   }
 
   /// The pack of the block `blocks` and item `items` files, which are
@@ -205,6 +677,15 @@ fn read_ui(
   Ok(images)
 }
 
+/// The file stem of the block `name`: its own name, or the stem that
+/// `BLOCK_FILE_ALIASES` gives it (R196).
+fn block_file_stem(name: &str) -> &str {
+  BLOCK_FILE_ALIASES
+    .iter()
+    .find(|(block, _)| *block == name)
+    .map_or(name, |(_, stem)| *stem)
+}
+
 /// The tile texels of the block files, by tile index, and the names of
 /// the files that name no block.
 ///
@@ -221,19 +702,73 @@ fn block_tiles(
   let mut decoded: BTreeMap<String, Vec<u32>> = BTreeMap::new();
   let mut tiles = vec![None; defs.len() * ROLES_PER_BLOCK];
   for (block, def) in defs.iter().enumerate() {
-    let own = def.name.to_string();
+    let own = block_file_stem(def.name).to_string();
     let base = texture_base(def.kind).map(|kind| {
-      content.blocks.def(content.blocks.id(kind)).name.to_string()
+      let base_name = content.blocks.def(content.blocks.id(kind)).name;
+      block_file_stem(base_name).to_string()
     });
     named.insert(format!("{own}.png"));
     for (_, suffix) in FACE_FILES {
       named.insert(format!("{own}_{suffix}.png"));
     }
+    let top_alias: Option<String> = TOP_FILE_ALIASES
+      .iter()
+      .find(|(block, _)| *block == def.name)
+      .map(|(_, stem)| format!("{stem}.png"));
+    if let Some(file) = &top_alias {
+      named.insert(file.clone());
+    }
+    let side_alias: Option<String> = SIDE_FILE_ALIASES
+      .iter()
+      .find(|(block, _)| *block == def.name)
+      .map(|(_, stem)| format!("{stem}.png"));
+    if let Some(file) = &side_alias {
+      named.insert(file.clone());
+    }
+    let bottom_alias: Option<String> = BOTTOM_FILE_ALIASES
+      .iter()
+      .find(|(block, _)| *block == def.name)
+      .map(|(_, stem)| format!("{stem}.png"));
+    if let Some(file) = &bottom_alias {
+      named.insert(file.clone());
+    }
     let names: Vec<&str> = std::iter::once(own.as_str())
       .chain(base.as_deref())
       .collect();
+    // A carved pumpkin's plain file is its carved face, so only its front
+    // takes that file; its sides come from the pumpkin (R201).
+    let plain_is_front =
+      matches!(def.kind, BlockKind::CarvedPumpkin | BlockKind::JackOLantern);
+    // Wood and stripped wood are bark on all six faces (R205), so their
+    // ends take the plain bark file, not a top ring.
+    let bark =
+      matches!(def.kind, BlockKind::Wood(_) | BlockKind::StrippedWood(_));
+    let sides: Vec<&str> = base.as_deref().into_iter().collect();
     for (role, suffix) in FACE_FILES {
-      let Some(file) = texture_file(&bytes_of, &names, suffix) else {
+      let is_front = role == ROLE_FRONT || role == ROLE_FRONT_LIT;
+      let bark_end = bark && (role == ROLE_TOP || role == ROLE_BOTTOM);
+      let role_names = if plain_is_front && !is_front {
+        &sides
+      } else {
+        &names
+      };
+      // The top and side alias files come first, when the pack has them
+      // (R227, R229).
+      let alias_file = match role {
+        ROLE_TOP => top_alias.as_ref(),
+        ROLE_SIDE => side_alias.as_ref(),
+        ROLE_BOTTOM => bottom_alias.as_ref(),
+        _ => None,
+      }
+      .filter(|file| bytes_of.contains_key(*file));
+      let found = if bark_end {
+        plain_file(&bytes_of, &names)
+      } else if let Some(file) = alias_file {
+        Some(file.clone())
+      } else {
+        texture_file(&bytes_of, role_names, suffix)
+      };
+      let Some(file) = found else {
         continue;
       };
       if !decoded.contains_key(&file) {
@@ -241,6 +776,335 @@ fn block_tiles(
         decoded.insert(file.clone(), texels);
       }
       tiles[block * ROLES_PER_BLOCK + role] = Some(decoded[&file].clone());
+    }
+    // The filled top of an End Portal Frame, shown while its eye is in
+    // (R229). The pack's file is read here, not by role, because a plain
+    // `<name>.png` must not stand in for it.
+    if let Some((_, stem)) =
+      FILLED_TOP_ALIASES.iter().find(|(block, _)| *block == def.name)
+    {
+      let file = format!("{stem}.png");
+      named.insert(file.clone());
+      if let Some(bytes) = bytes_of.get(&file) {
+        if !decoded.contains_key(&file) {
+          let texels = decode_tile(&file, bytes)?;
+          decoded.insert(file.clone(), texels);
+        }
+        let filled = block * ROLES_PER_BLOCK + ROLE_TOP_FILLED;
+        tiles[filled] = Some(decoded[&file].clone());
+      }
+    }
+    // A barrel's facing side is its lid: its front shows the top file, and
+    // its open front shows the open top file (R223).
+    if def.kind == BlockKind::Barrel {
+      let top = block * ROLES_PER_BLOCK + ROLE_TOP;
+      let front = block * ROLES_PER_BLOCK + ROLE_FRONT;
+      tiles[front] = tiles[top].clone();
+      let open_file = "barrel_top_open.png";
+      if let Some(bytes) = bytes_of.get(open_file) {
+        if !decoded.contains_key(open_file) {
+          let texels = decode_tile(open_file, bytes)?;
+          decoded.insert(open_file.to_string(), texels);
+        }
+        let front_lit = block * ROLES_PER_BLOCK + ROLE_FRONT_LIT;
+        tiles[front_lit] = Some(decoded[open_file].clone());
+      }
+    }
+    // A shulker box's top and front show its own file, as a barrel's front
+    // shows its top (R237). The pack gives one picture for each colour.
+    if matches!(
+      def.kind,
+      BlockKind::ShulkerBox | BlockKind::DyedShulkerBox(_)
+    ) {
+      let top = block * ROLES_PER_BLOCK + ROLE_TOP;
+      let front = block * ROLES_PER_BLOCK + ROLE_FRONT;
+      tiles[front] = tiles[top].clone();
+    }
+    // A Bee Nest or Beehive shows its honey front at honey level 5, in the
+    // lit front role (APPROX, R232).
+    if let Some((_, stem)) = HONEY_FRONT_ALIASES
+      .iter()
+      .find(|(block, _)| *block == def.name)
+    {
+      let file = format!("{stem}.png");
+      named.insert(file.clone());
+      if let Some(bytes) = bytes_of.get(&file) {
+        if !decoded.contains_key(&file) {
+          let texels = decode_tile(&file, bytes)?;
+          decoded.insert(file.clone(), texels);
+        }
+        let front_lit = block * ROLES_PER_BLOCK + ROLE_FRONT_LIT;
+        tiles[front_lit] = Some(decoded[&file].clone());
+      }
+    }
+    // A Dispenser or Dropper shows its vertical front file on a face it
+    // faces up or down (R234).
+    if let Some((_, stem)) = VERTICAL_FRONT_ALIASES
+      .iter()
+      .find(|(block, _)| *block == def.name)
+    {
+      let file = format!("{stem}.png");
+      named.insert(file.clone());
+      if let Some(bytes) = bytes_of.get(&file) {
+        if !decoded.contains_key(&file) {
+          let texels = decode_tile(&file, bytes)?;
+          decoded.insert(file.clone(), texels);
+        }
+        let vertical = block * ROLES_PER_BLOCK + ROLE_FRONT_VERTICAL;
+        tiles[vertical] = Some(decoded[&file].clone());
+      }
+    }
+    // A block whose front is a named picture shows that file on its front
+    // (R244). It is set before the front falls back to the side below.
+    if let Some((_, stem)) = FRONT_FILE_ALIASES
+      .iter()
+      .find(|(block, _)| *block == def.name)
+    {
+      let file = format!("{stem}.png");
+      named.insert(file.clone());
+      if let Some(bytes) = bytes_of.get(&file) {
+        if !decoded.contains_key(&file) {
+          let texels = decode_tile(&file, bytes)?;
+          decoded.insert(file.clone(), texels);
+        }
+        let front = block * ROLES_PER_BLOCK + ROLE_FRONT;
+        tiles[front] = Some(decoded[&file].clone());
+      }
+    }
+    // A chiseled bookshelf has no facing, so its four sides show the empty
+    // picture, or the occupied one when a slot is filled, and its bottom
+    // shows the pack's side picture (APPROX, R239). A pack without the
+    // occupied file shows the empty picture there.
+    if def.kind == BlockKind::ChiseledBookshelf {
+      for (file, role) in [
+        ("chiseled_bookshelf_empty.png", ROLE_SIDE),
+        ("chiseled_bookshelf_occupied.png", ROLE_FILLED_SIDE),
+        ("chiseled_bookshelf_side.png", ROLE_BOTTOM),
+      ] {
+        named.insert(file.to_string());
+        if let Some(bytes) = bytes_of.get(file) {
+          if !decoded.contains_key(file) {
+            let texels = decode_tile(file, bytes)?;
+            decoded.insert(file.to_string(), texels);
+          }
+          tiles[block * ROLES_PER_BLOCK + role] =
+            Some(decoded[file].clone());
+        }
+      }
+      let side = block * ROLES_PER_BLOCK + ROLE_SIDE;
+      let filled = block * ROLES_PER_BLOCK + ROLE_FILLED_SIDE;
+      if tiles[filled].is_none() {
+        tiles[filled] = tiles[side].clone();
+      }
+    }
+    // A cake's cut face shows the inside picture after a bite (APPROX,
+    // R239). The pack's inside file is `cake_inner.png`.
+    if def.kind == BlockKind::Cake {
+      let file = "cake_inner.png";
+      named.insert(file.to_string());
+      if let Some(bytes) = bytes_of.get(file) {
+        if !decoded.contains_key(file) {
+          let texels = decode_tile(file, bytes)?;
+          decoded.insert(file.to_string(), texels);
+        }
+        tiles[block * ROLES_PER_BLOCK + ROLE_INSIDE] =
+          Some(decoded[file].clone());
+      }
+    }
+    // A pointed dripstone or sulfur spike has one picture for each of its
+    // ten states, `<stem>_<direction>_<thickness>.png` (R250, APPROX). The
+    // pictures fill the speleothem roles. Its plain roles (side, top, and
+    // bottom) show the default state, tip up, which the item icon and any
+    // face without a state use.
+    if let Some(stem) = speleothem_stem(def.kind) {
+      for direction in 0..2_u8 {
+        for thickness in 0..5_u8 {
+          let file = format!(
+            "{stem}_{}_{}.png",
+            PropertyKey::VerticalDirection.value_text(direction),
+            PropertyKey::SpeleothemThickness.value_text(thickness),
+          );
+          named.insert(file.clone());
+          let Some(bytes) = bytes_of.get(&file) else {
+            continue;
+          };
+          if !decoded.contains_key(&file) {
+            let texels = decode_tile(&file, bytes)?;
+            decoded.insert(file.clone(), texels);
+          }
+          let role = ROLE_SPELEOTHEM_FIRST
+            + usize::from(direction) * 5
+            + usize::from(thickness);
+          tiles[block * ROLES_PER_BLOCK + role] =
+            Some(decoded[&file].clone());
+        }
+      }
+      let up_tip = block * ROLES_PER_BLOCK + ROLE_SPELEOTHEM_FIRST + 1;
+      let default = tiles[up_tip].clone();
+      for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+        tiles[block * ROLES_PER_BLOCK + role] = default.clone();
+      }
+    }
+    // A dried ghast has one picture for each hydration state and face,
+    // `dried_ghast_hydration_<state>_<face>.png`, for the `north` picture
+    // (the side, APPROX), `top`, and `bottom` (R253). The pictures fill the
+    // hydration roles. Its plain roles show the dry state, 0, which any face
+    // without a state uses. Its `_tentacles` pictures are not drawn: the
+    // cube has no tentacle overlay (a gap, R253).
+    if def.kind == BlockKind::DriedGhast {
+      for hydration in 0..4_usize {
+        let faces = [
+          (ROLE_SIDE, "north"),
+          (ROLE_TOP, "top"),
+          (ROLE_BOTTOM, "bottom"),
+        ];
+        for (face, suffix) in faces {
+          let file =
+            format!("dried_ghast_hydration_{hydration}_{suffix}.png");
+          named.insert(file.clone());
+          let Some(bytes) = bytes_of.get(&file) else {
+            continue;
+          };
+          if !decoded.contains_key(&file) {
+            let texels = decode_tile(&file, bytes)?;
+            decoded.insert(file.clone(), texels);
+          }
+          let role = ROLE_HYDRATION_FIRST + hydration * 3 + face;
+          tiles[block * ROLES_PER_BLOCK + role] =
+            Some(decoded[&file].clone());
+        }
+      }
+      for face in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+        let dry = block * ROLES_PER_BLOCK + ROLE_HYDRATION_FIRST + face;
+        if let Some(texels) = tiles[dry].clone() {
+          tiles[block * ROLES_PER_BLOCK + face] = Some(texels);
+        }
+      }
+    }
+    // A block lit as a whole shows its lit file on every face (R233). A
+    // lamp with no lit file shows its side tile.
+    if let Some((_, stem)) =
+      LIT_FILE_ALIASES.iter().find(|(block, _)| *block == def.name)
+    {
+      let file = format!("{stem}.png");
+      named.insert(file.clone());
+      let lit = block * ROLES_PER_BLOCK + ROLE_LIT;
+      if let Some(bytes) = bytes_of.get(&file) {
+        if !decoded.contains_key(&file) {
+          let texels = decode_tile(&file, bytes)?;
+          decoded.insert(file.clone(), texels);
+        }
+        tiles[lit] = Some(decoded[&file].clone());
+      } else {
+        tiles[lit] = tiles[block * ROLES_PER_BLOCK + ROLE_SIDE].clone();
+      }
+    }
+    // A Turtle Egg at hatch stage 1 or 2 shows its cracked file (R238). A
+    // pack without the file shows the side tile, as a lamp without its lit
+    // file does.
+    if let Some((_, stems)) = CRACKED_FILE_ALIASES
+      .iter()
+      .find(|(block, _)| *block == def.name)
+    {
+      for (role, stem) in [ROLE_CRACKED_SLIGHT, ROLE_CRACKED_VERY]
+        .into_iter()
+        .zip(stems.iter())
+      {
+        let file = format!("{stem}.png");
+        named.insert(file.clone());
+        let cracked = block * ROLES_PER_BLOCK + role;
+        if let Some(bytes) = bytes_of.get(&file) {
+          if !decoded.contains_key(&file) {
+            let texels = decode_tile(&file, bytes)?;
+            decoded.insert(file.clone(), texels);
+          }
+          tiles[cracked] = Some(decoded[&file].clone());
+        } else {
+          let side = block * ROLES_PER_BLOCK + ROLE_SIDE;
+          tiles[cracked] = tiles[side].clone();
+        }
+      }
+    }
+    // A part with its own picture shows that file in its part role (R245).
+    // A pack without the file shows the side tile there.
+    if let Some((_, stem, role)) = PART_FILE_ALIASES
+      .iter()
+      .find(|(block, _, _)| *block == def.name)
+    {
+      let file = format!("{stem}.png");
+      named.insert(file.clone());
+      let part = block * ROLES_PER_BLOCK + role;
+      if let Some(bytes) = bytes_of.get(&file) {
+        if !decoded.contains_key(&file) {
+          let texels = decode_tile(&file, bytes)?;
+          decoded.insert(file.clone(), texels);
+        }
+        tiles[part] = Some(decoded[&file].clone());
+      } else {
+        tiles[part] = tiles[block * ROLES_PER_BLOCK + ROLE_SIDE].clone();
+      }
+    }
+    // A front with no file of its own is the side it faces (R200).
+    let side = block * ROLES_PER_BLOCK + ROLE_SIDE;
+    let front = block * ROLES_PER_BLOCK + ROLE_FRONT;
+    if tiles[front].is_none() {
+      tiles[front] = tiles[side].clone();
+    }
+    // A lit front with no file of its own is the front it lights (R201).
+    let front_lit = block * ROLES_PER_BLOCK + ROLE_FRONT_LIT;
+    if tiles[front_lit].is_none() {
+      tiles[front_lit] = tiles[front].clone();
+    }
+    // A six-way front with no vertical file of its own is the front it
+    // replaces (R223, R234). Other blocks have no vertical front, so they
+    // keep no vertical tile.
+    if has_six_way_front(def.kind) {
+      let front_vertical = block * ROLES_PER_BLOCK + ROLE_FRONT_VERTICAL;
+      if tiles[front_vertical].is_none() {
+        tiles[front_vertical] = tiles[front].clone();
+      }
+    }
+    // A log's bottom end is its top ring when the pack has no bottom file,
+    // not the bark that the plain file gives (R200).
+    let bottom_file = format!("{own}_bottom.png");
+    if def.model == BlockModel::Column
+      && !bytes_of.contains_key(&bottom_file)
+    {
+      let top = block * ROLES_PER_BLOCK + ROLE_TOP;
+      let bottom = block * ROLES_PER_BLOCK + ROLE_BOTTOM;
+      tiles[bottom] = tiles[top].clone();
+    }
+    // An End Portal Frame and a Beehive have no bottom file in the pack, so
+    // their bottom is their top (APPROX, R229, R232).
+    if matches!(def.kind, BlockKind::EndPortalFrame | BlockKind::Beehive)
+      && !bytes_of.contains_key(&bottom_file)
+    {
+      let top = block * ROLES_PER_BLOCK + ROLE_TOP;
+      let bottom = block * ROLES_PER_BLOCK + ROLE_BOTTOM;
+      tiles[bottom] = tiles[top].clone();
+    }
+    // A filled top with no file of its own shows the top, for an End Portal
+    // Frame (R229) and a Composter without composter_ready (R231).
+    if matches!(def.kind, BlockKind::EndPortalFrame | BlockKind::Composter) {
+      let top = block * ROLES_PER_BLOCK + ROLE_TOP;
+      let filled = block * ROLES_PER_BLOCK + ROLE_TOP_FILLED;
+      if tiles[filled].is_none() {
+        tiles[filled] = tiles[top].clone();
+      }
+    }
+    // The Quartz Block family takes its top file for both ends (R219). The
+    // pack's bottom file is the smooth look, which Smooth Quartz uses.
+    if quartz_ends_are_top(def.kind) {
+      let top = block * ROLES_PER_BLOCK + ROLE_TOP;
+      let bottom = block * ROLES_PER_BLOCK + ROLE_BOTTOM;
+      tiles[bottom] = tiles[top].clone();
+    }
+    // A block with no bottom file shows its side on the bottom (APPROX,
+    // R233).
+    if bottom_is_side(def.kind) && !bytes_of.contains_key(&bottom_file) {
+      let side = block * ROLES_PER_BLOCK + ROLE_SIDE;
+      let bottom = block * ROLES_PER_BLOCK + ROLE_BOTTOM;
+      tiles[bottom] = tiles[side].clone();
     }
   }
   let unmatched: Vec<String> = bytes_of
@@ -251,19 +1115,80 @@ fn block_tiles(
   Ok((tiles, unmatched))
 }
 
-/// The block whose texture a slab, stairs, or wall takes when the pack has
-/// no file of its own. Stairs and slabs copy their base block (Spec 4.4.2,
-/// L1597 and L1598; wool and concrete, L1702 and L1704); a wall is made of
-/// its rock (R187).
+/// The file stem of the state pictures of a pointed dripstone or sulfur
+/// spike (R250), or None for any other block.
+fn speleothem_stem(kind: BlockKind) -> Option<&'static str> {
+  match kind {
+    BlockKind::PointedDripstone => Some("pointed_dripstone"),
+    BlockKind::SulfurSpike => Some("sulfur_spike"),
+    _ => None,
+  }
+}
+
+/// Whether a block has no bottom file in the pack, so its bottom is its side
+/// tile (APPROX, R233, R234). The Jukebox, Target, Fletching Table,
+/// Cartography Table, and Grindstone have none (R233), and so do the
+/// Dispenser, Dropper, and Observer (R234), and the Hopper (APPROX, R246),
+/// whose bottom is its outside picture. The Daylight Detector has none
+/// either (APPROX, R306). The spec gives no bottom texture.
+fn bottom_is_side(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::Jukebox
+      | BlockKind::Target
+      | BlockKind::FletchingTable
+      | BlockKind::CartographyTable
+      | BlockKind::Grindstone
+      | BlockKind::Dispenser
+      | BlockKind::Dropper
+      | BlockKind::Observer
+      | BlockKind::Hopper
+      | BlockKind::DaylightDetector
+  )
+}
+
+/// Whether a block of the Quartz Block family (the block, its stairs, its
+/// slab, or its wall, and the Chiseled Quartz Block, R221) shows the top
+/// file on its bottom as well as its top (R219). The game's Quartz Block
+/// has one texture for both ends, and its stairs, slab, and wall take their
+/// block's textures the same way. Chiseled Quartz Block follows the same
+/// rule (R221).
+fn quartz_ends_are_top(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::Rock(RockKind::QuartzBlock)
+      | BlockKind::Rock(RockKind::ChiseledQuartzBlock)
+      | BlockKind::RockStairs(RockKind::QuartzBlock)
+      | BlockKind::RockSlab(RockKind::QuartzBlock)
+      | BlockKind::RockWall(RockKind::QuartzBlock)
+  )
+}
+
+/// The block whose texture a slab, stairs, wall, or anvil takes when the
+/// pack has no file of its own. Stairs and slabs copy their base block
+/// (Spec 4.4.2, L1597 and L1598; wool and concrete, L1702 and L1704); a
+/// wall is made of its rock (R187). A Chipped or Damaged Anvil takes the
+/// Anvil's side file, as the pack has none of its own (APPROX, R243). A
+/// Candle Cake takes the Cake's side and bottom files, as its top is the
+/// candle's (APPROX, R260).
 fn texture_base(kind: BlockKind) -> Option<BlockKind> {
   match kind {
     BlockKind::RockStairs(r)
     | BlockKind::RockSlab(r)
     | BlockKind::RockWall(r) => Some(BlockKind::Rock(r)),
+    BlockKind::CandleCake | BlockKind::DyedCandleCake(_) => {
+      Some(BlockKind::Cake)
+    }
+    BlockKind::ChippedAnvil | BlockKind::DamagedAnvil => {
+      Some(BlockKind::Anvil)
+    }
     BlockKind::WoodStairs(w) | BlockKind::WoodSlab(w) => {
       Some(BlockKind::Planks(w))
     }
     BlockKind::PetrifiedOakSlab => Some(BlockKind::Planks(WoodType::Oak)),
+    BlockKind::CarvedPumpkin | BlockKind::JackOLantern => {
+      Some(BlockKind::Pumpkin)
+    }
     BlockKind::CutCopperStairs(s) | BlockKind::CutCopperSlab(s) => {
       Some(BlockKind::CutCopper(s))
     }
@@ -273,8 +1198,23 @@ fn texture_base(kind: BlockKind) -> Option<BlockKind> {
     BlockKind::ConcreteSlab(c) | BlockKind::ConcreteStairs(c) => {
       Some(BlockKind::Concrete(c))
     }
+    // R376: the pack has no wall-fan file, so a wall fan takes its fan's.
+    BlockKind::CoralWallFan(c) => Some(BlockKind::CoralFan(c)),
+    BlockKind::DeadCoralWallFan(c) => Some(BlockKind::DeadCoralFan(c)),
     _ => None,
   }
+}
+
+/// The plain `<name>.png` of the first of the blocks `names` that has one
+/// (R205). None when no name has a plain file.
+fn plain_file(
+  bytes_of: &BTreeMap<String, Vec<u8>>,
+  names: &[&str],
+) -> Option<String> {
+  names
+    .iter()
+    .map(|name| format!("{name}.png"))
+    .find(|file| bytes_of.contains_key(file))
 }
 
 /// The first file of the face `suffix` among the blocks `names`, in order:
@@ -318,6 +1258,16 @@ fn destroy_stages(
   Ok(stages)
 }
 
+/// The pack file name of the item `name`: its own name, or the stem that
+/// `ITEM_FILE_ALIASES` gives it (R196).
+fn item_file(name: &str) -> String {
+  let stem = ITEM_FILE_ALIASES
+    .iter()
+    .find(|(item, _)| *item == name)
+    .map_or(name, |(_, file)| *file);
+  format!("{stem}.png")
+}
+
 /// The sprite texels of the item files, by item id, and the names of the
 /// files that name no item.
 ///
@@ -332,7 +1282,7 @@ fn item_sprites(
   let mut named: BTreeSet<String> = BTreeSet::new();
   let mut sprites = vec![None; content.items.len()];
   for def in content.items.all() {
-    let file = format!("{}.png", def.name);
+    let file = item_file(def.name);
     named.insert(file.clone());
     if let Some(bytes) = bytes_of.get(&file) {
       let texels = decode_tile(&file, bytes)?;
@@ -360,12 +1310,16 @@ mod tests {
   use super::*;
   use crate::texture_id::TextureId;
   use crate::texture_pack_image::encode_png;
-  use haiku_content::{BlockKind, DyeColor, ItemKind, WoodType};
+  use haiku_content::{
+    BlockKind, CopperStage, CoralKind, DyeColor, ItemKind, SmallFlower,
+    WoodType,
+  };
   use haiku_core::Direction;
 
   const RED: u32 = 0xFFFF_0000;
   const GREEN: u32 = 0xFF00_FF00;
   const BLUE: u32 = 0xFF00_00FF;
+  const WHITE: u32 = 0xFFFF_FFFF;
 
   /// The PNG of a 16 by 16 texture with every texel `colour`.
   fn solid(colour: u32) -> Vec<u8> {
@@ -374,6 +1328,12 @@ mod tests {
       .flat_map(|_| [rgb[0], rgb[1], rgb[2], 255])
       .collect();
     encode_png(16, 16, png::ColorType::Rgba, &data)
+  }
+
+  /// The RGBA bytes of `pixels` pixels of `colour`, opaque.
+  fn rgba(colour: u32, pixels: usize) -> Vec<u8> {
+    let rgb = [(colour >> 16) as u8, (colour >> 8) as u8, colour as u8];
+    (0..pixels).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]).collect()
   }
 
   /// Whether every texel of `tile` is `colour`.
@@ -397,7 +1357,8 @@ mod tests {
     let bottom = TextureId::for_face(log, Direction::Down, None);
     assert!(all_texels(pack.tile(top.index()), BLUE));
     assert!(all_texels(pack.tile(side.index()), GREEN));
-    assert!(all_texels(pack.tile(bottom.index()), GREEN));
+    // Both ends of a log are rings, so the bottom takes the top file (R200).
+    assert!(all_texels(pack.tile(bottom.index()), BLUE));
   }
 
   #[test]
@@ -414,20 +1375,26 @@ mod tests {
     let dirt = content.blocks.id(BlockKind::Dirt);
     let dirt_tile = TextureId::for_face(dirt, Direction::Up, None);
     assert!(pack.tile(dirt_tile.index()).is_none());
-    // Stone, its slab, and its stairs take the stone file (R187), three
-    // faces each. The catalog has no stone wall.
+    // Stone, its slab, and its stairs take the stone file (R187), and so
+    // does Infested Stone, which looks like Stone (R220). The catalog has
+    // no stone wall.
     let rock = haiku_content::RockKind::Stone;
+    let infested = haiku_content::RockKind::InfestedStone;
     let taking_stone = content
       .blocks
       .defs()
       .iter()
       .filter(|d| {
         d.kind == BlockKind::Rock(rock)
+          || d.kind == BlockKind::Rock(infested)
           || texture_base(d.kind) == Some(BlockKind::Rock(rock))
       })
       .count();
-    assert_eq!(taking_stone, 3, "stone, its slab, and its stairs");
-    assert_eq!(pack.applied(), 3 * taking_stone);
+    assert_eq!(taking_stone, 4, "stone, its slab, stairs, and infested");
+    // Each takes its five face tiles: its three faces, and the front and lit
+    // front, which fall back to the side and the front (R200, R201). The
+    // chest's lid and inside tiles come from a chest sheet (R223).
+    assert_eq!(pack.applied(), FACE_FILES.len() * taking_stone);
   }
 
   #[test]
@@ -544,6 +1511,236 @@ mod tests {
   }
 
   #[test]
+  fn a_block_of_gold_takes_the_gold_block_file() {
+    let content = Content::get();
+    let gold = content
+      .blocks
+      .defs()
+      .iter()
+      .find(|d| d.name == "block_of_gold")
+      .map(|d| content.blocks.id(d.kind))
+      .expect("the block of gold exists");
+    let files = vec![("gold_block.png".to_string(), solid(BLUE))];
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    let top = TextureId::for_face(gold, Direction::Up, None);
+    assert!(all_texels(pack.tile(top.index()), BLUE));
+    // The file names the block through its alias, so it is not unmatched.
+    assert!(pack.unmatched().is_empty());
+  }
+
+  #[test]
+  fn an_aliased_lapis_ore_takes_its_alias_file() {
+    let content = Content::get();
+    let files = vec![
+      ("lapis_ore.png".to_string(), solid(BLUE)),
+      ("deepslate_lapis_ore.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    for ore in ["lapis_lazuli_ore", "deepslate_lapis_lazuli_ore"] {
+      let id = content
+        .blocks
+        .defs()
+        .iter()
+        .find(|d| d.name == ore)
+        .map(|d| content.blocks.id(d.kind))
+        .expect("the lapis ore exists");
+      let top = TextureId::for_face(id, Direction::Up, None);
+      assert!(
+        all_texels(pack.tile(top.index()), BLUE),
+        "{ore} has no lapis texture"
+      );
+    }
+    assert!(pack.unmatched().is_empty());
+  }
+
+  #[test]
+  fn an_aliased_item_takes_the_sprite_of_its_alias_file() {
+    let content = Content::get();
+    let items: PackFiles = ITEM_FILE_ALIASES
+      .iter()
+      .map(|(_, file)| (format!("{file}.png"), solid(BLUE)))
+      .collect();
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    for (item, _) in ITEM_FILE_ALIASES {
+      let def = content
+        .items
+        .all()
+        .iter()
+        .find(|d| d.name == item)
+        .expect("the aliased item exists");
+      let id = content.items.id(def.kind);
+      assert!(all_texels(pack.sprite(id), BLUE), "{item} has no sprite");
+    }
+    assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r255_nether_quartz_takes_the_quartz_picture() {
+    let content = Content::get();
+    let item = content.items.id(ItemKind::NetherQuartz);
+    let items = vec![("quartz.png".to_string(), solid(GREEN))];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    assert!(all_texels(pack.sprite(item), GREEN));
+    assert_eq!(pack.sprites_applied(), 1);
+    assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r256_nether_wart_item_takes_its_own_pack_picture() {
+    let content = Content::get();
+    let item = content.items.id(ItemKind::NetherWart);
+    let items = vec![("nether_wart.png".to_string(), solid(GREEN))];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    assert!(all_texels(pack.sprite(item), GREEN));
+    assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r331_the_enchanted_book_takes_its_own_pack_picture() {
+    let content = Content::get();
+    let item = content.items.id(ItemKind::EnchantedBook);
+    let items = vec![("enchanted_book.png".to_string(), solid(GREEN))];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    assert!(all_texels(pack.sprite(item), GREEN));
+    assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r259_the_wither_rose_takes_its_own_pack_picture() {
+    // No alias: the block is named wither_rose, so its plain file matches
+    // (R259).
+    let content = Content::get();
+    let rose = content
+      .blocks
+      .id(BlockKind::Flower(SmallFlower::WitherRose));
+    let files = vec![("wither_rose.png".to_string(), solid(GREEN))];
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    let top = TextureId::for_face(rose, Direction::Up, None);
+    assert!(all_texels(pack.tile(top.index()), GREEN));
+    assert!(pack.unmatched().is_empty());
+  }
+
+  #[test]
+  fn r257_disc_fragment_takes_the_disc_5_picture() {
+    let content = Content::get();
+    let item = content.items.id(ItemKind::DiscFragment);
+    let items = vec![("disc_fragment_5.png".to_string(), solid(GREEN))];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    assert!(all_texels(pack.sprite(item), GREEN));
+    assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r367_the_throwables_take_their_pack_pictures() {
+    let content = Content::get();
+    let stems = [
+      "snowball",
+      "egg",
+      "fire_charge",
+      "wind_charge",
+      "experience_bottle",
+    ];
+    let items: PackFiles = stems
+      .iter()
+      .map(|stem| (format!("{stem}.png"), solid(GREEN)))
+      .collect();
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    let kinds = [
+      ItemKind::Snowball,
+      ItemKind::Egg,
+      ItemKind::FireCharge,
+      ItemKind::WindCharge,
+      ItemKind::ExperienceBottle,
+    ];
+    for kind in kinds {
+      let item = content.items.id(kind);
+      assert!(all_texels(pack.sprite(item), GREEN), "{kind:?} sprite");
+    }
+    assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r257_the_plain_items_take_their_own_pack_pictures() {
+    let content = Content::get();
+    let stems = [
+      "breeze_rod",
+      "blue_egg",
+      "brown_egg",
+      "dragon_breath",
+      "blaze_rod",
+    ];
+    let items: PackFiles = stems
+      .iter()
+      .map(|stem| (format!("{stem}.png"), solid(GREEN)))
+      .collect();
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    let kinds = [
+      ItemKind::BreezeRod,
+      ItemKind::BlueEgg,
+      ItemKind::BrownEgg,
+      ItemKind::DragonBreath,
+      ItemKind::BlazeRod,
+    ];
+    for kind in kinds {
+      let item = content.items.id(kind);
+      assert!(all_texels(pack.sprite(item), GREEN), "{kind:?} sprite");
+    }
+    assert_eq!(pack.sprites_applied(), 5);
+    assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r402_the_potion_items_take_their_own_pack_pictures() {
+    let content = Content::get();
+    let stems = ["potion", "splash_potion", "lingering_potion"];
+    let items: PackFiles = stems
+      .iter()
+      .map(|stem| (format!("{stem}.png"), solid(GREEN)))
+      .collect();
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    let kinds = [
+      ItemKind::Potion,
+      ItemKind::SplashPotion,
+      ItemKind::LingeringPotion,
+    ];
+    for kind in kinds {
+      let item = content.items.id(kind);
+      assert!(all_texels(pack.sprite(item), GREEN), "{kind:?} sprite");
+    }
+    assert_eq!(pack.sprites_applied(), 3);
+    assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r255_nether_quartz_ore_takes_its_own_pack_file() {
+    let content = Content::get();
+    let files = vec![("nether_quartz_ore.png".to_string(), solid(BLUE))];
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    let id = content
+      .blocks
+      .defs()
+      .iter()
+      .find(|d| d.name == "nether_quartz_ore")
+      .map(|d| content.blocks.id(d.kind))
+      .expect("the Nether Quartz Ore exists (L1636)");
+    let top = TextureId::for_face(id, Direction::Up, None);
+    assert!(all_texels(pack.tile(top.index()), BLUE));
+    assert!(pack.unmatched().is_empty());
+  }
+
+  #[test]
   fn an_item_file_becomes_the_items_sprite() {
     let content = Content::get();
     let pickaxe = content.items.id(ItemKind::Tool(
@@ -618,5 +1815,1637 @@ mod tests {
     assert_eq!(pack.ui(UiSprite::Hotbar).map(PackImage::width), Some(182));
     assert!(pack.ui(UiSprite::HeartFull).is_none());
     assert_eq!(pack.ui_applied(), 2);
+  }
+
+  /// Paints the `w` by `h` texels at (`x0`, `y0`) of a 64 by 64 RGBA sheet
+  /// with `px`.
+  fn paint_sheet(
+    data: &mut [u8],
+    side: u32,
+    (x0, y0, w, h): (u32, u32, u32, u32),
+    px: [u8; 4],
+  ) {
+    for y in y0..y0 + h {
+      for x in x0..x0 + w {
+        let at = ((y * side + x) * 4) as usize;
+        data[at..at + 4].copy_from_slice(&px);
+      }
+    }
+  }
+
+  #[test]
+  fn a_chest_takes_its_four_tiles_from_the_chest_sheet() {
+    let content = Content::get();
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_chest_sheet_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let sheet_dir = dir.join("assets/minecraft/textures/entity/chest");
+    fs::create_dir_all(&sheet_dir).expect("make the chest folder");
+    let mut data = vec![0_u8; 64 * 64 * 4];
+    paint_sheet(&mut data, 64, (14, 0, 14, 14), [0x10, 0x20, 0x30, 0xFF]);
+    paint_sheet(&mut data, 64, (0, 33, 14, 10), [0x40, 0x50, 0x60, 0xFF]);
+    paint_sheet(&mut data, 64, (14, 33, 14, 10), [0x80, 0x90, 0xA0, 0xFF]);
+    paint_sheet(&mut data, 64, (28, 19, 14, 14), [0x70, 0x80, 0x90, 0xFF]);
+    let png = encode_png(64, 64, png::ColorType::Rgba, &data);
+    fs::write(sheet_dir.join("normal.png"), png).expect("write the sheet");
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, content);
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let chest = content.blocks.id(BlockKind::Chest).index();
+    let tile = |role: usize| {
+      pack
+        .tile(chest * ROLES_PER_BLOCK + role)
+        .expect("a chest tile")
+        .to_vec()
+    };
+    assert!(tile(ROLE_TOP).iter().all(|&c| c == 0xFF_10_20_30));
+    assert!(tile(ROLE_SIDE).iter().all(|&c| c == 0xFF_40_50_60));
+    assert!(tile(ROLE_FRONT).iter().all(|&c| c == 0xFF_80_90_A0));
+    assert!(tile(ROLE_BOTTOM).iter().all(|&c| c == 0xFF_70_80_90));
+  }
+
+  #[test]
+  fn r242_each_chest_kind_takes_its_own_sheet() {
+    let content = Content::get();
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_chest_kinds_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let sheet_dir = dir.join("assets/minecraft/textures/entity/chest");
+    fs::create_dir_all(&sheet_dir).expect("make the chest folder");
+    let sheets = [
+      ("normal.png", [0x10, 0x20, 0x30, 0xFF]),
+      ("trapped.png", [0x40, 0x50, 0x60, 0xFF]),
+      ("copper_oxidized.png", [0x70, 0x80, 0x90, 0xFF]),
+    ];
+    for (name, colour) in sheets {
+      let mut data = vec![0_u8; 64 * 64 * 4];
+      paint_sheet(&mut data, 64, (14, 0, 14, 14), colour);
+      let png = encode_png(64, 64, png::ColorType::Rgba, &data);
+      fs::write(sheet_dir.join(name), png).expect("write the sheet");
+    }
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, content);
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let top = |kind: BlockKind| {
+      let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+      pack.tile(base + ROLE_TOP).map(<[u32]>::to_vec)
+    };
+    let chest = top(BlockKind::Chest).expect("the chest tile");
+    assert!(chest.iter().all(|&c| c == 0xFF_10_20_30));
+    let trapped = top(BlockKind::TrappedChest).expect("the trapped tile");
+    assert!(trapped.iter().all(|&c| c == 0xFF_40_50_60));
+    let oxidized = BlockKind::CopperChest(CopperStage::Oxidized);
+    let oxidized = top(oxidized).expect("the oxidized copper tile");
+    assert!(oxidized.iter().all(|&c| c == 0xFF_70_80_90));
+    // The pack has no copper.png, so the unaffected copper chest keeps no
+    // tile from a sheet.
+    let unaffected = BlockKind::CopperChest(CopperStage::Unaffected);
+    assert!(top(unaffected).is_none(), "no sheet, no tile");
+  }
+
+  #[test]
+  fn r223_the_chest_sheet_gives_the_lid_strips_and_the_inside() {
+    let content = Content::get();
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_chest_lid_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let sheet_dir = dir.join("assets/minecraft/textures/entity/chest");
+    fs::create_dir_all(&sheet_dir).expect("make the chest folder");
+    let mut data = vec![0_u8; 64 * 64 * 4];
+    paint_sheet(&mut data, 64, (0, 14, 14, 5), [0x11, 0x22, 0x33, 0xFF]);
+    paint_sheet(&mut data, 64, (14, 14, 14, 5), [0x44, 0x55, 0x66, 0xFF]);
+    paint_sheet(&mut data, 64, (14, 19, 14, 14), [0x77, 0x88, 0x99, 0xFF]);
+    let png = encode_png(64, 64, png::ColorType::Rgba, &data);
+    fs::write(sheet_dir.join("normal.png"), png).expect("write the sheet");
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, content);
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let chest = content.blocks.id(BlockKind::Chest).index();
+    let tile = |role: usize| {
+      pack
+        .tile(chest * ROLES_PER_BLOCK + role)
+        .expect("a chest tile")
+        .to_vec()
+    };
+    assert!(tile(ROLE_LID_SIDE).iter().all(|&c| c == 0xFF_11_22_33));
+    assert!(tile(ROLE_LID_FRONT).iter().all(|&c| c == 0xFF_44_55_66));
+    assert!(tile(ROLE_INSIDE).iter().all(|&c| c == 0xFF_77_88_99));
+  }
+
+  #[test]
+  fn a_chest_sheet_at_double_size_is_read_at_double_coordinates() {
+    let content = Content::get();
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_chest_double_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let sheet_dir = dir.join("assets/minecraft/textures/entity/chest");
+    fs::create_dir_all(&sheet_dir).expect("make the chest folder");
+    let side = 128;
+    let mut data = vec![0_u8; (side * side * 4) as usize];
+    paint_sheet(&mut data, side, (28, 0, 28, 28), [0x10, 0x20, 0x30, 0xFF]);
+    let png = encode_png(side, side, png::ColorType::Rgba, &data);
+    fs::write(sheet_dir.join("normal.png"), png).expect("write the sheet");
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, content);
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let chest = content.blocks.id(BlockKind::Chest).index();
+    let top = pack
+      .tile(chest * ROLES_PER_BLOCK + ROLE_TOP)
+      .expect("a chest tile");
+    assert!(top.iter().all(|&c| c == 0xFF_10_20_30));
+  }
+
+  #[test]
+  fn a_front_file_is_the_front_tile_and_without_one_the_front_is_the_side() {
+    let content = Content::get();
+    let furnace = content.blocks.id(BlockKind::Furnace).index();
+    let front = furnace * ROLES_PER_BLOCK + ROLE_FRONT;
+    let side = furnace * ROLES_PER_BLOCK + ROLE_SIDE;
+    let only_side = vec![("furnace_side.png".to_string(), solid(RED))];
+    let pack = TexturePack::from_files(content, only_side, Vec::new())
+      .expect("loads");
+    assert!(all_texels(pack.tile(front), RED));
+    let both = vec![
+      ("furnace_side.png".to_string(), solid(RED)),
+      ("furnace_front.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, both, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(front), BLUE));
+    assert!(all_texels(pack.tile(side), RED));
+  }
+
+  #[test]
+  fn a_log_without_a_bottom_file_ends_with_its_top_ring() {
+    let content = Content::get();
+    let oak = content.blocks.id(BlockKind::Log(WoodType::Oak)).index();
+    let bottom = oak * ROLES_PER_BLOCK + ROLE_BOTTOM;
+    let top = oak * ROLES_PER_BLOCK + ROLE_TOP;
+    let items = vec![
+      ("oak_log.png".to_string(), solid(BLUE)),
+      ("oak_log_top.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(top), RED));
+    assert!(all_texels(pack.tile(bottom), RED));
+  }
+
+  #[test]
+  fn r241_suspicious_sand_and_gravel_take_their_stage_zero_file() {
+    let content = Content::get();
+    let items = vec![
+      ("suspicious_sand_0.png".to_string(), solid(RED)),
+      ("suspicious_sand_1.png".to_string(), solid(BLUE)),
+      ("suspicious_gravel_0.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let sand = content.blocks.id(BlockKind::SuspiciousSand).index();
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+      let tile = pack.tile(sand * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile, RED), "suspicious sand role {role}");
+    }
+    let gravel = content.blocks.id(BlockKind::SuspiciousGravel).index();
+    let tile = pack.tile(gravel * ROLES_PER_BLOCK + ROLE_TOP);
+    assert!(all_texels(tile, GREEN), "suspicious gravel top");
+    // Stage 1 is a gap (R241): its file names no block, so it is listed.
+    assert_eq!(pack.unmatched(), ["suspicious_sand_1.png".to_string()]);
+  }
+
+  #[test]
+  fn r240_a_respawn_anchor_takes_its_top_off_side0_and_bottom_files() {
+    let content = Content::get();
+    let anchor = content.blocks.id(BlockKind::RespawnAnchor).index();
+    let base = anchor * ROLES_PER_BLOCK;
+    let items = vec![
+      ("respawn_anchor_top_off.png".to_string(), solid(RED)),
+      ("respawn_anchor_top.png".to_string(), solid(GREEN)),
+      ("respawn_anchor_side0.png".to_string(), solid(BLUE)),
+      ("respawn_anchor_side1.png".to_string(), solid(GREEN)),
+      (
+        "respawn_anchor_bottom.png".to_string(),
+        solid(0xFF_FF_FF_00),
+      ),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "uncharged top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), BLUE), "side 0");
+    assert!(
+      all_texels(pack.tile(base + ROLE_BOTTOM), 0xFF_FF_FF_00),
+      "bottom"
+    );
+  }
+
+  #[test]
+  fn r253_a_campfire_takes_its_log_file_and_its_lit_log_in_the_lit_role() {
+    let content = Content::get();
+    let kind = BlockKind::Campfire;
+    let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+    let items = vec![
+      ("campfire_log.png".to_string(), solid(BLUE)),
+      ("campfire_log_lit.png".to_string(), solid(0xFF_FF_FF_00)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), BLUE), "unlit side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), BLUE), "unlit top");
+    assert!(
+      all_texels(pack.tile(base + ROLE_LIT), 0xFF_FF_FF_00),
+      "the lit role"
+    );
+  }
+
+  #[test]
+  fn r253_a_dried_ghast_takes_its_hydration_pictures_by_state_and_face() {
+    let content = Content::get();
+    let kind = BlockKind::DriedGhast;
+    let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+    let items = vec![
+      ("dried_ghast_hydration_0_north.png".to_string(), solid(BLUE)),
+      ("dried_ghast_hydration_0_top.png".to_string(), solid(GREEN)),
+      ("dried_ghast_hydration_0_bottom.png".to_string(), solid(RED)),
+      (
+        "dried_ghast_hydration_2_top.png".to_string(),
+        solid(0xFF_FF_FF_00),
+      ),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), BLUE), "dry side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "dry top");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), RED), "dry bottom");
+    let wet_top = base + ROLE_HYDRATION_FIRST + 2 * 3 + ROLE_TOP;
+    assert!(
+      all_texels(pack.tile(wet_top), 0xFF_FF_FF_00),
+      "hydration 2 top"
+    );
+    let no_picture = base + ROLE_HYDRATION_FIRST + 3 + ROLE_SIDE;
+    assert!(pack.tile(no_picture).is_none(), "no hydration 1 picture");
+  }
+
+  #[test]
+  fn r258_a_beacon_and_a_conduit_take_their_one_picture_on_every_face() {
+    // The pack has one picture each (beacon.png, conduit.png), so every
+    // face takes it (APPROX: the spec names no face files for them).
+    let content = Content::get();
+    let files = vec![
+      ("beacon.png".to_string(), solid(BLUE)),
+      ("conduit.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    let cases = [(BlockKind::Beacon, BLUE), (BlockKind::Conduit, GREEN)];
+    for (kind, colour) in cases {
+      let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+      for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+        assert!(all_texels(pack.tile(base + role), colour), "{kind:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn r253_the_pot_takes_its_entity_pictures_for_sides_and_top() {
+    let content = Content::get();
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_pot_pictures_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let pot_dir = dir.join("assets/minecraft/textures/entity/decorated_pot");
+    fs::create_dir_all(&pot_dir).expect("make the pot folder");
+    let side =
+      encode_png(32, 32, png::ColorType::Rgba, &rgba(BLUE, 32 * 32));
+    fs::write(pot_dir.join("decorated_pot_side.png"), side).expect("side");
+    let base = encode_png(64, 64, png::ColorType::Rgba, &rgba(RED, 64 * 64));
+    fs::write(pot_dir.join("decorated_pot_base.png"), base).expect("base");
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, content);
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let base_index = content.blocks.id(BlockKind::DecoratedPot).index();
+    let tile = base_index * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(tile + ROLE_SIDE), BLUE), "the side");
+    assert!(all_texels(pack.tile(tile + ROLE_TOP), RED), "the top");
+    assert!(all_texels(pack.tile(tile + ROLE_BOTTOM), RED), "the bottom");
+  }
+
+  #[test]
+  fn r240_an_exposed_copper_bulb_lit_role_takes_its_lit_file() {
+    let content = Content::get();
+    let kind = BlockKind::CopperBulb(CopperStage::Exposed);
+    let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+    let items = vec![
+      ("exposed_copper_bulb.png".to_string(), solid(BLUE)),
+      (
+        "exposed_copper_bulb_lit.png".to_string(),
+        solid(0xFF_FF_FF_00),
+      ),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), BLUE), "unlit side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), BLUE), "unlit top");
+    assert!(
+      all_texels(pack.tile(base + ROLE_LIT), 0xFF_FF_FF_00),
+      "the lit role"
+    );
+  }
+
+  #[test]
+  fn r251_a_cave_vines_lit_role_takes_its_berried_file() {
+    let content = Content::get();
+    let kind = BlockKind::CaveVines;
+    let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+    let items = vec![
+      ("cave_vines.png".to_string(), solid(GREEN)),
+      ("cave_vines_lit.png".to_string(), solid(0xFF_FF_FF_00)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(
+      all_texels(pack.tile(base + ROLE_SIDE), GREEN),
+      "the plain side"
+    );
+    assert!(
+      all_texels(pack.tile(base + ROLE_LIT), 0xFF_FF_FF_00),
+      "the lit role"
+    );
+  }
+
+  #[test]
+  fn r252_a_chorus_post_takes_its_plant_file_and_a_stem_its_own() {
+    let content = Content::get();
+    let post = content.blocks.id(BlockKind::ChorusPlant).index();
+    let stem = content.blocks.id(BlockKind::BigDripleafStem).index();
+    let items = vec![
+      ("chorus_plant.png".to_string(), solid(GREEN)),
+      ("big_dripleaf_stem.png".to_string(), solid(0xFF_FF_FF_00)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let post_base = post * ROLES_PER_BLOCK;
+    assert!(
+      all_texels(pack.tile(post_base + ROLE_TOP), GREEN),
+      "the top has no file of its own, so it takes the plant file"
+    );
+    assert!(
+      all_texels(pack.tile(post_base + ROLE_SIDE), GREEN),
+      "the side takes the plant file"
+    );
+    let stem_base = stem * ROLES_PER_BLOCK;
+    assert!(
+      all_texels(pack.tile(stem_base + ROLE_SIDE), 0xFF_FF_FF_00),
+      "the stem's side takes its stem file"
+    );
+  }
+
+  #[test]
+  fn a_lit_furnace_front_takes_the_lit_front_file() {
+    let content = Content::get();
+    let furnace = content.blocks.id(BlockKind::Furnace).index();
+    let front = furnace * ROLES_PER_BLOCK + ROLE_FRONT;
+    let lit = furnace * ROLES_PER_BLOCK + ROLE_FRONT_LIT;
+    let items = vec![
+      ("furnace_front.png".to_string(), solid(BLUE)),
+      ("furnace_front_on.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(front), BLUE));
+    assert!(all_texels(pack.tile(lit), RED));
+  }
+
+  #[test]
+  fn a_carved_pumpkin_faces_its_carved_file_and_has_pumpkin_sides() {
+    let content = Content::get();
+    let carved = content.blocks.id(BlockKind::CarvedPumpkin).index();
+    let side = carved * ROLES_PER_BLOCK + ROLE_SIDE;
+    let front = carved * ROLES_PER_BLOCK + ROLE_FRONT;
+    let items = vec![
+      ("carved_pumpkin.png".to_string(), solid(RED)),
+      ("pumpkin_side.png".to_string(), solid(BLUE)),
+      ("pumpkin_top.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(front), RED));
+    assert!(all_texels(pack.tile(side), BLUE));
+  }
+
+  #[test]
+  fn a_hay_bale_takes_the_hay_block_files() {
+    let content = Content::get();
+    let hay = content.blocks.id(BlockKind::HayBale).index();
+    let items = vec![("hay_block_top.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(hay * ROLES_PER_BLOCK + ROLE_TOP), RED));
+  }
+
+  #[test]
+  fn a_dried_kelp_block_takes_the_dried_kelp_files() {
+    let content = Content::get();
+    let kelp = content.blocks.id(BlockKind::DriedKelpBlock).index();
+    let items = vec![("dried_kelp_top.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    assert!(all_texels(
+      pack.tile(kelp * ROLES_PER_BLOCK + ROLE_TOP),
+      RED
+    ));
+  }
+
+  #[test]
+  fn r222_sculk_and_pale_moss_carpet_take_their_own_files() {
+    let content = Content::get();
+    let items = vec![
+      ("sculk.png".to_string(), solid(RED)),
+      ("pale_moss_carpet.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let sculk = BlockKind::Sculk;
+    let block = content.blocks.id(sculk).index();
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+      let tile = pack.tile(block * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile, RED), "sculk role {role}");
+    }
+    let carpet = BlockKind::PaleMossCarpet;
+    let block = content.blocks.id(carpet).index();
+    let tile = pack.tile(block * ROLES_PER_BLOCK + ROLE_TOP);
+    assert!(all_texels(tile, GREEN), "carpet top");
+  }
+
+  #[test]
+  fn r226_the_shelf_mushroom_takes_the_grown_stage_file() {
+    let content = Content::get();
+    let items = vec![
+      ("shelf_mushroom_stage1.png".to_string(), solid(RED)),
+      ("shelf_mushroom_stage0.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let shelf = content.blocks.id(BlockKind::ShelfMushroom).index();
+    for role in [ROLE_SIDE, ROLE_TOP] {
+      let tile = pack.tile(shelf * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile, RED), "shelf mushroom role {role}");
+    }
+    let unused = pack
+      .unmatched()
+      .iter()
+      .any(|f| f.as_str() == "shelf_mushroom_stage0.png");
+    assert!(unused, "stage 0 is the young form, not built");
+  }
+
+  #[test]
+  fn r221_chiseled_quartz_shows_its_top_file_on_both_ends() {
+    let content = Content::get();
+    let items = vec![
+      ("chiseled_quartz_block_top.png".to_string(), solid(RED)),
+      ("chiseled_quartz_block.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let chiseled = BlockKind::Rock(RockKind::ChiseledQuartzBlock);
+    let block = content.blocks.id(chiseled).index();
+    let tile = |role: usize| pack.tile(block * ROLES_PER_BLOCK + role);
+    assert!(all_texels(tile(ROLE_TOP), RED), "top");
+    assert!(all_texels(tile(ROLE_BOTTOM), RED), "bottom");
+    assert!(all_texels(tile(ROLE_SIDE), GREEN), "side");
+  }
+
+  #[test]
+  fn r220_infested_blocks_take_their_hosts_files() {
+    let content = Content::get();
+    let items = vec![
+      ("stone.png".to_string(), solid(RED)),
+      ("deepslate.png".to_string(), solid(GREEN)),
+      ("deepslate_top.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let stone = BlockKind::Rock(RockKind::InfestedStone);
+    let block = content.blocks.id(stone).index();
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+      let tile = pack.tile(block * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile, RED), "stone role {role}");
+    }
+    let deep = BlockKind::Rock(RockKind::InfestedDeepslate);
+    let block = content.blocks.id(deep).index();
+    let tile = |role: usize| pack.tile(block * ROLES_PER_BLOCK + role);
+    assert!(all_texels(tile(ROLE_SIDE), GREEN), "deepslate side");
+    assert!(all_texels(tile(ROLE_TOP), BLUE), "deepslate top");
+    assert!(all_texels(tile(ROLE_BOTTOM), BLUE), "deepslate bottom");
+  }
+
+  #[test]
+  fn r219_the_quartz_block_family_shows_its_top_file_on_both_ends() {
+    let content = Content::get();
+    let items = vec![
+      ("quartz_block_top.png".to_string(), solid(RED)),
+      ("quartz_block_side.png".to_string(), solid(GREEN)),
+      ("quartz_block_bottom.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    for kind in [
+      BlockKind::Rock(RockKind::QuartzBlock),
+      BlockKind::RockStairs(RockKind::QuartzBlock),
+      BlockKind::RockSlab(RockKind::QuartzBlock),
+    ] {
+      let block = content.blocks.id(kind).index();
+      let tile = |role: usize| pack.tile(block * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile(ROLE_TOP), RED), "{kind:?} top");
+      assert!(all_texels(tile(ROLE_BOTTOM), RED), "{kind:?} bottom");
+      assert!(all_texels(tile(ROLE_SIDE), GREEN), "{kind:?} side");
+    }
+  }
+
+  #[test]
+  fn r219_smooth_quartz_takes_the_quartz_bottom_file_on_every_face() {
+    let content = Content::get();
+    let items = vec![
+      ("quartz_block_top.png".to_string(), solid(RED)),
+      ("quartz_block_side.png".to_string(), solid(GREEN)),
+      ("quartz_block_bottom.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    for kind in [
+      BlockKind::Rock(RockKind::SmoothQuartz),
+      BlockKind::RockStairs(RockKind::SmoothQuartz),
+      BlockKind::RockSlab(RockKind::SmoothQuartz),
+    ] {
+      let block = content.blocks.id(kind).index();
+      for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+        let tile = pack.tile(block * ROLES_PER_BLOCK + role);
+        assert!(all_texels(tile, BLUE), "{kind:?} role {role}");
+      }
+    }
+  }
+
+  #[test]
+  fn r218_the_azaleas_take_their_plant_files() {
+    let content = Content::get();
+    let items = vec![
+      ("azalea_plant.png".to_string(), solid(RED)),
+      ("flowering_azalea_top.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let azalea = content.blocks.id(BlockKind::Azalea).index();
+    let flowering = content.blocks.id(BlockKind::FloweringAzalea).index();
+    assert!(all_texels(pack.tile(azalea * ROLES_PER_BLOCK + ROLE_TOP), RED));
+    let tile = flowering * ROLES_PER_BLOCK + ROLE_TOP;
+    assert!(all_texels(pack.tile(tile), BLUE));
+  }
+
+  #[test]
+  fn r227_the_creaking_heart_takes_its_dormant_side_and_top_files() {
+    let content = Content::get();
+    let items = vec![
+      ("creaking_heart_dormant.png".to_string(), solid(RED)),
+      ("creaking_heart_top_dormant.png".to_string(), solid(GREEN)),
+      ("creaking_heart.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let heart = content.blocks.id(BlockKind::CreakingHeart).index();
+    let side = heart * ROLES_PER_BLOCK + ROLE_SIDE;
+    assert!(all_texels(pack.tile(side), RED), "the dormant side");
+    for role in [ROLE_TOP, ROLE_BOTTOM] {
+      let tile = pack.tile(heart * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile, GREEN), "the dormant top, role {role}");
+    }
+    let unused = pack
+      .unmatched()
+      .iter()
+      .any(|f| f.as_str() == "creaking_heart.png");
+    assert!(unused, "the uprooted form is not built");
+  }
+
+  #[test]
+  fn r228_the_calibrated_sensor_takes_its_input_side_and_top_files() {
+    let content = Content::get();
+    let items = vec![
+      ("calibrated_sculk_sensor_input_side.png".to_string(), solid(RED)),
+      ("calibrated_sculk_sensor_top.png".to_string(), solid(GREEN)),
+      ("calibrated_sculk_sensor_amethyst.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let sensor = content.blocks.id(BlockKind::CalibratedSculkSensor);
+    let base = sensor.index() * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "the top");
+    let unused = pack
+      .unmatched()
+      .iter()
+      .any(|f| f.as_str() == "calibrated_sculk_sensor_amethyst.png");
+    assert!(unused, "the amethyst overlay is not built");
+  }
+
+  #[test]
+  fn r230_scaffolding_takes_its_top_side_and_bottom_files() {
+    let content = Content::get();
+    let items = vec![
+      ("scaffolding_top.png".to_string(), solid(GREEN)),
+      ("scaffolding_side.png".to_string(), solid(RED)),
+      ("scaffolding_bottom.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let scaffold = content.blocks.id(BlockKind::Scaffolding);
+    let base = scaffold.index() * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "the bottom");
+    let unused = pack
+      .unmatched()
+      .iter()
+      .any(|f| f.starts_with("scaffolding_"));
+    assert!(!unused, "all three scaffolding files name the block");
+  }
+
+  #[test]
+  fn a_bone_block_takes_the_bone_block_top_file() {
+    let content = Content::get();
+    let bone = content.blocks.id(BlockKind::BoneBlock).index();
+    let items = vec![("bone_block_top.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let top = bone * ROLES_PER_BLOCK + ROLE_TOP;
+    assert!(all_texels(pack.tile(top), RED));
+  }
+
+  #[test]
+  fn snow_and_magma_blocks_take_the_snow_and_magma_files() {
+    let content = Content::get();
+    let items = vec![
+      ("snow.png".to_string(), solid(RED)),
+      ("magma.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let snow = content.blocks.id(BlockKind::SnowBlock).index();
+    let magma = content.blocks.id(BlockKind::MagmaBlock).index();
+    assert!(all_texels(pack.tile(snow * ROLES_PER_BLOCK + ROLE_SIDE), RED));
+    let magma_side = magma * ROLES_PER_BLOCK + ROLE_SIDE;
+    assert!(all_texels(pack.tile(magma_side), GREEN));
+  }
+
+  #[test]
+  fn wood_is_bark_on_every_face_and_a_log_keeps_its_ring() {
+    let content = Content::get();
+    let items = vec![
+      ("oak_log.png".to_string(), solid(RED)),
+      ("oak_log_top.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let wood = content.blocks.id(BlockKind::Wood(WoodType::Oak)).index();
+    let log = content.blocks.id(BlockKind::Log(WoodType::Oak)).index();
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+      let tile = wood * ROLES_PER_BLOCK + role;
+      assert!(all_texels(pack.tile(tile), RED), "wood role {role}");
+    }
+    let log_top = log * ROLES_PER_BLOCK + ROLE_TOP;
+    let log_bottom = log * ROLES_PER_BLOCK + ROLE_BOTTOM;
+    assert!(all_texels(pack.tile(log_top), BLUE));
+    assert!(all_texels(pack.tile(log_bottom), BLUE));
+  }
+
+  #[test]
+  fn r229_an_end_portal_frame_takes_its_top_side_and_eye_files() {
+    let content = Content::get();
+    let items = vec![
+      ("end_portal_frame_top.png".to_string(), solid(RED)),
+      ("end_portal_frame_side.png".to_string(), solid(GREEN)),
+      ("end_portal_frame_eye.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let frame = content.blocks.id(BlockKind::EndPortalFrame).index();
+    let base = frame * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP_FILLED), BLUE), "eye");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), RED), "bottom");
+    let listed = pack
+      .unmatched()
+      .iter()
+      .any(|f| f.as_str() == "end_portal_frame_eye.png");
+    assert!(!listed, "the eye file is used, not listed as unused");
+  }
+
+  #[test]
+  fn r229_a_filled_frame_without_an_eye_file_shows_its_top() {
+    let content = Content::get();
+    let items = vec![("end_portal_frame_top.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let frame = content.blocks.id(BlockKind::EndPortalFrame).index();
+    let filled = frame * ROLES_PER_BLOCK + ROLE_TOP_FILLED;
+    assert!(all_texels(pack.tile(filled), RED), "the top stands in");
+  }
+
+  #[test]
+  fn r231_a_composter_takes_its_side_top_bottom_and_ready_files() {
+    let content = Content::get();
+    let items = vec![
+      ("composter_top.png".to_string(), solid(GREEN)),
+      ("composter_side.png".to_string(), solid(BLUE)),
+      ("composter_bottom.png".to_string(), solid(BLUE)),
+      ("composter_ready.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let composter = content.blocks.id(BlockKind::Composter).index();
+    let base = composter * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), BLUE), "the side");
+    let filled = base + ROLE_TOP_FILLED;
+    assert!(all_texels(pack.tile(filled), RED), "the ready top");
+    let unused = pack.unmatched().iter().any(|f| f.starts_with("composter"));
+    assert!(!unused, "every composter file names the block");
+  }
+
+  #[test]
+  fn r306_a_daylight_detector_takes_its_top_side_and_inverted_top_files() {
+    let content = Content::get();
+    let items = vec![
+      ("daylight_detector_top.png".to_string(), solid(GREEN)),
+      ("daylight_detector_side.png".to_string(), solid(BLUE)),
+      ("daylight_detector_inverted_top.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let det = content.blocks.id(BlockKind::DaylightDetector).index();
+    let base = det * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), BLUE), "the side");
+    let inverted = base + ROLE_TOP_FILLED;
+    assert!(all_texels(pack.tile(inverted), RED), "the inverted top");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "side below");
+    let unused = pack.unmatched().iter().any(|f| f.contains("daylight"));
+    assert!(!unused, "every detector file names the block");
+  }
+
+  #[test]
+  fn r231_a_composter_without_a_ready_file_shows_its_top() {
+    let content = Content::get();
+    let items = vec![("composter_top.png".to_string(), solid(GREEN))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let composter = content.blocks.id(BlockKind::Composter).index();
+    let filled = composter * ROLES_PER_BLOCK + ROLE_TOP_FILLED;
+    assert!(all_texels(pack.tile(filled), GREEN), "the top stands in");
+  }
+
+  #[test]
+  fn r229_trial_spawner_and_vault_take_their_resting_files() {
+    let content = Content::get();
+    let items = vec![
+      ("trial_spawner_top_inactive.png".to_string(), solid(RED)),
+      ("trial_spawner_side_inactive.png".to_string(), solid(GREEN)),
+      ("trial_spawner_bottom.png".to_string(), solid(BLUE)),
+      ("vault_top.png".to_string(), solid(RED)),
+      ("vault_side_off.png".to_string(), solid(GREEN)),
+      ("vault_bottom.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let spawner = content.blocks.id(BlockKind::TrialSpawner).index();
+    let vault = content.blocks.id(BlockKind::Vault).index();
+    for (block, name) in [(spawner, "trial spawner"), (vault, "vault")] {
+      let base = block * ROLES_PER_BLOCK;
+      assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "{name} top");
+      assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "{name} side");
+      assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "{name} end");
+    }
+  }
+
+  #[test]
+  fn r232_a_beehive_takes_its_front_side_end_and_honey_files() {
+    let content = Content::get();
+    const YELLOW: u32 = 0xFFFF_FF00;
+    let items = vec![
+      ("beehive_front.png".to_string(), solid(RED)),
+      ("beehive_side.png".to_string(), solid(GREEN)),
+      ("beehive_end.png".to_string(), solid(BLUE)),
+      ("beehive_front_honey.png".to_string(), solid(YELLOW)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let hive = content.blocks.id(BlockKind::Beehive).index();
+    let base = hive * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_FRONT), RED), "the front");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), BLUE), "the top");
+    assert!(
+      all_texels(pack.tile(base + ROLE_BOTTOM), BLUE),
+      "the bottom"
+    );
+    let honey = base + ROLE_FRONT_LIT;
+    assert!(all_texels(pack.tile(honey), YELLOW), "the honey front");
+    let unused = pack.unmatched().iter().any(|f| f.starts_with("beehive"));
+    assert!(!unused, "every beehive file names the block");
+  }
+
+  #[test]
+  fn r232_a_bee_nest_takes_its_own_six_face_and_honey_files() {
+    let content = Content::get();
+    const YELLOW: u32 = 0xFFFF_FF00;
+    const PURPLE: u32 = 0xFF80_0080;
+    let items = vec![
+      ("bee_nest_top.png".to_string(), solid(RED)),
+      ("bee_nest_bottom.png".to_string(), solid(BLUE)),
+      ("bee_nest_side.png".to_string(), solid(GREEN)),
+      ("bee_nest_front.png".to_string(), solid(YELLOW)),
+      ("bee_nest_front_honey.png".to_string(), solid(PURPLE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let nest = content.blocks.id(BlockKind::BeeNest).index();
+    let base = nest * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the top");
+    assert!(
+      all_texels(pack.tile(base + ROLE_BOTTOM), BLUE),
+      "the bottom"
+    );
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "the side");
+    assert!(
+      all_texels(pack.tile(base + ROLE_FRONT), YELLOW),
+      "the front"
+    );
+    let honey = base + ROLE_FRONT_LIT;
+    assert!(all_texels(pack.tile(honey), PURPLE), "the honey front");
+    let unused = pack.unmatched().iter().any(|f| f.starts_with("bee_nest"));
+    assert!(!unused, "every bee nest file names the block");
+  }
+
+  #[test]
+  fn r233_a_redstone_lamp_takes_its_lit_file_on_every_face() {
+    let content = Content::get();
+    const YELLOW: u32 = 0xFFFF_FF00;
+    let items = vec![
+      ("redstone_lamp.png".to_string(), solid(RED)),
+      ("redstone_lamp_on.png".to_string(), solid(YELLOW)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let lamp = content.blocks.id(BlockKind::RedstoneLamp).index();
+    let base = lamp * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_LIT), YELLOW), "the lit");
+    let unused = pack.unmatched().iter().any(|f| f.starts_with("redstone"));
+    assert!(!unused, "every lamp file names the block");
+  }
+
+  #[test]
+  fn r303_a_redstone_torch_takes_its_unlit_file_and_its_lit_file_when_lit() {
+    let content = Content::get();
+    const YELLOW: u32 = 0xFFFF_FF00;
+    let items = vec![
+      ("redstone_torch.png".to_string(), solid(YELLOW)),
+      ("redstone_torch_off.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let torch = content.blocks.id(BlockKind::RedstoneTorch).index();
+    let base = torch * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "the unlit side");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the unlit top");
+    assert!(all_texels(pack.tile(base + ROLE_LIT), YELLOW), "the lit");
+    let unused = pack.unmatched().iter().any(|f| f.starts_with("redstone"));
+    assert!(!unused, "every torch file names the block");
+  }
+
+  #[test]
+  fn r304_a_repeater_takes_its_plain_file_and_its_on_file_when_powered() {
+    let content = Content::get();
+    const YELLOW: u32 = 0xFFFF_FF00;
+    let items = vec![
+      ("repeater.png".to_string(), solid(YELLOW)),
+      ("repeater_on.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let rep = content.blocks.id(BlockKind::Repeater).index();
+    let base = rep * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), YELLOW), "the plain");
+    assert!(all_texels(pack.tile(base + ROLE_LIT), RED), "the powered");
+    let unused = pack.unmatched().iter().any(|f| f.starts_with("repeater"));
+    assert!(!unused, "both repeater files name the block");
+  }
+
+  #[test]
+  fn r310_a_rail_takes_its_corner_file_and_its_powered_file_when_lit() {
+    let content = Content::get();
+    const YELLOW: u32 = 0xFFFF_FF00;
+    const GOLD: u32 = 0xFFFF_D700;
+    let items = vec![
+      ("rail.png".to_string(), solid(YELLOW)),
+      ("rail_corner.png".to_string(), solid(RED)),
+      ("powered_rail.png".to_string(), solid(YELLOW)),
+      ("powered_rail_on.png".to_string(), solid(GOLD)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let rail = content.blocks.id(BlockKind::Rail).index();
+    let base = rail * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), YELLOW), "the straight");
+    let corner = base + ROLE_RAIL_CORNER;
+    assert!(all_texels(pack.tile(corner), RED), "the corner picture");
+    let powered = content.blocks.id(BlockKind::PoweredRail).index();
+    let base = powered * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_LIT), GOLD), "powered on");
+    let unused = pack.unmatched().iter().any(|f| f.contains("rail"));
+    assert!(!unused, "every rail file names a block (R310)");
+  }
+
+  #[test]
+  fn r300_redstone_wire_takes_the_dot_picture_on_its_top() {
+    let content = Content::get();
+    let items = vec![("redstone_dust_dot.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let wire = content.blocks.id(BlockKind::RedstoneWire).index();
+    let base = wire * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the dot");
+    let unused = pack
+      .unmatched()
+      .iter()
+      .any(|f| f.starts_with("redstone_dust"));
+    assert!(!unused, "the dot file names the wire");
+  }
+
+  #[test]
+  fn r233_a_lit_lamp_without_its_lit_file_shows_the_side() {
+    let content = Content::get();
+    let items = vec![("redstone_lamp.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let lamp = content.blocks.id(BlockKind::RedstoneLamp).index();
+    let base = lamp * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_LIT), RED), "the lit tile");
+  }
+
+  #[test]
+  fn r233_a_jukebox_and_a_target_show_their_side_on_the_bottom() {
+    let content = Content::get();
+    let items = vec![
+      ("jukebox_top.png".to_string(), solid(RED)),
+      ("jukebox_side.png".to_string(), solid(GREEN)),
+      ("target_top.png".to_string(), solid(BLUE)),
+      ("target_side.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    for (kind, top) in [(BlockKind::Jukebox, RED), (BlockKind::Target, BLUE)]
+    {
+      let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+      assert!(all_texels(pack.tile(base + ROLE_TOP), top), "{kind:?} top");
+      let side = pack.tile(base + ROLE_SIDE);
+      assert!(all_texels(side, GREEN), "{kind:?} side");
+      let bottom = pack.tile(base + ROLE_BOTTOM);
+      assert!(all_texels(bottom, GREEN), "{kind:?} bottom");
+    }
+  }
+
+  #[test]
+  fn r233_a_cartography_table_and_a_grindstone_take_their_listed_files() {
+    let content = Content::get();
+    let items = vec![
+      ("cartography_table_top.png".to_string(), solid(RED)),
+      ("cartography_table_side1.png".to_string(), solid(GREEN)),
+      ("cartography_table_side2.png".to_string(), solid(BLUE)),
+      ("grindstone_pivot.png".to_string(), solid(RED)),
+      ("grindstone_round.png".to_string(), solid(GREEN)),
+      ("grindstone_side.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let table = content.blocks.id(BlockKind::CartographyTable).index();
+    let base = table * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "table top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "table side");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), GREEN), "table end");
+    let stone = content.blocks.id(BlockKind::Grindstone).index();
+    let base = stone * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "stone top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "stone side");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), GREEN), "stone end");
+    let unused = pack
+      .unmatched()
+      .iter()
+      .any(|f| f.as_str() == "cartography_table_side2.png");
+    assert!(unused, "side2 is not drawn (APPROX, R233)");
+  }
+
+  #[test]
+  fn r233_a_loom_and_a_smithing_table_take_their_front_file() {
+    let content = Content::get();
+    let items = vec![
+      ("loom_front.png".to_string(), solid(RED)),
+      ("loom_side.png".to_string(), solid(GREEN)),
+      ("smithing_table_front.png".to_string(), solid(BLUE)),
+      ("smithing_table_side.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let stations =
+      [(BlockKind::Loom, RED), (BlockKind::SmithingTable, BLUE)];
+    for (kind, front) in stations {
+      let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+      assert!(all_texels(pack.tile(base + ROLE_FRONT), front), "{kind:?}");
+      assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn r234_a_dispenser_takes_its_front_and_vertical_front_files() {
+    let content = Content::get();
+    let items = vec![
+      ("dispenser_front.png".to_string(), solid(RED)),
+      ("dispenser_front_vertical.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Dispenser).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_FRONT), RED));
+    assert!(all_texels(pack.tile(base + ROLE_FRONT_VERTICAL), BLUE));
+    // The pack has no dispenser side or top file, so those stay built-in.
+    assert!(pack.tile(base + ROLE_SIDE).is_none());
+    assert!(pack.tile(base + ROLE_TOP).is_none());
+  }
+
+  #[test]
+  fn r234_a_dropper_without_a_vertical_file_shows_its_front_on_top() {
+    let content = Content::get();
+    let items = vec![("dropper_front.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Dropper).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_FRONT_VERTICAL), RED));
+  }
+
+  #[test]
+  fn r309_a_piston_takes_its_front_side_and_bottom_and_a_sticky_front() {
+    let content = Content::get();
+    let items = vec![
+      ("piston_top.png".to_string(), solid(RED)),
+      ("piston_top_sticky.png".to_string(), solid(WHITE)),
+      ("piston_side.png".to_string(), solid(GREEN)),
+      ("piston_bottom.png".to_string(), solid(BLUE)),
+      ("piston_inner.png".to_string(), solid(WHITE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Piston).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_FRONT), RED), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "the bottom");
+    let sticky = content.blocks.id(BlockKind::StickyPiston).index();
+    let sticky = sticky * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(sticky + ROLE_FRONT), WHITE), "sticky");
+    assert!(all_texels(pack.tile(sticky + ROLE_SIDE), GREEN));
+    assert!(all_texels(pack.tile(sticky + ROLE_BOTTOM), BLUE));
+    assert!(pack.unmatched().is_empty(), "every piston file is used");
+  }
+
+  #[test]
+  fn r309_a_piston_head_takes_its_plain_or_sticky_plate_and_its_pole() {
+    let content = Content::get();
+    let items = vec![
+      ("piston_top.png".to_string(), solid(RED)),
+      ("piston_top_sticky.png".to_string(), solid(WHITE)),
+      ("piston_side.png".to_string(), solid(GREEN)),
+      ("piston_bottom.png".to_string(), solid(BLUE)),
+      ("piston_inner.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let head = content.blocks.id(BlockKind::PistonHead).index();
+    let head = head * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(head + ROLE_TOP), RED), "the plain plate");
+    assert!(all_texels(pack.tile(head + ROLE_FRONT), WHITE), "the sticky");
+    assert!(all_texels(pack.tile(head + ROLE_SIDE), GREEN), "the sides");
+    assert!(all_texels(pack.tile(head + ROLE_BOTTOM), BLUE), "the pole");
+  }
+
+  #[test]
+  fn r234_an_observer_takes_its_front_side_top_and_side_bottom() {
+    let content = Content::get();
+    let items = vec![
+      ("observer_front.png".to_string(), solid(RED)),
+      ("observer_side.png".to_string(), solid(GREEN)),
+      ("observer_top.png".to_string(), solid(BLUE)),
+      ("observer_back.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Observer).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_FRONT), RED));
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN));
+    assert!(all_texels(pack.tile(base + ROLE_TOP), BLUE));
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), GREEN));
+    // The back file names a face that is not drawn, so it is listed.
+    assert!(pack.unmatched().contains(&"observer_back.png".to_string()));
+  }
+
+  #[test]
+  fn r244_a_crafter_takes_its_top_bottom_and_north_front_files() {
+    let content = Content::get();
+    let items = vec![
+      ("crafter_top.png".to_string(), solid(RED)),
+      ("crafter_bottom.png".to_string(), solid(GREEN)),
+      ("crafter_north.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Crafter).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "top file");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), GREEN), "bottom");
+    assert!(all_texels(pack.tile(base + ROLE_FRONT), BLUE), "APPROX");
+    // The pack has no crafter side file, so the side keeps its built-in
+    // look.
+    assert!(pack.tile(base + ROLE_SIDE).is_none());
+  }
+
+  #[test]
+  fn r244_a_crafter_without_its_north_file_has_no_front_tile() {
+    let content = Content::get();
+    let items = vec![("crafter_top.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Crafter).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(pack.tile(base + ROLE_FRONT).is_none());
+    assert!(pack.tile(base + ROLE_FRONT_VERTICAL).is_none());
+  }
+
+  #[test]
+  fn r244_an_enchanting_table_takes_its_top_side_and_bottom_files() {
+    let content = Content::get();
+    let items = vec![
+      ("enchanting_table_top.png".to_string(), solid(RED)),
+      ("enchanting_table_side.png".to_string(), solid(GREEN)),
+      ("enchanting_table_bottom.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::EnchantingTable).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "top file");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "side file");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "bottom");
+  }
+
+  #[test]
+  fn r245_a_cauldron_takes_its_side_top_bottom_and_inner_files() {
+    let content = Content::get();
+    let items = vec![
+      ("cauldron_side.png".to_string(), solid(RED)),
+      ("cauldron_top.png".to_string(), solid(GREEN)),
+      ("cauldron_bottom.png".to_string(), solid(BLUE)),
+      ("cauldron_inner.png".to_string(), solid(WHITE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Cauldron).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "side file");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "top file");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "bottom");
+    assert!(
+      all_texels(pack.tile(base + ROLE_INNER), WHITE),
+      "inner file"
+    );
+    let stray = pack.unmatched().iter().any(|f| f.starts_with("cauldron"));
+    assert!(!stray, "every cauldron file names the block");
+  }
+
+  #[test]
+  fn r245_a_cauldron_without_its_inner_file_shows_its_side() {
+    let content = Content::get();
+    let items = vec![("cauldron_side.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Cauldron).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_INNER), RED), "the side");
+  }
+
+  #[test]
+  fn r245_a_brewing_stand_takes_its_rod_file_and_its_base_file() {
+    let content = Content::get();
+    let items = vec![
+      ("brewing_stand.png".to_string(), solid(RED)),
+      ("brewing_stand_base.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::BrewingStand).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "the rod");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the rod top");
+    assert!(all_texels(pack.tile(base + ROLE_BASE), GREEN), "the base");
+    let stray = pack.unmatched().iter().any(|f| f.starts_with("brewing"));
+    assert!(!stray, "every brewing stand file names the block");
+  }
+
+  #[test]
+  fn r246_a_hopper_takes_its_top_outside_inside_and_bottom_files() {
+    let content = Content::get();
+    let items = vec![
+      ("hopper_top.png".to_string(), solid(RED)),
+      ("hopper_outside.png".to_string(), solid(GREEN)),
+      ("hopper_inside.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Hopper).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the rim top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), GREEN), "bottom");
+    assert!(all_texels(pack.tile(base + ROLE_INNER), BLUE), "the inside");
+    assert!(pack.unmatched().is_empty(), "every file names a block");
+  }
+
+  #[test]
+  fn r246_a_lectern_takes_its_top_sides_front_and_base_files() {
+    let content = Content::get();
+    let items = vec![
+      ("lectern_top.png".to_string(), solid(RED)),
+      ("lectern_sides.png".to_string(), solid(GREEN)),
+      ("lectern_front.png".to_string(), solid(BLUE)),
+      ("lectern_base.png".to_string(), solid(WHITE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Lectern).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "the sides");
+    assert!(all_texels(pack.tile(base + ROLE_FRONT), BLUE), "the front");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), WHITE), "the base");
+    assert!(pack.unmatched().is_empty(), "every file names a block");
+  }
+
+  #[test]
+  fn r246_a_bell_takes_its_top_side_and_bottom_files() {
+    let content = Content::get();
+    let items = vec![
+      ("bell_top.png".to_string(), solid(RED)),
+      ("bell_side.png".to_string(), solid(GREEN)),
+      ("bell_bottom.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Bell).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "the bottom");
+  }
+
+  #[test]
+  fn r237_a_shulker_box_takes_its_own_file_on_top_front_and_side() {
+    let content = Content::get();
+    let items = vec![("white_shulker_box.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let kind = BlockKind::DyedShulkerBox(DyeColor::White);
+    let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED));
+    assert!(all_texels(pack.tile(base + ROLE_FRONT), RED));
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED));
+    assert!(pack.unmatched().is_empty());
+  }
+
+  #[test]
+  fn r235_a_candle_takes_its_plain_file_and_its_lit_file_on_every_face() {
+    let content = Content::get();
+    let items = vec![
+      ("white_candle.png".to_string(), solid(RED)),
+      ("white_candle_lit.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let kind = BlockKind::DyedCandle(DyeColor::White);
+    let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM, ROLE_FRONT] {
+      assert!(all_texels(pack.tile(base + role), RED), "role {role}");
+    }
+    assert!(
+      all_texels(pack.tile(base + ROLE_LIT), GREEN),
+      "the lit tile"
+    );
+  }
+
+  #[test]
+  fn r235_a_candle_without_a_lit_file_shows_its_side_when_lit() {
+    let content = Content::get();
+    let items = vec![("candle.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::Candle).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_LIT), RED));
+  }
+
+  #[test]
+  fn r238_a_turtle_egg_takes_its_cracked_files_by_stage() {
+    let content = Content::get();
+    let items = vec![
+      ("turtle_egg.png".to_string(), solid(RED)),
+      ("turtle_egg_slightly_cracked.png".to_string(), solid(GREEN)),
+      ("turtle_egg_very_cracked.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::TurtleEgg).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "plain side");
+    assert!(
+      all_texels(pack.tile(base + ROLE_CRACKED_SLIGHT), GREEN),
+      "stage 1"
+    );
+    assert!(
+      all_texels(pack.tile(base + ROLE_CRACKED_VERY), BLUE),
+      "stage 2"
+    );
+  }
+
+  #[test]
+  fn r238_a_turtle_egg_without_cracked_files_shows_its_side() {
+    let content = Content::get();
+    let items = vec![("turtle_egg.png".to_string(), solid(RED))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::TurtleEgg).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_CRACKED_SLIGHT), RED));
+    assert!(all_texels(pack.tile(base + ROLE_CRACKED_VERY), RED));
+  }
+
+  #[test]
+  fn r238_a_sea_pickle_and_frogspawn_take_their_own_files() {
+    let content = Content::get();
+    let items = vec![
+      ("sea_pickle.png".to_string(), solid(GREEN)),
+      ("frogspawn.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    for (kind, colour) in
+      [(BlockKind::SeaPickle, GREEN), (BlockKind::Frogspawn, RED)]
+    {
+      let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+      assert!(all_texels(pack.tile(base + ROLE_SIDE), colour), "{kind:?}");
+      assert!(all_texels(pack.tile(base + ROLE_TOP), colour), "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn r376_a_coral_wall_fan_takes_its_fan_file_and_a_plant_its_own() {
+    let content = Content::get();
+    let items = vec![
+      ("tube_coral_fan.png".to_string(), solid(GREEN)),
+      ("tube_coral.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let wall = BlockKind::CoralWallFan(CoralKind::Tube);
+    let fan = BlockKind::CoralFan(CoralKind::Tube);
+    let plant = BlockKind::CoralPlant(CoralKind::Tube);
+    for (kind, colour) in [(wall, GREEN), (fan, GREEN), (plant, RED)] {
+      let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+      assert!(all_texels(pack.tile(base + ROLE_SIDE), colour), "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn r239_a_chiseled_bookshelf_shows_empty_sides_and_the_occupied_file() {
+    let content = Content::get();
+    let items = vec![
+      ("chiseled_bookshelf_empty.png".to_string(), solid(RED)),
+      ("chiseled_bookshelf_occupied.png".to_string(), solid(GREEN)),
+      ("chiseled_bookshelf_side.png".to_string(), solid(BLUE)),
+      ("chiseled_bookshelf_top.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let shelf = content.blocks.id(BlockKind::ChiseledBookshelf).index();
+    let base = shelf * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "empty side");
+    assert!(all_texels(pack.tile(base + ROLE_FILLED_SIDE), GREEN), "filled");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "bottom");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "top");
+  }
+
+  #[test]
+  fn r239_a_cake_cut_face_takes_the_inside_file_and_the_faces_their_own() {
+    let content = Content::get();
+    let items = vec![
+      ("cake_top.png".to_string(), solid(RED)),
+      ("cake_side.png".to_string(), solid(GREEN)),
+      ("cake_bottom.png".to_string(), solid(BLUE)),
+      ("cake_inner.png".to_string(), solid(RED)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let cake = content.blocks.id(BlockKind::Cake).index();
+    let base = cake * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), RED), "top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), GREEN), "side");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "bottom");
+    assert!(all_texels(pack.tile(base + ROLE_INSIDE), RED), "inside");
+  }
+
+  #[test]
+  fn r239_a_flower_pot_takes_its_plain_file_on_every_face() {
+    let content = Content::get();
+    let items = vec![("flower_pot.png".to_string(), solid(GREEN))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let pot = content.blocks.id(BlockKind::FlowerPot).index();
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+      let tile = pack.tile(pot * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile, GREEN), "pot role {role}");
+    }
+  }
+
+  #[test]
+  fn r243_an_anvil_takes_its_top_file_and_the_anvil_file_on_the_rest() {
+    let content = Content::get();
+    let items = vec![
+      ("anvil.png".to_string(), solid(RED)),
+      ("anvil_top.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let anvil = content.blocks.id(BlockKind::Anvil).index();
+    let base = anvil * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "the top");
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "the side");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), RED), "the bottom");
+    assert!(pack.unmatched().is_empty(), "both files name the anvil");
+  }
+
+  #[test]
+  fn r243_a_chipped_and_a_damaged_anvil_take_their_own_tops() {
+    let content = Content::get();
+    let items = vec![
+      ("anvil.png".to_string(), solid(RED)),
+      ("chipped_anvil_top.png".to_string(), solid(GREEN)),
+      ("damaged_anvil_top.png".to_string(), solid(BLUE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let chipped = content.blocks.id(BlockKind::ChippedAnvil).index();
+    let damaged = content.blocks.id(BlockKind::DamagedAnvil).index();
+    let top = |index: usize| pack.tile(index * ROLES_PER_BLOCK + ROLE_TOP);
+    let side = |index: usize| pack.tile(index * ROLES_PER_BLOCK + ROLE_SIDE);
+    assert!(all_texels(top(chipped), GREEN), "the chipped top");
+    assert!(all_texels(top(damaged), BLUE), "the damaged top");
+    assert!(all_texels(side(chipped), RED), "the chipped side");
+    assert!(all_texels(side(damaged), RED), "the damaged side");
+    assert!(pack.unmatched().is_empty(), "every file names a block");
+  }
+
+  #[test]
+  fn r250_each_speleothem_state_takes_its_own_picture() {
+    let content = Content::get();
+    let colours = [
+      0xFF10_0000,
+      0xFF20_0000,
+      0xFF30_0000,
+      0xFF40_0000,
+      0xFF50_0000,
+      0xFF60_0000,
+      0xFF70_0000,
+      0xFF80_0000,
+      0xFF90_0000,
+      0xFFA0_0000,
+    ];
+    let names = [
+      "up_tip_merge",
+      "up_tip",
+      "up_frustum",
+      "up_middle",
+      "up_base",
+      "down_tip_merge",
+      "down_tip",
+      "down_frustum",
+      "down_middle",
+      "down_base",
+    ];
+    let mut items = Vec::new();
+    for (name, colour) in names.iter().zip(colours) {
+      items.push((format!("pointed_dripstone_{name}.png"), solid(colour)));
+    }
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let block = content.blocks.id(BlockKind::PointedDripstone).index();
+    for direction in 0..2 {
+      for thickness in 0..5 {
+        let role = ROLE_SPELEOTHEM_FIRST + direction * 5 + thickness;
+        let tile = pack.tile(block * ROLES_PER_BLOCK + role);
+        let colour = colours[direction * 5 + thickness];
+        let name = names[direction * 5 + thickness];
+        assert!(all_texels(tile, colour), "{name}");
+      }
+    }
+    // The plain roles show the default state, tip up (R250).
+    let up_tip = colours[1];
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+      let tile = pack.tile(block * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile, up_tip), "the default role {role}");
+    }
+    assert!(pack.unmatched().is_empty(), "every file names a state");
+  }
+
+  #[test]
+  fn r250_a_sulfur_spike_without_its_pictures_keeps_no_tile() {
+    let content = Content::get();
+    let pack = TexturePack::from_files(content, Vec::new(), Vec::new())
+      .expect("loads");
+    let spike = content.blocks.id(BlockKind::SulfurSpike).index();
+    for role in ROLE_SPELEOTHEM_FIRST..ROLE_SPELEOTHEM_FIRST + 10 {
+      assert!(pack.tile(spike * ROLES_PER_BLOCK + role).is_none());
+    }
+  }
+
+  #[test]
+  fn r250_potent_sulfur_takes_its_one_picture_on_every_face() {
+    let content = Content::get();
+    let items = vec![("potent_sulfur.png".to_string(), solid(GREEN))];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let potent = content.blocks.id(BlockKind::PotentSulfur).index();
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+      let tile = pack.tile(potent * ROLES_PER_BLOCK + role);
+      assert!(all_texels(tile, GREEN), "potent sulfur role {role}");
+    }
+    assert!(pack.unmatched().is_empty(), "the file names the block");
+  }
+
+  #[test]
+  fn r260_a_dyed_candle_cake_takes_the_cake_faces_and_its_candle_on_top() {
+    const YELLOW: u32 = 0xFFFF_FF00;
+    let content = Content::get();
+    let items = vec![
+      ("cake_side.png".to_string(), solid(RED)),
+      ("cake_bottom.png".to_string(), solid(BLUE)),
+      ("white_candle.png".to_string(), solid(GREEN)),
+      ("white_candle_lit.png".to_string(), solid(YELLOW)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let kind = BlockKind::DyedCandleCake(DyeColor::White);
+    let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_SIDE), RED), "cake side");
+    assert!(all_texels(pack.tile(base + ROLE_BOTTOM), BLUE), "cake bottom");
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "candle top");
+    assert!(all_texels(pack.tile(base + ROLE_LIT), YELLOW), "lit candle");
+    assert!(pack.unmatched().is_empty(), "every file names a block");
+  }
+
+  #[test]
+  fn r260_a_candle_cake_without_its_lit_file_shows_its_side_when_lit() {
+    let content = Content::get();
+    let items = vec![
+      ("cake_side.png".to_string(), solid(RED)),
+      ("candle.png".to_string(), solid(GREEN)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let base = content.blocks.id(BlockKind::CandleCake).index();
+    let base = base * ROLES_PER_BLOCK;
+    assert!(all_texels(pack.tile(base + ROLE_TOP), GREEN), "candle top");
+    assert!(all_texels(pack.tile(base + ROLE_LIT), RED), "no lit file");
   }
 }

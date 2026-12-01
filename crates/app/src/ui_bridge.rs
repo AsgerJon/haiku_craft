@@ -109,6 +109,12 @@ fn paint_prim(
     UiPrim::FurnaceFlame { x, y, fraction } => {
       gui.furnace_flame(*x, *y, *fraction);
     }
+    UiPrim::BrewProgress { x, y, fraction } => {
+      gui.brew_progress(*x, *y, *fraction);
+    }
+    UiPrim::BrewFuel { x, y, fraction } => {
+      gui.brew_fuel(*x, *y, *fraction);
+    }
     UiPrim::Tooltip { x, y, lines } => gui.tooltip(*x, *y, lines),
     UiPrim::PlayerPreview {
       rect,

@@ -9,6 +9,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use haiku_player::MainHand;
+
 use crate::action::Action;
 use crate::game_error::GameError;
 use crate::key::Key;
@@ -56,8 +58,12 @@ const DEFAULT_GAMMA: f32 = 0.5;
 
 /// The resource packs of the default stack, highest priority first: the
 /// Faithful pack, then chill-pack for the files Faithful lacks (R195).
+/// The folders sit under `textures/`, the folder the user certified clean
+/// (R361). A relative folder is taken from the game folder, which is the
+/// working folder at launch, so the default works from the repo root.
+/// APPROX: spec 11.7 names no pack folder; the game folder is R150's rule.
 pub const DEFAULT_RESOURCE_PACKS: [&str; 2] =
-  ["tmp/Faithful 32x - 26.3", "tmp/chill-pack"];
+  ["textures/Faithful 32x - 26.3", "textures/chill-pack"];
 
 /// The separator between the packs of a stack in the options file (R195).
 const PACK_SEPARATOR: &str = ";";
@@ -140,6 +146,9 @@ pub struct Settings {
   /// for the plain colours. The skin is fetched from Mojang's servers
   /// once and kept in the skins folder of the game folder (R162).
   pub skin_user: String,
+  /// The side of the main hand, where the first-person arm and the held
+  /// item are drawn (R211).
+  pub main_hand: MainHand,
 }
 
 // --------------------------------------------------------------------------
@@ -168,6 +177,7 @@ impl Settings {
       render_scale: DEFAULT_RENDER_SCALE,
       resource_packs: default_resource_packs(),
       skin_user: String::new(),
+      main_hand: MainHand::Right,
     }
   }
 
@@ -237,6 +247,7 @@ impl Settings {
       format!("invert_x={}", self.invert_x),
       format!("invert_y={}", self.invert_y),
       format!("view_bobbing={}", self.view_bobbing),
+      format!("main_hand={}", self.main_hand.name()),
       format!("fov_effects={}", self.fov_effects),
       format!("damage_tilt={}", self.damage_tilt),
       format!("reduced_debug_info={}", self.reduced_debug_info),
@@ -362,6 +373,7 @@ fn apply(
       settings.resource_packs = split_packs(value);
     }
     "skin_user" => settings.skin_user = value.to_string(),
+    "main_hand" => settings.main_hand = parse_main_hand(value)?,
     _ => return Err(format!("unknown setting {name}")),
   }
   Ok(())
@@ -416,6 +428,13 @@ fn parse_bool(value: &str) -> Result<bool, String> {
     "false" => Ok(false),
     _ => Err(format!("{value} is not true or false")),
   }
+}
+
+/// Reads `right` or `left` from `value`, the main hand (R211). The
+/// error wording is an own choice (R211), in the style of `parse_bool`.
+fn parse_main_hand(value: &str) -> Result<MainHand, String> {
+  MainHand::parse(value)
+    .ok_or_else(|| format!("{value} is not right or left"))
 }
 
 /// The error for a bad line `line`, with its reason.
@@ -544,10 +563,33 @@ mod tests {
     assert_eq!(
       packs,
       vec![
-        "tmp/Faithful 32x - 26.3".to_string(),
-        "tmp/chill-pack".to_string(),
+        "textures/Faithful 32x - 26.3".to_string(),
+        "textures/chill-pack".to_string(),
       ]
     );
+  }
+
+  /// R361: the default packs come from `textures/`, never from `tmp/`,
+  /// which is an archive folder the defaults must not read.
+  #[test]
+  fn r361_default_packs_name_no_tmp_path() {
+    for pack in DEFAULT_RESOURCE_PACKS {
+      assert!(!pack.contains("tmp"), "{pack} names tmp/");
+      assert!(pack.starts_with("textures/"), "{pack} is not in textures/");
+    }
+    let packs = Settings::defaults().resource_packs;
+    assert!(packs.iter().all(|pack| !pack.contains("tmp")));
+  }
+
+  /// R361: each default pack is a folder under the repo root, which is
+  /// two levels above this crate's manifest folder.
+  #[test]
+  fn r361_default_packs_are_folders_under_the_repo_root() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    for pack in DEFAULT_RESOURCE_PACKS {
+      let folder = root.join(pack);
+      assert!(folder.is_dir(), "{} is not a folder", folder.display());
+    }
   }
 
   #[test]
@@ -575,5 +617,34 @@ mod tests {
       Err(_) => panic!("the old key is still read"),
     };
     assert_eq!(s.resource_packs, vec!["tmp/one".to_string()]);
+  }
+
+  /// Own choice (R211): a left main hand is written as `main_hand=left`
+  /// and read back from the file.
+  #[test]
+  fn main_hand_left_survives_save_and_load() {
+    let path = std::env::temp_dir().join(format!(
+      "haiku_settings_main_hand_{}.txt",
+      std::process::id()
+    ));
+    let mut s = Settings::defaults();
+    s.main_hand = MainHand::Left;
+    s.save(&path, &KeyBindings::new())
+      .expect("the options file is written");
+    let text = fs::read_to_string(&path).expect("the file is read");
+    assert!(text.lines().any(|line| line == "main_hand=left"));
+    let mut b = KeyBindings::new();
+    let back = Settings::load(&path, &mut b)
+      .expect("the options file is loaded");
+    fs::remove_file(&path).expect("the test file goes");
+    assert_eq!(back.main_hand, MainHand::Left);
+  }
+
+  /// Own choice (R211): only `right` and `left` are main hands, so any
+  /// other value, including a capitalised name, is a line error.
+  #[test]
+  fn main_hand_unknown_value_is_an_error() {
+    assert_eq!(rejected_line("main_hand=middle\n"), 1);
+    assert_eq!(rejected_line("fov=70\nmain_hand=Left\n"), 2);
   }
 }

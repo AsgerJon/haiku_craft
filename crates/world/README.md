@@ -114,8 +114,13 @@ explosion functions beside the type each one returns.
   sponge, cauldrons, campfires, particle cues.
 - Vine spreading: the contract's `GameRules` has no vines rule, so
   vines do not spread.
-- Soul fire, basalt from blue ice, Nether fast lava, increased burnout
-  biomes, and every other rule of a DEFER block or dimension.
+- Soul fire, basalt from blue ice, increased burnout biomes, and every
+  other rule of a DEFER block or dimension. Nether fast lava follows
+  `DimensionType::ultrawarm` (R249).
+- Nether Portals (R249): `nether_portal.rs` lights complete Obsidian
+  frames, removes a portal whose frame breaks, and builds the portal a
+  trip arrives in (`World::light_portal`, `portal_frame_at`,
+  `create_portal`, `PortalFrame`).
 - Silk touch and fortune (DEFER), so breaks use the fortune 0 drops.
 
 ## Public API outline

@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use haiku_audio::Audio;
 use haiku_content::Content;
 use haiku_game::{Game, GameConfig, InputEvent, Key};
 
@@ -43,7 +44,8 @@ fn scratch(tag: &str) -> PathBuf {
 /// A game on its title screen, sized to the window.
 fn title_game(tag: &str) -> Game {
   let config = GameConfig::in_game_dir(scratch(tag), 1);
-  let mut game = Game::new(config, Content::get()).expect("game starts");
+  let mut game =
+    Game::new(config, Content::get(), Audio::silent()).expect("game starts");
   let (width, height) = WINDOW;
   game
     .handle_input(InputEvent::Resized { width, height })

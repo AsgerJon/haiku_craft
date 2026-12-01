@@ -22,7 +22,9 @@ use crate::{
 /// Block tag members, one row per tag (Spec 4.6, L1773-L1805).
 pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
   // [L1784][L2485] Sword efficient: leaves, vine, pumpkins, melon, and
-  // cocoa (v1).
+  // cocoa (v1). R252 adds the dripleaf blocks and the chorus plant and
+  // flower (L1784). L2485 names only Big Dripleaf and its stem at 1.5, so
+  // the Small Dripleaf is in the tag by L1784 alone (APPROX, a conflict).
   BlockTagRow {
     tag: BlockTag::SwordEfficient,
     members: &[
@@ -38,12 +40,19 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Leaves(LeafType::RedPoplar),
       BlockKind::Leaves(LeafType::OrangePoplar),
       BlockKind::Leaves(LeafType::YellowPoplar),
+      BlockKind::Leaves(LeafType::Azalea),
+      BlockKind::Leaves(LeafType::FloweringAzalea),
       BlockKind::Pumpkin,
       BlockKind::CarvedPumpkin,
       BlockKind::JackOLantern,
       BlockKind::Melon,
       BlockKind::Vine,
       BlockKind::Cocoa,
+      BlockKind::SmallDripleaf,
+      BlockKind::BigDripleaf,
+      BlockKind::BigDripleafStem,
+      BlockKind::ChorusPlant,
+      BlockKind::ChorusFlower,
     ],
   },
   // [L1784][L2446] Shears at 5: wool and carpets (v1 part).
@@ -84,7 +93,9 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Carpet(DyeColor::Black),
     ],
   },
-  // [L1646][L1788] Logs 48 in the spec; the 40 v1 forms of 10 woods.
+  // [L1646][L1788] Logs 48 in the spec: the 40 v1 forms of 10 woods and
+  // the 8 Crimson and Warped forms (APPROX split, count-derived). Bamboo
+  // blocks are not in the 48; the axe tag holds them (L1779).
   BlockTagRow {
     tag: BlockTag::Logs,
     members: &[
@@ -98,6 +109,8 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Log(WoodType::PaleOak),
       BlockKind::Log(WoodType::Mangrove),
       BlockKind::Log(WoodType::Poplar),
+      BlockKind::Log(WoodType::Crimson),
+      BlockKind::Log(WoodType::Warped),
       BlockKind::StrippedLog(WoodType::Oak),
       BlockKind::StrippedLog(WoodType::Spruce),
       BlockKind::StrippedLog(WoodType::Birch),
@@ -108,6 +121,8 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::StrippedLog(WoodType::PaleOak),
       BlockKind::StrippedLog(WoodType::Mangrove),
       BlockKind::StrippedLog(WoodType::Poplar),
+      BlockKind::StrippedLog(WoodType::Crimson),
+      BlockKind::StrippedLog(WoodType::Warped),
       BlockKind::Wood(WoodType::Oak),
       BlockKind::Wood(WoodType::Spruce),
       BlockKind::Wood(WoodType::Birch),
@@ -118,6 +133,8 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Wood(WoodType::PaleOak),
       BlockKind::Wood(WoodType::Mangrove),
       BlockKind::Wood(WoodType::Poplar),
+      BlockKind::Wood(WoodType::Crimson),
+      BlockKind::Wood(WoodType::Warped),
       BlockKind::StrippedWood(WoodType::Oak),
       BlockKind::StrippedWood(WoodType::Spruce),
       BlockKind::StrippedWood(WoodType::Birch),
@@ -128,6 +145,8 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::StrippedWood(WoodType::PaleOak),
       BlockKind::StrippedWood(WoodType::Mangrove),
       BlockKind::StrippedWood(WoodType::Poplar),
+      BlockKind::StrippedWood(WoodType::Crimson),
+      BlockKind::StrippedWood(WoodType::Warped),
     ],
   },
   // [L1675][L1788] Leaves 14 in the spec; the 12 v1 leaf types.
@@ -146,9 +165,12 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Leaves(LeafType::RedPoplar),
       BlockKind::Leaves(LeafType::OrangePoplar),
       BlockKind::Leaves(LeafType::YellowPoplar),
+      BlockKind::Leaves(LeafType::Azalea),
+      BlockKind::Leaves(LeafType::FloweringAzalea),
     ],
   },
-  // [L1646][L1788] Planks 13 in the spec; the 10 v1 woods.
+  // [L1646][L1788][L1650] Planks 13 in the spec: the 10 v1 woods plus
+  // Bamboo, Crimson, and Warped.
   BlockTagRow {
     tag: BlockTag::Planks,
     members: &[
@@ -162,6 +184,9 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Planks(WoodType::PaleOak),
       BlockKind::Planks(WoodType::Mangrove),
       BlockKind::Planks(WoodType::Poplar),
+      BlockKind::Planks(WoodType::Bamboo),
+      BlockKind::Planks(WoodType::Crimson),
+      BlockKind::Planks(WoodType::Warped),
     ],
   },
   // [L1646][L1788] Saplings 12 in the spec; the 10 v1 woods.
@@ -180,7 +205,8 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Sapling(WoodType::Poplar),
     ],
   },
-  // [L1685][L1788] Small flowers 17 in the spec; the 13 v1 flowers.
+  // [L1685][L1788] Small flowers 17 in the spec; the 14 v1 flowers listed
+  // here (R259 adds the Wither Rose).
   BlockTagRow {
     tag: BlockTag::SmallFlowers,
     members: &[
@@ -197,6 +223,7 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Flower(SmallFlower::Cornflower),
       BlockKind::Flower(SmallFlower::LilyOfTheValley),
       BlockKind::Flower(SmallFlower::GoldenDandelion),
+      BlockKind::Flower(SmallFlower::WitherRose),
     ],
   },
   // [L1685] Tall flowers: the 4 v1 two-block flowers.
@@ -221,22 +248,26 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::MelonStem,
     ],
   },
-  // [L1802] Climbables (v1: Ladder, Vine), Sweet Berry Bush, and Cobweb.
+  // [L1802] Climbables (v1: Ladder, Scaffolding, Vine), Sweet Berry Bush,
+  // and Cobweb (R230 adds Scaffolding).
   BlockTagRow {
     tag: BlockTag::FallDamageResetting,
     members: &[
       BlockKind::Ladder,
+      BlockKind::Scaffolding,
       BlockKind::Vine,
       BlockKind::SweetBerryBush,
       BlockKind::Cobweb,
     ],
   },
-  // [L1800] Overworld infiniburn: Magma Block (v1 part).
+  // [L1800][L90][L101] Overworld and Nether infiniburn: Netherrack and
+  // Magma Block (R249).
   BlockTagRow {
     tag: BlockTag::Infiniburn,
-    members: &[BlockKind::MagmaBlock],
+    members: &[BlockKind::Rock(RockKind::Netherrack), BlockKind::MagmaBlock],
   },
-  // [L1795][L1689] Stems and crops (6 v1) plus fence gates (10 v1).
+  // [L1795][L1689] Stems and crops (6 v1) plus fence gates (10 v1, and
+  // Bamboo, Crimson, and Warped).
   BlockTagRow {
     tag: BlockTag::MaintainsFarmland,
     members: &[
@@ -256,14 +287,20 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::FenceGate(WoodType::PaleOak),
       BlockKind::FenceGate(WoodType::Mangrove),
       BlockKind::FenceGate(WoodType::Poplar),
+      BlockKind::FenceGate(WoodType::Bamboo),
+      BlockKind::FenceGate(WoodType::Crimson),
+      BlockKind::FenceGate(WoodType::Warped),
     ],
   },
   // [L1606][L1788] Dirt-type ground: 3 in the spec, the three plain
-  // dirts of L1606 (Dirt, Coarse Dirt, Rooted Dirt); Rooted Dirt is
-  // DEFER, so the v1 part is two.
+  // dirts of L1606 (Dirt, Coarse Dirt, Rooted Dirt), all in v1 (R205).
   BlockTagRow {
     tag: BlockTag::Dirt,
-    members: &[BlockKind::Dirt, BlockKind::CoarseDirt],
+    members: &[
+      BlockKind::Dirt,
+      BlockKind::CoarseDirt,
+      BlockKind::RootedDirt,
+    ],
   },
   // [L1609][L1788] Sand and Red Sand (v1 part of sand 3).
   BlockTagRow {
@@ -324,6 +361,52 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Carpet(DyeColor::Black),
     ],
   },
+  // [L1709][L1788] Candles: the plain one and the 16 dyed (R235).
+  BlockTagRow {
+    tag: BlockTag::Candles,
+    members: &[
+      BlockKind::Candle,
+      BlockKind::DyedCandle(DyeColor::White),
+      BlockKind::DyedCandle(DyeColor::Orange),
+      BlockKind::DyedCandle(DyeColor::Magenta),
+      BlockKind::DyedCandle(DyeColor::LightBlue),
+      BlockKind::DyedCandle(DyeColor::Yellow),
+      BlockKind::DyedCandle(DyeColor::Lime),
+      BlockKind::DyedCandle(DyeColor::Pink),
+      BlockKind::DyedCandle(DyeColor::Gray),
+      BlockKind::DyedCandle(DyeColor::LightGray),
+      BlockKind::DyedCandle(DyeColor::Cyan),
+      BlockKind::DyedCandle(DyeColor::Purple),
+      BlockKind::DyedCandle(DyeColor::Blue),
+      BlockKind::DyedCandle(DyeColor::Brown),
+      BlockKind::DyedCandle(DyeColor::Green),
+      BlockKind::DyedCandle(DyeColor::Red),
+      BlockKind::DyedCandle(DyeColor::Black),
+    ],
+  },
+  // [L1712][L1788] Shulker boxes: the plain one and the 16 dyed (R237).
+  BlockTagRow {
+    tag: BlockTag::ShulkerBoxes,
+    members: &[
+      BlockKind::ShulkerBox,
+      BlockKind::DyedShulkerBox(DyeColor::White),
+      BlockKind::DyedShulkerBox(DyeColor::Orange),
+      BlockKind::DyedShulkerBox(DyeColor::Magenta),
+      BlockKind::DyedShulkerBox(DyeColor::LightBlue),
+      BlockKind::DyedShulkerBox(DyeColor::Yellow),
+      BlockKind::DyedShulkerBox(DyeColor::Lime),
+      BlockKind::DyedShulkerBox(DyeColor::Pink),
+      BlockKind::DyedShulkerBox(DyeColor::Gray),
+      BlockKind::DyedShulkerBox(DyeColor::LightGray),
+      BlockKind::DyedShulkerBox(DyeColor::Cyan),
+      BlockKind::DyedShulkerBox(DyeColor::Purple),
+      BlockKind::DyedShulkerBox(DyeColor::Blue),
+      BlockKind::DyedShulkerBox(DyeColor::Brown),
+      BlockKind::DyedShulkerBox(DyeColor::Green),
+      BlockKind::DyedShulkerBox(DyeColor::Red),
+      BlockKind::DyedShulkerBox(DyeColor::Black),
+    ],
+  },
   // [L1711][L1788] Beds in 16 colours.
   BlockTagRow {
     tag: BlockTag::Beds,
@@ -346,7 +429,8 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Bed(DyeColor::Black),
     ],
   },
-  // [L1646][L1788] Wooden fences of the 10 v1 woods.
+  // [L1646][L1788][L1661] Wooden fences 13 in the spec: the 10 v1 woods
+  // plus Bamboo, Crimson, and Warped.
   BlockTagRow {
     tag: BlockTag::Fences,
     members: &[
@@ -360,9 +444,13 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Fence(WoodType::PaleOak),
       BlockKind::Fence(WoodType::Mangrove),
       BlockKind::Fence(WoodType::Poplar),
+      BlockKind::Fence(WoodType::Bamboo),
+      BlockKind::Fence(WoodType::Crimson),
+      BlockKind::Fence(WoodType::Warped),
     ],
   },
-  // [L1646][L1788] Wooden fence gates of the 10 v1 woods.
+  // [L1646][L1788] Wooden fence gates 13 in the spec: the 10 v1 woods
+  // plus Bamboo, Crimson, and Warped.
   BlockTagRow {
     tag: BlockTag::FenceGates,
     members: &[
@@ -376,6 +464,9 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::FenceGate(WoodType::PaleOak),
       BlockKind::FenceGate(WoodType::Mangrove),
       BlockKind::FenceGate(WoodType::Poplar),
+      BlockKind::FenceGate(WoodType::Bamboo),
+      BlockKind::FenceGate(WoodType::Crimson),
+      BlockKind::FenceGate(WoodType::Warped),
     ],
   },
   // [L1600][L1788] Rock walls: the v1 part of walls 32.
@@ -402,7 +493,9 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::RockWall(RockKind::TuffBricks),
     ],
   },
-  // [L1601][L1646][L1718] Rock, wood, and cut copper slabs (v1).
+  // [L1601][L1646][L1718] Rock, wood, and cut copper slabs (v1 plus the
+  // Bamboo, Crimson, and Warped wood slabs). Bamboo Mosaic Slab is left
+  // out: L1788 counts the wooden slabs as 13 without it.
   BlockTagRow {
     tag: BlockTag::Slabs,
     members: &[
@@ -419,6 +512,7 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::RockSlab(RockKind::PolishedAndesite),
       BlockKind::RockSlab(RockKind::Sandstone),
       BlockKind::RockSlab(RockKind::SmoothSandstone),
+      BlockKind::RockSlab(RockKind::SmoothQuartz),
       BlockKind::RockSlab(RockKind::RedSandstone),
       BlockKind::RockSlab(RockKind::SmoothRedSandstone),
       BlockKind::RockSlab(RockKind::Bricks),
@@ -443,13 +537,18 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::WoodSlab(WoodType::PaleOak),
       BlockKind::WoodSlab(WoodType::Mangrove),
       BlockKind::WoodSlab(WoodType::Poplar),
+      BlockKind::WoodSlab(WoodType::Bamboo),
+      BlockKind::WoodSlab(WoodType::Crimson),
+      BlockKind::WoodSlab(WoodType::Warped),
       BlockKind::CutCopperSlab(CopperStage::Unaffected),
       BlockKind::CutCopperSlab(CopperStage::Exposed),
       BlockKind::CutCopperSlab(CopperStage::Weathered),
       BlockKind::CutCopperSlab(CopperStage::Oxidized),
     ],
   },
-  // [L1601][L1646][L1718] Rock, wood, and cut copper stairs (v1).
+  // [L1601][L1646][L1718] Rock, wood, and cut copper stairs (v1 plus the
+  // Bamboo, Crimson, and Warped wood stairs). Bamboo Mosaic Stairs is left
+  // out for the same reason (L1788 counts 13 wooden stairs).
   BlockTagRow {
     tag: BlockTag::Stairs,
     members: &[
@@ -466,6 +565,7 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::RockStairs(RockKind::PolishedAndesite),
       BlockKind::RockStairs(RockKind::Sandstone),
       BlockKind::RockStairs(RockKind::SmoothSandstone),
+      BlockKind::RockStairs(RockKind::SmoothQuartz),
       BlockKind::RockStairs(RockKind::RedSandstone),
       BlockKind::RockStairs(RockKind::SmoothRedSandstone),
       BlockKind::RockStairs(RockKind::Bricks),
@@ -487,6 +587,9 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::WoodStairs(WoodType::PaleOak),
       BlockKind::WoodStairs(WoodType::Mangrove),
       BlockKind::WoodStairs(WoodType::Poplar),
+      BlockKind::WoodStairs(WoodType::Bamboo),
+      BlockKind::WoodStairs(WoodType::Crimson),
+      BlockKind::WoodStairs(WoodType::Warped),
       BlockKind::CutCopperStairs(CopperStage::Unaffected),
       BlockKind::CutCopperStairs(CopperStage::Exposed),
       BlockKind::CutCopperStairs(CopperStage::Weathered),

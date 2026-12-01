@@ -56,6 +56,26 @@ impl Flammability {
     burn: 20,
   };
 
+  /// 30 / 20: Bee Nest (L1489, L2041). The pair matches the Bookshelf's,
+  /// but the spec names it on its own line (R232).
+  pub const BEE_NEST: Flammability = Flammability {
+    ignite: 30,
+    burn: 20,
+  };
+
+  /// 30 / 20: Lectern (L1489, L2041). The pair matches the Bookshelf's, and
+  /// the spec names the Lectern on that line (R246).
+  pub const LECTERN: Flammability = Flammability {
+    ignite: 30,
+    burn: 20,
+  };
+
+  /// 15 / 20: Target (L1490, L2044, 5.8.6).
+  pub const TARGET: Flammability = Flammability {
+    ignite: 15,
+    burn: 20,
+  };
+
   /// 15 / 100: TNT and Vine (L1491).
   pub const TNT: Flammability = Flammability {
     ignite: 15,
@@ -67,6 +87,13 @@ impl Flammability {
   pub const PLANTS: Flammability = Flammability {
     ignite: 60,
     burn: 100,
+  };
+
+  /// 60 / 60: Scaffolding (L1494). Bamboo, the other member, is the stalk,
+  /// which is not built (R230).
+  pub const SCAFFOLDING: Flammability = Flammability {
+    ignite: 60,
+    burn: 60,
   };
 }
 
@@ -87,5 +114,23 @@ mod tests {
         burn: 20
       }
     );
+  }
+
+  #[test]
+  fn r232_bee_nest_ignites_at_30_and_burns_at_20() {
+    let nest = Flammability::BEE_NEST;
+    assert_eq!((nest.ignite, nest.burn), (30, 20));
+  }
+
+  #[test]
+  fn r233_target_ignites_at_15_and_burns_at_20() {
+    let target = Flammability::TARGET;
+    assert_eq!((target.ignite, target.burn), (15, 20));
+  }
+
+  #[test]
+  fn r230_scaffolding_ignites_at_60_and_burns_at_60() {
+    let scaffolding = Flammability::SCAFFOLDING;
+    assert_eq!((scaffolding.ignite, scaffolding.burn), (60, 60));
   }
 }

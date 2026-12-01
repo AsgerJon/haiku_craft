@@ -8,6 +8,8 @@ use haiku_content::Biome;
 use haiku_core::{BlockPos, ChunkPos, Rng};
 use haiku_world::ChunkRegion;
 
+use crate::spread::Spread;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -32,16 +34,24 @@ pub(crate) const IGLOO_BIOMES: [Biome; 3] =
 pub(crate) const IGLOO: StructureSet =
   StructureSet::new(IGLOO_SPACING, IGLOO_SEPARATION, IGLOO_SALT);
 
+/// Offset of the frequency roll from a set's salt (R351, own value).
+pub(crate) const FREQUENCY_STREAM: u64 = 1;
+
+/// Offset of the type choice and footprint stream from a set's salt (R351,
+/// own value).
+pub(crate) const TYPE_STREAM: u64 = 2;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
 
-/// A structure set placed by random spread (Spec 3.1.2).
+/// A structure set placed by random spread (Spec 3.1.2, L964).
 ///
 /// The world is cut into square regions of `spacing` chunks, and each
 /// region holds one candidate chunk chosen from the world seed, the
-/// region index and `salt`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// region index and `salt`. A frequency below 1 then keeps each candidate
+/// only with that probability (L973).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StructureSet {
   /// Width of one region in chunks (Spec 3.1.2, L964).
   spacing: i32,
@@ -50,6 +60,10 @@ pub(crate) struct StructureSet {
   separation: i32,
   /// Salt of the candidate stream of this set (architecture 4.9).
   salt: u64,
+  /// How the candidate is offset inside the free span (Spec 3.1.2, L964).
+  spread: Spread,
+  /// Chance that a candidate is kept, from 0 to 1 (Spec 3.1.2, L973).
+  frequency: f64,
 }
 
 // --------------------------------------------------------------------------
@@ -57,7 +71,7 @@ pub(crate) struct StructureSet {
 // --------------------------------------------------------------------------
 
 impl StructureSet {
-  /// A set with the given spacing, separation and seed offset.
+  /// A uniform set with the given spacing, separation and seed offset.
   ///
   /// # Panics
   ///
@@ -76,7 +90,27 @@ impl StructureSet {
       spacing,
       separation,
       salt,
+      spread: Spread::Uniform,
+      frequency: 1.0,
     }
+  }
+
+  /// This set with the candidate offset drawn by `spread` (Spec 3.1.2).
+  pub(crate) const fn with_spread(self, spread: Spread) -> StructureSet {
+    StructureSet { spread, ..self }
+  }
+
+  /// This set with a frequency of `frequency` (Spec 3.1.2, L973).
+  ///
+  /// # Panics
+  ///
+  /// When `frequency` is not above 0 and at most 1.
+  pub(crate) fn with_frequency(self, frequency: f64) -> StructureSet {
+    assert!(
+      frequency > 0.0 && frequency <= 1.0,
+      "frequency must be in (0, 1], got {frequency}"
+    );
+    StructureSet { frequency, ..self }
   }
 
   /// The index of the region that holds chunk `pos` (Spec 3.1.2, L964).
@@ -91,9 +125,9 @@ impl StructureSet {
 
   /// The candidate chunk of region `region` for `world_seed` (L964).
   ///
-  /// Each axis takes an offset from the region corner, uniform from 0
-  /// up to the spacing minus the separation, exclusive. The x offset is
-  /// drawn first, then the z offset.
+  /// Each axis takes an offset from the region corner, from 0 up to the
+  /// spacing minus the separation, exclusive, shaped by the set's spread.
+  /// The x offset is drawn first, then the z offset.
   ///
   /// # Panics
   ///
@@ -106,8 +140,8 @@ impl StructureSet {
     let mut rng = Rng::for_chunk(world_seed, self.salt, region);
     let span = u32::try_from(self.spacing - self.separation)
       .expect("the constructor keeps spacing above separation");
-    let dx = offset_i32(rng.below(span));
-    let dz = offset_i32(rng.below(span));
+    let dx = offset_i32(self.spread.draw(&mut rng, span));
+    let dz = offset_i32(self.spread.draw(&mut rng, span));
     let x = region
       .x
       .checked_mul(self.spacing)
@@ -132,6 +166,22 @@ impl StructureSet {
     let region = self.region_of(pos);
     let candidate = self.candidate(world_seed, region);
     (candidate == pos).then_some(candidate)
+  }
+
+  /// Whether the frequency roll keeps candidate `pos` (Spec 3.1.2, L973).
+  ///
+  /// The roll is a deterministic draw per chunk. A frequency of 1 keeps
+  /// every candidate and takes no draw.
+  pub(crate) fn passes_frequency(
+    &self,
+    world_seed: i64,
+    pos: ChunkPos,
+  ) -> bool {
+    if self.frequency >= 1.0 {
+      return true;
+    }
+    let salt = self.salt + FREQUENCY_STREAM;
+    Rng::for_chunk(world_seed, salt, pos).chance(self.frequency)
   }
 }
 
@@ -163,6 +213,7 @@ fn offset_i32(draw: u32) -> i32 {
 #[cfg(test)]
 mod tests {
   use super::{biome_allowed, StructureSet, IGLOO, IGLOO_BIOMES};
+  use crate::spread::Spread;
   use haiku_content::{Biome, Content};
   use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng};
   use haiku_world::{Chunk, ChunkRegion, World};
@@ -296,5 +347,61 @@ mod tests {
     assert!(IGLOO_BIOMES.contains(&Biome::SnowySlopes));
     assert!(!IGLOO_BIOMES.contains(&Biome::IceSpikes));
     assert!(!IGLOO_BIOMES.contains(&Biome::FrozenPeaks));
+  }
+
+  #[test]
+  fn r351_triangular_candidates_stay_in_their_region() {
+    let set =
+      StructureSet::new(80, 20, 60_000).with_spread(Spread::Triangular);
+    for region in regions(4) {
+      let c = set.candidate(7, region);
+      assert_eq!(set.region_of(c), region, "candidate of {region:?}");
+      let dx = c.x - region.x * set.spacing;
+      assert!((0..60).contains(&dx), "x offset {dx} in {region:?}");
+    }
+  }
+
+  #[test]
+  fn r351_frequency_places_fewer_than_spacing_alone() {
+    let set = StructureSet::new(32, 8, 60_000).with_frequency(0.2);
+    let mut candidates = 0;
+    let mut kept = 0;
+    for region in regions(8) {
+      let c = set.candidate(7, region);
+      candidates += 1;
+      if set.passes_frequency(7, c) {
+        kept += 1;
+      }
+    }
+    assert_eq!(candidates, 256, "one candidate per region");
+    assert!(kept > 0, "a 0.2 frequency kept no candidate");
+    assert!(kept < candidates, "the frequency kept every candidate");
+  }
+
+  #[test]
+  fn r351_frequency_of_one_keeps_every_candidate() {
+    let set = StructureSet::new(32, 8, 60_000);
+    for region in regions(4) {
+      let c = set.candidate(7, region);
+      assert!(set.passes_frequency(7, c), "candidate {c:?} dropped");
+    }
+  }
+
+  #[test]
+  fn r351_frequency_roll_is_deterministic_per_seed_and_chunk() {
+    let set = StructureSet::new(32, 8, 60_000).with_frequency(0.5);
+    for z in -20..20 {
+      for x in -20..20 {
+        let pos = ChunkPos::new(x, z);
+        let first = set.passes_frequency(9, pos);
+        assert_eq!(first, set.passes_frequency(9, pos), "at {pos:?}");
+      }
+    }
+  }
+
+  #[test]
+  #[should_panic(expected = "frequency must be in (0, 1]")]
+  fn r351_frequency_above_one_is_refused() {
+    StructureSet::new(32, 8, 60_000).with_frequency(1.5);
   }
 }

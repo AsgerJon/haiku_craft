@@ -1,10 +1,12 @@
 //! Spec 6.11, 8.2.10 (L2773-L2776)(L3460-L3463)(L4692): expected rows
-//! 14.
+//! 19.
 //!
 //! Kinds: Bucket (16); WaterBucket, LavaBucket, MilkBucket (stack 1, craft
 //! remainder Bucket (L2389)); PowderSnowBucket (stack 1, no remainder, as
-//! L2389 names only the other three); and `SpawnEgg(m)` for the 8
-//! `MobKind`s (`ItemUse::SpawnEgg`); TotemOfUndying (stack 1, Uncommon).
+//! L2389 names only the other three); and `SpawnEgg(m)` for the 12
+//! `MobKind`s (`ItemUse::SpawnEgg`), the Villager egg of R430 and the
+//! Wolf, Cat, and Horse eggs of R433 included; TotemOfUndying (stack 1,
+//! Uncommon); and Saddle (stack 1, R433).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -142,6 +144,51 @@ pub(crate) const UTILITY: &[ItemRow] = &[
     name: "spider_spawn_egg",
     display_name: "Spider Spawn Egg",
     use_kind: ItemUse::SpawnEgg(MobKind::Spider),
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Villager Spawn Egg (R430). The Faithful pack has
+  // item/villager_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Villager),
+    name: "villager_spawn_egg",
+    display_name: "Villager Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Villager),
+    ..ItemRow::BASE
+  },
+  // [L2367][L2590] Saddle, stack 1: equips a mount (R433). Its recipe
+  // (L2825) is a gap, and the loot that holds it is a gap (R357).
+  ItemRow {
+    kind: ItemKind::Saddle,
+    name: "saddle",
+    display_name: "Saddle",
+    max_stack: 1,
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Wolf Spawn Egg (R433). The Faithful pack has
+  // item/wolf_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Wolf),
+    name: "wolf_spawn_egg",
+    display_name: "Wolf Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Wolf),
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Cat Spawn Egg (R433). The Faithful pack has
+  // item/cat_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Cat),
+    name: "cat_spawn_egg",
+    display_name: "Cat Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Cat),
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Horse Spawn Egg (R433). The Faithful pack has
+  // item/horse_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Horse),
+    name: "horse_spawn_egg",
+    display_name: "Horse Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Horse),
     ..ItemRow::BASE
   },
 ];

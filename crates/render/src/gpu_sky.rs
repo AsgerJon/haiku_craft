@@ -672,6 +672,8 @@ mod tests {
         colours: (SHOT_SKY, SHOT_FOG),
         partial: 0.0,
         size: (SHOT_WIDTH, SHOT_HEIGHT),
+        plain: false,
+        end_sky: false,
       };
       sky.set_fancy_clouds(fancy);
       let gpu = render_gpu(&device, &mut sky, &input)?;

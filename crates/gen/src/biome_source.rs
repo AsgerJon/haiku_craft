@@ -1291,7 +1291,7 @@ mod tests {
               let t = f64::from(ti) / 10.0;
               let h = f64::from(hi) / 10.0;
               let biome = s.biome(&climate(t, h, c, e, r));
-              let index = Biome::ALL
+              let index = Biome::overworld()
                 .iter()
                 .position(|&b| b == biome)
                 .expect("Biome::ALL lists every variant");
@@ -1301,7 +1301,7 @@ mod tests {
         }
       }
     }
-    let missing: Vec<&str> = Biome::ALL
+    let missing: Vec<&str> = Biome::overworld()
       .iter()
       .enumerate()
       .filter(|&(i, _)| !seen[i])
@@ -1329,13 +1329,13 @@ mod tests {
         depth: 0.0,
       };
       let biome = s.biome(&c);
-      let index = Biome::ALL
+      let index = Biome::overworld()
         .iter()
         .position(|&b| b == biome)
         .expect("Biome::ALL lists every variant");
       seen[index] = true;
     }
-    let missing: Vec<&str> = Biome::ALL
+    let missing: Vec<&str> = Biome::overworld()
       .iter()
       .enumerate()
       .filter(|&(i, _)| !seen[i])
@@ -1388,7 +1388,7 @@ mod tests {
   #[test]
   fn stage_a_fold_covers_each_variant_once() {
     let selected: Vec<Biome> = ORIGINAL.to_vec();
-    let variants: Vec<Biome> = Biome::ALL
+    let variants: Vec<Biome> = Biome::overworld()
       .into_iter()
       .filter(|b| !selected.contains(b))
       .collect();

@@ -6,15 +6,17 @@
 
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use haiku_audio::Audio;
 use haiku_content::Content;
 use haiku_core::{
   mix64, ChunkPos, Rgb, Rng, VersionInfo, WorldSeed, TICK_MILLIS,
 };
 use haiku_gen::Generator;
 use haiku_items::{ClickAction, Hand, Menu, SlotRef};
-use haiku_player::{GameMode, Perspective, PlayerInput};
+use haiku_player::{GameMode, MainHand, Perspective, PlayerInput};
 use haiku_save::{
   LevelData, SaveError, SaveLayout, VersionCheck, WorldSave, WorldSummary,
 };
@@ -160,14 +162,20 @@ pub struct Game {
   pub(crate) config: GameConfig,
   /// The catalog every world reads.
   pub(crate) content: &'static Content,
+  /// The sound handle, given to each session (R380). It is the one the
+  /// app opened, so the device stays open for the whole run.
+  pub(crate) audio: Rc<Audio>,
   /// The key bindings (12.10.1).
   pub(crate) bindings: KeyBindings,
   /// The chat history and the input line (12.7).
   pub(crate) chat: Chat,
   /// The open world, if any.
   pub(crate) session: Option<Session>,
-  /// Counts the worlds opened, so the app can tell a new world (R139).
+  /// Counts the worlds opened and the dimension changes, so the app can
+  /// tell a new world (R139, R249).
   session_serial: u64,
+  /// The session's dimension change count last seen (R249).
+  seen_travels: u64,
   /// Whether the renderer has built every section in range, which the
   /// loading screen waits for (R139).
   terrain_built: bool,
@@ -247,7 +255,9 @@ pub struct Game {
 
 impl Game {
   /// A game with the options of `config.game_dir` (missing file: the
-  /// defaults). The title screen is open.
+  /// defaults). The title screen is open. `audio` is the sound handle
+  /// every session plays its events through (R380); a headless run gives
+  /// `Audio::silent()`.
   ///
   /// # Errors
   ///
@@ -256,6 +266,7 @@ impl Game {
   pub fn new(
     config: GameConfig,
     content: &'static Content,
+    audio: Audio,
   ) -> Result<Game, GameError> {
     config.validate()?;
     let mut bindings = KeyBindings::new();
@@ -265,10 +276,12 @@ impl Game {
       settings,
       config,
       content,
+      audio: Rc::new(audio),
       bindings,
       chat: Chat::new(),
       session: None,
       session_serial: 0,
+      seen_travels: 0,
       terrain_built: true,
       terrain_progress: 0.0,
       screens: vec![Screen::Title {
@@ -519,6 +532,7 @@ impl Game {
         self.session.as_ref().map(|s| s.world.difficulty),
         self.max_gui_scale,
       ),
+      Screen::Skin => layout.skin(&self.settings),
       Screen::Controls { scroll, listening } => {
         layout.controls(&self.settings, &self.bindings, *scroll, *listening)
       }
@@ -739,6 +753,8 @@ impl Game {
       rules: GameRules::new(),
       last_played_ms: 0,
       version_history: Vec::new(),
+      dimension: haiku_core::DimensionId::Overworld,
+      portals: Vec::new(),
     };
     let layout = self.save_layout();
     let folder = match &options.folder {
@@ -915,10 +931,13 @@ impl Game {
       old.close()?;
     }
     let threads = self.config.gen_threads;
-    let mut session = Session::create(save, level, self.content, threads)?;
+    let audio = Rc::clone(&self.audio);
+    let mut session =
+      Session::create(save, level, self.content, threads, audio)?;
     session.render_distance = self.settings.render_distance;
     self.session = Some(session);
     self.session_serial += 1;
+    self.seen_travels = 0;
     self.held_key = None;
     self.screens.clear();
     self.screens.push(Screen::Loading {
@@ -976,6 +995,7 @@ impl Game {
   /// screen closes once the spawn terrain is ready, and the death screen
   /// opens and closes with the death.
   fn sync_screens(&mut self) -> Result<(), GameError> {
+    self.sync_travel();
     let Some(session) = self.session.as_ref() else {
       return Ok(());
     };
@@ -1034,6 +1054,30 @@ impl Game {
       self.screens.pop();
     }
     self.sync_pause()
+  }
+
+  /// Shows the loading screen when the player changed dimension, and
+  /// counts the change as a new world for the renderer, whose meshes
+  /// belong to the old dimension (R249).
+  fn sync_travel(&mut self) {
+    let Some(session) = self.session.as_ref() else {
+      return;
+    };
+    let travels = session.travels();
+    if travels == self.seen_travels {
+      return;
+    }
+    self.seen_travels = travels;
+    self.session_serial += 1;
+    self.screens.retain(|s| !matches!(s, Screen::Container));
+    let loading =
+      matches!(self.screens.last(), Some(Screen::Loading { .. }));
+    if !loading {
+      self.screens.push(Screen::Loading {
+        status: LOADING_TERRAIN.to_string(),
+        progress: 0.0,
+      });
+    }
   }
 
   /// Builds the input of one tick. Consumes the mouse counts, applies
@@ -1345,6 +1389,9 @@ impl Game {
   fn close_container(&mut self) -> Result<(), GameError> {
     if let Some(session) = self.session.as_mut() {
       if let Some(mut menu) = session.player.menu.take() {
+        if let Some((trader, list)) = menu.take_trade() {
+          session.entities.set_trades(trader, list);
+        }
         let rest = menu.close(&mut session.player.inventory, self.content);
         let at = session.player.body.pos;
         session.entities.drop_stacks(at, rest, &mut session.rng);
@@ -1537,6 +1584,7 @@ impl Game {
             scroll: 0,
             listening: None,
           }),
+          1 => self.push(Screen::Skin),
           _ => self.pop(),
         }
       }
@@ -1551,6 +1599,17 @@ impl Game {
         }
         2 => {
           self.bindings.reset();
+          Ok(())
+        }
+        _ => self.pop(),
+      },
+      // Index 0 flips the main hand between Right and Left (R211, own).
+      Screen::Skin => match index {
+        0 => {
+          self.settings.main_hand = match self.settings.main_hand {
+            MainHand::Right => MainHand::Left,
+            MainHand::Left => MainHand::Right,
+          };
           Ok(())
         }
         _ => self.pop(),
@@ -1950,6 +2009,7 @@ fn pauses_world(screen: &Screen) -> bool {
       | Screen::WorldOptions
       | Screen::Options
       | Screen::Controls { .. }
+      | Screen::Skin
       | Screen::ConfirmQuit
   )
 }

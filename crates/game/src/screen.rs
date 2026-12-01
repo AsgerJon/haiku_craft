@@ -80,6 +80,8 @@ pub enum Screen {
     /// The action waiting for a key press, if any.
     listening: Option<Action>,
   },
+  /// The Skin menu, where the main hand is chosen (R211).
+  Skin,
   /// The death screen (12.3.2).
   Death {
     /// The experience points at death, shown as the score.

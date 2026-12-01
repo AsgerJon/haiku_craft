@@ -87,7 +87,11 @@ pub(crate) struct BlockRow {
   pub collision: CollisionRule,
   /// Light opacity of the full-shape states (Spec 1.7.1).
   pub opacity: u8,
-  /// Light emitted, only while lit when the block has `Lit` (L1500).
+  /// Light emitted, only while lit when the block has `Lit` (L1500). A
+  /// `Candle` model emits this per candle (L1735, R236). A `SeaPickle`
+  /// emits this for one pickle, 3 more per extra pickle, and only while
+  /// it holds water (L1734, R238). A block with `Charges` (the Respawn
+  /// Anchor) emits this times its charge divided by 4 (L1725, R240).
   pub light: u8,
   /// Row flags only (`StateFlags::ROW_FLAGS`).
   pub flags: StateFlags,

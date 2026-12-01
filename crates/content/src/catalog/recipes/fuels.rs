@@ -34,13 +34,25 @@ pub(crate) const FUELS: &[FuelRow] = &[
     ))),
     ticks: 16000,
   },
+  // [L2909] Dried Kelp Block burns 4001 ticks. R400 lifts the gap that
+  // crates/content/README.md named.
+  FuelRow {
+    item: IngredientRow::Item(ItemKind::Block(BlockKind::DriedKelpBlock)),
+    ticks: 4001,
+  },
+  // [L2910] Blaze Rod burns 2400 ticks. R79 and R197 held it back; R257
+  // adds it on the user's request. Blaze Powder is no furnace fuel (L2926).
+  FuelRow {
+    item: IngredientRow::Item(ItemKind::BlazeRod),
+    ticks: 2400,
+  },
   // [L2911] Coal and Charcoal burn 1600 ticks.
   FuelRow {
     item: IngredientRow::Tag(ItemTag::Coals),
     ticks: 1600,
   },
   // [L2914] Wooden sword, shovel, pickaxe, axe, and hoe burn 200 ticks.
-  // Doors, signs, and spear have no variant.
+  // The spear has no variant. Signs follow below (R374).
   FuelRow {
     item: IngredientRow::AnyOf(&[
       ItemKind::Tool(ToolKind::Sword, ToolMaterial::Wood),
@@ -52,8 +64,9 @@ pub(crate) const FUELS: &[FuelRow] = &[
     ticks: 200,
   },
   // [L2915] Wooden planks, logs, stripped logs and wood, bookshelves,
-  // chests, crafting table, ladder, fences, fence gates, and stairs burn
-  // 300 ticks, for each wood type. Other members have no variant.
+  // chests, trapped chests (R242), barrels, composters (R231), lecterns
+  // (R246), crafting table, ladder, fences, fence gates, and stairs burn 300
+  // ticks, for each wood type. Other members have no variant.
   FuelRow {
     item: IngredientRow::AnyOf(&[
       ItemKind::Block(BlockKind::Planks(WoodType::Oak)),
@@ -108,6 +121,10 @@ pub(crate) const FUELS: &[FuelRow] = &[
       ItemKind::Block(BlockKind::StrippedWood(WoodType::Poplar)),
       ItemKind::Block(BlockKind::Bookshelf),
       ItemKind::Block(BlockKind::Chest),
+      ItemKind::Block(BlockKind::TrappedChest),
+      ItemKind::Block(BlockKind::Barrel),
+      ItemKind::Block(BlockKind::Composter),
+      ItemKind::Block(BlockKind::Lectern),
       ItemKind::Block(BlockKind::CraftingTable),
       ItemKind::Block(BlockKind::Ladder),
       ItemKind::Block(BlockKind::Fence(WoodType::Oak)),
@@ -140,6 +157,15 @@ pub(crate) const FUELS: &[FuelRow] = &[
       ItemKind::Block(BlockKind::WoodStairs(WoodType::PaleOak)),
       ItemKind::Block(BlockKind::WoodStairs(WoodType::Mangrove)),
       ItemKind::Block(BlockKind::WoodStairs(WoodType::Poplar)),
+      // [L2915] The bamboo forms (R207): planks, the block and its
+      // stripped form, fence, gate, stairs, and mosaic.
+      ItemKind::Block(BlockKind::Planks(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::Log(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::Fence(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::FenceGate(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::WoodStairs(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::BambooMosaic),
     ]),
     ticks: 300,
   },
@@ -153,8 +179,8 @@ pub(crate) const FUELS: &[FuelRow] = &[
     item: IngredientRow::Item(ItemKind::Block(BlockKind::MangroveRoots)),
     ticks: 300,
   },
-  // [L2918] Wooden slabs burn 150 ticks; bamboo mosaic slab has no
-  // variant.
+  // [L2918] Wooden slabs burn 150 ticks, the bamboo slab and the bamboo
+  // mosaic slab included (R207).
   FuelRow {
     item: IngredientRow::AnyOf(&[
       ItemKind::Block(BlockKind::WoodSlab(WoodType::Oak)),
@@ -167,12 +193,14 @@ pub(crate) const FUELS: &[FuelRow] = &[
       ItemKind::Block(BlockKind::WoodSlab(WoodType::PaleOak)),
       ItemKind::Block(BlockKind::WoodSlab(WoodType::Mangrove)),
       ItemKind::Block(BlockKind::WoodSlab(WoodType::Poplar)),
+      ItemKind::Block(BlockKind::WoodSlab(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::BambooMosaicSlab),
     ]),
     ticks: 150,
   },
   // [L2919] Saplings, Stick, Dead Bush, dry grass (Short and Tall Dry
   // Grass, L1687), and Leaf Litter burn 100 ticks. Mangrove Propagule is
-  // the Mangrove sapling; Azalea has no variant.
+  // the Mangrove sapling. Azalea and Flowering Azalea join them (R218).
   FuelRow {
     item: IngredientRow::AnyOf(&[
       ItemKind::Block(BlockKind::Sapling(WoodType::Oak)),
@@ -190,13 +218,142 @@ pub(crate) const FUELS: &[FuelRow] = &[
       ItemKind::Block(BlockKind::ShortDryGrass),
       ItemKind::Block(BlockKind::TallDryGrass),
       ItemKind::Block(BlockKind::LeafLitter),
+      ItemKind::Block(BlockKind::Azalea),
+      ItemKind::Block(BlockKind::FloweringAzalea),
     ]),
     ticks: 100,
   },
-  // [L2920] Bowl burns 100 ticks; wooden buttons have no variant.
+  // [L2920] Bowl burns 100 ticks.
   FuelRow {
     item: IngredientRow::Item(ItemKind::Bowl),
     ticks: 100,
+  },
+  // [L2920] Wooden buttons burn 100 ticks, for each wood type (R301).
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Oak)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Spruce)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Birch)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Jungle)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Acacia)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Cherry)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::DarkOak)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::PaleOak)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Mangrove)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Poplar)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Crimson)),
+      ItemKind::Block(BlockKind::WoodButton(WoodType::Warped)),
+    ]),
+    ticks: 100,
+  },
+  // [L2914] Wooden doors burn 200 ticks, for each wood type (R372). APPROX:
+  // Crimson and Warped are included, as the wooden buttons and pressure
+  // plates include them (R301, R302), though L2915 calls them not wooden.
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Oak)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Spruce)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Birch)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Jungle)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Acacia)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Cherry)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::DarkOak)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::PaleOak)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Mangrove)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Poplar)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Crimson)),
+      ItemKind::Block(BlockKind::WoodDoor(WoodType::Warped)),
+    ]),
+    ticks: 200,
+  },
+  // [L2914] Wooden signs burn 200 ticks, for each wood type (R374).
+  // APPROX: Crimson and Warped are included, as the wooden doors are
+  // (R372), though L2915 calls them not wooden.
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Oak)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Spruce)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Birch)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Jungle)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Acacia)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Cherry)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::DarkOak)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::PaleOak)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Mangrove)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Poplar)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Crimson)),
+      ItemKind::Block(BlockKind::WoodSign(WoodType::Warped)),
+    ]),
+    ticks: 200,
+  },
+  // [L2913] Hanging signs burn 800 ticks, for each wood type (R374).
+  // APPROX: Crimson and Warped are included, as for the signs above.
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Oak)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Spruce)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Birch)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Jungle)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Acacia)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Cherry)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::DarkOak)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::PaleOak)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Mangrove)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Poplar)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Crimson)),
+      ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Warped)),
+    ]),
+    ticks: 800,
+  },
+  // [L2915] Wooden trapdoors burn 300 ticks, for each wood type (R373).
+  // APPROX: Crimson and Warped are included, as the wooden pressure plates
+  // include them (R302), though L2915 names trapdoors among wooden items.
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Oak)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Spruce)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Birch)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Jungle)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Acacia)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Cherry)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::DarkOak)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::PaleOak)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Mangrove)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Poplar)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Crimson)),
+      ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Warped)),
+    ]),
+    ticks: 300,
+  },
+  // [L2915] Wooden pressure plates burn 300 ticks, for each wood type
+  // (R302).
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Oak)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Spruce)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Birch)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Jungle)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Acacia)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Cherry)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::DarkOak)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::PaleOak)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Mangrove)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Poplar)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Crimson)),
+      ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Warped)),
+    ]),
+    ticks: 300,
+  },
+  // [L2915] The Daylight Detector burns 300 ticks (R306).
+  FuelRow {
+    item: IngredientRow::Item(ItemKind::Block(BlockKind::DaylightDetector)),
+    ticks: 300,
   },
   // [L2921] Wool blocks (all 16 colours) burn 100 ticks.
   FuelRow {
@@ -228,6 +385,12 @@ pub(crate) const FUELS: &[FuelRow] = &[
       ItemKind::Block(BlockKind::WoolSlab(DyeColor::Red)),
       ItemKind::Block(BlockKind::WoolSlab(DyeColor::Black)),
     ]),
+    ticks: 50,
+  },
+  // [L2924] Scaffolding burns 50 ticks (R230). Bamboo, the other member,
+  // is the stalk (L2046), which is not built.
+  FuelRow {
+    item: IngredientRow::Item(ItemKind::Block(BlockKind::Scaffolding)),
     ticks: 50,
   },
 ];

@@ -14,6 +14,7 @@ use haiku_core::Vec3;
 use haiku_player::{Body, BodyParams, Player};
 use haiku_world::World;
 
+use crate::entity_event::EntityEvent;
 use crate::item_entity::{
   ground_scale, hazard_at, step_fall, AIR_DRAG, HAZARD_DAMAGE,
 };
@@ -161,13 +162,15 @@ impl ExperienceOrb {
   /// Takes one tick of the orb and returns true when it is removed.
   ///
   /// Order: lifetime, hazards, drift toward and collection by the
-  /// player, then motion.
+  /// player, then motion. A collection pushes
+  /// `EntityEvent::ExperiencePickedUp` into `events` (R380).
   pub(crate) fn tick(
     &mut self,
     body: &mut Body,
     age: u32,
     w: &World,
     player: &mut Player,
+    events: &mut Vec<EntityEvent>,
   ) -> bool {
     if age >= LIFETIME_TICKS {
       return true;
@@ -189,6 +192,7 @@ impl ExperienceOrb {
       }
       if body.aabb().intersects(&player.body.aabb()) {
         player.experience.add_points(self.value);
+        events.push(EntityEvent::ExperiencePickedUp { points: self.value });
         return true;
       }
     }
@@ -208,7 +212,24 @@ impl ExperienceOrb {
 
 #[cfg(test)]
 mod tests {
-  use super::ExperienceOrb;
+  use super::*;
+  use haiku_content::Content;
+  use haiku_core::Rng;
+  use haiku_player::GameMode;
+
+  #[test]
+  fn r380_a_collected_orb_reports_its_points() {
+    let content = Content::get();
+    let world = World::new(1, Rng::new(1), content);
+    let mut player =
+      Player::new(Vec3::new(0.0, 0.0, 0.0), GameMode::Survival, content);
+    let mut body = Body::new(player.body.pos, ExperienceOrb::body_params());
+    let mut orb = ExperienceOrb::new(7);
+    let mut events = Vec::new();
+    let removed = orb.tick(&mut body, 0, &world, &mut player, &mut events);
+    assert!(removed, "an orb on the player is collected");
+    assert_eq!(events, vec![EntityEvent::ExperiencePickedUp { points: 7 }]);
+  }
 
   #[test]
   fn split_sums_to_the_points() {

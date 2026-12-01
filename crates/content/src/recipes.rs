@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+pub(crate) mod brewing_book;
+pub(crate) mod brewing_row;
 pub(crate) mod cooking_book;
 pub(crate) mod cooking_kind;
 pub(crate) mod cooking_recipe;

@@ -8,32 +8,37 @@ use std::collections::{BTreeMap, HashSet};
 
 use haiku_content::{
   BlockKind, BlockStateId, Content, DamageSource, DamageType, DecodeContext,
-  ItemKind, LootItem, MobKind, SpawnCategory,
+  ItemKind, LootItem, MobKind, SpawnCategory, ThrownKind,
 };
 use haiku_core::{
   Aabb, BinReader, BinWriter, BlockPos, ChunkPos, CodecError, EntityId, Rng,
   Vec3,
 };
-use haiku_items::{Hand, ItemStack};
+use haiku_items::{Hand, ItemStack, TradeList};
 use haiku_player::{
   Body, EntityTarget, GameMode, HurtOutcome, MeleeHit, Player,
 };
-use haiku_world::{Difficulty, ExplosionPlan, World};
+use haiku_world::{
+  BlockHit, Difficulty, ExplosionPlan, SetBlockFlags, World,
+};
 
-use crate::arrow::{Arrow, FLAME_TICKS};
+use crate::arrow::{Arrow, ARROW_RULES, FLAME_TICKS};
+use crate::ender_pearl::{EnderPearl, PearlStep, ARRIVAL_DAMAGE};
 use crate::entity::Entity;
 use crate::entity_event::EntityEvent;
 use crate::entity_kind::EntityKind;
+use crate::projectile::{fly, FlightStep};
 use crate::experience_orb::{ExperienceOrb, GROUP_LIMIT, SCAN_INTERVAL};
 use crate::falling_block::FallingBlock;
-use crate::item_entity::ItemEntity;
+use crate::item_entity::{kind_at, ItemEntity};
 use crate::kill_context::KillContext;
 use crate::lightning_bolt::{LightningBolt, DAMAGE, FIRE_TICKS};
-use crate::mob::Mob;
+use crate::mob::{Mob, HORSE_TEMPER_MAX};
 use crate::mob_tick_context::MobTickContext;
 use crate::primed_tnt::PrimedTnt;
 use crate::spawn_reason::SpawnReason;
 use crate::summon_error::SummonError;
+use crate::thrown::{Thrown, WIND_CHARGE_RADIUS};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -63,6 +68,41 @@ const CANDIDATE_RADIUS: f64 = 3.0;
 /// Durability one use of flint and steel, or of shears, costs (L2113).
 const USE_WEAR: u16 = 1;
 
+/// Odds that a thrown Egg hatches a Chicken: 1 in 8 (L3842, inferred from
+/// the constant 8; R367).
+const HATCH_ROLL: u32 = 8;
+
+/// Odds that a hatch makes four Chickens rather than one: 1 in 32 (L3842,
+/// inferred from the constant 32; R367).
+const FOUR_ROLL: u32 = 32;
+
+/// Fewest experience points an Experience Bottle releases (APPROX: the
+/// spec gives no amount, so 3 to 11 is ours, as the game's usual spread).
+const BOTTLE_XP_MIN: u32 = 3;
+
+/// The spread of an Experience Bottle's points: 9 values from the minimum,
+/// so 3 to 11 (APPROX, as `BOTTLE_XP_MIN`).
+const BOTTLE_XP_SPAN: u32 = 9;
+
+/// Knockback of a Snowball's hit, in blocks per tick (APPROX: the spec
+/// gives knockback but no strength, own).
+const SNOWBALL_KNOCKBACK: f64 = 0.4;
+
+/// Push of a Wind Charge's burst at its centre, in blocks per tick
+/// (APPROX: the spec gives the radius and no strength, own). It falls to
+/// 0 at the radius.
+const WIND_PUSH: f64 = 1.0;
+
+/// Widest gap between two lovers that breed, in blocks (APPROX: the spec
+/// says only "close to each other", so 8 blocks is ours, R432).
+const BREED_RANGE: f64 = 8.0;
+
+/// Fewest experience points a breeding gives (L3611).
+const BREED_XP_MIN: i32 = 1;
+
+/// Most experience points a breeding gives (L3611).
+const BREED_XP_MAX: i32 = 7;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -84,6 +124,9 @@ pub struct EntityStore {
   dirty: HashSet<ChunkPos>,
   /// The next id to hand out; ids start at 1 (architecture 4.5).
   next_id: u32,
+  /// Events that hurts raised outside `tick`, handed on by `take_events`
+  /// or by the next tick (R386).
+  pending: Vec<EntityEvent>,
 }
 
 // --------------------------------------------------------------------------
@@ -99,6 +142,7 @@ impl EntityStore {
       reasons: BTreeMap::new(),
       dirty: HashSet::new(),
       next_id: 1,
+      pending: Vec::new(),
     }
   }
 
@@ -185,6 +229,35 @@ impl EntityStore {
     let mut body = Body::new(pos, Arrow::body_params());
     body.velocity = velocity;
     self.add(EntityKind::Arrow(arrow), body, None)
+  }
+
+  /// Adds a thrown ender pearl that flies at `velocity` from `pos`
+  /// (L3843). Its owner is the player, who it teleports on arrival.
+  ///
+  /// # Panics
+  ///
+  /// When the id counter would pass `u32::MAX`.
+  pub fn shoot_pearl(&mut self, pos: Vec3, velocity: Vec3) -> EntityId {
+    let mut body = Body::new(pos, EnderPearl::body_params());
+    body.velocity = velocity;
+    self.add(EntityKind::EnderPearl(EnderPearl::thrown()), body, None)
+  }
+
+  /// Adds a thrown item of `kind` that flies at `velocity` from `pos`
+  /// (R367). The player owns it, since the player is the only thrower.
+  ///
+  /// # Panics
+  ///
+  /// When the id counter would pass `u32::MAX`.
+  pub fn shoot_thrown(
+    &mut self,
+    kind: ThrownKind,
+    pos: Vec3,
+    velocity: Vec3,
+  ) -> EntityId {
+    let mut body = Body::new(pos, Thrown::body_params(kind));
+    body.velocity = velocity;
+    self.add(EntityKind::Thrown(Thrown::new(kind)), body, None)
   }
 
   /// Adds a dropped item stack that flies at `velocity` from `pos`.
@@ -349,6 +422,53 @@ impl EntityStore {
       .collect()
   }
 
+  /// The ids of the item entities whose box overlaps `area`, in id order
+  /// (R308). A hopper takes its items from these.
+  pub fn item_ids_in(&self, area: Aabb) -> Vec<EntityId> {
+    self
+      .entities
+      .iter()
+      .filter(|(_, e)| matches!(e.kind, EntityKind::Item(_)))
+      .filter(|(_, e)| e.body.aabb().intersects(&area))
+      .map(|(&id, _)| id)
+      .collect()
+  }
+
+  /// Takes one item from the item entity `id` (R308). Its stack gives one
+  /// item up, and the entity is removed when that item was the last one.
+  /// Returns `None` when `id` is not an item entity. The chunk is marked
+  /// dirty, since the stack changed.
+  pub fn take_one_item(&mut self, id: EntityId) -> Option<ItemStack> {
+    let entity = self.entities.get_mut(&id)?;
+    let chunk = entity.chunk();
+    let EntityKind::Item(item) = &mut entity.kind else {
+      return None;
+    };
+    let last = item.stack.count == 1;
+    let one = if last {
+      item.stack.clone()
+    } else {
+      item.stack.split(1)
+    };
+    if last {
+      self.remove(id);
+    } else {
+      self.dirty.insert(chunk);
+    }
+    Some(one)
+  }
+
+  /// The box of every entity, in id order, with whether it is a living
+  /// mob. Items, projectiles, and the other non-mob entities are not living
+  /// (R302: a stone pressure plate ignores them).
+  pub fn occupant_boxes(&self) -> Vec<(Aabb, bool)> {
+    self
+      .entities
+      .values()
+      .map(|e| (e.body.aabb(), is_living_mob(e)))
+      .collect()
+  }
+
   /// Whether a hostile living mob overlaps `area` (Spec 9.8.2).
   pub fn monsters_near(&self, area: Aabb) -> bool {
     self.entities.values().any(|e| {
@@ -381,6 +501,7 @@ impl EntityStore {
     let EntityKind::Mob(mob) = &mut entity.kind else {
       return None;
     };
+    let kind = mob.kind;
     let outcome = mob.hurt(src, amount, content)?;
     let mut loot = Vec::new();
     let mut xp = 0;
@@ -390,9 +511,14 @@ impl EntityStore {
       xp = mob.experience(kill, content, ctx.rng);
     }
     self.dirty.insert(BlockPos::containing(pos).chunk());
+    // R386: a blow that dealt health plays the mob's hurt voice, and a
+    // killing blow plays its death voice instead (APPROX).
     if outcome.killed {
       self.drop_stacks(pos, loot, ctx.rng);
       self.drop_xp(pos, xp);
+      self.pending.push(EntityEvent::MobDied { kind, pos });
+    } else if outcome.dealt > 0.0 {
+      self.pending.push(EntityEvent::MobHurt { kind, pos });
     }
     Some(outcome)
   }
@@ -400,7 +526,9 @@ impl EntityStore {
   /// Applies a player's melee hit to the mob `id` and pushes it back.
   ///
   /// The push runs from the player toward the mob, as a player's
-  /// knockback does (L4736). Returns None as `hurt` does.
+  /// knockback does (L4736). The Smite and Bane of Arthropods points
+  /// for the mob's kind are added to the damage (R335). Returns None as
+  /// `hurt` does.
   ///
   /// # Panics
   ///
@@ -411,7 +539,14 @@ impl EntityStore {
     hit: &MeleeHit,
     ctx: &mut MobTickContext<'_>,
   ) -> Option<HurtOutcome> {
-    let outcome = self.hurt(id, &hit.source, hit.damage, ctx)?;
+    let bonus = match self.entities.get(&id).map(|e| &e.kind) {
+      Some(EntityKind::Mob(mob)) => {
+        let def = self.content.mob(mob.kind);
+        hit.victim_bonus(def.undead, def.arthropod)
+      }
+      _ => 0.0,
+    };
+    let outcome = self.hurt(id, &hit.source, hit.damage + bonus, ctx)?;
     let from = ctx.player.body.pos;
     if let Some(entity) = self.entities.get_mut(&id) {
       let dx = entity.body.pos.x - from.x;
@@ -463,6 +598,174 @@ impl EntityStore {
         true
       }
       None => false,
+    }
+  }
+
+  /// Feeds the animal `id` the item in `hand` when that item is one of
+  /// its breeding foods (Spec 8.5.1; R432) or, for a horse, one of its
+  /// feeding foods (Spec 8.5.3; R433). The food is used up when it takes
+  /// effect and is kept when nothing happens. Returns whether the animal
+  /// took it.
+  ///
+  /// # Panics
+  ///
+  /// When the held item is not in its slot, which cannot happen.
+  pub fn feed(
+    &mut self,
+    id: EntityId,
+    hand: Hand,
+    ctx: &mut MobTickContext<'_>,
+  ) -> bool {
+    let content = self.content;
+    let Some(food) =
+      ctx.player.inventory.hand(hand).map(|s| s.def(content).kind)
+    else {
+      return false;
+    };
+    let slot = ctx.player.inventory.hand_mut(hand);
+    let Some(entity) = self.entities.get_mut(&id) else {
+      return false;
+    };
+    let chunk = entity.chunk();
+    let EntityKind::Mob(mob) = &mut entity.kind else {
+      return false;
+    };
+    if mob.health <= 0.0 {
+      return false;
+    }
+    let foods = content.mob(mob.kind).breed_foods;
+    if !mob.feed_horse(food) && !mob.feed(food, foods) {
+      return false;
+    }
+    eat_one(slot);
+    self.dirty.insert(chunk);
+    true
+  }
+
+  /// Uses the item in `hand` to tame the animal `id` (Spec 8.5.2; R433).
+  /// A wolf takes a bone and a cat takes raw fish, one use each. Each use
+  /// uses one item, even when the roll fails. Returns whether the animal
+  /// took the use, which is false for a tamed animal or a wrong item.
+  ///
+  /// # Panics
+  ///
+  /// When the held item is not in its slot, which cannot happen.
+  pub fn tame(
+    &mut self,
+    id: EntityId,
+    hand: Hand,
+    ctx: &mut MobTickContext<'_>,
+  ) -> bool {
+    let content = self.content;
+    let Some(food) =
+      ctx.player.inventory.hand(hand).map(|s| s.def(content).kind)
+    else {
+      return false;
+    };
+    let slot = ctx.player.inventory.hand_mut(hand);
+    let Some(entity) = self.entities.get_mut(&id) else {
+      return false;
+    };
+    let chunk = entity.chunk();
+    let EntityKind::Mob(mob) = &mut entity.kind else {
+      return false;
+    };
+    if mob.health <= 0.0 || mob.tamed {
+      return false;
+    }
+    let Some(rule) = content.mob(mob.kind).tame.as_ref() else {
+      return false;
+    };
+    if !rule.foods.contains(&food) {
+      return false;
+    }
+    let roll = ctx.rng.below(rule.one_in);
+    eat_one(slot);
+    mob.try_tame(rule, roll);
+    self.dirty.insert(chunk);
+    true
+  }
+
+  /// Puts the saddle in `hand` on the horse `id` (Spec 8.5.4; R433). The
+  /// saddle is used up. Returns whether the horse took it.
+  ///
+  /// # Panics
+  ///
+  /// When the held item is not in its slot, which cannot happen.
+  pub fn saddle(
+    &mut self,
+    id: EntityId,
+    hand: Hand,
+    ctx: &mut MobTickContext<'_>,
+  ) -> bool {
+    let content = self.content;
+    let Some(item) =
+      ctx.player.inventory.hand(hand).map(|s| s.def(content).kind)
+    else {
+      return false;
+    };
+    if item != ItemKind::Saddle {
+      return false;
+    }
+    let slot = ctx.player.inventory.hand_mut(hand);
+    let Some(entity) = self.entities.get_mut(&id) else {
+      return false;
+    };
+    let chunk = entity.chunk();
+    let EntityKind::Mob(mob) = &mut entity.kind else {
+      return false;
+    };
+    if !mob.saddle() {
+      return false;
+    }
+    eat_one(slot);
+    self.dirty.insert(chunk);
+    true
+  }
+
+  /// Rides the horse `id` with an empty `hand` (Spec 8.5.2; R433): one
+  /// attempt raises its temper, and it may be tamed by the roll. Returns
+  /// whether the horse took the attempt.
+  ///
+  /// APPROX: riding is only the attempt. The rider's seat and movement
+  /// are a gap (Spec 8.5.4).
+  pub fn ride(
+    &mut self,
+    id: EntityId,
+    hand: Hand,
+    ctx: &mut MobTickContext<'_>,
+  ) -> bool {
+    if ctx.player.inventory.hand(hand).is_some() {
+      return false;
+    }
+    let Some(entity) = self.entities.get_mut(&id) else {
+      return false;
+    };
+    let chunk = entity.chunk();
+    let EntityKind::Mob(mob) = &mut entity.kind else {
+      return false;
+    };
+    if mob.health <= 0.0 || mob.kind != MobKind::Horse || mob.tamed {
+      return false;
+    }
+    let roll = ctx.rng.below(HORSE_TEMPER_MAX as u32);
+    if !mob.ride_attempt(roll) {
+      return false;
+    }
+    self.dirty.insert(chunk);
+    true
+  }
+
+  /// Writes `list` back to the villager `id` from its trading screen
+  /// (R431). Returns false when no villager has that id, which happens
+  /// when it is gone; its trades are then dropped (a gap).
+  pub fn set_trades(&mut self, id: EntityId, list: TradeList) -> bool {
+    match self.get_mut(id).map(|entity| &mut entity.kind) {
+      Some(EntityKind::Mob(mob)) if mob.kind == MobKind::Villager => {
+        mob.set_trades(list);
+        true
+      }
+      _ => false,
     }
   }
 
@@ -533,7 +836,7 @@ impl EntityStore {
         let exposure = f64::from(ctx.world.explosion_exposure(centre, aabb));
         let damage = PrimedTnt::blast_damage(ratio, exposure, radius);
         let strength = PrimedTnt::blast_knockback(ratio, exposure, 0.0);
-        ctx.player.hurt(&blast.source, damage, ctx.world);
+        ctx.player.hurt(&blast.source, damage, ctx.world, ctx.rng);
         let dir = aabb.center() - centre;
         ctx.player.knockback(strength, dir.x, dir.z);
       }
@@ -620,7 +923,7 @@ impl EntityStore {
       && LightningBolt::in_damage_range(strike, &ctx.player.body.aabb())
     {
       let src = DamageSource::new(DamageType::LightningBolt);
-      ctx.player.hurt(&src, DAMAGE, ctx.world);
+      ctx.player.hurt(&src, DAMAGE, ctx.world, ctx.rng);
       ctx.player.body.fire_ticks = FIRE_TICKS;
     }
   }
@@ -743,7 +1046,7 @@ impl EntityStore {
   pub fn tick(&mut self, ctx: &mut MobTickContext<'_>) -> Vec<EntityEvent> {
     let ids = self.ticking_ids(ctx.ticking);
     let mut events = Vec::new();
-    for id in ids {
+    for &id in &ids {
       let Some(mut entity) = self.entities.remove(&id) else {
         continue;
       };
@@ -763,7 +1066,17 @@ impl EntityStore {
       self.entities.insert(id, entity);
       self.mob_follow_up(id, ctx);
     }
+    self.breed_pairs(&ids, ctx);
+    // R386: the hurts raised before this tick, and during it, are handed
+    // on with the tick's own events.
+    events.append(&mut self.pending);
     events
+  }
+
+  /// Takes the hurt and death events that were raised outside a tick
+  /// (R386). A tick takes them too, so no event is lost.
+  pub fn take_events(&mut self) -> Vec<EntityEvent> {
+    std::mem::take(&mut self.pending)
   }
 
   /// The live entities whose chunk is in `ticking`, in id order.
@@ -846,7 +1159,7 @@ impl EntityStore {
       EntityKind::Item(item) => {
         let before = item.stack.count;
         let removed =
-          item.tick(&mut entity.body, age, &*ctx.world, ctx.player);
+          item.tick(&mut entity.body, age, &*ctx.world, ctx.player, events);
         if !removed && ItemEntity::merge_due(&entity.body, age) {
           self.merge_items(item, &entity.body, c);
         }
@@ -860,7 +1173,7 @@ impl EntityStore {
         if u64::from(age) % SCAN_INTERVAL == 0 {
           self.absorb_orbs(orb, &entity.body);
         }
-        orb.tick(&mut entity.body, age, &*ctx.world, ctx.player)
+        orb.tick(&mut entity.body, age, &*ctx.world, ctx.player, events)
       }
       EntityKind::PrimedTnt(tnt) => {
         match tnt.tick(&mut entity.body, &*ctx.world) {
@@ -884,16 +1197,50 @@ impl EntityStore {
       }
       EntityKind::Arrow(arrow) => {
         let targets = self.hittables(ctx.player);
-        if let Some(target) =
-          arrow.tick(&mut entity.body, &*ctx.world, &targets)
-        {
-          self.arrow_strike(target, arrow, &entity.body, ctx);
-          return true;
+        match arrow.tick(&mut entity.body, &*ctx.world, &targets) {
+          FlightStep::Struck(target) => {
+            self.arrow_strike(target, arrow, &entity.body, ctx);
+            return true;
+          }
+          FlightStep::Blocked(hit) => {
+            // R366: the block reacts to the hit (a target, a wooden button).
+            ctx.world.projectile_hit(hit, ARROW_RULES.pickup_style);
+          }
+          FlightStep::Flying => {}
         }
         if arrow.expired() {
           return true;
         }
         arrow.try_pickup(&entity.body, ctx.player, c)
+      }
+      EntityKind::EnderPearl(pearl) => {
+        match pearl.tick(&mut entity.body, &*ctx.world) {
+          PearlStep::Flying => false,
+          PearlStep::Expired => true,
+          PearlStep::Landed(at) => {
+            ctx.player.body.pos = at;
+            let src = DamageSource::new(DamageType::Fall);
+            ctx.player.hurt(&src, ARRIVAL_DAMAGE, ctx.world, ctx.rng);
+            true
+          }
+        }
+      }
+      EntityKind::Thrown(thrown) => {
+        let kind = thrown.kind;
+        let rules = thrown.rules();
+        let targets = self.hittables(ctx.player);
+        let owner = Some(EntityId::PLAYER);
+        match fly(&mut entity.body, &*ctx.world, &rules, owner, &targets) {
+          FlightStep::Flying => false,
+          FlightStep::Struck(target) => {
+            self.thrown_struck(target, kind, &entity.body, ctx);
+            true
+          }
+          FlightStep::Blocked(hit) => {
+            self.thrown_blocked(hit, kind, ctx);
+            true
+          }
+        }
       }
       EntityKind::LightningBolt(bolt) => bolt.tick(&entity.body, ctx.world),
     }
@@ -991,6 +1338,74 @@ impl EntityStore {
     }
   }
 
+  /// Breeds the lovers of `ids` that stand close together (Spec 8.5.1;
+  /// R432). Two animals of one kind in Love mode within `BREED_RANGE`
+  /// make a baby at the first one's feet, and both then start the
+  /// cooldown. Each birth drops `BREED_XP_MIN` to `BREED_XP_MAX` points
+  /// of experience (L3611). A pair whose baby has no room waits (APPROX:
+  /// the spec gives no rule for a birth with no room).
+  ///
+  /// # Panics
+  ///
+  /// When the experience roll is not a positive count, which the fixed
+  /// bounds rule out.
+  fn breed_pairs(&mut self, ids: &[EntityId], ctx: &mut MobTickContext<'_>) {
+    let lovers: Vec<(EntityId, MobKind, Vec3)> = ids
+      .iter()
+      .filter_map(|&id| {
+        let entity = self.entities.get(&id)?;
+        match &entity.kind {
+          EntityKind::Mob(mob) if mob.in_love() => {
+            Some((id, mob.kind, entity.body.pos))
+          }
+          _ => None,
+        }
+      })
+      .collect();
+    let mut bred: HashSet<EntityId> = HashSet::new();
+    for (i, &(first, kind, feet)) in lovers.iter().enumerate() {
+      if bred.contains(&first) {
+        continue;
+      }
+      for &(second, other, other_feet) in &lovers[i + 1..] {
+        if bred.contains(&second) || other != kind {
+          continue;
+        }
+        if (feet - other_feet).length() > BREED_RANGE {
+          continue;
+        }
+        let born =
+          self.summon(kind, feet, SpawnReason::Breed, &*ctx.world, ctx.rng);
+        let Ok(baby) = born else {
+          break;
+        };
+        if let Some(mob) = self.mob_mut(baby) {
+          mob.make_baby();
+        }
+        for parent in [first, second] {
+          if let Some(mob) = self.mob_mut(parent) {
+            mob.mate();
+          }
+        }
+        let points = ctx.rng.range_i32(BREED_XP_MIN, BREED_XP_MAX);
+        let points =
+          u32::try_from(points).expect("a breeding gives positive xp");
+        self.drop_xp(feet, points);
+        bred.insert(first);
+        bred.insert(second);
+        break;
+      }
+    }
+  }
+
+  /// The mob `id` for writing, or None when `id` is not a mob.
+  fn mob_mut(&mut self, id: EntityId) -> Option<&mut Mob> {
+    match self.entities.get_mut(&id).map(|e| &mut e.kind) {
+      Some(EntityKind::Mob(mob)) => Some(mob),
+      _ => None,
+    }
+  }
+
   /// The boxes an arrow can strike: the living mobs and the player.
   fn hittables(&self, player: &Player) -> Vec<(EntityId, Aabb)> {
     let mut out = Vec::new();
@@ -1021,7 +1436,7 @@ impl EntityStore {
       None => DamageSource::new(DamageType::Arrow),
     };
     if target == EntityId::PLAYER {
-      ctx.player.hurt(&src, amount, ctx.world);
+      ctx.player.hurt(&src, amount, ctx.world, ctx.rng);
       if arrow.burning {
         ctx.player.body.fire_ticks = FLAME_TICKS;
       }
@@ -1031,6 +1446,174 @@ impl EntityStore {
     if arrow.burning {
       if let Some(entity) = self.entities.get_mut(&target) {
         entity.body.fire_ticks = FLAME_TICKS;
+      }
+    }
+  }
+
+  /// Applies a thrown item's hit on the entity `target` (R367). A Snowball
+  /// knocks it back and does no damage (L4773). An Egg may hatch Chickens.
+  /// A Fire Charge does nothing to a creature (gap: the spec gives it no
+  /// hit effect). A Wind Charge bursts from the item's box, and an
+  /// Experience Bottle releases its orbs there. `body` is the item's body,
+  /// which a hit leaves where it was.
+  fn thrown_struck(
+    &mut self,
+    target: EntityId,
+    kind: ThrownKind,
+    body: &Body,
+    ctx: &mut MobTickContext<'_>,
+  ) {
+    match kind {
+      ThrownKind::Snowball => {
+        self.snowball_knock(target, body.velocity, ctx);
+      }
+      ThrownKind::Egg => {
+        self.hatch_chicks(body.pos, ctx);
+      }
+      ThrownKind::FireCharge => {}
+      ThrownKind::WindCharge => {
+        self.wind_burst(body.aabb().center(), ctx);
+      }
+      ThrownKind::ExperienceBottle => {
+        let points = bottle_points(ctx);
+        self.drop_xp(body.pos, points);
+      }
+    }
+  }
+
+  /// Applies a thrown item's hit on a block (R367). A Snowball breaks
+  /// nothing. An Egg may hatch Chickens in front of the face it hit. A
+  /// Fire Charge lights TNT, or else the cell in front of a flammable
+  /// block. A Wind Charge bursts at the hit point, and an Experience
+  /// Bottle releases its orbs there.
+  fn thrown_blocked(
+    &mut self,
+    hit: BlockHit,
+    kind: ThrownKind,
+    ctx: &mut MobTickContext<'_>,
+  ) {
+    match kind {
+      ThrownKind::Snowball => {}
+      ThrownKind::Egg => {
+        self.hatch_chicks(front_feet(hit), ctx);
+      }
+      ThrownKind::FireCharge => {
+        if !self.ignite_tnt(hit.pos, ctx) {
+          ctx.world.fire_charge_hit(hit);
+        }
+      }
+      ThrownKind::WindCharge => {
+        self.wind_burst(hit.point, ctx);
+      }
+      ThrownKind::ExperienceBottle => {
+        let points = bottle_points(ctx);
+        self.drop_xp(hit.point, points);
+      }
+    }
+  }
+
+  /// Knocks back the entity `target` that a Snowball struck, along the
+  /// throw (L4773; APPROX strength). The player and the mobs are pushed.
+  fn snowball_knock(
+    &mut self,
+    target: EntityId,
+    velocity: Vec3,
+    ctx: &mut MobTickContext<'_>,
+  ) {
+    if target == EntityId::PLAYER {
+      if !ctx.player.dead {
+        let (dx, dz) = (velocity.x, velocity.z);
+        ctx.player.knockback(SNOWBALL_KNOCKBACK, dx, dz);
+      }
+      return;
+    }
+    if let Some(entity) = self.entities.get_mut(&target) {
+      if is_living_mob(entity) {
+        let (dx, dz) = (velocity.x, velocity.z);
+        push_mob(&mut entity.body, SNOWBALL_KNOCKBACK, dx, dz);
+      }
+    }
+  }
+
+  /// Hatches the Chickens of a thrown Egg at `at` (L3842; R367). A roll of
+  /// 1 in 8 hatches; of the hatches, 1 in 32 makes four Chickens and the
+  /// rest make one (APPROX: the spec gives the two odds as inferred
+  /// constants, and does not say whether the four is a share of the
+  /// hatches). A Chicken whose box does not fit is not hatched (APPROX).
+  /// Returns how many were hatched.
+  fn hatch_chicks(&mut self, at: Vec3, ctx: &mut MobTickContext<'_>) -> u32 {
+    if ctx.rng.below(HATCH_ROLL) != 0 {
+      return 0;
+    }
+    let count = if ctx.rng.below(FOUR_ROLL) == 0 { 4 } else { 1 };
+    let mut hatched = 0;
+    for _ in 0..count {
+      let chick = self.summon(
+        MobKind::Chicken,
+        at,
+        SpawnReason::Hatch,
+        &*ctx.world,
+        ctx.rng,
+      );
+      if chick.is_ok() {
+        hatched += 1;
+      }
+    }
+    hatched
+  }
+
+  /// Lights the TNT at `pos` that a Fire Charge hit (L2113; R367): the
+  /// block is removed and primed, as flint and steel lights it. When the
+  /// TNT-explodes rule is off nothing happens (L2113; the disabled message
+  /// is a player's, so it is not sent for a projectile). Returns whether
+  /// the block was TNT that the charge lit.
+  fn ignite_tnt(
+    &mut self,
+    pos: BlockPos,
+    ctx: &mut MobTickContext<'_>,
+  ) -> bool {
+    if kind_at(ctx.world, pos) != Some(BlockKind::Tnt) {
+      return false;
+    }
+    if !ctx.world.rules.tnt_explodes {
+      return false;
+    }
+    ctx
+      .world
+      .set_block(pos, BlockStateId::AIR, SetBlockFlags::DEFAULT)
+      .expect("a hit block is in a loaded chunk");
+    self.prime_tnt(pos, false, ctx.rng);
+    true
+  }
+
+  /// Bursts a Wind Charge at `centre` (L3850, L2134; R367). The switches
+  /// in reach take a use, and each living mob or the player whose box lies
+  /// within `WIND_CHARGE_RADIUS` is pushed from `centre`, with no damage
+  /// (L4773). Items, orbs and falling blocks are not pushed (gap).
+  fn wind_burst(&mut self, centre: Vec3, ctx: &mut MobTickContext<'_>) {
+    ctx.world.wind_burst(centre, WIND_CHARGE_RADIUS);
+    for id in self.ids() {
+      let Some(entity) = self.entities.get_mut(&id) else {
+        continue;
+      };
+      if !is_living_mob(entity) {
+        continue;
+      }
+      let reach = box_distance(&entity.body.aabb(), centre);
+      if reach > WIND_CHARGE_RADIUS {
+        continue;
+      }
+      let eye = entity.body.pos
+        + Vec3::new(0.0, entity.body.params.eye_height, 0.0);
+      let strength = wind_strength(reach);
+      blast_push(&mut entity.body, centre, eye, strength);
+    }
+    if !ctx.player.dead {
+      let aabb = ctx.player.body.aabb();
+      let reach = box_distance(&aabb, centre);
+      if reach <= WIND_CHARGE_RADIUS {
+        let dir = aabb.center() - centre;
+        ctx.player.knockback(wind_strength(reach), dir.x, dir.z);
       }
     }
   }
@@ -1054,7 +1637,7 @@ impl EntityStore {
       }
     }
     if !ctx.player.dead && ctx.player.body.aabb().intersects(&area) {
-      ctx.player.hurt(&src, amount, ctx.world);
+      ctx.player.hurt(&src, amount, ctx.world, ctx.rng);
     }
   }
 
@@ -1148,6 +1731,34 @@ fn push_mob(body: &mut Body, strength: f64, dx: f64, dz: f64) {
   }
 }
 
+/// The distance from `p` to the nearest point of `aabb`, 0 inside it.
+fn box_distance(aabb: &Aabb, p: Vec3) -> f64 {
+  let dx = (aabb.min.x - p.x).max(p.x - aabb.max.x).max(0.0);
+  let dy = (aabb.min.y - p.y).max(p.y - aabb.max.y).max(0.0);
+  let dz = (aabb.min.z - p.z).max(p.z - aabb.max.z).max(0.0);
+  Vec3::new(dx, dy, dz).length()
+}
+
+/// The push of a Wind Charge at `reach` blocks from its centre: full at the
+/// centre and 0 at the radius (APPROX, R367).
+fn wind_strength(reach: f64) -> f64 {
+  WIND_PUSH * (1.0 - reach / WIND_CHARGE_RADIUS).max(0.0)
+}
+
+/// The feet point at the bottom centre of the cell in front of the face
+/// that `hit` struck, where a hatch lands (R367).
+fn front_feet(hit: BlockHit) -> Vec3 {
+  let cell = hit.pos.offset(hit.face);
+  let x = f64::from(cell.x) + 0.5;
+  let z = f64::from(cell.z) + 0.5;
+  Vec3::new(x, f64::from(cell.y), z)
+}
+
+/// The points an Experience Bottle releases: 3 to 11 (APPROX, R367).
+fn bottle_points(ctx: &mut MobTickContext<'_>) -> u32 {
+  BOTTLE_XP_MIN + ctx.rng.below(BOTTLE_XP_SPAN)
+}
+
 /// Adds the blast push from `centre` toward `point` to the velocity.
 ///
 /// The push is `strength` blocks per tick along that direction
@@ -1178,7 +1789,7 @@ fn apply_use(
     (MobKind::Sheep, ItemKind::Shears) if !mob.sheared => {
       let colour = mob.wool.expect("a sheep has a wool colour");
       mob.sheared = true;
-      wear_slot(slot, c);
+      wear_slot(slot, c, rng);
       let (low, high) = wool_range(c);
       let count =
         u8::try_from(rng.range_i32(low, high)).expect("wool count fits u8");
@@ -1200,7 +1811,7 @@ fn apply_use(
     }
     (MobKind::Creeper, ItemKind::FlintAndSteel) => {
       if mob.ignite(c.mob(MobKind::Creeper)) {
-        wear_slot(slot, c);
+        wear_slot(slot, c, rng);
         Some(Vec::new())
       } else {
         None
@@ -1210,14 +1821,23 @@ fn apply_use(
   }
 }
 
+/// Uses one item from `slot`, and empties the slot when it was the last
+/// one (R432).
+fn eat_one(slot: &mut Option<ItemStack>) {
+  match slot {
+    Some(stack) if stack.count > 1 => stack.count -= 1,
+    _ => *slot = None,
+  }
+}
+
 /// Wears the item in `slot` by one use, and empties the slot if it breaks.
 ///
 /// # Panics
 ///
 /// When the slot is empty, or the item has no durability.
-fn wear_slot(slot: &mut Option<ItemStack>, c: &Content) {
+fn wear_slot(slot: &mut Option<ItemStack>, c: &Content, rng: &mut Rng) {
   let stack = slot.as_mut().expect("the used item is held");
-  if stack.wear(USE_WEAR, c) {
+  if stack.wear(USE_WEAR, c, rng) {
     *slot = None;
   }
 }
@@ -1284,8 +1904,11 @@ fn despawns(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::{ItemKind, MobKind};
+  use crate::ambient_timer::AMBIENT_INTERVAL;
+  use haiku_content::{FoodKind, ItemKind, MobKind};
+  use haiku_core::DimensionHeights;
   use haiku_player::BodyParams;
+  use haiku_world::Chunk;
 
   fn body(feet: Vec3) -> Body {
     let params = BodyParams {
@@ -1447,5 +2070,692 @@ mod tests {
       SpawnReason::Command,
     );
     assert_eq!(store.encode_chunk(ChunkPos::new(0, 0)), vec![0, 0, 0, 0]);
+  }
+
+  #[test]
+  fn r366_a_projectile_hits_an_entity_and_deals_its_damage_once() {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let chunk = Chunk::new(ChunkPos::new(0, 0), DimensionHeights::OVERWORLD);
+    world.insert_chunk(chunk);
+    let mut player =
+      Player::new(Vec3::new(5.5, 100.0, 0.5), GameMode::Survival, content);
+    let before = player.health;
+    let mut rng = Rng::new(5);
+    let mut store = EntityStore::new(content);
+    // The feet start 0.5 higher, so the arrow stays in the player's box
+    // while it falls (L3838). It reaches the player's near face in tick 5.
+    store.shoot_arrow(
+      Vec3::new(0.5, 100.5, 0.5),
+      Vec3::new(1.0, 0.0, 0.0),
+      false,
+      None,
+    );
+    let ticking = [ChunkPos::new(0, 0)];
+    for _ in 0..30 {
+      let mut ctx = MobTickContext {
+        world: &mut world,
+        player: &mut player,
+        ticking: &ticking[..],
+        rng: &mut rng,
+      };
+      store.tick(&mut ctx);
+    }
+    assert!(store.is_empty(), "the arrow is removed by its hit");
+    assert_eq!(before - player.health, 2.0, "one hit of 2, dealt once");
+  }
+
+  /// A world with one loaded chunk, a player far from the flights, and an
+  /// empty store (R367).
+  fn thrown_world() -> (World, Player, EntityStore) {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let chunk = Chunk::new(ChunkPos::new(0, 0), DimensionHeights::OVERWORLD);
+    world.insert_chunk(chunk);
+    let player =
+      Player::new(Vec3::new(50.5, 100.0, 0.5), GameMode::Survival, content);
+    (world, player, EntityStore::new(content))
+  }
+
+  /// Ticks `store` for `n` ticks in `world` (R367).
+  fn run_store(
+    store: &mut EntityStore,
+    world: &mut World,
+    player: &mut Player,
+    n: u32,
+  ) {
+    let mut rng = Rng::new(9);
+    let ticking = [ChunkPos::new(0, 0)];
+    for _ in 0..n {
+      let mut ctx = MobTickContext {
+        world: &mut *world,
+        player: &mut *player,
+        ticking: &ticking[..],
+        rng: &mut rng,
+      };
+      store.tick(&mut ctx);
+    }
+  }
+
+  /// Whether any thrown item is still in flight in `store` (R367).
+  fn any_thrown(store: &EntityStore) -> bool {
+    store.ids().iter().any(|id| {
+      let kind = store.get(*id).map(|e| &e.kind);
+      matches!(kind, Some(EntityKind::Thrown(_)))
+    })
+  }
+
+  #[test]
+  fn r367_an_egg_that_hits_a_block_is_removed_and_breaks_nothing() {
+    let (mut world, mut player, mut store) = thrown_world();
+    let content = Content::get();
+    let stone = content.blocks.default_state(BlockKind::Rock(
+      haiku_content::RockKind::Stone,
+    ));
+    let wall = BlockPos::new(3, 100, 0);
+    world.set_block(wall, stone, SetBlockFlags::DEFAULT).expect("loaded");
+    let from = Vec3::new(0.5, 100.5, 0.5);
+    store.shoot_thrown(ThrownKind::Egg, from, Vec3::new(1.0, 0.0, 0.0));
+    run_store(&mut store, &mut world, &mut player, 10);
+    assert!(!any_thrown(&store), "the egg is removed by its hit");
+    assert_eq!(world.block(wall), Some(stone), "the wall is unbroken");
+  }
+
+  #[test]
+  fn r367_a_fire_charge_on_planks_lights_the_cell_in_front() {
+    let (mut world, mut player, mut store) = thrown_world();
+    let content = Content::get();
+    let planks =
+      content.blocks.default_state(BlockKind::Planks(
+        haiku_content::WoodType::Oak,
+      ));
+    let wall = BlockPos::new(3, 100, 0);
+    world.set_block(wall, planks, SetBlockFlags::DEFAULT).expect("loaded");
+    let from = Vec3::new(0.5, 100.5, 0.5);
+    let velocity = Vec3::new(1.0, 0.0, 0.0);
+    store.shoot_thrown(ThrownKind::FireCharge, from, velocity);
+    run_store(&mut store, &mut world, &mut player, 10);
+    let front = BlockPos::new(2, 100, 0);
+    let state = world.block(front).expect("loaded");
+    let kind = world.content().blocks.kind_of(state);
+    assert_eq!(kind, BlockKind::Fire, "the cell in front of the planks");
+    assert!(!any_thrown(&store), "the charge is removed by its hit");
+  }
+
+  #[test]
+  fn r367_a_wind_burst_pushes_a_mob_in_reach() {
+    let (mut world, mut player, mut store) = thrown_world();
+    let mut rng = Rng::new(3);
+    let chicken = store
+      .summon(
+        MobKind::Chicken,
+        Vec3::new(1.3, 100.0, 0.5),
+        SpawnReason::Command,
+        &world,
+        &mut rng,
+      )
+      .expect("the chicken fits");
+    let centre = Vec3::new(0.5, 100.5, 0.5);
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      rng: &mut rng,
+    };
+    store.wind_burst(centre, &mut ctx);
+    let velocity = store.get(chicken).expect("alive").body.velocity;
+    assert!(velocity.x > 0.0, "pushed away from the burst, along +x");
+  }
+
+  #[test]
+  fn r367_an_experience_bottle_releases_orbs_on_impact() {
+    let (mut world, mut player, mut store) = thrown_world();
+    let content = Content::get();
+    let stone = content.blocks.default_state(BlockKind::Rock(
+      haiku_content::RockKind::Stone,
+    ));
+    let wall = BlockPos::new(3, 100, 0);
+    world.set_block(wall, stone, SetBlockFlags::DEFAULT).expect("loaded");
+    let from = Vec3::new(0.5, 100.5, 0.5);
+    let bottle = ThrownKind::ExperienceBottle;
+    store.shoot_thrown(bottle, from, Vec3::new(1.0, 0.0, 0.0));
+    run_store(&mut store, &mut world, &mut player, 10);
+    assert!(!any_thrown(&store), "the bottle is removed by its hit");
+    let ids = store.ids();
+    let orbs = ids
+      .iter()
+      .filter(|id| {
+        let kind = store.get(**id).map(|e| &e.kind);
+        matches!(kind, Some(EntityKind::ExperienceOrb(_)))
+      })
+      .count();
+    assert!(orbs >= 1, "the bottle released experience orbs");
+  }
+
+  /// A world of 5 by 5 loaded chunks over a stone floor at y 99, with the
+  /// chunks that tick them and a player at the origin (R386). The floor
+  /// keeps a walking mob from falling, and the ring of chunks keeps it in
+  /// the ticking set for a whole ambient interval.
+  fn floored_world() -> (World, Player, Vec<ChunkPos>) {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let mut ticking = Vec::new();
+    for cx in -2..=2 {
+      for cz in -2..=2 {
+        let pos = ChunkPos::new(cx, cz);
+        world.insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
+        ticking.push(pos);
+      }
+    }
+    let stone = content.blocks.default_state(BlockKind::Rock(
+      haiku_content::RockKind::Stone,
+    ));
+    for x in -32..32 {
+      for z in -32..32 {
+        let floor = BlockPos::new(x, 99, z);
+        world
+          .set_block(floor, stone, SetBlockFlags::DEFAULT)
+          .expect("loaded");
+      }
+    }
+    let player =
+      Player::new(Vec3::new(0.5, 100.0, 0.5), GameMode::Survival, content);
+    (world, player, ticking)
+  }
+
+  /// Summons one pig on the floor at the origin and returns its id (R386).
+  fn summon_pig(
+    store: &mut EntityStore,
+    world: &World,
+    rng: &mut Rng,
+  ) -> EntityId {
+    store
+      .summon(
+        MobKind::Pig,
+        Vec3::new(0.5, 100.0, 0.5),
+        SpawnReason::Command,
+        world,
+        rng,
+      )
+      .expect("the pig fits on the floor")
+  }
+
+  /// Ticks `store` once and returns the events it raised (R386).
+  fn tick_once(
+    store: &mut EntityStore,
+    world: &mut World,
+    player: &mut Player,
+    ticking: &[ChunkPos],
+    rng: &mut Rng,
+  ) -> Vec<EntityEvent> {
+    let mut ctx = MobTickContext {
+      world,
+      player,
+      ticking,
+      rng,
+    };
+    store.tick(&mut ctx)
+  }
+
+  #[test]
+  fn r386_a_blow_that_leaves_a_mob_alive_reports_a_hurt() {
+    let (mut world, mut player, ticking) = floored_world();
+    let mut rng = Rng::new(5);
+    let mut store = EntityStore::new(Content::get());
+    let pig = summon_pig(&mut store, &world, &mut rng);
+    let feet = store.get(pig).expect("the pig is live").body.pos;
+    let src =
+      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      rng: &mut rng,
+    };
+    let outcome = store.hurt(pig, &src, 1.0, &mut ctx).expect("it lands");
+    assert!(!outcome.killed, "a pig of 10 health lives");
+    let hurt = EntityEvent::MobHurt {
+      kind: MobKind::Pig,
+      pos: feet,
+    };
+    assert_eq!(store.take_events(), vec![hurt], "one hurt, at the feet");
+  }
+
+  #[test]
+  fn r386_a_killing_blow_reports_a_death_and_no_hurt() {
+    let (mut world, mut player, ticking) = floored_world();
+    let mut rng = Rng::new(5);
+    let mut store = EntityStore::new(Content::get());
+    let pig = summon_pig(&mut store, &world, &mut rng);
+    let feet = store.get(pig).expect("the pig is live").body.pos;
+    let src =
+      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      rng: &mut rng,
+    };
+    let outcome = store.hurt(pig, &src, 1000.0, &mut ctx).expect("it lands");
+    assert!(outcome.killed, "1000 damage kills a pig");
+    let death = EntityEvent::MobDied {
+      kind: MobKind::Pig,
+      pos: feet,
+    };
+    assert_eq!(store.take_events(), vec![death], "one death, no hurt");
+  }
+
+  #[test]
+  fn r386_a_tick_hands_on_the_hurts_raised_before_it() {
+    let (mut world, mut player, ticking) = floored_world();
+    let mut rng = Rng::new(5);
+    let mut store = EntityStore::new(Content::get());
+    let pig = summon_pig(&mut store, &world, &mut rng);
+    let feet = store.get(pig).expect("the pig is live").body.pos;
+    let src =
+      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      rng: &mut rng,
+    };
+    store.hurt(pig, &src, 1.0, &mut ctx).expect("it lands");
+    let events = tick_once(
+      &mut store,
+      &mut world,
+      &mut player,
+      &ticking[..],
+      &mut rng,
+    );
+    let hurt = EntityEvent::MobHurt {
+      kind: MobKind::Pig,
+      pos: feet,
+    };
+    assert!(events.contains(&hurt), "the tick returns the earlier hurt");
+    assert!(store.take_events().is_empty(), "nothing is left behind");
+  }
+
+  #[test]
+  fn r386_a_living_mob_makes_its_ambient_voice_on_its_interval() {
+    let (mut world, mut player, ticking) = floored_world();
+    let mut rng = Rng::new(4);
+    let mut store = EntityStore::new(Content::get());
+    let pig = summon_pig(&mut store, &world, &mut rng);
+    let mut voices = Vec::new();
+    for tick in 1..=AMBIENT_INTERVAL {
+      let events = tick_once(
+        &mut store,
+        &mut world,
+        &mut player,
+        &ticking[..],
+        &mut rng,
+      );
+      for event in events {
+        if let EntityEvent::MobAmbient { kind, .. } = event {
+          voices.push((tick, kind));
+        }
+      }
+    }
+    assert_eq!(
+      voices,
+      vec![(AMBIENT_INTERVAL, MobKind::Pig)],
+      "one voice, on the interval and not before"
+    );
+    assert!(store.get(pig).is_some(), "the pig is still in the store");
+  }
+
+  /// Summons a mob of `kind` with its feet at (`x`, 64, `z`) in `store`
+  /// (R432).
+  fn summon_at(
+    store: &mut EntityStore,
+    world: &World,
+    kind: MobKind,
+    x: f64,
+    z: f64,
+  ) -> EntityId {
+    let mut rng = Rng::new(11);
+    let feet = Vec3::new(x, 64.0, z);
+    store
+      .summon(kind, feet, SpawnReason::Command, world, &mut rng)
+      .expect("the spot is free")
+  }
+
+  /// Runs `f` on the mob `id` of `store` for writing (R432).
+  fn with_mob(
+    store: &mut EntityStore,
+    id: EntityId,
+    f: impl FnOnce(&mut Mob),
+  ) {
+    match store.get_mut(id).map(|e| &mut e.kind) {
+      Some(EntityKind::Mob(mob)) => f(mob),
+      _ => panic!("the entity is not a mob"),
+    }
+  }
+
+  /// The mob `id` of `store`, when it is a mob (R432).
+  fn mob_of(store: &EntityStore, id: EntityId) -> Option<&Mob> {
+    match store.get(id).map(|e| &e.kind) {
+      Some(EntityKind::Mob(mob)) => Some(mob),
+      _ => None,
+    }
+  }
+
+  /// The number of mobs of `kind` in `store` (R432).
+  fn count_mobs(store: &EntityStore, kind: MobKind) -> usize {
+    store
+      .ids()
+      .into_iter()
+      .filter(|id| mob_of(store, *id).is_some_and(|m| m.kind == kind))
+      .count()
+  }
+
+  /// Feeds the animal `id` from the main hand of `player` (R432).
+  fn feed_main(
+    store: &mut EntityStore,
+    world: &mut World,
+    player: &mut Player,
+    id: EntityId,
+  ) -> bool {
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut rng = Rng::new(9);
+    let mut ctx = MobTickContext {
+      world,
+      player,
+      ticking: &ticking[..],
+      rng: &mut rng,
+    };
+    store.feed(id, Hand::Main, &mut ctx)
+  }
+
+  /// Puts `count` of `held` in the main hand of `player` (R432).
+  fn hold(player: &mut Player, held: ItemKind, count: u8) {
+    let stack = ItemStack::of(held, count, Content::get());
+    *player.inventory.hand_mut(Hand::Main) = Some(stack);
+  }
+
+  /// The count of the main-hand stack of `player`, 0 when it is empty.
+  fn held_count(player: &Player) -> u8 {
+    player.inventory.hand(Hand::Main).map_or(0, |s| s.count)
+  }
+
+  /// Uses the main-hand item to tame `id` (R433).
+  fn tame_main(
+    store: &mut EntityStore,
+    world: &mut World,
+    player: &mut Player,
+    id: EntityId,
+  ) -> bool {
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut rng = Rng::new(9);
+    let mut ctx = MobTickContext {
+      world,
+      player,
+      ticking: &ticking[..],
+      rng: &mut rng,
+    };
+    store.tame(id, Hand::Main, &mut ctx)
+  }
+
+  /// Puts the main-hand saddle on `id` (R433).
+  fn saddle_main(
+    store: &mut EntityStore,
+    world: &mut World,
+    player: &mut Player,
+    id: EntityId,
+  ) -> bool {
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut rng = Rng::new(9);
+    let mut ctx = MobTickContext {
+      world,
+      player,
+      ticking: &ticking[..],
+      rng: &mut rng,
+    };
+    store.saddle(id, Hand::Main, &mut ctx)
+  }
+
+  /// One ride attempt on `id` with the main hand (R433).
+  fn ride_main(
+    store: &mut EntityStore,
+    world: &mut World,
+    player: &mut Player,
+    id: EntityId,
+  ) -> bool {
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut rng = Rng::new(9);
+    let mut ctx = MobTickContext {
+      world,
+      player,
+      ticking: &ticking[..],
+      rng: &mut rng,
+    };
+    store.ride(id, Hand::Main, &mut ctx)
+  }
+
+  #[test]
+  fn r432_wheat_in_hand_puts_a_cow_in_love_and_uses_one() {
+    // [L3617] Wheat feeds a cow into Love mode for 600 ticks, and one of
+    // the two wheat is used.
+    let (mut world, mut player, mut store) = thrown_world();
+    let cow = summon_at(&mut store, &world, MobKind::Cow, 8.5, 8.5);
+    hold(&mut player, ItemKind::Wheat, 2);
+    assert!(feed_main(&mut store, &mut world, &mut player, cow));
+    assert_eq!(mob_of(&store, cow).map(|m| m.love_ticks), Some(600));
+    assert_eq!(held_count(&player), 1, "one wheat is used");
+  }
+
+  #[test]
+  fn r432_the_wrong_food_does_nothing() {
+    // [L3618] A pig takes carrot, potato, and beetroot, never wheat, and
+    // a cow takes no carrot. The food stays in hand.
+    let (mut world, mut player, mut store) = thrown_world();
+    let pig = summon_at(&mut store, &world, MobKind::Pig, 8.5, 8.5);
+    let cow = summon_at(&mut store, &world, MobKind::Cow, 12.5, 12.5);
+    hold(&mut player, ItemKind::Wheat, 2);
+    assert!(!feed_main(&mut store, &mut world, &mut player, pig));
+    assert_eq!(held_count(&player), 2, "the wheat is kept");
+    assert_eq!(mob_of(&store, pig).map(|m| m.love_ticks), Some(0));
+    hold(&mut player, ItemKind::Food(FoodKind::Carrot), 1);
+    assert!(!feed_main(&mut store, &mut world, &mut player, cow));
+    assert_eq!(held_count(&player), 1, "the carrot is kept");
+    assert_eq!(mob_of(&store, cow).map(|m| m.love_ticks), Some(0));
+  }
+
+  #[test]
+  fn r432_two_cows_in_love_make_a_baby_and_both_parents_wait() {
+    // [L3611] A baby is born with a childhood of minus 24,000 ticks, and
+    // the parents wait 6,000 ticks. A birth drops 1 to 7 experience.
+    let (mut world, mut player, mut store) = thrown_world();
+    let a = summon_at(&mut store, &world, MobKind::Cow, 8.5, 8.5);
+    let b = summon_at(&mut store, &world, MobKind::Cow, 9.5, 8.5);
+    with_mob(&mut store, a, |m| m.love_ticks = 600);
+    with_mob(&mut store, b, |m| m.love_ticks = 600);
+    run_store(&mut store, &mut world, &mut player, 1);
+    assert_eq!(count_mobs(&store, MobKind::Cow), 3, "one baby is born");
+    for parent in [a, b] {
+      let mob = mob_of(&store, parent).expect("a parent is still there");
+      assert_eq!(mob.love_ticks, 0, "love ends at the birth");
+      assert_eq!(mob.breed_cooldown, 6000, "the parent waits");
+    }
+    let baby = store
+      .ids()
+      .into_iter()
+      .find(|id| *id != a && *id != b && mob_of(&store, *id).is_some())
+      .expect("the baby is a mob");
+    assert_eq!(mob_of(&store, baby).map(|m| m.growth), Some(-24000));
+    let xp: u32 = store
+      .ids()
+      .iter()
+      .filter_map(|id| match store.get(*id).map(|e| &e.kind) {
+        Some(EntityKind::ExperienceOrb(orb)) => Some(orb.value),
+        _ => None,
+      })
+      .sum();
+    assert!((1..=7).contains(&xp), "a birth drops 1 to 7 experience");
+  }
+
+  #[test]
+  fn r432_a_parent_on_cooldown_takes_no_food() {
+    // [L3611] A parent waits 6,000 ticks before it can breed again.
+    let (mut world, mut player, mut store) = thrown_world();
+    let cow = summon_at(&mut store, &world, MobKind::Cow, 8.5, 8.5);
+    with_mob(&mut store, cow, |m| m.breed_cooldown = 6000);
+    hold(&mut player, ItemKind::Wheat, 2);
+    assert!(!feed_main(&mut store, &mut world, &mut player, cow));
+    assert_eq!(held_count(&player), 2, "the wheat is kept");
+    assert_eq!(mob_of(&store, cow).map(|m| m.love_ticks), Some(0));
+  }
+
+  #[test]
+  fn r432_lovers_of_two_kinds_do_not_breed() {
+    // [L3611] Only two animals of the same species breed.
+    let (mut world, mut player, mut store) = thrown_world();
+    let cow = summon_at(&mut store, &world, MobKind::Cow, 8.5, 8.5);
+    let sheep = summon_at(&mut store, &world, MobKind::Sheep, 9.5, 8.5);
+    with_mob(&mut store, cow, |m| m.love_ticks = 600);
+    with_mob(&mut store, sheep, |m| m.love_ticks = 600);
+    run_store(&mut store, &mut world, &mut player, 1);
+    assert_eq!(count_mobs(&store, MobKind::Cow), 1, "no cow is born");
+    assert_eq!(count_mobs(&store, MobKind::Sheep), 1, "no sheep is born");
+  }
+
+  #[test]
+  fn r432_lovers_too_far_apart_do_not_breed() {
+    // APPROX: the lovers must stand within 8 blocks of each other.
+    let (mut world, mut player, mut store) = thrown_world();
+    let a = summon_at(&mut store, &world, MobKind::Cow, 0.5, 0.5);
+    let b = summon_at(&mut store, &world, MobKind::Cow, 15.5, 0.5);
+    with_mob(&mut store, a, |m| m.love_ticks = 600);
+    with_mob(&mut store, b, |m| m.love_ticks = 600);
+    run_store(&mut store, &mut world, &mut player, 1);
+    assert_eq!(count_mobs(&store, MobKind::Cow), 2, "no baby is born");
+  }
+
+  #[test]
+  fn r432_a_baby_takes_wheat_and_grows_sooner() {
+    // APPROX: a feeding takes 2,400 ticks off the childhood of a baby.
+    let (mut world, mut player, mut store) = thrown_world();
+    let cow = summon_at(&mut store, &world, MobKind::Cow, 8.5, 8.5);
+    with_mob(&mut store, cow, |m| m.make_baby());
+    hold(&mut player, ItemKind::Wheat, 1);
+    assert!(feed_main(&mut store, &mut world, &mut player, cow));
+    assert_eq!(mob_of(&store, cow).map(|m| m.growth), Some(-21600));
+    assert_eq!(mob_of(&store, cow).map(|m| m.love_ticks), Some(0));
+    assert_eq!(held_count(&player), 0, "the wheat is used up");
+  }
+
+  #[test]
+  fn r433_a_cod_tames_a_cat_and_uses_one() {
+    // [L3643] Raw fish tames a cat, and one fish is used (APPROX: every
+    // use tames, since the spec gives no chance for a cat).
+    let (mut world, mut player, mut store) = thrown_world();
+    let cat = summon_at(&mut store, &world, MobKind::Cat, 8.5, 8.5);
+    hold(&mut player, ItemKind::Food(FoodKind::Cod), 2);
+    assert!(tame_main(&mut store, &mut world, &mut player, cat));
+    assert_eq!(mob_of(&store, cat).map(|m| m.tamed), Some(true));
+    assert_eq!(held_count(&player), 1, "one cod is used");
+  }
+
+  #[test]
+  fn r433_a_tamed_cat_takes_no_more_fish() {
+    // The fish stays in hand once the cat is tamed.
+    let (mut world, mut player, mut store) = thrown_world();
+    let cat = summon_at(&mut store, &world, MobKind::Cat, 8.5, 8.5);
+    hold(&mut player, ItemKind::Food(FoodKind::Salmon), 2);
+    assert!(tame_main(&mut store, &mut world, &mut player, cat));
+    assert!(!tame_main(&mut store, &mut world, &mut player, cat));
+    assert_eq!(held_count(&player), 1, "the second fish is kept");
+  }
+
+  #[test]
+  fn r433_a_bone_is_used_up_on_a_wolf_whatever_the_roll() {
+    // [L3642] A bone is the wolf's tame item, and each use uses one bone.
+    // The roll decides only whether the wolf is tamed, so the bone count
+    // is the same for any seed.
+    let (mut world, mut player, mut store) = thrown_world();
+    let wolf = summon_at(&mut store, &world, MobKind::Wolf, 8.5, 8.5);
+    hold(&mut player, ItemKind::Bone, 2);
+    assert!(tame_main(&mut store, &mut world, &mut player, wolf));
+    assert_eq!(held_count(&player), 1, "one bone is used");
+  }
+
+  #[test]
+  fn r433_the_wrong_food_does_not_tame() {
+    // A wolf takes a bone, not wheat, and a cow takes no bone at all.
+    let (mut world, mut player, mut store) = thrown_world();
+    let wolf = summon_at(&mut store, &world, MobKind::Wolf, 8.5, 8.5);
+    let cow = summon_at(&mut store, &world, MobKind::Cow, 12.5, 12.5);
+    hold(&mut player, ItemKind::Wheat, 2);
+    assert!(!tame_main(&mut store, &mut world, &mut player, wolf));
+    assert_eq!(held_count(&player), 2, "the wheat is kept");
+    hold(&mut player, ItemKind::Bone, 1);
+    assert!(!tame_main(&mut store, &mut world, &mut player, cow));
+    assert_eq!(held_count(&player), 1, "the bone is kept");
+    assert_eq!(mob_of(&store, cow).map(|m| m.tamed), Some(false));
+  }
+
+  #[test]
+  fn r433_a_saddle_goes_on_a_horse_and_is_used_up() {
+    // [L2590] A saddle equips a horse, and the saddle is used up.
+    let (mut world, mut player, mut store) = thrown_world();
+    let horse = summon_at(&mut store, &world, MobKind::Horse, 8.5, 8.5);
+    hold(&mut player, ItemKind::Saddle, 1);
+    assert!(saddle_main(&mut store, &mut world, &mut player, horse));
+    assert_eq!(mob_of(&store, horse).map(|m| m.saddled), Some(true));
+    assert_eq!(held_count(&player), 0, "the saddle is used up");
+  }
+
+  #[test]
+  fn r433_a_saddle_does_not_go_on_a_cow() {
+    let (mut world, mut player, mut store) = thrown_world();
+    let cow = summon_at(&mut store, &world, MobKind::Cow, 8.5, 8.5);
+    hold(&mut player, ItemKind::Saddle, 1);
+    assert!(!saddle_main(&mut store, &mut world, &mut player, cow));
+    assert_eq!(held_count(&player), 1, "the saddle is kept");
+  }
+
+  #[test]
+  fn r433_wheat_feeds_a_horse_and_adds_temper() {
+    // [L3654] Wheat restores 2 health and adds 3 temper to a horse.
+    let (mut world, mut player, mut store) = thrown_world();
+    let horse = summon_at(&mut store, &world, MobKind::Horse, 8.5, 8.5);
+    with_mob(&mut store, horse, |m| m.health = 20.0);
+    hold(&mut player, ItemKind::Wheat, 2);
+    assert!(feed_main(&mut store, &mut world, &mut player, horse));
+    assert_eq!(held_count(&player), 1, "one wheat is used");
+    let (health, temper) = match mob_of(&store, horse) {
+      Some(m) => (m.health, m.temper),
+      None => (-1.0, -1),
+    };
+    assert_eq!(health, 22.0);
+    assert_eq!(temper, 3);
+  }
+
+  #[test]
+  fn r433_an_empty_hand_rides_a_horse_and_raises_its_temper() {
+    // [L3645] A ride attempt raises the temper. APPROX: 5 per attempt.
+    let (mut world, mut player, mut store) = thrown_world();
+    let horse = summon_at(&mut store, &world, MobKind::Horse, 8.5, 8.5);
+    assert!(ride_main(&mut store, &mut world, &mut player, horse));
+    assert_eq!(mob_of(&store, horse).map(|m| m.temper), Some(5));
+  }
+
+  #[test]
+  fn r433_a_held_item_stops_a_ride() {
+    // With an item in hand the use is not a ride.
+    let (mut world, mut player, mut store) = thrown_world();
+    let horse = summon_at(&mut store, &world, MobKind::Horse, 8.5, 8.5);
+    hold(&mut player, ItemKind::Bone, 1);
+    assert!(!ride_main(&mut store, &mut world, &mut player, horse));
+    assert_eq!(mob_of(&store, horse).map(|m| m.temper), Some(0));
+  }
+
+  #[test]
+  fn r433_a_ride_is_not_made_on_a_cow() {
+    let (mut world, mut player, mut store) = thrown_world();
+    let cow = summon_at(&mut store, &world, MobKind::Cow, 8.5, 8.5);
+    assert!(!ride_main(&mut store, &mut world, &mut player, cow));
   }
 }

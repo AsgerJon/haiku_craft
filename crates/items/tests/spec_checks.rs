@@ -69,7 +69,8 @@ const LEAVES: [LeafType; 12] = [
   LeafType::YellowPoplar,
 ];
 
-/// The 10 wood types of "any burnable log" (L2936).
+/// The 10 tree woods of "any burnable log" (L2936). The logs that burn
+/// are the 40 tree-wood forms (L1788).
 const WOODS: [WoodType; 10] = [
   WoodType::Oak,
   WoodType::Spruce,
@@ -264,6 +265,21 @@ fn check_absent(
   }
 }
 
+/// Records each of `names` that the catalog lacks, for a row v1 keeps.
+fn check_present(
+  c: &Content,
+  miss: &mut Vec<String>,
+  line: u32,
+  names: &[String],
+) {
+  for name in names {
+    if !held(c, name) {
+      let text = format!("{name}: in v1 but missing");
+      note(miss, line, &text);
+    }
+  }
+}
+
 /// Owned copies of `names`, for `check_absent`.
 fn names(names: &[&str]) -> Vec<String> {
   names.iter().map(|n| n.to_string()).collect()
@@ -429,10 +445,9 @@ fn spec_6_5_2_armor_formula() {
     let label = format!("armor {armor} toughness {tough} damage {dmg}");
     check_f32(&mut miss, line, &label, want, stats.reduce(dmg));
   }
-  // L2556: the separate protection cap (20 points, divisor 25) is not
-  // checked (R82). It is step C of 10.2.3, a haiku_player row, and its
-  // points come only from the protection enchantments of 10.7, which
-  // are DEFER (enchanting is out, section 1), so v1 has none to cap.
+  // L2556: the separate protection cap (20 points, divisor 25) is step C
+  // of 10.2.3 (L4682). It is built in ArmorStats::protection and
+  // ArmorStats::protect (R335), and the tests of armor_stats.rs check it.
   finish(&miss);
 }
 
@@ -716,14 +731,15 @@ fn spec_7_2_1_matching_rules() {
   // bound takes the smaller figure (R82).
   let total = c.cooking.all().len();
   check_at_most(&mut miss, 2806, "cooking recipes total", 107, total);
-  // The other stations of L2806 are DEFER: smithing (7.5) and brewing
-  // (7.6). The Stonecutter (7.3) is v1 since stage 1 of 7.3. The Crafter
-  // of L2805 is a redstone block (out, section 1); it would use the 3 by
-  // 3 grid checked above.
-  let stations = names(&["Smithing Table", "Brewing Stand"]);
-  check_absent(c, &mut miss, 2806, "7.5, 7.6 DEFER", &stations);
-  let crafter = names(&["Crafter"]);
-  check_absent(c, &mut miss, 2805, "redstone out", &crafter);
+  // The Smithing Table (7.5) is a v1 block now (L1747, L2833, R233), so it
+  // is checked as present. The Stonecutter (7.3) is v1 since stage 1 of 7.3.
+  // The Crafter of L2805 is a v1 block now (R244), so it is checked as
+  // present; it uses the 3 by 3 grid checked above (L3281, inferred). The
+  // Brewing Stand of L2806 is a v1 block now (R245), so it is checked as
+  // present; its brewing (7.6) is built in R402.
+  check_present(c, &mut miss, 2806, &names(&["Smithing Table"]));
+  check_present(c, &mut miss, 2805, &names(&["Crafter"]));
+  check_present(c, &mut miss, 2806, &names(&["Brewing Stand"]));
   let log = ItemKind::Block(BlockKind::Log(WoodType::Oak));
   let planks = ItemKind::Block(BlockKind::Planks(WoodType::Oak));
   match (stack(c, log, 3), c.items.try_id(planks)) {
@@ -758,6 +774,8 @@ fn spec_7_4_2_fuel_burn_values() {
   let coal = ItemKind::Coal;
   let iron = ItemKind::RawIron;
   let lava = ItemKind::LavaBucket;
+  // Blaze Rod (L2910) was absent under R79 and R197; R257 adds it.
+  let blaze = ItemKind::BlazeRod;
   let potato = ItemKind::Food(FoodKind::Potato);
   let coal_block =
     ItemKind::Block(BlockKind::MineralBlock(MineralKind::Coal));
@@ -767,6 +785,7 @@ fn spec_7_4_2_fuel_burn_values() {
   let wood = ItemKind::Block(BlockKind::Wood(WoodType::Oak));
   let shelf = ItemKind::Block(BlockKind::Bookshelf);
   let chest = ItemKind::Block(BlockKind::Chest);
+  let trapped = ItemKind::Block(BlockKind::TrappedChest);
   let table = ItemKind::Block(BlockKind::CraftingTable);
   let ladder = ItemKind::Block(BlockKind::Ladder);
   let fence = ItemKind::Block(BlockKind::Fence(WoodType::Oak));
@@ -809,6 +828,8 @@ fn spec_7_4_2_fuel_burn_values() {
     (2915, "Oak wood".into(), wood, 300),
     (2915, "Bookshelf".into(), shelf, 300),
     (2915, "Chest".into(), chest, 300),
+    // R242: L2915 names chests, and the Trapped Chest is one of them.
+    (2915, "Trapped chest".into(), trapped, 300),
     (2915, "Crafting table".into(), table, 300),
     (2915, "Ladder".into(), ladder, 300),
     (2915, "Oak fence".into(), fence, 300),
@@ -826,6 +847,42 @@ fn spec_7_4_2_fuel_burn_values() {
     (2919, "Leaf litter".into(), litter, 100),
     (2920, "Bowl".into(), ItemKind::Bowl, 100),
   ];
+  // R301: the wooden buttons are v1 blocks (L2834), so they leave the
+  // absent list below. L2920 burns each one for 100 ticks.
+  for wood in WoodType::ALL {
+    let kind = ItemKind::Block(BlockKind::WoodButton(wood));
+    rows.push((2920, format!("{wood:?} button"), kind, 100));
+  }
+  // R302: the wooden pressure plates are v1 blocks (L2834), so they leave
+  // the absent list below. L2915 burns each one for 300 ticks.
+  for wood in WoodType::ALL {
+    let kind = ItemKind::Block(BlockKind::WoodPressurePlate(wood));
+    rows.push((2915, format!("{wood:?} pressure plate"), kind, 300));
+  }
+  // R372: the wooden doors are v1 blocks (L2914), so they leave the absent
+  // list below. L2914 burns each one for 200 ticks. APPROX: all 13 woods.
+  for wood in WoodType::ALL {
+    let kind = ItemKind::Block(BlockKind::WoodDoor(wood));
+    rows.push((2914, format!("{wood:?} door"), kind, 200));
+  }
+  // R373: the wooden trapdoors are v1 blocks (L2915), so they leave the
+  // absent list below. L2915 burns each one for 300 ticks. APPROX: all 13
+  // woods, as the pressure plates are.
+  for wood in WoodType::ALL {
+    let kind = ItemKind::Block(BlockKind::WoodTrapdoor(wood));
+    rows.push((2915, format!("{wood:?} trapdoor"), kind, 300));
+  }
+  // R374: the signs are v1 blocks (L1667), so they leave the absent list
+  // below. L2914 burns each sign for 200 ticks and L2913 each hanging sign
+  // for 800 ticks. APPROX: all 13 woods, as the doors are.
+  for wood in WoodType::ALL {
+    let kind = ItemKind::Block(BlockKind::WoodSign(wood));
+    rows.push((2914, format!("{wood:?} sign"), kind, 200));
+  }
+  for wood in WoodType::ALL {
+    let kind = ItemKind::Block(BlockKind::WoodHangingSign(wood));
+    rows.push((2913, format!("{wood:?} hanging sign"), kind, 800));
+  }
   for col in DYES {
     let wool = ItemKind::Block(BlockKind::Wool(col));
     rows.push((2921, format!("{col:?} wool"), wool, 100));
@@ -833,6 +890,37 @@ fn spec_7_4_2_fuel_burn_values() {
     rows.push((2922, format!("{col:?} carpet"), carpet, 67));
     let slab = ItemKind::Block(BlockKind::WoolSlab(col));
     rows.push((2923, format!("{col:?} wool slab"), slab, 50));
+  }
+  // Scaffolding burns 50 (L2924). It is a v1 block now (R230), so it
+  // leaves the absent list below; Bamboo stays there.
+  let scaffolding = ItemKind::Block(BlockKind::Scaffolding);
+  rows.push((2924, "Scaffolding".into(), scaffolding, 50));
+  // Composter burns 300 (L2915). It is a v1 block now (R231), so it leaves
+  // the absent station list below.
+  let composter = ItemKind::Block(BlockKind::Composter);
+  rows.push((2915, "Composter".into(), composter, 300));
+  // Bamboo planks, fence, fence gate, stairs, block, and mosaic (L2915).
+  // The stripped block is APPROX: a stripped log form under the "stripped
+  // logs" of L2915.
+  let bamboo = [
+    (BlockKind::Planks(WoodType::Bamboo), "Bamboo planks"),
+    (BlockKind::Fence(WoodType::Bamboo), "Bamboo fence"),
+    (BlockKind::FenceGate(WoodType::Bamboo), "Bamboo fence gate"),
+    (BlockKind::WoodStairs(WoodType::Bamboo), "Bamboo stairs"),
+    (BlockKind::Log(WoodType::Bamboo), "Block of Bamboo"),
+    (BlockKind::StrippedLog(WoodType::Bamboo), "Stripped Bamboo Block"),
+    (BlockKind::BambooMosaic, "Bamboo Mosaic"),
+  ];
+  for (kind, label) in bamboo {
+    rows.push((2915, label.into(), ItemKind::Block(kind), 300));
+  }
+  // Bamboo slab and Bamboo Mosaic Slab burn 150 (L2918).
+  let bamboo_slabs = [
+    (BlockKind::WoodSlab(WoodType::Bamboo), "Bamboo slab"),
+    (BlockKind::BambooMosaicSlab, "Bamboo Mosaic Slab"),
+  ];
+  for (kind, label) in bamboo_slabs {
+    rows.push((2918, label.into(), ItemKind::Block(kind), 150));
   }
   for (line, label, kind, ticks) in rows {
     match item_def(c, kind) {
@@ -847,33 +935,20 @@ fn spec_7_4_2_fuel_burn_values() {
   // for the value check once a SHOULD member is added (R79, R82).
   let tree: Vec<&str> = WOODS.iter().map(|w| w.name()).collect();
   let mut woods = tree.clone();
-  woods.push("bamboo");
-  let stations = names(&[
-    "Jukebox",
-    "Lectern",
-    "Loom",
-    "Barrel",
-    "Composter",
-    "Note Block",
-    "Daylight Detector",
-    "Trapped Chest",
-    "End Crystal",
-    "Cartography Table",
-    "Fletching Table",
-    "Smithing Table",
-  ]);
-  let bamboo = names(&[
-    "Bamboo Planks",
-    "Bamboo Fence",
-    "Bamboo Fence Gate",
-    "Bamboo Stairs",
-    "Block of Bamboo",
-    "Block of Stripped Bamboo",
-    "Bamboo Mosaic",
-  ]);
+  woods.extend(["bamboo", "crimson", "warped"]);
+  // The utility blocks of L1747 and L2833 that are v1 now (R233) leave this
+  // list; they are checked as present after the loop below.
+  // The Lectern leaves this list (R246): it is a v1 block, and L2915 gives
+  // it 300 ticks, so it is checked as present below.
+  // R306: the Daylight Detector is a v1 block (L2146, L2202) and burns 300
+  // ticks (L2915), so it leaves this list and is checked as present below.
+  let stations = names(&["End Crystal"]);
+  // Dried Kelp Block (L2909) is a v1 block now (L1751; this task), so it
+  // leaves this list: the R79 deferral covered the block, which is now
+  // present. Its burn row (4001 ticks) is not added, so it is not checked.
+  // The Blaze Rod (L2910) leaves this list: R257 adds it on the user's
+  // request, so its burn is checked as present in the burns list below.
   let absent: Vec<AbsentFuel> = vec![
-    (2909, "R79", names(&["Dried Kelp Block"]), 4001),
-    (2910, "R79", names(&["Blaze Rod"]), 2400),
     (2912, "R79", forms(&tree, "boat"), 1200),
     (2912, "R79", forms(&tree, "chest_boat"), 1200),
     (
@@ -882,30 +957,41 @@ fn spec_7_4_2_fuel_burn_values() {
       names(&["Bamboo Raft", "Bamboo Chest Raft"]),
       1200,
     ),
-    (2913, "signs DEFER", forms(&woods, "hanging_sign"), 800),
-    (2914, "R76", forms(&woods, "door"), 200),
-    (2914, "signs DEFER", forms(&woods, "sign"), 200),
     (2914, "6.3.5 SHOULD, R79", names(&["Wooden Spear"]), 200),
-    (2915, "R75", bamboo, 300),
-    (2915, "R76", forms(&woods, "trapdoor"), 300),
-    (2915, "R76", forms(&woods, "pressure_plate"), 300),
     (2915, "R79", forms(&woods, "shelf"), 300),
     (2915, "R79", stations, 300),
     (2916, "R79", names(&["Fishing Rod", "Crossbow"]), 300),
-    (
-      2918,
-      "R75",
-      names(&["Bamboo Slab", "Bamboo Mosaic Slab"]),
-      150,
-    ),
-    (2919, "R75", names(&["Azalea", "Flowering Azalea"]), 100),
-    (2920, "R76", forms(&woods, "button"), 100),
-    (2924, "R75, R79", names(&["Bamboo", "Scaffolding"]), 50),
+    // Bamboo here is the stalk (L2046), not built.
+    (2924, "R75, R79", names(&["Bamboo"]), 50),
   ];
   for (line, why, held_names, ticks) in absent {
     let why = format!("{why}; spec {ticks} ticks");
     check_absent(c, &mut miss, line, &why, &held_names);
   }
+  // R233: these utility blocks are v1 now (L1747, L2833). L2915 names no
+  // fuel for them, so they are only checked as present here.
+  let utility = names(&[
+    "Jukebox",
+    "Loom",
+    "Note Block",
+    "Cartography Table",
+    "Fletching Table",
+  ]);
+  check_present(c, &mut miss, 2915, &utility);
+  // R246: the Lectern is a v1 block (L1747, L2833), and L2915 names it with
+  // the 300-tick wooden blocks, so it is checked as present here.
+  check_present(c, &mut miss, 2915, &names(&["Lectern"]));
+  // R306: the Daylight Detector is a v1 block, and L2915 gives it 300 ticks.
+  check_present(c, &mut miss, 2915, &names(&["Daylight Detector"]));
+  // R301: the wooden buttons are v1 blocks (L2834, L2920), so they leave
+  // the absent list above and are checked as present here.
+  check_present(c, &mut miss, 2920, &forms(&woods, "button"));
+  // R302: the wooden pressure plates are v1 blocks (L2834, L2915), so they
+  // leave the absent list above and are checked as present here.
+  check_present(c, &mut miss, 2915, &forms(&woods, "pressure_plate"));
+  // R372: the wooden doors are v1 blocks (L2914), so they leave the absent
+  // list above and are checked as present here.
+  check_present(c, &mut miss, 2914, &forms(&woods, "door"));
   let inert = [
     (ItemKind::Diamond, "Diamond"),
     (ItemKind::Food(FoodKind::Apple), "Apple"),
@@ -923,6 +1009,7 @@ fn spec_7_4_2_fuel_burn_values() {
     (2898, CookingStation::BlastFurnace, coal, iron, 800),
     (2898, CookingStation::Smoker, coal, potato, 800),
     (2907, CookingStation::Furnace, lava, iron, 20000),
+    (2910, CookingStation::Furnace, blaze, iron, 2400),
   ];
   for (line, station, fuel, input, want) in burns {
     let label = format!("{station:?} burn ticks of {fuel:?}");
@@ -988,13 +1075,29 @@ fn spec_7_4_3_smelting_recipes() {
   for (raw, result, xp) in raws {
     smelt(c, &mut miss, 2932, raw, result, Some(xp));
   }
-  let nether = names(&[
+  // Nether Gold Ore (L1627) is a v1 block that smelts to Gold Ingot
+  // (L2932). Nether Quartz Ore (L1636) and the Nether Quartz item were
+  // absent under R75, and R255 lifts that. R400 adds the Quartz and the
+  // Netherite Scrap rows (L2932) and the Wet Sponge row (L2935).
+  let nether_gold = ItemKind::Block(BlockKind::NetherGoldOre);
+  smelt(c, &mut miss, 2932, nether_gold, ItemKind::GoldIngot, Some(1.0));
+  let quartz_ore = ItemKind::Block(BlockKind::NetherQuartzOre);
+  smelt(c, &mut miss, 2932, quartz_ore, ItemKind::NetherQuartz, Some(0.2));
+  let debris = ItemKind::Block(BlockKind::AncientDebris);
+  smelt(c, &mut miss, 2932, debris, ItemKind::NetheriteScrap, Some(2.0));
+  let wet = ItemKind::Block(BlockKind::WetSponge);
+  let sponge = ItemKind::Block(BlockKind::Sponge);
+  smelt(c, &mut miss, 2935, wet, sponge, Some(0.15));
+  let held_blocks = names(&[
     "Nether Gold Ore",
+    "Ancient Debris",
     "Nether Quartz Ore",
     "Nether Quartz",
-    "Quartz",
-    "Ancient Debris",
   ]);
+  check_present(c, &mut miss, 2932, &held_blocks);
+  // The bare name "Quartz" (the smelting output, L2932) stays absent: the
+  // v1 item is Nether Quartz (L1636), and no catalog member is "Quartz".
+  let nether = names(&["Quartz"]);
   check_absent(c, &mut miss, 2932, "Nether, R75", &nether);
   // Gear to nuggets (L2933): copper, gold, and iron, with chainmail.
   let tools = [
@@ -1088,10 +1191,17 @@ fn spec_7_4_3_smelting_recipes() {
     (RockKind::Stone, RockKind::SmoothStone),
     (RockKind::CobbledDeepslate, RockKind::Deepslate),
     (RockKind::Sandstone, RockKind::SmoothSandstone),
+    (RockKind::QuartzBlock, RockKind::SmoothQuartz),
     (RockKind::RedSandstone, RockKind::SmoothRedSandstone),
     (RockKind::StoneBricks, RockKind::CrackedStoneBricks),
     (RockKind::DeepslateBricks, RockKind::CrackedDeepslateBricks),
     (RockKind::DeepslateTiles, RockKind::CrackedDeepslateTiles),
+    (RockKind::Basalt, RockKind::SmoothBasalt),
+    (RockKind::NetherBricks, RockKind::CrackedNetherBricks),
+    (
+      RockKind::PolishedBlackstoneBricks,
+      RockKind::CrackedPolishedBlackstoneBricks,
+    ),
   ];
   for (from, to) in rock_pairs {
     let input = ItemKind::Block(BlockKind::Rock(from));
@@ -1116,22 +1226,30 @@ fn spec_7_4_3_smelting_recipes() {
     let input = ItemKind::Block(BlockKind::Leaves(lt));
     smelt(c, &mut miss, 2935, input, litter, Some(0.1));
   }
-  let quartz = names(&[
-    "Quartz Block",
-    "Smooth Quartz Block",
-    "Basalt",
-    "Smooth Basalt",
-  ]);
-  check_absent(c, &mut miss, 2935, "R79", &quartz);
-  let nether = names(&[
+  // Quartz Block (L1584), Basalt, and Smooth Basalt (L1582) are v1 blocks.
+  let rock = names(&["Quartz Block", "Basalt", "Smooth Basalt"]);
+  check_present(c, &mut miss, 2935, &rock);
+  let quartz = names(&["Smooth Quartz Block"]);
+  check_present(c, &mut miss, 2935, &quartz);
+  // The brick blocks of L1581 and L1585 are v1 blocks. Nether Bricks and
+  // Polished Blackstone Bricks smelt to their Cracked forms (L2935), which
+  // the stone pairs above check.
+  let bricks = names(&[
     "Nether Bricks",
     "Cracked Nether Bricks",
     "Polished Blackstone Bricks",
     "Cracked Polished Blackstone Bricks",
   ]);
-  check_absent(c, &mut miss, 2935, "Nether, R75", &nether);
-  let sponge = names(&["Wet Sponge", "Sponge"]);
-  check_absent(c, &mut miss, 2935, "SHOULD, section 3.12", &sponge);
+  check_present(c, &mut miss, 2935, &bricks);
+  // Sponge and Wet Sponge are v1 blocks now (L1751, L2310; this task), so
+  // they are checked as present, not absent (R79 no longer applies). Their
+  // furnace row (Wet Sponge gives Sponge, L2935) stays outside v1 because
+  // it is the drying mechanic, so no smelting is checked here.
+  for name in ["Sponge", "Wet Sponge"] {
+    if !held(c, name) {
+      note(&mut miss, 1751, &format!("{name} missing"));
+    }
+  }
   // Items (L2936).
   let clay_ball = ItemKind::ClayBall;
   smelt(c, &mut miss, 2936, clay_ball, ItemKind::Brick, Some(0.3));
@@ -1143,9 +1261,18 @@ fn spec_7_4_3_smelting_recipes() {
   let cactus = ItemKind::Block(BlockKind::Cactus);
   let green = ItemKind::Dye(DyeColor::Green);
   smelt(c, &mut miss, 2936, cactus, green, Some(1.0));
-  let nether = names(&["Netherrack", "Nether Brick"]);
+  // Sea Pickle gives Lime Dye (0.1) (L2936). It was absent under R80 and is
+  // a v1 block now (R238), so its smelting row is checked here, not absent.
+  let pickle = ItemKind::Block(BlockKind::SeaPickle);
+  let lime = ItemKind::Dye(DyeColor::Lime);
+  smelt(c, &mut miss, 2936, pickle, lime, Some(0.1));
+  // Netherrack (L1582) is a v1 block; Nether Brick stays absent.
+  check_present(c, &mut miss, 2936, &names(&["Netherrack"]));
+  let nether = names(&["Nether Brick"]);
   check_absent(c, &mut miss, 2936, "Nether, R75", &nether);
-  let resin = names(&["Resin Clump", "Resin Brick"]);
+  // The Resin Clump is a v1 block now (R225), so only the Resin Brick stays
+  // absent.
+  let resin = names(&["Resin Brick"]);
   check_absent(c, &mut miss, 2936, "R75", &resin);
   // Chorus Fruit is a v1 food (R30), but Popped Chorus Fruit is an End
   // material (out, section 1), so the fruit has no smelting row (R82).
@@ -1156,8 +1283,6 @@ fn spec_7_4_3_smelting_recipes() {
       note(&mut miss, 2936, "Chorus Fruit: smelting row to no v1 item");
     }
   }
-  let pickle = names(&["Sea Pickle"]);
-  check_absent(c, &mut miss, 2936, "R80", &pickle);
   // Furnace cook time is 200 ticks for smelting (L2930).
   let mut f = Furnace::new(CookingStation::Furnace);
   f.input = stack(c, ItemKind::RawIron, 1);

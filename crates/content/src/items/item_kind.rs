@@ -13,8 +13,10 @@ use crate::{
 // Constants
 // --------------------------------------------------------------------------
 
-/// The plain items, in catalog file order.
-const PLAIN: [ItemKind; 46] = [
+/// The plain items, in catalog file order (88 with the Saddle of R433,
+/// the Netherite Upgrade Smithing Template of R401, the three potion items
+/// of R402, and the Empty Map and Filled Map of R403).
+const PLAIN: [ItemKind; 88] = [
   ItemKind::Stick,
   ItemKind::Coal,
   ItemKind::Charcoal,
@@ -41,7 +43,10 @@ const PLAIN: [ItemKind; 46] = [
   ItemKind::Wheat,
   ItemKind::Sugar,
   ItemKind::Paper,
+  ItemKind::EmptyMap,
+  ItemKind::FilledMap,
   ItemKind::Book,
+  ItemKind::EnchantedBook,
   ItemKind::Bowl,
   ItemKind::Snowball,
   ItemKind::ClayBall,
@@ -50,17 +55,56 @@ const PLAIN: [ItemKind; 46] = [
   ItemKind::GlassBottle,
   ItemKind::NetheriteIngot,
   ItemKind::NetheriteScrap,
+  ItemKind::NetheriteUpgradeSmithingTemplate,
   ItemKind::TurtleScute,
   ItemKind::CocoaBeans,
+  ItemKind::BlazePowder,
+  ItemKind::EnderPearl,
+  ItemKind::EyeOfEnder,
+  ItemKind::GhastTear,
+  ItemKind::MagmaCream,
+  ItemKind::NetherStar,
+  ItemKind::FermentedSpiderEye,
+  ItemKind::GlisteringMelonSlice,
+  ItemKind::GlowstoneDust,
+  ItemKind::Honeycomb,
+  ItemKind::InkSac,
+  ItemKind::GlowInkSac,
+  ItemKind::NautilusShell,
+  ItemKind::HeartOfTheSea,
+  ItemKind::PrismarineShard,
+  ItemKind::PrismarineCrystals,
+  ItemKind::RabbitHide,
+  ItemKind::RabbitFoot,
+  ItemKind::ShulkerShell,
+  ItemKind::SlimeBall,
+  ItemKind::EchoShard,
+  ItemKind::AmethystShard,
+  ItemKind::PhantomMembrane,
   ItemKind::Bucket,
   ItemKind::WaterBucket,
   ItemKind::LavaBucket,
   ItemKind::MilkBucket,
   ItemKind::PowderSnowBucket,
   ItemKind::TotemOfUndying,
+  ItemKind::Saddle,
   ItemKind::Shears,
   ItemKind::FlintAndSteel,
   ItemKind::Arrow,
+  ItemKind::NetherQuartz,
+  ItemKind::NetherWart,
+  ItemKind::BreezeRod,
+  ItemKind::BlueEgg,
+  ItemKind::BrownEgg,
+  ItemKind::DragonBreath,
+  ItemKind::DiscFragment,
+  ItemKind::BlazeRod,
+  ItemKind::FireCharge,
+  ItemKind::WindCharge,
+  ItemKind::ExperienceBottle,
+  ItemKind::Potion,
+  ItemKind::SplashPotion,
+  ItemKind::LingeringPotion,
 ];
 
 // --------------------------------------------------------------------------
@@ -152,8 +196,17 @@ pub enum ItemKind {
   Sugar,
   /// Paper.
   Paper,
+  /// Empty Map: a blank map that a Cartography Table copies (Spec 6.11,
+  /// L2774, L2867; R403). Its stack is the default (APPROX).
+  EmptyMap,
+  /// Filled Map: a map that a Cartography Table copies (Spec 6.11,
+  /// L2774, L2867; R403). It keeps no scale or lock (gaps of R403).
+  FilledMap,
   /// Book.
   Book,
+  /// Enchanted Book, a book that holds enchantments (Spec 6.1.2
+  /// (L2367), 6.1.3 (L2374); R331). Its stack is 1.
+  EnchantedBook,
   /// Bowl.
   Bowl,
   /// Snowball.
@@ -164,6 +217,53 @@ pub enum ItemKind {
   Brick,
   /// Egg.
   Egg,
+  // catalog/items/materials.rs (R197): plain materials with pack sprites.
+  /// Blaze Powder.
+  BlazePowder,
+  /// Ender Pearl.
+  EnderPearl,
+  /// Eye of Ender.
+  EyeOfEnder,
+  /// Ghast Tear.
+  GhastTear,
+  /// Magma Cream.
+  MagmaCream,
+  /// Nether Star.
+  NetherStar,
+  /// Fermented Spider Eye.
+  FermentedSpiderEye,
+  /// Glistering Melon Slice.
+  GlisteringMelonSlice,
+  /// Glowstone Dust.
+  GlowstoneDust,
+  /// Honeycomb.
+  Honeycomb,
+  /// Ink Sac.
+  InkSac,
+  /// Glow Ink Sac.
+  GlowInkSac,
+  /// Nautilus Shell.
+  NautilusShell,
+  /// Heart of the Sea.
+  HeartOfTheSea,
+  /// Prismarine Shard.
+  PrismarineShard,
+  /// Prismarine Crystals.
+  PrismarineCrystals,
+  /// Rabbit Hide.
+  RabbitHide,
+  /// Rabbit Foot.
+  RabbitFoot,
+  /// Shulker Shell.
+  ShulkerShell,
+  /// Slime Ball.
+  SlimeBall,
+  /// Echo Shard.
+  EchoShard,
+  /// Amethyst Shard.
+  AmethystShard,
+  /// Phantom Membrane.
+  PhantomMembrane,
   /// Glass Bottle.
   GlassBottle,
   /// Netherite Ingot, the Block of Netherite and netherite repair
@@ -172,11 +272,62 @@ pub enum ItemKind {
   /// Netherite Scrap, for the Netherite Ingot (Spec 6.1.4 (L2381),
   /// 7.2.3 (L2856)).
   NetheriteScrap,
+  /// Netherite Upgrade Smithing Template: the template of the netherite
+  /// upgrade, which turns diamond gear into netherite gear (Spec 6.7.3
+  /// (L2627, Uncommon), 7.5 (L2947)). Its duplication recipe and its
+  /// loot sources are gaps (R401).
+  NetheriteUpgradeSmithingTemplate,
   /// Turtle Scute, for the Turtle Shell (Spec 6.5.3 (L2569), 7.2.2
   /// (L2825)).
   TurtleScute,
   /// Cocoa Beans; they place Cocoa (Spec 4.4.7 (L1687), 7.2.3 (L2853)).
   CocoaBeans,
+  /// Nether Quartz, the drop of Nether Quartz Ore (Spec 4.4.4 (L1636)).
+  /// Smelting to Quartz (L2932), blasting (L2940), and the trim
+  /// material (L2620) are gaps (R255).
+  NetherQuartz,
+  /// Nether Wart, the item that places the Nether Wart plant on Soul Sand
+  /// (Spec 4.4.7 (L1687, L1793)). Its drop is 2 to 4 from the plant. The
+  /// brewing use (L2963, 7.6) is a gap (R256).
+  NetherWart,
+  // catalog/items/materials.rs (R257): plain items with no use of their own.
+  /// Breeze Rod, the Wind Charge and Mace material (Spec 6.3.6 (L2525),
+  /// 7.2.3 (L2853)). The breeze mob that drops it is a gap (R257).
+  BreezeRod,
+  /// Blue Egg, an Egg of the chicken variant (Spec 6.1.2 (L2366)). The
+  /// chicken variants are outside v1, so no mob drops it (R257).
+  BlueEgg,
+  /// Brown Egg, an Egg of the chicken variant (Spec 6.1.2 (L2366)). The
+  /// chicken variants are outside v1, so no mob drops it (R257).
+  BrownEgg,
+  /// Dragon Breath, which leaves a Glass Bottle in crafting (Spec 6.1.7
+  /// (L2389)). Its brewing use (L2968) is built in R402.
+  DragonBreath,
+  /// Disc Fragment, the Music Disc 5 material (Spec 6.9.1 (L2732),
+  /// 7.2.3 (L2853)). Music Disc 5 is not built, so the disc is a gap.
+  DiscFragment,
+  /// Blaze Rod, a furnace fuel of 2400 ticks (Spec 6.1.9 (L2396),
+  /// 7.4.2 (L2910)). Its recipes (L2853) are gaps (R257).
+  BlazeRod,
+  // catalog/items/materials.rs (R367): the throwables that were gaps.
+  /// Fire Charge, thrown to set fire in front of a flammable block
+  /// (L2610, L2011). Its recipe is a gap (R367).
+  FireCharge,
+  /// Wind Charge, thrown for a burst that presses switches and pushes
+  /// entities (L2610, L2085). Its recipe is a gap.
+  WindCharge,
+  /// Experience Bottle, the Bottle o' Enchanting, thrown to release
+  /// experience orbs on impact (Spec 6.6.4 (L2610), 8.10.6 (L3845)).
+  ExperienceBottle,
+  /// The Potion item: a drinkable bottle of a potion type, which the
+  /// type carries on the stack (Spec 6.1.2 (L2367), 6.8.4 (L2696); R402).
+  /// Stack 1.
+  Potion,
+  /// The Splash Potion item, thrown (Spec 10.12.1; R402). Stack 1.
+  SplashPotion,
+  /// The Lingering Potion item, which leaves a cloud (Spec 10.12.2;
+  /// R402). Stack 1.
+  LingeringPotion,
   // catalog/items/utility.rs (6.11, 8.2.10)
   /// Empty Bucket.
   Bucket,
@@ -190,6 +341,8 @@ pub enum ItemKind {
   PowderSnowBucket,
   /// Totem of Undying, the death protection item (Spec 10.2.4 (L4692)).
   TotemOfUndying,
+  /// Saddle, which equips a horse (Spec 6.11, L2590; R433).
+  Saddle,
   /// A spawn egg (Spec 8.2.10, R9).
   SpawnEgg(MobKind),
 }
@@ -232,6 +385,87 @@ impl ItemKind {
 mod tests {
   use super::*;
   use std::collections::HashSet;
+
+  #[test]
+  fn r256_nether_wart_is_listed_once_among_the_plain_items() {
+    let all = ItemKind::all_without_blocks();
+    let wart = all.iter().filter(|k| **k == ItemKind::NetherWart).count();
+    assert_eq!(wart, 1, "one Nether Wart item (L1687)");
+    assert_eq!(
+      all.len(),
+      226,
+      "204 before R256, plus the Nether Wart and the six of R257, plus \
+       the Enchanted Book of R331, plus the three throwables of R367, plus \
+       the Netherite Upgrade Smithing Template of R401, plus the three \
+       potion items of R402, plus the Empty Map and Filled Map of R403, \
+       plus the Villager Spawn Egg of R430, and the Saddle and the Wolf, \
+       Cat, and Horse Spawn Eggs of R433"
+    );
+  }
+
+  #[test]
+  fn r430_the_villager_spawn_egg_is_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let egg = ItemKind::SpawnEgg(MobKind::Villager);
+    let count = all.iter().filter(|k| **k == egg).count();
+    assert_eq!(count, 1, "one Villager Spawn Egg (L3462)");
+  }
+
+  #[test]
+  fn r433_the_saddle_is_listed_once_and_the_three_eggs_too() {
+    let all = ItemKind::all_without_blocks();
+    let saddles = all.iter().filter(|k| **k == ItemKind::Saddle).count();
+    assert_eq!(saddles, 1, "one Saddle (L2590)");
+    for kind in [MobKind::Wolf, MobKind::Cat, MobKind::Horse] {
+      let egg = ItemKind::SpawnEgg(kind);
+      let count = all.iter().filter(|k| **k == egg).count();
+      assert_eq!(count, 1, "one {kind:?} Spawn Egg (L3462)");
+    }
+  }
+
+  #[test]
+  fn r367_the_three_throwables_are_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let added = [
+      ItemKind::FireCharge,
+      ItemKind::WindCharge,
+      ItemKind::ExperienceBottle,
+    ];
+    for kind in added {
+      let count = all.iter().filter(|k| **k == kind).count();
+      assert_eq!(count, 1, "{kind:?} is listed once (R367)");
+    }
+  }
+
+  #[test]
+  fn r331_the_enchanted_book_is_listed_once_after_the_book() {
+    let all = ItemKind::all_without_blocks();
+    let at = all.iter().position(|k| *k == ItemKind::Book);
+    let enchanted = all.iter().position(|k| *k == ItemKind::EnchantedBook);
+    assert_eq!(enchanted, at.map(|i| i + 1), "listed after the Book");
+    let count = all
+      .iter()
+      .filter(|k| **k == ItemKind::EnchantedBook)
+      .count();
+    assert_eq!(count, 1, "one Enchanted Book item (R331)");
+  }
+
+  #[test]
+  fn r257_the_six_plain_items_are_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let added = [
+      ItemKind::BreezeRod,
+      ItemKind::BlueEgg,
+      ItemKind::BrownEgg,
+      ItemKind::DragonBreath,
+      ItemKind::DiscFragment,
+      ItemKind::BlazeRod,
+    ];
+    for kind in added {
+      let count = all.iter().filter(|k| **k == kind).count();
+      assert_eq!(count, 1, "{kind:?} is listed once (R257)");
+    }
+  }
 
   #[test]
   fn spec_6_5_3_there_are_29_armor_pieces() {

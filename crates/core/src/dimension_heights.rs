@@ -42,17 +42,17 @@ impl DimensionHeights {
   };
 
   /// The Nether: layers 0 to 255, logical height 128 (Spec 1.1.2).
-  ///
-  /// Data only: the Nether is DEFER in v1.
   pub const NETHER: Self = DimensionHeights {
     min_y: 0,
     height: 256,
     logical_height: 128,
   };
 
-  /// The End: layers 0 to 255, logical height 256 (Spec 1.1.2).
+  /// The End: layers 0 to 255, logical height 256 (Spec 1.1.2; the
+  /// height is the R390 user ruling).
   ///
-  /// Data only: the End is DEFER in v1.
+  /// The limits of `DimensionType::END` (R390). Its terrain is built in
+  /// `haiku_gen` (R391); its travel is not built.
   pub const END: Self = DimensionHeights {
     min_y: 0,
     height: 256,

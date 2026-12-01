@@ -65,7 +65,7 @@ impl PlayerInventory {
   pub fn new() -> PlayerInventory {
     PlayerInventory {
       selected: 0,
-      slots: [None; SLOT_COUNT],
+      slots: std::array::from_fn(|_| None),
     }
   }
 
@@ -181,7 +181,28 @@ impl PlayerInventory {
     self
       .slots
       .iter()
-      .position(|s| s.is_some_and(|s| s.item == item))
+      .position(|s| s.as_ref().is_some_and(|s| s.item == item))
+  }
+
+  /// Brings `item` into the selected hotbar slot for a pick (R217). A
+  /// hotbar slot holding it is selected. Otherwise a main slot holding it
+  /// swaps with the selected slot. Returns false, and changes nothing,
+  /// when neither holds it.
+  pub fn select_item(&mut self, item: ItemId) -> bool {
+    let holds = |inv: &PlayerInventory, i: usize| {
+      inv.slot(i).is_some_and(|s| s.item == item)
+    };
+    if let Some(i) = Self::HOTBAR.clone().find(|&i| holds(self, i)) {
+      self.selected = u8::try_from(i).expect("a hotbar index fits in u8");
+      return true;
+    }
+    match Self::MAIN.clone().find(|&i| holds(self, i)) {
+      Some(main) => {
+        self.slots.swap(usize::from(self.selected), main);
+        true
+      }
+      None => false,
+    }
   }
 
   /// Removes up to `max` items, of `item` or of any item when `None`,
@@ -294,7 +315,9 @@ fn storage() -> Range<usize> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::{ArmorMaterial, ItemKind, ToolKind, ToolMaterial};
+  use haiku_content::{
+    ArmorMaterial, BlockKind, ItemKind, RockKind, ToolKind, ToolMaterial,
+  };
 
   fn content() -> &'static Content {
     Content::get()
@@ -306,6 +329,39 @@ mod tests {
 
   fn id(kind: ItemKind) -> ItemId {
     content().items.id(kind)
+  }
+
+  #[test]
+  fn r217_a_pick_selects_the_hotbar_slot_holding_the_item() {
+    let mut inv = PlayerInventory::new();
+    let stone = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
+    *inv.slot_mut(4) = Some(stack(stone, 3));
+    assert!(inv.select_item(id(stone)));
+    assert_eq!(inv.selected, 4);
+  }
+
+  #[test]
+  fn r217_a_pick_swaps_a_main_slot_item_into_the_selected_slot() {
+    let mut inv = PlayerInventory::new();
+    let stone = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
+    let hoe = ItemKind::Tool(ToolKind::Hoe, ToolMaterial::Wood);
+    *inv.hand_mut(Hand::Main) = Some(stack(hoe, 1));
+    *inv.slot_mut(20) = Some(stack(stone, 9));
+    assert!(inv.select_item(id(stone)));
+    let held = inv.hand(Hand::Main).map(|s| s.item);
+    assert_eq!(held, Some(id(stone)));
+    let moved = inv.slot(20).map(|s| s.item);
+    assert_eq!(moved, Some(id(hoe)));
+  }
+
+  #[test]
+  fn r217_a_pick_of_an_absent_item_changes_nothing() {
+    let mut inv = PlayerInventory::new();
+    *inv.slot_mut(2) = Some(stack(ItemKind::Block(BlockKind::Dirt), 5));
+    let before = inv.clone();
+    let stone = id(ItemKind::Block(BlockKind::Rock(RockKind::Stone)));
+    assert!(!inv.select_item(stone));
+    assert_eq!(inv, before);
   }
 
   #[test]
@@ -334,7 +390,7 @@ mod tests {
     let mut inv = PlayerInventory::new();
     let boots =
       stack(ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Iron), 1);
-    *inv.slot_mut(39) = Some(boots);
+    *inv.slot_mut(39) = Some(boots.clone());
     assert_eq!(inv.equipment(EquipmentSlot::Feet), Some(&boots));
     assert_eq!(inv.equipment(EquipmentSlot::Head), None);
   }
@@ -399,7 +455,7 @@ mod tests {
       ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Leather),
       1,
     );
-    assert_eq!(inv.insert(helmet, c), None);
+    assert_eq!(inv.insert(helmet.clone(), c), None);
     assert_eq!(inv.slot(0), Some(&helmet));
     assert!(inv.slot(36).is_none());
   }
@@ -424,7 +480,7 @@ mod tests {
     let kind = ItemKind::Tool(ToolKind::Shovel, ToolMaterial::Iron);
     let mut worn = stack(kind, 1);
     worn.damage = 3;
-    assert_eq!(inv.insert(worn, c), None);
+    assert_eq!(inv.insert(worn.clone(), c), None);
     assert_eq!(inv.insert(stack(kind, 1), c), None);
     assert_eq!(inv.slot(0), Some(&worn));
     assert_eq!(inv.slot(1).map(|s| s.damage), Some(0));

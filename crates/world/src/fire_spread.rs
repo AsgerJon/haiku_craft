@@ -6,7 +6,8 @@
 // --------------------------------------------------------------------------
 
 use crate::block_updates::solid_face;
-use crate::{World, WorldEvent};
+use crate::nether_portal;
+use crate::{BlockHit, SetBlockFlags, World, WorldEvent};
 use haiku_content::{
   BlockKind, BlockStateId, BlockTag, PropertyKey, StateFlags,
 };
@@ -125,11 +126,34 @@ pub(crate) fn fire_can_survive(w: &World, pos: BlockPos) -> bool {
     || any_flammable_around(w, pos)
 }
 
-/// Places fire of `age` at a loaded `pos`.
+/// Places fire of `age` at a loaded `pos`. Fire that spreads into the
+/// opening of a complete Obsidian frame lights it (Spec 1.3.3 (L143)).
 pub(crate) fn place_fire(w: &mut World, pos: BlockPos, age: u8) {
   let fire = w.state_of(BlockKind::Fire);
   let s = w.with(fire, PropertyKey::Age, age.min(MAX_AGE));
   w.put(pos, s);
+  nether_portal::light(w, pos);
+}
+
+/// Lights the cell in front of the hit face when the hit block is
+/// flammable, as a Fire Charge does (L2011; R367). The cell must be air
+/// and must let fire stand (`can_survive`). The fire then follows the
+/// ordinary spread. Returns `false` when no fire is placed.
+pub(crate) fn ignite_front(w: &mut World, hit: BlockHit) -> bool {
+  if !flammable(w, hit.pos) {
+    return false;
+  }
+  let front = hit.pos.offset(hit.face);
+  if w.block(front) != Some(BlockStateId::AIR) {
+    return false;
+  }
+  let fire = w.content().blocks.default_state(BlockKind::Fire);
+  if !w.can_survive(fire, front) {
+    return false;
+  }
+  w.set_block(front, fire, SetBlockFlags::DEFAULT)
+    .expect("a loaded front cell accepts fire");
+  true
 }
 
 /// One fire update (Spec 5.5.2 steps 1 to 8).
@@ -449,5 +473,48 @@ mod tests {
     assert!(!fire_may_spread(&w, at(0, 0), &[]));
     let near = Vec3::new(100.0, 64.0, 0.0);
     assert!(fire_may_spread(&w, at(0, 0), &[near]));
+  }
+
+  /// A hit on the east face of the block at `block`.
+  fn east_hit(block: BlockPos) -> BlockHit {
+    BlockHit {
+      pos: block,
+      face: Direction::East,
+      point: block.center(),
+    }
+  }
+
+  #[test]
+  fn r367_a_fire_charge_lights_the_cell_in_front_of_planks() {
+    let mut w = flat_world();
+    let planks = BlockPos::new(0, 64, 0);
+    put_kind(&mut w, planks, BlockKind::Planks(WoodType::Oak));
+    assert!(ignite_front(&mut w, east_hit(planks)));
+    let front = BlockPos::new(1, 64, 0);
+    assert_eq!(w.kind_at(front), Some(BlockKind::Fire));
+  }
+
+  #[test]
+  fn r367_a_fire_charge_on_stone_lights_nothing() {
+    let mut w = flat_world();
+    let stone = BlockPos::new(0, 64, 0);
+    put_kind(&mut w, stone, BlockKind::Rock(haiku_content::RockKind::Stone));
+    let lit = ignite_front(&mut w, east_hit(stone));
+    assert!(!lit, "stone is not flammable");
+    assert_eq!(w.kind_at(BlockPos::new(1, 64, 0)), Some(BlockKind::Air));
+  }
+
+  #[test]
+  fn r367_a_fire_charge_needs_air_in_front() {
+    let mut w = flat_world();
+    let planks = BlockPos::new(0, 64, 0);
+    put_kind(&mut w, planks, BlockKind::Planks(WoodType::Oak));
+    let front = BlockPos::new(1, 64, 0);
+    put_kind(&mut w, front, BlockKind::Rock(haiku_content::RockKind::Stone));
+    assert!(!ignite_front(&mut w, east_hit(planks)), "the front is solid");
+    assert_eq!(
+      w.kind_at(front),
+      Some(BlockKind::Rock(haiku_content::RockKind::Stone))
+    );
   }
 }

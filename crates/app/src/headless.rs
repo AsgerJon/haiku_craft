@@ -11,6 +11,7 @@ use std::process;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use haiku_audio::Audio;
 use haiku_content::Content;
 use haiku_core::{BlockPos, ChunkPos, WorldSeed};
 use haiku_game::{CreateWorldOptions, Game, GameConfig, GameError, Session};
@@ -94,7 +95,8 @@ pub fn run_ticks(
     backups_dir: parent.join(BACKUPS_FOLDER),
     gen_threads: GameConfig::default_gen_threads()?,
   };
-  let mut game = Game::new(config, Content::get())?;
+  // A headless run plays no sound, so it gives the silent handle (R380).
+  let mut game = Game::new(config, Content::get(), Audio::silent())?;
   open_or_create(&mut game, world, &folder, seed)?;
   if game.session().is_none() {
     return Err(AppError::WorldNotOpened { folder });
@@ -290,7 +292,7 @@ fn shoot(
 ) -> Result<(), AppError> {
   let threads = GameConfig::default_gen_threads()?;
   let config = GameConfig::in_game_dir(root.to_path_buf(), threads);
-  let mut game = Game::new(config, Content::get())?;
+  let mut game = Game::new(config, Content::get(), Audio::silent())?;
   game.create_world(new_world_options(SHOT_FOLDER, seed))?;
   let settings = shot_settings(&game);
   let (width, height) = match size {
@@ -375,6 +377,7 @@ fn shot_settings(game: &Game) -> RenderSettings {
     gamma: s.gamma,
     render_scale: s.render_scale,
     chunk_fade_seconds: 0.0,
+    main_hand: s.main_hand,
   }
 }
 
@@ -398,12 +401,14 @@ fn scene_of(session: &Session, seconds: f64) -> Scene<'_> {
     world: &session.world,
     player: &session.player,
     entities: &session.entities,
+    block_entities: &session.block_entities,
     partial_tick: 0.0,
     target: session.target,
     show_hitboxes: false,
     show_chunk_borders: false,
     hide_hand: false,
     seconds,
+    portal: session.portal_progress(),
   }
 }
 

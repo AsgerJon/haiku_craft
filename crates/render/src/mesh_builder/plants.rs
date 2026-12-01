@@ -1,0 +1,229 @@
+//! Plant-like blocks: crops, stems, cocoa, vines, lily pads (R202), and
+//! the water-life blocks of sea pickles, turtle eggs, and frogspawn (R238).
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use super::*;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+impl MeshBuilder<'_> {
+  /// Meshes the plant-like block at `cell` (R202).
+  ///
+  /// A crop is two crossed planes (Spec 13.2.1). A stem, cocoa pod, vine,
+  /// lily pad, sea pickle, turtle egg, or frogspawn is the boxes of its
+  /// shape table, so its faces are culled like any other box, and a vine
+  /// face against a solid block is hidden.
+  ///
+  /// # Panics
+  ///
+  /// When the block is not one of the eight plant models, which the
+  /// dispatch in `cell` never sends here.
+  pub(super) fn plant(
+    &mut self,
+    cell: [usize; 3],
+    state: BlockStateId,
+    info: StateInfo,
+  ) {
+    let model = self.content.blocks.def(info.block).model;
+    match model {
+      BlockModel::Crop => self.cross(cell, info),
+      BlockModel::Stem
+      | BlockModel::Cocoa
+      | BlockModel::Vine
+      | BlockModel::LilyPad
+      | BlockModel::SeaPickle
+      | BlockModel::TurtleEgg
+      | BlockModel::Frogspawn => {
+        let front = self.front_of(state);
+        self.shaped(cell, info, front);
+      }
+      other => panic!("{other:?} is not a plant model"),
+    }
+  }
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::section_snapshot::SIDE;
+  use haiku_content::{RockKind, WoodType};
+  use haiku_core::SectionPos;
+
+  /// A snapshot of section (0, 0, 0) with open sky and the given cells
+  /// set (snapshot coordinates).
+  fn snapshot_with(cells: &[([usize; 3], BlockStateId)]) -> SectionSnapshot {
+    let count = SIDE * SIDE * SIDE;
+    let mut states = vec![BlockStateId::AIR; count];
+    for (c, state) in cells {
+      states[(c[1] * SIDE + c[2]) * SIDE + c[0]] = *state;
+    }
+    SectionSnapshot::from_parts(
+      SectionPos { x: 0, y: 0, z: 0 },
+      1,
+      states,
+      vec![0; count],
+      vec![15; count],
+      vec![Biome::Plains; SIDE * SIDE],
+    )
+  }
+
+  /// The mesh of a snapshot with `cells` set, built without smoothing.
+  fn mesh_of(cells: &[([usize; 3], BlockStateId)]) -> SectionMesh {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let snap = snapshot_with(cells);
+    MeshBuilder::new(content, &atlas, &snap, false).build()
+  }
+
+  /// The highest y coordinate among `verts`, or negative infinity when
+  /// there are none.
+  fn top_of(verts: &[Vertex]) -> f32 {
+    verts
+      .iter()
+      .map(|v| v.position[1])
+      .fold(f32::NEG_INFINITY, f32::max)
+  }
+
+  /// A plant with the age `age` of the block `kind`, from its default.
+  fn aged(kind: BlockKind, age: u8) -> BlockStateId {
+    let content = Content::get();
+    let base = content.blocks.default_state(kind);
+    content.blocks.with_value(base, PropertyKey::Age, age)
+  }
+
+  /// A wheat crop alone is two crossed planes in the cutout layer.
+  #[test]
+  fn plant_wheat_draws_two_crossed_planes_in_the_cutout_layer() {
+    let content = Content::get();
+    let wheat = content
+      .blocks
+      .default_state(BlockKind::Crop(haiku_content::CropKind::Wheat));
+    let mesh = mesh_of(&[([9, 9, 9], wheat)]);
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 2 * 2 * 6);
+    assert!(mesh.layer(RenderLayer::Solid).is_empty());
+  }
+
+  /// A pumpkin stem alone draws the six faces of its box.
+  #[test]
+  fn plant_pumpkin_stem_alone_draws_its_six_faces() {
+    let content = Content::get();
+    let stem = content.blocks.default_state(BlockKind::PumpkinStem);
+    let mesh = mesh_of(&[([9, 9, 9], stem)]);
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 6 * 6);
+    assert!(mesh.layer(RenderLayer::Solid).is_empty());
+  }
+
+  /// A melon stem rises from 2 sixteenths at age 0 to a full block.
+  #[test]
+  fn plant_stem_grows_from_two_sixteenths_to_a_full_block() {
+    let young = aged(BlockKind::MelonStem, 0);
+    let ripe = aged(BlockKind::MelonStem, 7);
+    let low = mesh_of(&[([9, 9, 9], young)]);
+    let high = mesh_of(&[([9, 9, 9], ripe)]);
+    // The cell's base is at height 8 in mesh coordinates. Age 0 is
+    // 2 sixteenths high, and age 7 fills the whole block.
+    let young_top = top_of(low.layer(RenderLayer::Cutout));
+    let ripe_top = top_of(high.layer(RenderLayer::Cutout));
+    assert!((young_top - (8.0 + 2.0 / 16.0)).abs() < 1e-6, "{young_top}");
+    assert!((ripe_top - 9.0).abs() < 1e-6, "{ripe_top}");
+  }
+
+  /// A cocoa pod with no log beside it draws all six faces.
+  #[test]
+  fn plant_cocoa_alone_draws_its_six_faces() {
+    let content = Content::get();
+    let cocoa = content.blocks.default_state(BlockKind::Cocoa);
+    let mesh = mesh_of(&[([9, 9, 9], cocoa)]);
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 6 * 6);
+  }
+
+  /// A cocoa pod against a log hides the face that touches the log.
+  #[test]
+  fn plant_cocoa_on_a_jungle_log_hides_the_face_on_the_log() {
+    let content = Content::get();
+    let cocoa = content.blocks.default_state(BlockKind::Cocoa);
+    // Facing north by default, so the log is the cell to the north.
+    let log = content
+      .blocks
+      .default_state(BlockKind::Log(WoodType::Jungle));
+    let mesh = mesh_of(&[([9, 9, 9], cocoa), ([9, 9, 8], log)]);
+    let cutout = mesh.layer(RenderLayer::Cutout);
+    // The pod has five faces left: the one touching the log is hidden.
+    assert_eq!(cutout.len(), 5 * 6);
+  }
+
+  /// A vine panel against stone hides the face that lies on the stone.
+  #[test]
+  fn plant_vine_against_stone_hides_the_face_on_the_stone() {
+    let content = Content::get();
+    let vine = content.blocks.with_value(
+      content.blocks.default_state(BlockKind::Vine),
+      PropertyKey::North,
+      1,
+    );
+    let stone = content
+      .blocks
+      .default_state(BlockKind::Rock(RockKind::Stone));
+    let mesh = mesh_of(&[([9, 9, 9], vine), ([9, 9, 8], stone)]);
+    // The panel on the north side has five faces left: its north face
+    // lies on the stone and is hidden.
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 5 * 6);
+  }
+
+  /// A vine that covers no face has no panels to draw.
+  #[test]
+  fn plant_vine_with_no_faces_draws_nothing() {
+    let content = Content::get();
+    let vine = content.blocks.default_state(BlockKind::Vine);
+    let mesh = mesh_of(&[([9, 9, 9], vine)]);
+    let drawn: usize = [
+      RenderLayer::Solid,
+      RenderLayer::Cutout,
+      RenderLayer::Translucent,
+    ]
+    .iter()
+    .map(|layer| mesh.layer(*layer).len())
+    .sum();
+    assert_eq!(drawn, 0, "a vine on no face has no panels");
+  }
+
+  /// A chorus plant alone draws the six faces of its central post, in the
+  /// cutout layer (R252).
+  #[test]
+  fn r252_a_chorus_post_alone_draws_its_six_faces() {
+    let content = Content::get();
+    let post = content.blocks.default_state(BlockKind::ChorusPlant);
+    let mesh = mesh_of(&[([9, 9, 9], post)]);
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 6 * 6);
+    assert!(mesh.layer(RenderLayer::Solid).is_empty());
+  }
+
+  /// A lily pad is a flat pad whose top stands one sixteenth up.
+  #[test]
+  fn plant_lily_pad_draws_a_flat_pad_one_sixteenth_high() {
+    let content = Content::get();
+    let pad = content.blocks.default_state(BlockKind::LilyPad);
+    let mesh = mesh_of(&[([9, 9, 9], pad)]);
+    let cutout = mesh.layer(RenderLayer::Cutout);
+    assert_eq!(cutout.len(), 6 * 6);
+    let top = top_of(cutout);
+    assert!((top - (8.0 + 1.0 / 16.0)).abs() < 1e-6, "pad top at {top}");
+  }
+}

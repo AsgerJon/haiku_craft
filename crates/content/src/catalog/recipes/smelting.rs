@@ -3,6 +3,11 @@
 //! `CookingKind::Smelting` rows, 200 ticks, with the experience in
 //! parentheses; inputs that are not v1 items stay out.
 //!
+//! R255 left Nether Quartz Ore out; R400 adds its row (L2932), and the
+//! Ancient Debris and Wet Sponge rows (L2932, L2935). Gaps (R400): the
+//! Resin Clump and Chorus Fruit rows (L2936) need the Resin Brick and
+//! Popped Chorus Fruit items, which are not built.
+//!
 //! Row format and naming: crates/content/README.md.
 
 // --------------------------------------------------------------------------
@@ -48,7 +53,7 @@ pub(crate) const SMELTING: &[CookingRow] = &[
     ticks: 200,
   },
   // [L2932] Gold Ore, Deepslate Gold Ore, Raw Gold give Gold Ingot (1.0).
-  // Nether Gold Ore has no variant, so it is left out.
+  // Nether Gold Ore has its own row below.
   CookingRow {
     kind: CookingKind::Smelting,
     input: IngredientRow::AnyOf(&[
@@ -58,6 +63,30 @@ pub(crate) const SMELTING: &[CookingRow] = &[
     ]),
     result: ItemKind::GoldIngot,
     xp: 1.0,
+    ticks: 200,
+  },
+  // [L2932] Nether Gold Ore gives Gold Ingot (1.0).
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::NetherGoldOre)),
+    result: ItemKind::GoldIngot,
+    xp: 1.0,
+    ticks: 200,
+  },
+  // [L2932] Nether Quartz Ore gives Quartz (0.2). R400 lifts R255.
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::NetherQuartzOre)),
+    result: ItemKind::NetherQuartz,
+    xp: 0.2,
+    ticks: 200,
+  },
+  // [L2932] Ancient Debris gives Netherite Scrap (2.0). R400.
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::AncientDebris)),
+    result: ItemKind::NetheriteScrap,
+    xp: 2.0,
     ticks: 200,
   },
   // [L2932] Coal Ore and Deepslate Coal Ore give Coal (0.1).
@@ -271,6 +300,16 @@ pub(crate) const SMELTING: &[CookingRow] = &[
     xp: 0.1,
     ticks: 200,
   },
+  // [L2935] Quartz Block gives Smooth Quartz Block (0.1), R219.
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+      RockKind::QuartzBlock,
+    ))),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::SmoothQuartz)),
+    xp: 0.1,
+    ticks: 200,
+  },
   // [L2935] Sandstone gives Smooth Sandstone (0.1).
   CookingRow {
     kind: CookingKind::Smelting,
@@ -288,6 +327,16 @@ pub(crate) const SMELTING: &[CookingRow] = &[
       RockKind::RedSandstone,
     ))),
     result: ItemKind::Block(BlockKind::Rock(RockKind::SmoothRedSandstone)),
+    xp: 0.1,
+    ticks: 200,
+  },
+  // [L2935] Basalt gives Smooth Basalt (0.1).
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+      RockKind::Basalt,
+    ))),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::SmoothBasalt)),
     xp: 0.1,
     ticks: 200,
   },
@@ -325,6 +374,29 @@ pub(crate) const SMELTING: &[CookingRow] = &[
     xp: 0.1,
     ticks: 200,
   },
+  // [L2935] Nether Bricks give Cracked Nether Bricks (0.1).
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+      RockKind::NetherBricks,
+    ))),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::CrackedNetherBricks)),
+    xp: 0.1,
+    ticks: 200,
+  },
+  // [L2935] Polished Blackstone Bricks give Cracked Polished Blackstone
+  // Bricks (0.1).
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+      RockKind::PolishedBlackstoneBricks,
+    ))),
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::CrackedPolishedBlackstoneBricks,
+    )),
+    xp: 0.1,
+    ticks: 200,
+  },
   // [L2935] Any sand gives Glass (0.1). Sand and Red Sand.
   CookingRow {
     kind: CookingKind::Smelting,
@@ -341,6 +413,12 @@ pub(crate) const SMELTING: &[CookingRow] = &[
     xp: 0.35,
     ticks: 200,
   },
+  // [L2936] Netherrack gives Nether Brick (0.1). The Nether Brick item is
+  // not built, so this row is left out.
+  // [L2936] Resin Clump gives Resin Brick (0.1). Gap (R400): the Resin
+  // Brick item is not built, so this row is left out.
+  // [L2936] Chorus Fruit gives Popped Chorus Fruit (0.1). Gap (R400): the
+  // Popped Chorus Fruit item is not built, so this row is left out.
   // [L2936] Clay Ball gives Brick (0.3).
   CookingRow {
     kind: CookingKind::Smelting,
@@ -363,6 +441,15 @@ pub(crate) const SMELTING: &[CookingRow] = &[
     input: IngredientRow::Item(ItemKind::Block(BlockKind::Cactus)),
     result: ItemKind::Dye(DyeColor::Green),
     xp: 1.0,
+    ticks: 200,
+  },
+  // [L2936] Sea Pickle gives Lime Dye (0.1). APPROX: one dye per smelt,
+  // whatever the pickle count (the spec gives no count rule). R238.
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::SeaPickle)),
+    result: ItemKind::Dye(DyeColor::Lime),
+    xp: 0.1,
     ticks: 200,
   },
   // [L2934] Kelp gives Dried Kelp (0.1).
@@ -537,6 +624,15 @@ pub(crate) const SMELTING: &[CookingRow] = &[
     xp: 0.1,
     ticks: 200,
   },
+  // [L2935] Wet Sponge gives Sponge (0.15). R400 lifts the gap that
+  // crates/content/README.md named.
+  CookingRow {
+    kind: CookingKind::Smelting,
+    input: IngredientRow::Item(ItemKind::Block(BlockKind::WetSponge)),
+    result: ItemKind::Block(BlockKind::Sponge),
+    xp: 0.15,
+    ticks: 200,
+  },
   // [L2935] Any leaves give Leaf Litter (0.1).
   CookingRow {
     kind: CookingKind::Smelting,
@@ -553,6 +649,8 @@ pub(crate) const SMELTING: &[CookingRow] = &[
       ItemKind::Block(BlockKind::Leaves(LeafType::RedPoplar)),
       ItemKind::Block(BlockKind::Leaves(LeafType::OrangePoplar)),
       ItemKind::Block(BlockKind::Leaves(LeafType::YellowPoplar)),
+      ItemKind::Block(BlockKind::Leaves(LeafType::Azalea)),
+      ItemKind::Block(BlockKind::Leaves(LeafType::FloweringAzalea)),
     ]),
     result: ItemKind::Block(BlockKind::LeafLitter),
     xp: 0.1,

@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 haiku_core.workspace = true
+haiku_audio.workspace = true
 haiku_content.workspace = true
 haiku_world.workspace = true
 haiku_gen.workspace = true

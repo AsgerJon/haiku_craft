@@ -6,13 +6,19 @@
 // --------------------------------------------------------------------------
 
 use crate::{
-  fire_spread, fluid_flow, gravity_blocks, random_ticks, BreakContext,
-  BrokenBlock, PlaceContext, PlaceError, World, WorldError,
+  consumers, coral, diode, fire_spread, fluid_flow, gravity_blocks,
+  nether_portal, piston, rail, random_ticks, redstone, redstone_torch, sign,
+  switch,
+  triggered, tripwire, BreakContext, BrokenBlock, PlaceContext, PlaceError,
+  World, WorldError,
 };
 use haiku_content::{
-  BedPart, BlockKind, BlockModel, BlockStateId, BlockTag, ChestType,
-  DoubleBlockHalf, DropContext, FluidKind, Half, PropertyKey, SlabType,
-  StairsShape, StateFlags, WallSide, WoodType,
+  AttachFace, BedPart, BlockKind, BlockModel, BlockStateId, BlockTag,
+  ChestType,
+  CropKind, DoubleBlockHalf, DropContext, FluidKind, Half, PropertyKey,
+  PottedPlant, RockKind, SlabType, SmallFlower, StairsShape, StateFlags,
+  WallSide,
+  WoodType,
 };
 use haiku_core::{Aabb, BlockPos, Direction, Vec3};
 
@@ -72,6 +78,39 @@ pub(crate) fn update(w: &mut World, pos: BlockPos) {
     return;
   }
   let kind = w.kind_of(s);
+  let full = StateFlags::FULL_CUBE;
+  if w.content().blocks.info(s).flags.contains(full) {
+    redstone::wake_wire_beside(w, pos);
+    // R305: a carried cube powers the consumers beside it (L2124, 5.7.3).
+    redstone::wake_consumers_beside(w, pos);
+    // R310: a carried cube powers the rails beside it (L2124, 5.12.1).
+    rail::wake_beside(w, pos);
+  }
+  // R303: a change within two blocks can change the power that a torch's
+  // mount receives, so the torches near it wake. A torch wakes no torch.
+  if !kind.is_redstone_torch() {
+    redstone_torch::queue_torches_near(w, pos);
+  }
+  // R304: a change within two blocks can change a diode's input through a
+  // full cube, so the diodes near it wake. A diode wakes no diode.
+  if !kind.is_diode() {
+    diode::queue_diodes_near(w, pos);
+  }
+  // R307: a triggered block reads the cell above it, so a change beside
+  // that cell wakes the triggered block below it.
+  triggered::queue_near(w, pos);
+  // R309: a piston reads its power and pushes or pulls its line (L2256). Its
+  // head goes when the base that holds it goes (L2265). Neither needs
+  // support, so they come before the support check.
+  piston::queue_near(w, pos);
+  if kind.is_piston() {
+    piston::update(w, pos, s);
+    return;
+  }
+  if kind == BlockKind::PistonHead {
+    piston::update_head(w, pos, s);
+    return;
+  }
   if !support_ok(w, s, pos) {
     if kind == BlockKind::Fire {
       w.put(pos, BlockStateId::AIR);
@@ -89,6 +128,39 @@ pub(crate) fn update(w: &mut World, pos: BlockPos) {
   let shaped = shape(w, s, pos);
   if shaped != s {
     w.put(pos, shaped);
+    return;
+  }
+  // R310: a rail settles the Powered flags of its chain (L2295). Its shape
+  // was settled above, and a rail has no scheduled tick.
+  if kind.is_rail() {
+    rail::settle_chain(w, pos);
+    return;
+  }
+  if kind == BlockKind::RedstoneWire {
+    redstone::update_wire(w, pos, s);
+    return;
+  }
+  // R303: a torch schedules or cancels its toggle (L2180).
+  if kind.is_redstone_torch() {
+    redstone_torch::update(w, pos, s);
+    return;
+  }
+  // R304: a diode schedules or cancels its output change (L2190, L2198).
+  if kind.is_diode() {
+    diode::update(w, pos, s);
+    return;
+  }
+  // R307: a dispenser, dropper, or crafter follows its power and schedules
+  // its action 4 ticks after a rising signal (L2273, L2274, L2241).
+  if kind.is_triggered_block() {
+    triggered::update(w, pos, s);
+    return;
+  }
+  // R305: a lamp, copper bulb, note block, or TNT reads its power (L2161 to
+  // L2169). An observer has no neighbour rule: it watches its front cell
+  // through `World::write` (`observer.rs`).
+  if kind.is_power_consumer() {
+    consumers::update(w, pos, s);
     return;
   }
   if let BlockKind::ConcretePowder(color) = kind {
@@ -110,6 +182,8 @@ pub(crate) fn update(w: &mut World, pos: BlockPos) {
     BlockKind::Fire => fire_spread::schedule(w, pos, s),
     BlockKind::Leaves(_) => w.schedule_state(pos, s, LEAF_UPDATE_DELAY),
     BlockKind::FrostedIce => random_ticks::schedule_frosted_ice(w, pos, s),
+    // R376: live coral without water beside it is due to die (L1753).
+    _ if kind.is_live_coral() => coral::schedule(w, pos, s),
     _ => {}
   }
 }
@@ -177,6 +251,18 @@ pub(crate) fn break_block(
   let def = content.blocks.def(content.blocks.block_of(s));
   if def.hardness < 0.0 {
     return Err(WorldError::Unbreakable(pos));
+  }
+  // R311: shears disarm an armed tripwire string and leave it in place, so
+  // nothing drops (L2217). A disarmed string breaks as any block does.
+  if ctx.shears
+    && w.kind_of(s) == BlockKind::Tripwire
+    && tripwire::disarm(w, pos)
+  {
+    return Ok(BrokenBlock {
+      old: s,
+      drops: Vec::new(),
+      xp: 0,
+    });
   }
   let loot = loot_state(w, s, pos);
   let earns = ctx.drop_items && w.rules.block_drops;
@@ -316,13 +402,22 @@ fn support_ok(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
   let ground = below_kind.is_none_or(vegetation_ground);
   match kind {
     BlockKind::Fire => fire_spread::fire_can_survive(w, pos),
+    BlockKind::NetherPortal => nether_portal::portal_supported(w, s, pos),
     BlockKind::SnowLayer => snow_can_survive(w, pos),
-    BlockKind::Torch | BlockKind::SoulTorch | BlockKind::CopperTorch => {
-      center_support(w, below)
-    }
+    BlockKind::Torch
+    | BlockKind::SoulTorch
+    | BlockKind::CopperTorch
+    | BlockKind::RedstoneTorch => center_support(w, below),
+    // APPROX: the spec gives no support rule for candles, so they stand
+    // on the floor as torches do (R235).
+    BlockKind::Candle | BlockKind::DyedCandle(_) => center_support(w, below),
+    // R300: the wire needs a solid top below it (APPROX: the spec names no
+    // support rule for the dust).
+    BlockKind::RedstoneWire => solid_face(w, below, Direction::Up),
     BlockKind::WallTorch
     | BlockKind::SoulWallTorch
     | BlockKind::CopperWallTorch
+    | BlockKind::RedstoneWallTorch
     | BlockKind::Ladder => {
       let f = horizontal_facing(w, s);
       solid_face(w, pos.offset(f.opposite()), f)
@@ -336,6 +431,20 @@ fn support_ok(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
         center_support(w, below)
       }
     }
+    // R301: a lever or button needs a solid face on its mount (L1529).
+    k if k.is_switch() => switch::supported(w, s, pos),
+    // R311: a tripwire hook needs a solid face on its mount, as a lever does
+    // (L2218, L1529; APPROX for the floor and ceiling mounts).
+    BlockKind::TripwireHook => switch::supported(w, s, pos),
+    // R302: a plate needs a solid top below it (APPROX: the spec names no
+    // support rule for plates).
+    k if k.is_pressure_plate() => solid_face(w, below, Direction::Up),
+    // R304: a diode needs a solid top below it (APPROX: the spec names no
+    // support rule for diodes, as for the dust and the plates).
+    k if k.is_diode() => solid_face(w, below, Direction::Up),
+    // R310: a rail needs a solid top below it (APPROX: the spec names no
+    // support rule for rails, as for the dust and the plates).
+    k if k.is_rail() => solid_face(w, below, Direction::Up),
     BlockKind::Cocoa => {
       let log = pos.offset(horizontal_facing(w, s));
       matches!(
@@ -345,11 +454,82 @@ fn support_ok(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
           | Some(BlockKind::Wood(WoodType::Jungle))
       )
     }
-    BlockKind::Vine => vine_attached(w, s, pos),
+    BlockKind::Vine
+    | BlockKind::GlowLichen
+    | BlockKind::ResinClump
+    | BlockKind::SculkVein => vine_attached(w, s, pos),
+    BlockKind::ShelfMushroom => shelf_mushroom_attached(w, s, pos),
+    // Nether Wart stands on Soul Sand only (L1793), not farmland (R256).
+    BlockKind::Crop(CropKind::NetherWart) => {
+      matches!(below_kind, None | Some(BlockKind::SoulSand))
+    }
+    // The Wither Rose sits on the three dirt-type blocks (L1606, and the
+    // dirt-type tag of L1788: Dirt, Coarse Dirt, Rooted Dirt), or on
+    // Netherrack, Soul Sand, or Soul Soil (L1685, L1793). Grass, mud, and
+    // Farmland do not take it, unlike the other flowers (R259).
+    BlockKind::Flower(SmallFlower::WitherRose) => matches!(
+      below_kind,
+      None
+        | Some(BlockKind::Dirt)
+        | Some(BlockKind::CoarseDirt)
+        | Some(BlockKind::RootedDirt)
+        | Some(BlockKind::Rock(RockKind::Netherrack))
+        | Some(BlockKind::SoulSand)
+        | Some(BlockKind::SoulSoil)
+    ),
     BlockKind::Crop(_) | BlockKind::PumpkinStem | BlockKind::MelonStem => {
       matches!(below_kind, None | Some(BlockKind::Farmland))
     }
     BlockKind::SugarCane => sugar_cane_ok(w, pos),
+    BlockKind::Azalea | BlockKind::FloweringAzalea => {
+      ground || matches!(below_kind, Some(BlockKind::Clay))
+    }
+    BlockKind::CrimsonFungus
+    | BlockKind::WarpedFungus
+    | BlockKind::CrimsonRoots
+    | BlockKind::WarpedRoots
+    | BlockKind::NetherSprouts => {
+      ground
+        || matches!(
+          below_kind,
+          Some(BlockKind::CrimsonNylium)
+            | Some(BlockKind::WarpedNylium)
+            | Some(BlockKind::SoulSoil)
+            | Some(BlockKind::Rock(RockKind::Netherrack))
+        )
+    }
+    BlockKind::HangingRoots
+    | BlockKind::PaleHangingMoss
+    | BlockKind::SporeBlossom => {
+      // Hung from the block above, whose underside is solid (R224).
+      solid_face(w, pos.offset(Direction::Up), Direction::Down)
+    }
+    BlockKind::CaveVines | BlockKind::CaveVinesPlant => hanging_vine_ok(
+      w,
+      pos,
+      [BlockKind::CaveVines, BlockKind::CaveVinesPlant],
+    ),
+    BlockKind::WeepingVines | BlockKind::WeepingVinesPlant => {
+      hanging_vine_ok(
+        w,
+        pos,
+        [BlockKind::WeepingVines, BlockKind::WeepingVinesPlant],
+      )
+    }
+    BlockKind::TwistingVines | BlockKind::TwistingVinesPlant => {
+      standing_vine_ok(
+        w,
+        pos,
+        [BlockKind::TwistingVines, BlockKind::TwistingVinesPlant],
+      )
+    }
+    BlockKind::AmethystCluster
+    | BlockKind::LargeAmethystBud
+    | BlockKind::MediumAmethystBud
+    | BlockKind::SmallAmethystBud => {
+      // Standing on the block below, whose top is solid (R224).
+      solid_face(w, below, Direction::Up)
+    }
     BlockKind::Cactus => cactus_ok(w, pos),
     BlockKind::CactusFlower => {
       matches!(below_kind, None | Some(BlockKind::Cactus))
@@ -364,6 +544,45 @@ fn support_ok(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
       );
       below_kind.is_none() || water || ice
     }
+    // Small Dripleaf stands on vegetation ground or Clay, as the Azalea does
+    // (APPROX, R252: L1793 names the tag without members). Its upper half
+    // is held by its lower half (`partner_ok`), as a tall flower's is.
+    BlockKind::SmallDripleaf => {
+      lower_half(w, s) == Some(false)
+        || ground
+        || matches!(below_kind, Some(BlockKind::Clay))
+    }
+    // The Big Dripleaf and its Stem stand on a stem, on vegetation ground,
+    // or on Clay (APPROX, R252: L1793 names the tag without members).
+    BlockKind::BigDripleaf | BlockKind::BigDripleafStem => {
+      matches!(below_kind, Some(BlockKind::BigDripleafStem))
+        || ground
+        || matches!(below_kind, Some(BlockKind::Clay))
+    }
+    // The Chorus Plant and the Chorus Flower stand on End Stone only
+    // (L1687, L1793; R252).
+    BlockKind::ChorusPlant | BlockKind::ChorusFlower => {
+      matches!(below_kind, Some(BlockKind::Rock(RockKind::EndStone)))
+    }
+    // APPROX: the spec gives no support rule for cakes, flower pots, or
+    // potted plants, so they stand on a solid top as candles do (R239,
+    // R377).
+    BlockKind::Cake | BlockKind::FlowerPot | BlockKind::Potted(_) => {
+      center_support(w, below)
+    }
+    // APPROX: the spec gives no support rule for Candle Cakes, so they stand
+    // on a solid top as cakes do (R260).
+    BlockKind::CandleCake | BlockKind::DyedCandleCake(_) => {
+      center_support(w, below)
+    }
+    // APPROX: the spec gives no support rule for sea pickles or turtle
+    // eggs, so they stand on a solid top as candles do (R238).
+    BlockKind::SeaPickle | BlockKind::TurtleEgg => center_support(w, below),
+    // APPROX: the spec gives no support rule for frogspawn, so it floats
+    // on a water source below, as a lily pad does (R238).
+    BlockKind::Frogspawn => w
+      .fluid(below)
+      .is_some_and(|f| f.kind == FluidKind::Water && f.is_source()),
     BlockKind::Seagrass | BlockKind::TallSeagrass => {
       lower_half(w, s) == Some(false) || solid_face(w, below, Direction::Up)
     }
@@ -404,8 +623,107 @@ fn support_ok(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
     BlockKind::TallGrass
     | BlockKind::LargeFern
     | BlockKind::TallFlower(_) => lower_half(w, s) == Some(false) || ground,
+    // R372: a door's lower half stands on a solid top face, and its upper
+    // half is held by the lower one (`partner_ok`), as a tall flower's is
+    // (L1655).
+    BlockKind::WoodDoor(_) | BlockKind::IronDoor => {
+      lower_half(w, s) == Some(false) || solid_face(w, below, Direction::Up)
+    }
+    // APPROX: the spec gives no support rule for trapdoors, so they stand
+    // anywhere (R373).
+    BlockKind::WoodTrapdoor(_) | BlockKind::IronTrapdoor => true,
+    // R374, APPROX: the spec gives no support rule for signs. A standing
+    // sign needs a solid top below it, a wall sign the wall behind its
+    // facing (as the wall torch, L1667), and a ceiling hanging sign a solid
+    // bottom above it.
+    BlockKind::WoodSign(_) => solid_face(w, below, Direction::Up),
+    k if k.is_wall_sign() => {
+      let f = horizontal_facing(w, s);
+      solid_face(w, pos.offset(f.opposite()), f)
+    }
+    BlockKind::WoodHangingSign(_) => {
+      solid_face(w, pos.offset(Direction::Up), Direction::Down)
+    }
+    // R375, APPROX: the spec gives no support rule for banners. A standing
+    // banner needs a solid top below it, as a standing sign does (R374), and
+    // a wall banner the wall behind its facing.
+    BlockKind::Banner(_) => solid_face(w, below, Direction::Up),
+    k if k.is_wall_banner() => {
+      let f = horizontal_facing(w, s);
+      solid_face(w, pos.offset(f.opposite()), f)
+    }
+    // R376, APPROX: the spec gives no support rule for coral. A coral plant
+    // stands on a solid top, as a sea pickle does (R238). A coral fan needs
+    // a solid top below it, as a banner does (R375), and a wall fan the wall
+    // behind its facing, as a wall banner does.
+    BlockKind::CoralPlant(_) | BlockKind::DeadCoralPlant(_) => {
+      center_support(w, below)
+    }
+    BlockKind::CoralFan(_) | BlockKind::DeadCoralFan(_) => {
+      solid_face(w, below, Direction::Up)
+    }
+    BlockKind::CoralWallFan(_) | BlockKind::DeadCoralWallFan(_) => {
+      let f = horizontal_facing(w, s);
+      solid_face(w, pos.offset(f.opposite()), f)
+    }
     BlockKind::LeafLitter => solid_face(w, below, Direction::Up),
     BlockKind::Carpet(_) => below_kind != Some(BlockKind::Air),
+    // APPROX: the spec gives no placement rule for anvils, so they stand
+    // anywhere. Their fall when unsupported is the FALLS flag (L1504,
+    // L1982, R243), not this rule.
+    BlockKind::Anvil
+    | BlockKind::ChippedAnvil
+    | BlockKind::DamagedAnvil => true,
+    // Scaffolding stands anywhere: the spec gives no placement rule, and
+    // its fall when unsupported is not built (L2005, R230).
+    BlockKind::Scaffolding => true,
+    // A composter stands anywhere: the spec gives no placement rule (APPROX,
+    // R231). Its walls need no floor, as the block below forms it.
+    BlockKind::Composter => true,
+    // A bee nest or beehive stands anywhere: the spec gives no placement
+    // rule (APPROX, R232).
+    BlockKind::BeeNest | BlockKind::Beehive => true,
+    // The utility blocks stand anywhere: the spec gives no placement rule
+    // (APPROX, R233).
+    BlockKind::NoteBlock
+    | BlockKind::Jukebox
+    | BlockKind::SmithingTable
+    | BlockKind::FletchingTable
+    | BlockKind::CartographyTable
+    | BlockKind::Loom
+    | BlockKind::Grindstone
+    | BlockKind::Target
+    | BlockKind::RedstoneLamp => true,
+    // A shulker box stands anywhere: the spec gives no placement rule
+    // (APPROX, R237).
+    BlockKind::ShulkerBox | BlockKind::DyedShulkerBox(_) => true,
+    // The Dispenser, Dropper, and Observer stand anywhere: the spec gives no
+    // placement rule (APPROX, R234).
+    BlockKind::Dispenser | BlockKind::Dropper | BlockKind::Observer => true,
+    // The Crafter and the Enchanting Table stand anywhere: the spec gives no
+    // placement rule (APPROX, R244).
+    BlockKind::Crafter | BlockKind::EnchantingTable => true,
+    // A cauldron and a brewing stand stand anywhere: the spec gives no
+    // placement rule (APPROX, R245).
+    BlockKind::Cauldron | BlockKind::BrewingStand => true,
+    // A hopper, a lectern, and a bell stand anywhere: the spec gives no
+    // placement rule (APPROX, R246). The bell's attachment (L1536) is not
+    // built, so it is one centred box.
+    BlockKind::Hopper | BlockKind::Lectern | BlockKind::Bell => true,
+    // A pointed dripstone and a sulfur spike stand anywhere: the spec gives
+    // no placement rule for them (APPROX, R250). Their fall when the face
+    // they hang from or stand on is lost (L1504, L1589) is not built, so an
+    // unsupported spike stays where it is (a gap, R250).
+    BlockKind::PointedDripstone | BlockKind::SulfurSpike => true,
+    // A campfire, a soul campfire, a decorated pot, and a dried ghast stand
+    // anywhere: the spec gives no placement rule for them (APPROX, R253).
+    BlockKind::Campfire
+    | BlockKind::SoulCampfire
+    | BlockKind::DecoratedPot
+    | BlockKind::DriedGhast => true,
+    // A beacon and a conduit stand anywhere: the spec gives no placement
+    // rule for them (APPROX, R258).
+    BlockKind::Beacon | BlockKind::Conduit => true,
     _ => true,
   }
 }
@@ -495,18 +813,75 @@ fn snow_can_survive(w: &World, pos: BlockPos) -> bool {
     || matches!(w.kind_of(s), BlockKind::SoulSand | BlockKind::Mud)
 }
 
+/// The covered faces of a vine, each with the direction of its face.
+const VINE_FACES: [(PropertyKey, Direction); 5] = [
+  (PropertyKey::Up, Direction::Up),
+  (PropertyKey::North, Direction::North),
+  (PropertyKey::East, Direction::East),
+  (PropertyKey::South, Direction::South),
+  (PropertyKey::West, Direction::West),
+];
+
+/// The four side faces of a shelf mushroom, each with its direction (R226).
+const SHELF_SIDE_FACES: [(PropertyKey, Direction); 4] = [
+  (PropertyKey::North, Direction::North),
+  (PropertyKey::East, Direction::East),
+  (PropertyKey::South, Direction::South),
+  (PropertyKey::West, Direction::West),
+];
+
 /// A vine needs a solid block behind one of its covered faces.
 fn vine_attached(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
-  let faces = [
-    (PropertyKey::Up, Direction::Up),
-    (PropertyKey::North, Direction::North),
-    (PropertyKey::East, Direction::East),
-    (PropertyKey::South, Direction::South),
-    (PropertyKey::West, Direction::West),
-  ];
+  faces_attached(w, s, pos, &VINE_FACES)
+}
+
+/// A shelf mushroom needs a solid block behind one of its side faces. It
+/// never holds its top face, so a state with the top set is unsupported
+/// (R226, APPROX: the spec names no face). It grows on poplar logs (L817),
+/// and is a multiface built like Glow Lichen (R225) with the top left out.
+fn shelf_mushroom_attached(
+  w: &World,
+  s: BlockStateId,
+  pos: BlockPos,
+) -> bool {
+  w.value(s, PropertyKey::Up) == 0
+    && faces_attached(w, s, pos, &SHELF_SIDE_FACES)
+}
+
+/// Whether a face of `s` in `faces` is set and has a solid block behind it.
+fn faces_attached(
+  w: &World,
+  s: BlockStateId,
+  pos: BlockPos,
+  faces: &[(PropertyKey, Direction)],
+) -> bool {
   faces.iter().any(|&(key, d)| {
     w.value(s, key) == 1 && solid_face(w, pos.offset(d), d.opposite())
   })
+}
+
+/// A hanging vine hangs from a solid underside above, or from a vine of
+/// its own family above (R251, APPROX: the spec names no attachment).
+fn hanging_vine_ok(
+  w: &World,
+  pos: BlockPos,
+  family: [BlockKind; 2],
+) -> bool {
+  let above = pos.offset(Direction::Up);
+  solid_face(w, above, Direction::Down)
+    || w.kind_at(above).is_some_and(|k| family.contains(&k))
+}
+
+/// A standing vine stands on a solid top below, or on a vine of its own
+/// family below (R251, APPROX: the spec names no attachment).
+fn standing_vine_ok(
+  w: &World,
+  pos: BlockPos,
+  family: [BlockKind; 2],
+) -> bool {
+  let below = pos.offset(Direction::Down);
+  solid_face(w, below, Direction::Up)
+    || w.kind_at(below).is_some_and(|k| family.contains(&k))
 }
 
 /// Sugar cane stands on cane, or on vegetation ground or sand beside
@@ -574,6 +949,9 @@ fn shape(w: &World, s: BlockStateId, pos: BlockPos) -> BlockStateId {
     _ => {}
   }
   match kind {
+    BlockKind::RedstoneWire => redstone::shape(w, s, pos),
+    // R310: a rail takes its shape from its links (L1534).
+    k if k.is_rail() => rail::shape(w, s, pos),
     BlockKind::GrassBlock => {
       let snowy = matches!(
         w.kind_at(pos.offset(Direction::Up)),
@@ -581,7 +959,7 @@ fn shape(w: &World, s: BlockStateId, pos: BlockPos) -> BlockStateId {
       );
       w.with(s, PropertyKey::Snowy, u8::from(snowy))
     }
-    BlockKind::Chest => chest_shape(w, s, pos),
+    k if k.is_chest() => chest_shape(w, s, pos),
     BlockKind::Farmland => {
       let above = pos.offset(Direction::Up);
       let Some(a) = w.block(above) else {
@@ -694,17 +1072,18 @@ fn stairs_shape(w: &World, s: BlockStateId, pos: BlockPos) -> StairsShape {
 
 /// A double chest half without its partner becomes single (Spec
 /// 4.4.12 (L1741)); a Left half's partner lies clockwise of its
-/// facing.
+/// facing. The partner must be a chest of the same kind (R242).
 fn chest_shape(w: &World, s: BlockStateId, pos: BlockPos) -> BlockStateId {
   let t = ChestType::from_index(w.value(s, PropertyKey::ChestType));
   let f = horizontal_facing(w, s);
+  let kind = w.kind_of(s);
   let (side, want) = match t {
     ChestType::Single => return s,
     ChestType::Left => (f.rotate_cw(), ChestType::Right),
     ChestType::Right => (ccw(f), ChestType::Left),
   };
   let paired = w.block(pos.offset(side)).is_some_and(|o| {
-    w.kind_of(o) == BlockKind::Chest
+    w.kind_of(o) == kind
       && horizontal_facing(w, o) == f
       && w.value(o, PropertyKey::ChestType) == want.index()
   });
@@ -745,8 +1124,9 @@ fn takes_top_half(ctx: &PlaceContext) -> bool {
   }
 }
 
-/// A slab merging into a single slab of its kind, or a snow layer
-/// added to a stack (Spec 4.4.2 (L1598), 4.4.3 (L1611)).
+/// A slab merging into a single slab of its kind, a snow layer added to
+/// a stack (Spec 4.4.2 (L1598), 4.4.3 (L1611)), or a pottable plant put
+/// into an empty flower pot (L1754; R377) in either cell.
 ///
 /// A slab merges only when its half equals the half of the slab it
 /// meets (Spec 4.4.2 (L1598)). A slab in the target cell merges on any
@@ -755,6 +1135,19 @@ fn takes_top_half(ctx: &PlaceContext) -> bool {
 fn merge(w: &World, ctx: &PlaceContext) -> Option<(BlockPos, BlockStateId)> {
   let blocks = &w.content().blocks;
   let kind = ctx.block;
+  // R377: a pottable plant fills an empty flower pot in either cell. A pot
+  // holds one plant, so a potted cell is not a flower pot and never merges.
+  if let Some(plant) = PottedPlant::from_plant(kind) {
+    for cell in [ctx.against, ctx.pos] {
+      let Some(s) = w.block(cell) else {
+        continue;
+      };
+      if blocks.kind_of(s) == BlockKind::FlowerPot {
+        let potted = blocks.default_state(BlockKind::Potted(plant));
+        return Some((cell, potted));
+      }
+    }
+  }
   for cell in [ctx.against, ctx.pos] {
     let Some(s) = w.block(cell) else {
       continue;
@@ -800,8 +1193,39 @@ fn placement(
     (BlockKind::Torch, true, _) => BlockKind::WallTorch,
     (BlockKind::SoulTorch, true, _) => BlockKind::SoulWallTorch,
     (BlockKind::CopperTorch, true, _) => BlockKind::CopperWallTorch,
+    // R303: the Redstone Torch on a side face is the wall form.
+    (BlockKind::RedstoneTorch, true, _) => BlockKind::RedstoneWallTorch,
     (
-      BlockKind::Torch | BlockKind::SoulTorch | BlockKind::CopperTorch,
+      BlockKind::Torch
+      | BlockKind::SoulTorch
+      | BlockKind::CopperTorch
+      | BlockKind::RedstoneTorch,
+      false,
+      Direction::Down,
+    ) => return Err(PlaceError::CannotSurvive),
+    // R374: a sign clicked on a side face is the wall form (L1667). A
+    // standing sign needs a floor, and a hanging sign a ceiling, so each is
+    // refused on the face it cannot take.
+    (BlockKind::WoodSign(w), true, _) => BlockKind::WoodWallSign(w),
+    (BlockKind::WoodHangingSign(w), true, _) => {
+      BlockKind::WoodWallHangingSign(w)
+    }
+    (BlockKind::WoodSign(_), false, Direction::Down)
+    | (BlockKind::WoodHangingSign(_), false, Direction::Up) => {
+      return Err(PlaceError::CannotSurvive)
+    }
+    // R375: a banner clicked on a side face is the wall form (L1710). A
+    // standing banner needs a floor, so a ceiling click is refused.
+    (BlockKind::Banner(c), true, _) => BlockKind::WallBanner(c),
+    (BlockKind::Banner(_), false, Direction::Down) => {
+      return Err(PlaceError::CannotSurvive)
+    }
+    // R376: a coral fan clicked on a side face is the wall fan of its type
+    // (L1753), and a fan on a ceiling is refused, as a banner is (R375).
+    (BlockKind::CoralFan(c), true, _) => BlockKind::CoralWallFan(c),
+    (BlockKind::DeadCoralFan(c), true, _) => BlockKind::DeadCoralWallFan(c),
+    (
+      BlockKind::CoralFan(_) | BlockKind::DeadCoralFan(_),
       false,
       Direction::Down,
     ) => return Err(PlaceError::CannotSurvive),
@@ -817,10 +1241,24 @@ fn placement(
       PropertyKey::Axis => ctx.face.axis().index(),
       PropertyKey::HorizontalFacing => {
         let d = match def.model {
-          BlockModel::Stairs | BlockModel::FenceGate | BlockModel::Bed => {
-            look
-          }
-          BlockModel::Ladder | BlockModel::WallTorch => {
+          // R372: a door faces the look direction, as a gate does (L1655).
+          // APPROX (R373): a trapdoor does too, as the spec gives it no
+          // placement facing. Its half is taken from the click, as a
+          // stair's is (`takes_top_half`).
+          BlockModel::Stairs
+          | BlockModel::FenceGate
+          | BlockModel::Bed
+          | BlockModel::Door
+          | BlockModel::Trapdoor => look,
+          // R374: a wall sign faces away from its wall, as a torch does.
+          // R375: a wall banner does too. R376: a coral wall fan does too
+          // (APPROX: L1753 gives it no facing).
+          BlockModel::Ladder
+          | BlockModel::WallTorch
+          | BlockModel::WallSign
+          | BlockModel::WallHangingSign
+          | BlockModel::WallBanner
+          | BlockModel::CoralWallFan => {
             if !horizontal_face {
               return Err(PlaceError::CannotSurvive);
             }
@@ -832,11 +1270,34 @@ fn placement(
             }
             ctx.face.opposite()
           }
+          // R301: a wall switch faces away from its wall; a floor or
+          // ceiling switch takes the look direction. R311: a tripwire hook
+          // faces the same way, so its line leaves its wall.
+          BlockModel::Lever
+          | BlockModel::Button
+          | BlockModel::TripwireHook => {
+            if horizontal_face {
+              ctx.face
+            } else {
+              look.opposite()
+            }
+          }
           _ => look.opposite(),
         };
         facing_value(d)
       }
       PropertyKey::Facing => ctx.face.index() as u8,
+      // R374: a standing sign takes its rotation from the placer's yaw, and
+      // a ceiling hanging sign is attached when a side neighbour is solid.
+      PropertyKey::Rotation => sign::rotation_for_yaw(ctx.yaw),
+      PropertyKey::Attached => u8::from(sign::hanging_attached(w, target)),
+      // R301: a clicked top face mounts a floor switch, a clicked bottom
+      // face a ceiling switch, and a side face a wall switch (L1529).
+      PropertyKey::AttachFace => match ctx.face {
+        Direction::Up => AttachFace::Floor.index(),
+        Direction::Down => AttachFace::Ceiling.index(),
+        _ => AttachFace::Wall.index(),
+      },
       PropertyKey::Half => {
         if top_half {
           Half::Top.index()
@@ -879,6 +1340,10 @@ fn placement(
           Direction::West => PropertyKey::West,
           Direction::Down => return Err(PlaceError::CannotSurvive),
         };
+        // A shelf mushroom never takes its top face (R226).
+        if kind == BlockKind::ShelfMushroom && key == PropertyKey::Up {
+          return Err(PlaceError::CannotSurvive);
+        }
         u8::from(spec.key == key)
       }
       _ => continue,
@@ -900,15 +1365,19 @@ fn placement(
     let head = w.with(s, PropertyKey::BedPart, BedPart::Head.index());
     parts.push((target.offset(f), head));
   }
-  if kind == BlockKind::Chest && !ctx.sneaking {
-    pair_chest(w, &mut parts);
+  if kind.is_chest() && !ctx.sneaking {
+    pair_chest(w, kind, &mut parts);
   }
   Ok(parts)
 }
 
-/// Pairs a new single chest with a single chest beside it facing the
-/// same way (Spec 4.4.12 (L1741)).
-fn pair_chest(w: &World, parts: &mut Vec<(BlockPos, BlockStateId)>) {
+/// Pairs a new single chest of `kind` with a single chest of the same kind
+/// beside it facing the same way (Spec 4.4.12 (L1741); R242).
+fn pair_chest(
+  w: &World,
+  kind: BlockKind,
+  parts: &mut Vec<(BlockPos, BlockStateId)>,
+) {
   let (pos, s) = parts[0];
   let f = horizontal_facing(w, s);
   for (side, mine, theirs) in [
@@ -919,7 +1388,7 @@ fn pair_chest(w: &World, parts: &mut Vec<(BlockPos, BlockStateId)>) {
     let Some(o) = w.block(n) else {
       continue;
     };
-    let single = w.kind_of(o) == BlockKind::Chest
+    let single = w.kind_of(o) == kind
       && horizontal_facing(w, o) == f
       && w.value(o, PropertyKey::ChestType) == ChestType::Single.index();
     if single {
@@ -993,7 +1462,10 @@ mod tests {
   use super::*;
   use crate::world::tests::{flat_world, put_kind, SURFACE};
   use crate::{SetBlockFlags, WorldEvent};
-  use haiku_content::{CropKind, RockKind, TallFlower};
+  use haiku_content::{
+    CopperStage, CoralKind, CropKind, DyeColor, RockKind, SmallFlower,
+    TallFlower,
+  };
 
   fn ctx(
     block: BlockKind,
@@ -1070,6 +1542,282 @@ mod tests {
       w.drain_events().as_slice(),
       [WorldEvent::DropItems { .. }]
     ));
+  }
+
+  #[test]
+  fn r374_a_sign_clicked_on_a_side_becomes_the_wall_form() {
+    let mut w = flat_world();
+    let side = ground().offset(Direction::Up);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::WoodSign(WoodType::Oak), side, Direction::East);
+    w.place_block(&c).expect("wall sign");
+    let sign_pos = side.offset(Direction::East);
+    assert_eq!(
+      w.kind_at(sign_pos),
+      Some(BlockKind::WoodWallSign(WoodType::Oak)),
+      "L1667"
+    );
+    let s = w.block(sign_pos).expect("placed");
+    assert_eq!(horizontal_facing(&w, s), Direction::East, "L1667");
+  }
+
+  #[test]
+  fn r374_a_wall_sign_needs_a_wall_behind_it() {
+    let mut w = flat_world();
+    let air = ground().offset(Direction::Up);
+    let c = ctx(BlockKind::WoodSign(WoodType::Oak), air, Direction::East);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+  }
+
+  #[test]
+  fn r374_a_standing_sign_needs_solid_ground_below() {
+    let mut w = flat_world();
+    let c = ctx(BlockKind::WoodSign(WoodType::Oak), ground(), Direction::Up);
+    let s = w.place_block(&c).expect("standing sign on grass");
+    assert_eq!(w.kind_of(s), BlockKind::WoodSign(WoodType::Oak));
+    let floating = BlockPos::new(5, SURFACE + 5, 5);
+    let c = ctx(BlockKind::WoodSign(WoodType::Oak), floating, Direction::Up);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+  }
+
+  #[test]
+  fn r374_a_standing_sign_takes_its_rotation_from_the_yaw() {
+    let mut w = flat_world();
+    let mut c =
+      ctx(BlockKind::WoodSign(WoodType::Oak), ground(), Direction::Up);
+    c.yaw = 180.0;
+    let s = w.place_block(&c).expect("standing sign");
+    assert_eq!(w.value(s, PropertyKey::Rotation), 0, "north is step 0");
+  }
+
+  #[test]
+  fn r374_a_hanging_sign_needs_a_ceiling_and_a_floor_is_refused() {
+    let mut w = flat_world();
+    let roof = ground().add(0, 2, 0);
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    let hang =
+      ctx(BlockKind::WoodHangingSign(WoodType::Oak), roof, Direction::Down);
+    w.place_block(&hang).expect("hanging sign under a ceiling");
+    let hung = roof.offset(Direction::Down);
+    assert_eq!(
+      w.kind_at(hung),
+      Some(BlockKind::WoodHangingSign(WoodType::Oak)),
+      "L1667"
+    );
+    let open = BlockPos::new(5, SURFACE + 5, 5);
+    let c =
+      ctx(BlockKind::WoodHangingSign(WoodType::Oak), open, Direction::Down);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+    let field = BlockPos::new(5, SURFACE, 5);
+    let floor = ctx(
+      BlockKind::WoodHangingSign(WoodType::Oak),
+      field,
+      Direction::Up,
+    );
+    assert_eq!(w.place_block(&floor), Err(PlaceError::CannotSurvive));
+  }
+
+  #[test]
+  fn r374_a_standing_sign_is_refused_on_a_ceiling() {
+    let mut w = flat_world();
+    let roof = ground().add(0, 2, 0);
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::WoodSign(WoodType::Oak), roof, Direction::Down);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+  }
+
+  #[test]
+  fn r374_a_hanging_sign_is_attached_beside_a_solid_face() {
+    let mut w = flat_world();
+    let roof = ground().add(0, 2, 0);
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    let hung = roof.offset(Direction::Down);
+    let beside = hung.offset(Direction::East);
+    put_kind(&mut w, beside, BlockKind::Rock(RockKind::Stone));
+    let hang =
+      ctx(BlockKind::WoodHangingSign(WoodType::Oak), roof, Direction::Down);
+    let s = w.place_block(&hang).expect("hanging sign");
+    assert_eq!(w.value(s, PropertyKey::Attached), 1, "APPROX: beside wall");
+  }
+
+  #[test]
+  fn r374_a_wall_sign_pops_when_its_wall_is_removed() {
+    let mut w = flat_world();
+    let side = ground().offset(Direction::Up);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::WoodSign(WoodType::Oak), side, Direction::East);
+    w.place_block(&c).expect("wall sign");
+    let sign_pos = side.offset(Direction::East);
+    w.drain_events();
+    w.set_block(side, BlockStateId::AIR, SetBlockFlags::DEFAULT)
+      .expect("loaded");
+    assert_eq!(w.kind_at(sign_pos), Some(BlockKind::Air));
+    assert!(matches!(
+      w.drain_events().as_slice(),
+      [WorldEvent::DropItems { .. }]
+    ));
+  }
+
+  #[test]
+  fn r375_a_banner_clicked_on_a_side_becomes_the_wall_form() {
+    let mut w = flat_world();
+    let side = ground().offset(Direction::Up);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::Banner(DyeColor::Red), side, Direction::East);
+    w.place_block(&c).expect("wall banner");
+    let banner_pos = side.offset(Direction::East);
+    assert_eq!(
+      w.kind_at(banner_pos),
+      Some(BlockKind::WallBanner(DyeColor::Red)),
+      "L1710 (R375)"
+    );
+    let s = w.block(banner_pos).expect("placed");
+    assert_eq!(horizontal_facing(&w, s), Direction::East, "L1520 (R375)");
+  }
+
+  #[test]
+  fn r375_a_wall_banner_needs_a_wall_behind_it() {
+    let mut w = flat_world();
+    let air = ground().offset(Direction::Up);
+    let c = ctx(BlockKind::Banner(DyeColor::Red), air, Direction::East);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+  }
+
+  #[test]
+  fn r375_a_wall_banner_pops_when_its_wall_is_removed() {
+    let mut w = flat_world();
+    let side = ground().offset(Direction::Up);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::Banner(DyeColor::Red), side, Direction::East);
+    w.place_block(&c).expect("wall banner");
+    let banner_pos = side.offset(Direction::East);
+    w.drain_events();
+    w.set_block(side, BlockStateId::AIR, SetBlockFlags::DEFAULT)
+      .expect("loaded");
+    assert_eq!(w.kind_at(banner_pos), Some(BlockKind::Air));
+    assert!(matches!(
+      w.drain_events().as_slice(),
+      [WorldEvent::DropItems { .. }]
+    ));
+  }
+
+  #[test]
+  fn r375_a_standing_banner_needs_solid_ground_below() {
+    let mut w = flat_world();
+    let c = ctx(BlockKind::Banner(DyeColor::Red), ground(), Direction::Up);
+    let s = w.place_block(&c).expect("standing banner on grass");
+    assert_eq!(w.kind_of(s), BlockKind::Banner(DyeColor::Red));
+    let floating = BlockPos::new(5, SURFACE + 5, 5);
+    let c = ctx(BlockKind::Banner(DyeColor::Red), floating, Direction::Up);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+  }
+
+  #[test]
+  fn r375_a_standing_banner_is_refused_on_a_ceiling() {
+    let mut w = flat_world();
+    let roof = ground().add(0, 2, 0);
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::Banner(DyeColor::Red), roof, Direction::Down);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+  }
+
+  #[test]
+  fn r303_a_redstone_torch_clicked_on_a_side_becomes_a_wall_torch() {
+    let mut w = flat_world();
+    let roof = ground().add(0, 2, 0);
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::RedstoneTorch, roof, Direction::Down);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+    put_kind(&mut w, roof, BlockKind::Air);
+    let side = ground().offset(Direction::Up);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let wall = ctx(BlockKind::RedstoneTorch, side, Direction::East);
+    w.place_block(&wall).expect("wall torch");
+    let torch = side.offset(Direction::East);
+    assert_eq!(w.kind_at(torch), Some(BlockKind::RedstoneWallTorch));
+    let floor = BlockPos::new(5, SURFACE, 5);
+    let standing = ctx(BlockKind::RedstoneTorch, floor, Direction::Up);
+    let s = w.place_block(&standing).expect("standing torch");
+    assert_eq!(w.kind_of(s), BlockKind::RedstoneTorch);
+    let lit = w.value(s, PropertyKey::Lit);
+    assert_eq!(lit, 1, "a placed redstone torch is lit by default");
+  }
+
+  #[test]
+  fn r304_a_repeater_needs_a_solid_top_and_faces_the_look() {
+    let mut w = flat_world();
+    let floating = ground().add(0, 3, 0);
+    let air = ctx(BlockKind::Repeater, floating, Direction::Up);
+    assert_eq!(w.place_block(&air), Err(PlaceError::CannotSurvive));
+    let c = ctx(BlockKind::Repeater, ground(), Direction::Up);
+    let s = w.place_block(&c).expect("a repeater on the ground");
+    assert_eq!(w.kind_of(s), BlockKind::Repeater);
+    let look = Direction::from_yaw(0.0).opposite();
+    let facing = w.value(s, PropertyKey::HorizontalFacing);
+    assert_eq!(facing, facing_value(look));
+  }
+
+  #[test]
+  fn r301_a_lever_clicked_on_a_side_takes_that_face_and_pops_without_it() {
+    let mut w = flat_world();
+    let side = ground().offset(Direction::Up);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::Lever, side, Direction::East);
+    w.place_block(&c).expect("a wall lever");
+    let lever = side.offset(Direction::East);
+    assert_eq!(w.kind_at(lever), Some(BlockKind::Lever));
+    let s = w.block(lever).expect("loaded");
+    assert_eq!(
+      w.value(s, PropertyKey::AttachFace),
+      AttachFace::Wall.index()
+    );
+    assert_eq!(w.value(s, PropertyKey::HorizontalFacing), 1, "east");
+    w.drain_events();
+    w.set_block(side, BlockStateId::AIR, SetBlockFlags::DEFAULT)
+      .expect("loaded");
+    assert_eq!(w.kind_at(lever), Some(BlockKind::Air), "the lever pops");
+    assert!(matches!(
+      w.drain_events().as_slice(),
+      [WorldEvent::DropItems { .. }]
+    ));
+  }
+
+  #[test]
+  fn r301_a_lever_clicked_on_a_top_face_stands_on_the_floor() {
+    let mut w = flat_world();
+    let c = ctx(BlockKind::Lever, ground(), Direction::Up);
+    w.place_block(&c).expect("a floor lever");
+    let lever = ground().offset(Direction::Up);
+    let s = w.block(lever).expect("loaded");
+    assert_eq!(
+      w.value(s, PropertyKey::AttachFace),
+      AttachFace::Floor.index()
+    );
+  }
+
+  #[test]
+  fn r301_a_button_clicked_on_a_bottom_face_hangs_from_the_ceiling() {
+    let mut w = flat_world();
+    let roof = ground().add(0, 2, 0);
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::WoodButton(WoodType::Oak), roof, Direction::Down);
+    w.place_block(&c).expect("a ceiling button");
+    let button = roof.offset(Direction::Down);
+    let oak = BlockKind::WoodButton(WoodType::Oak);
+    assert_eq!(w.kind_at(button), Some(oak));
+    let s = w.block(button).expect("loaded");
+    assert_eq!(
+      w.value(s, PropertyKey::AttachFace),
+      AttachFace::Ceiling.index()
+    );
+  }
+
+  #[test]
+  fn r301_a_switch_needs_a_solid_face_behind_it() {
+    let mut w = flat_world();
+    let air = ground().offset(Direction::Up);
+    let c = ctx(BlockKind::Lever, air, Direction::East);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
   }
 
   #[test]
@@ -1238,10 +1986,568 @@ mod tests {
   }
 
   #[test]
+  fn r218_azaleas_stand_on_vegetation_ground_or_clay_only() {
+    let mut w = flat_world();
+    let azalea = w.state_of(BlockKind::Azalea);
+    let above = ground().offset(Direction::Up);
+    assert!(w.can_survive(azalea, above), "grass is vegetation ground");
+    put_kind(&mut w, ground(), BlockKind::Clay);
+    assert!(w.can_survive(azalea, above), "clay is accepted");
+    put_kind(&mut w, ground(), BlockKind::Rock(RockKind::Stone));
+    assert!(!w.can_survive(azalea, above), "stone is not ground");
+  }
+
+  #[test]
+  fn r218_the_nether_plants_stand_on_nylium_and_netherrack() {
+    let mut w = flat_world();
+    let fungus = w.state_of(BlockKind::CrimsonFungus);
+    let above = ground().offset(Direction::Up);
+    put_kind(&mut w, ground(), BlockKind::CrimsonNylium);
+    assert!(w.can_survive(fungus, above), "crimson nylium");
+    put_kind(&mut w, ground(), BlockKind::Rock(RockKind::Netherrack));
+    assert!(w.can_survive(fungus, above), "netherrack");
+    put_kind(&mut w, ground(), BlockKind::Rock(RockKind::Stone));
+    assert!(!w.can_survive(fungus, above), "stone is not ground");
+  }
+
+  #[test]
+  fn r225_a_multiface_stays_only_where_a_grown_face_is_solid() {
+    let mut w = flat_world();
+    let lichen = w.state_of(BlockKind::GlowLichen);
+    let above = ground().offset(Direction::Up);
+    let grown = w.with(lichen, PropertyKey::North, 1);
+    assert!(!w.can_survive(grown, above), "no solid block to the north");
+    let wall = above.offset(Direction::North);
+    put_kind(&mut w, wall, BlockKind::Rock(RockKind::Stone));
+    assert!(w.can_survive(grown, above), "a wall on the grown face");
+    assert!(!w.can_survive(lichen, above), "nothing grown");
+  }
+
+  #[test]
+  fn r226_a_shelf_mushroom_holds_its_sides_and_never_its_top() {
+    let mut w = flat_world();
+    let shelf = w.state_of(BlockKind::ShelfMushroom);
+    let lichen = w.state_of(BlockKind::GlowLichen);
+    let above = ground().offset(Direction::Up);
+    let ceiling = above.offset(Direction::Up);
+    put_kind(&mut w, ceiling, BlockKind::Rock(RockKind::Stone));
+    let lichen_top = w.with(lichen, PropertyKey::Up, 1);
+    assert!(w.can_survive(lichen_top, above), "lichen holds its top");
+    let top = w.with(shelf, PropertyKey::Up, 1);
+    assert!(!w.can_survive(top, above), "the top never holds it");
+    let wall = above.offset(Direction::North);
+    put_kind(&mut w, wall, BlockKind::Rock(RockKind::Stone));
+    let side = w.with(shelf, PropertyKey::North, 1);
+    assert!(w.can_survive(side, above), "a wall on its north side");
+    assert!(!w.can_survive(shelf, above), "nothing grown");
+  }
+
+  #[test]
+  fn r226_a_shelf_mushroom_is_placed_on_a_side_and_not_under_or_on_top() {
+    let mut w = flat_world();
+    let above = ground().offset(Direction::Up);
+    let ceiling = above.offset(Direction::Up);
+    put_kind(&mut w, ceiling, BlockKind::Rock(RockKind::Stone));
+    let wall = above.offset(Direction::North);
+    put_kind(&mut w, wall, BlockKind::Rock(RockKind::Stone));
+    let under = ctx(BlockKind::ShelfMushroom, ceiling, Direction::Down);
+    assert_eq!(w.place_block(&under), Err(PlaceError::CannotSurvive));
+    let on_top = ctx(BlockKind::ShelfMushroom, ground(), Direction::Up);
+    assert_eq!(w.place_block(&on_top), Err(PlaceError::CannotSurvive));
+    let side = ctx(BlockKind::ShelfMushroom, wall, Direction::South);
+    let placed = w.place_block(&side).expect("a side placement");
+    assert_eq!(w.value(placed, PropertyKey::North), 1, "north is set");
+    assert_eq!(w.value(placed, PropertyKey::Up), 0, "the top is not");
+  }
+
+  #[test]
+  fn r243_the_anvils_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [
+      BlockKind::Anvil,
+      BlockKind::ChippedAnvil,
+      BlockKind::DamagedAnvil,
+    ] {
+      let anvil = w.state_of(kind);
+      assert!(w.can_survive(anvil, high), "{kind:?}: APPROX, no rule");
+    }
+  }
+
+  #[test]
+  fn r230_scaffolding_stands_in_air_with_no_support() {
+    let w = flat_world();
+    let scaffold = w.state_of(BlockKind::Scaffolding);
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    assert!(w.can_survive(scaffold, high), "no support is needed");
+  }
+
+  #[test]
+  fn r231_a_composter_stands_in_air_with_no_support() {
+    let w = flat_world();
+    let composter = w.state_of(BlockKind::Composter);
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    assert!(w.can_survive(composter, high), "the spec gives no rule");
+  }
+
+  #[test]
+  fn r232_a_beehive_and_a_bee_nest_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [BlockKind::Beehive, BlockKind::BeeNest] {
+      let state = w.state_of(kind);
+      assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r233_the_utility_blocks_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [
+      BlockKind::NoteBlock,
+      BlockKind::Jukebox,
+      BlockKind::SmithingTable,
+      BlockKind::FletchingTable,
+      BlockKind::CartographyTable,
+      BlockKind::Loom,
+      BlockKind::Grindstone,
+      BlockKind::Target,
+      BlockKind::RedstoneLamp,
+    ] {
+      let state = w.state_of(kind);
+      assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r234_the_dispenser_dropper_and_observer_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [
+      BlockKind::Dispenser,
+      BlockKind::Dropper,
+      BlockKind::Observer,
+    ] {
+      let state = w.state_of(kind);
+      assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r253_the_campfires_pot_and_dried_ghast_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [
+      BlockKind::Campfire,
+      BlockKind::SoulCampfire,
+      BlockKind::DecoratedPot,
+      BlockKind::DriedGhast,
+    ] {
+      let state = w.state_of(kind);
+      assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r258_the_beacon_and_conduit_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [BlockKind::Beacon, BlockKind::Conduit] {
+      let state = w.state_of(kind);
+      assert!(w.can_survive(state, high), "{kind:?}: APPROX, no rule");
+    }
+  }
+
+  #[test]
+  fn r245_the_cauldron_and_brewing_stand_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [BlockKind::Cauldron, BlockKind::BrewingStand] {
+      let state = w.state_of(kind);
+      assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r246_the_hopper_lectern_and_bell_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [BlockKind::Hopper, BlockKind::Lectern, BlockKind::Bell] {
+      let state = w.state_of(kind);
+      assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r244_the_crafter_and_enchanting_table_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [BlockKind::Crafter, BlockKind::EnchantingTable] {
+      let state = w.state_of(kind);
+      assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r250_the_speleothems_stand_in_air_and_do_not_fall_yet() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    for kind in [BlockKind::PointedDripstone, BlockKind::SulfurSpike] {
+      let state = w.state_of(kind);
+      assert_eq!(w.kind_of(state), kind);
+      assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r237_the_shulker_boxes_stand_in_air_with_no_support() {
+    let w = flat_world();
+    let high = BlockPos::new(2, SURFACE + 5, 2);
+    assert_eq!(w.block(high), Some(BlockStateId::AIR));
+    let plain = w.state_of(BlockKind::ShulkerBox);
+    assert!(w.can_survive(plain, high), "the spec gives no rule");
+    let dyed = w.state_of(BlockKind::DyedShulkerBox(DyeColor::Lime));
+    assert!(w.can_survive(dyed, high), "the spec gives no rule");
+  }
+
+  #[test]
+  fn r235_candles_stand_on_a_solid_top_and_not_in_air() {
+    let mut w = flat_world();
+    let high = ground().add(0, 2, 0);
+    let in_air = ctx(BlockKind::Candle, high, Direction::Up);
+    assert_eq!(w.place_block(&in_air), Err(PlaceError::CannotSurvive));
+    let on_grass = ctx(BlockKind::Candle, ground(), Direction::Up);
+    w.place_block(&on_grass).expect("a candle on grass");
+    let placed = ground().offset(Direction::Up);
+    assert_eq!(w.kind_at(placed), Some(BlockKind::Candle));
+  }
+
+  #[test]
+  fn r238_sea_pickles_and_turtle_eggs_stand_on_a_solid_top() {
+    let mut w = flat_world();
+    let high = ground().add(0, 2, 0);
+    let egg_in_air = ctx(BlockKind::TurtleEgg, high, Direction::Up);
+    assert_eq!(w.place_block(&egg_in_air), Err(PlaceError::CannotSurvive));
+    let pickle = ctx(BlockKind::SeaPickle, ground(), Direction::Up);
+    w.place_block(&pickle).expect("a sea pickle on grass");
+    let placed = ground().offset(Direction::Up);
+    assert_eq!(w.kind_at(placed), Some(BlockKind::SeaPickle));
+    let egg = w.state_of(BlockKind::TurtleEgg);
+    assert!(w.can_survive(egg, placed), "a solid top below");
+    assert!(!w.can_survive(egg, high), "no solid top below");
+  }
+
+  #[test]
+  fn r239_a_cake_and_a_flower_pot_stand_on_a_solid_top() {
+    let mut w = flat_world();
+    let high = ground().add(0, 2, 0);
+    let cake_in_air = ctx(BlockKind::Cake, high, Direction::Up);
+    assert_eq!(w.place_block(&cake_in_air), Err(PlaceError::CannotSurvive));
+    let pot = ctx(BlockKind::FlowerPot, ground(), Direction::Up);
+    w.place_block(&pot).expect("a flower pot on grass");
+    let placed = ground().offset(Direction::Up);
+    assert_eq!(w.kind_at(placed), Some(BlockKind::FlowerPot));
+    let cake = w.state_of(BlockKind::Cake);
+    assert!(w.can_survive(cake, placed), "a solid top below");
+    assert!(!w.can_survive(cake, high), "no solid top below");
+  }
+
+  /// A flower pot on grass, with its cell above, for the R377 tests.
+  fn pot_on_grass() -> (World, BlockPos) {
+    let mut w = flat_world();
+    let pot = ctx(BlockKind::FlowerPot, ground(), Direction::Up);
+    w.place_block(&pot).expect("a flower pot on grass");
+    (w, ground().offset(Direction::Up))
+  }
+
+  #[test]
+  fn r377_a_pottable_plant_fills_an_empty_flower_pot() {
+    let (mut w, pot_at) = pot_on_grass();
+    let oak = PottedPlant::Sapling(WoodType::Oak);
+    let fill = ctx(BlockKind::Sapling(WoodType::Oak), pot_at, Direction::Up);
+    w.place_block(&fill).expect("an oak sapling goes in the pot");
+    assert_eq!(w.kind_at(pot_at), Some(BlockKind::Potted(oak)));
+    let above = pot_at.offset(Direction::Up);
+    assert_eq!(w.kind_at(above), Some(BlockKind::Air), "nothing beside it");
+  }
+
+  #[test]
+  fn r377_a_pot_holds_one_plant_and_a_second_plant_is_refused() {
+    let (mut w, pot_at) = pot_on_grass();
+    let oak = BlockKind::Potted(PottedPlant::Sapling(WoodType::Oak));
+    let fill = ctx(BlockKind::Sapling(WoodType::Oak), pot_at, Direction::Up);
+    w.place_block(&fill).expect("an oak sapling goes in the pot");
+    let second = ctx(BlockKind::Fern, pot_at, Direction::Up);
+    assert_eq!(w.place_block(&second), Err(PlaceError::CannotSurvive));
+    assert_eq!(w.kind_at(pot_at), Some(oak), "the pot keeps its plant");
+  }
+
+  #[test]
+  fn r377_a_block_that_is_not_a_plant_does_not_fill_a_pot() {
+    let (mut w, pot_at) = pot_on_grass();
+    let stone = ctx(BlockKind::Rock(RockKind::Stone), pot_at, Direction::Up);
+    w.place_block(&stone).expect("stone sits on the pot's top");
+    assert_eq!(w.kind_at(pot_at), Some(BlockKind::FlowerPot));
+    let above = pot_at.offset(Direction::Up);
+    assert_eq!(w.kind_at(above), Some(BlockKind::Rock(RockKind::Stone)));
+  }
+
+  #[test]
+  fn r377_a_potted_plant_stands_on_a_solid_top_and_not_in_air() {
+    let w = flat_world();
+    let high = ground().add(0, 2, 0);
+    let potted = w.state_of(BlockKind::Potted(PottedPlant::Fern));
+    let on_grass = ground().offset(Direction::Up);
+    assert!(w.can_survive(potted, on_grass), "a solid top below");
+    assert!(!w.can_survive(potted, high), "no solid top below");
+  }
+
+  #[test]
+  fn r260_candle_cakes_stand_on_a_solid_top_and_not_in_air() {
+    let mut w = flat_world();
+    let high = ground().add(0, 2, 0);
+    let in_air = ctx(BlockKind::CandleCake, high, Direction::Up);
+    assert_eq!(w.place_block(&in_air), Err(PlaceError::CannotSurvive));
+    let dyed = BlockKind::DyedCandleCake(DyeColor::Pink);
+    let on_grass = ctx(dyed, ground(), Direction::Up);
+    w.place_block(&on_grass).expect("a pink candle cake on grass");
+    let placed = ground().offset(Direction::Up);
+    assert_eq!(w.kind_at(placed), Some(dyed));
+    let plain = w.state_of(BlockKind::CandleCake);
+    assert!(w.can_survive(plain, placed), "a solid top below");
+    assert!(!w.can_survive(plain, high), "no solid top below");
+  }
+
+  #[test]
+  fn r238_frogspawn_floats_on_a_water_source_and_not_on_grass() {
+    let mut w = flat_world();
+    let surface = ground().offset(Direction::Up);
+    put_kind(&mut w, surface, BlockKind::Water);
+    let above = surface.offset(Direction::Up);
+    let spawn = w.state_of(BlockKind::Frogspawn);
+    assert!(w.can_survive(spawn, above), "on a water source");
+    assert!(!w.can_survive(spawn, surface), "grass below is not water");
+    assert!(!w.can_survive(spawn, ground().add(0, 3, 0)), "air below");
+  }
+
+  #[test]
+  fn r376_a_coral_fan_clicked_on_a_side_becomes_the_wall_fan() {
+    let mut w = flat_world();
+    let side = ground().offset(Direction::Up);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::CoralFan(CoralKind::Tube), side, Direction::East);
+    w.place_block(&c).expect("wall fan");
+    let fan_pos = side.offset(Direction::East);
+    assert_eq!(
+      w.kind_at(fan_pos),
+      Some(BlockKind::CoralWallFan(CoralKind::Tube)),
+      "L1753 (R376)"
+    );
+    let s = w.block(fan_pos).expect("placed");
+    assert_eq!(horizontal_facing(&w, s), Direction::East, "APPROX (R376)");
+  }
+
+  #[test]
+  fn r376_a_coral_fan_is_refused_on_a_ceiling() {
+    let mut w = flat_world();
+    let roof = ground().add(0, 2, 0);
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    let c = ctx(BlockKind::CoralFan(CoralKind::Fire), roof, Direction::Down);
+    assert_eq!(w.place_block(&c), Err(PlaceError::CannotSurvive));
+  }
+
+  #[test]
+  fn r376_coral_plants_and_fans_stand_on_a_solid_top() {
+    let w = flat_world();
+    let above = ground().offset(Direction::Up);
+    let air = ground().add(0, 3, 0);
+    for kind in [
+      BlockKind::CoralPlant(CoralKind::Brain),
+      BlockKind::DeadCoralPlant(CoralKind::Brain),
+      BlockKind::CoralFan(CoralKind::Horn),
+      BlockKind::DeadCoralFan(CoralKind::Horn),
+    ] {
+      let s = w.state_of(kind);
+      assert!(w.can_survive(s, above), "a solid top (APPROX, R376)");
+      assert!(!w.can_survive(s, air), "air below (R376)");
+    }
+  }
+
+  #[test]
+  fn r376_a_coral_wall_fan_needs_the_wall_behind_its_facing() {
+    let mut w = flat_world();
+    let stone = ground().offset(Direction::Up);
+    put_kind(&mut w, stone, BlockKind::Rock(RockKind::Stone));
+    let fan_pos = stone.offset(Direction::East);
+    let base = w.state_of(BlockKind::CoralWallFan(CoralKind::Horn));
+    // Facing east, the wall is west (L1520 facing, APPROX for coral).
+    let east = w.with(base, PropertyKey::HorizontalFacing, 1);
+    assert!(w.can_survive(east, fan_pos), "the wall is west");
+    // Facing west, the wall would be east, and there is none.
+    let west = w.with(base, PropertyKey::HorizontalFacing, 3);
+    assert!(!w.can_survive(west, fan_pos), "no wall to the east");
+  }
+
+  #[test]
+  fn r376_a_coral_wall_fan_pops_when_its_wall_is_removed() {
+    let mut w = flat_world();
+    let side = ground().offset(Direction::Up);
+    put_kind(&mut w, side, BlockKind::Rock(RockKind::Stone));
+    let kind = BlockKind::CoralFan(CoralKind::Bubble);
+    let c = ctx(kind, side, Direction::East);
+    w.place_block(&c).expect("wall fan");
+    let fan_pos = side.offset(Direction::East);
+    put_kind(&mut w, side, BlockKind::Air);
+    w.notify(&[side]);
+    assert_ne!(
+      w.kind_at(fan_pos),
+      Some(BlockKind::CoralWallFan(CoralKind::Bubble)),
+      "the wall is gone (APPROX, R376)"
+    );
+  }
+
+  #[test]
+  fn r251_cave_vines_hang_from_a_ceiling_or_their_own_plant() {
+    let mut w = flat_world();
+    let head = w.state_of(BlockKind::CaveVines);
+    let plant = w.state_of(BlockKind::CaveVinesPlant);
+    let here = ground().offset(Direction::Up);
+    let ceiling = here.offset(Direction::Up);
+    let roof = ceiling.offset(Direction::Up);
+    assert!(!w.can_survive(head, here), "no ceiling or plant above");
+    // The plant needs its own roof, or the neighbour update breaks it.
+    put_kind(&mut w, roof, BlockKind::Rock(RockKind::Stone));
+    put_kind(&mut w, ceiling, BlockKind::CaveVinesPlant);
+    assert!(w.can_survive(plant, ceiling), "a stone roof above the plant");
+    assert!(w.can_survive(head, here), "its own plant above");
+  }
+
+  #[test]
+  fn r251_twisting_vines_stand_on_a_solid_top_or_their_own_kind() {
+    let mut w = flat_world();
+    let head = w.state_of(BlockKind::TwistingVines);
+    let here = ground().offset(Direction::Up);
+    let higher = here.offset(Direction::Up);
+    assert!(w.can_survive(head, here), "grass below");
+    assert!(!w.can_survive(head, higher), "air below");
+    put_kind(&mut w, ground(), BlockKind::TwistingVinesPlant);
+    assert!(w.can_survive(head, here), "its own plant below");
+  }
+
+  #[test]
+  fn r252_small_dripleaf_places_both_halves_and_stands_on_ground_or_clay() {
+    let mut w = flat_world();
+    let k = BlockKind::SmallDripleaf;
+    w.place_block(&ctx(k, ground(), Direction::Up))
+      .expect("dripleaf");
+    let low = ground().offset(Direction::Up);
+    assert_eq!(w.kind_at(low.offset(Direction::Up)), Some(k));
+    let lower = w.state_of(k);
+    assert!(w.can_survive(lower, low), "grass below, its top above");
+    put_kind(&mut w, ground(), BlockKind::Clay);
+    assert!(w.can_survive(lower, low), "clay below");
+    put_kind(&mut w, ground(), BlockKind::Rock(RockKind::Stone));
+    assert!(!w.can_survive(lower, low), "stone below");
+  }
+
+  #[test]
+  fn r252_big_dripleaf_stands_on_a_stem_or_ground_and_the_stem_stacks() {
+    let mut w = flat_world();
+    let head = w.state_of(BlockKind::BigDripleaf);
+    let stem = w.state_of(BlockKind::BigDripleafStem);
+    let here = ground().offset(Direction::Up);
+    let higher = here.offset(Direction::Up);
+    assert!(w.can_survive(stem, here), "grass below the stem");
+    assert!(w.can_survive(head, here), "grass below the head");
+    assert!(!w.can_survive(head, higher), "air below the head");
+    put_kind(&mut w, here, BlockKind::BigDripleafStem);
+    assert!(w.can_survive(head, higher), "a stem below the head");
+    assert!(w.can_survive(stem, higher), "a stem below a stem");
+  }
+
+  #[test]
+  fn r252_chorus_plant_and_flower_stand_on_end_stone_only() {
+    let mut w = flat_world();
+    let here = ground().offset(Direction::Up);
+    let plant = w.state_of(BlockKind::ChorusPlant);
+    let flower = w.state_of(BlockKind::ChorusFlower);
+    assert!(!w.can_survive(plant, here), "grass below");
+    assert!(!w.can_survive(flower, here), "grass below");
+    put_kind(&mut w, ground(), BlockKind::Rock(RockKind::EndStone));
+    assert!(w.can_survive(plant, here), "End Stone below the plant");
+    assert!(w.can_survive(flower, here), "End Stone below the flower");
+  }
+
+  #[test]
+  fn r224_hanging_plants_need_a_solid_block_above_and_crystals_one_below() {
+    let mut w = flat_world();
+    let roots = w.state_of(BlockKind::HangingRoots);
+    let bud = w.state_of(BlockKind::SmallAmethystBud);
+    let above = ground().offset(Direction::Up);
+    let ceiling = above.offset(Direction::Up);
+    assert!(!w.can_survive(roots, above), "no block above");
+    put_kind(&mut w, ceiling, BlockKind::Rock(RockKind::Stone));
+    assert!(w.can_survive(roots, above), "a ceiling above");
+    assert!(w.can_survive(bud, above), "a floor below");
+    assert!(!w.can_survive(bud, ceiling), "air below");
+  }
+
+  #[test]
   fn crops_need_farmland() {
     let w = flat_world();
     let wheat = w.state_of(BlockKind::Crop(CropKind::Wheat));
     assert!(!w.can_survive(wheat, ground().offset(Direction::Up)));
+  }
+
+  #[test]
+  fn r256_nether_wart_stands_on_soul_sand_and_not_on_farmland() {
+    let mut w = flat_world();
+    let wart = w.state_of(BlockKind::Crop(CropKind::NetherWart));
+    let here = ground().offset(Direction::Up);
+    assert!(!w.can_survive(wart, here), "grass below (L1793)");
+    put_kind(&mut w, ground(), BlockKind::Farmland);
+    assert!(!w.can_survive(wart, here), "farmland is not Soul Sand");
+    put_kind(&mut w, ground(), BlockKind::SoulSand);
+    assert!(w.can_survive(wart, here), "Soul Sand below (L1793)");
+  }
+
+  #[test]
+  fn r259_the_wither_rose_sits_on_dirt_types_and_the_nether_grounds() {
+    let mut w = flat_world();
+    let rose = w.state_of(BlockKind::Flower(SmallFlower::WitherRose));
+    let here = ground().offset(Direction::Up);
+    let yes = [
+      BlockKind::Dirt,
+      BlockKind::CoarseDirt,
+      BlockKind::RootedDirt,
+      BlockKind::Rock(RockKind::Netherrack),
+      BlockKind::SoulSand,
+      BlockKind::SoulSoil,
+    ];
+    for kind in yes {
+      put_kind(&mut w, ground(), kind);
+      assert!(w.can_survive(rose, here), "{kind:?} takes it (L1685)");
+    }
+    // Grass, mud, and Farmland are vegetation ground, but not dirt-type
+    // (L1606, L1788), so the rose does not stand on them (R259).
+    let no = [BlockKind::GrassBlock, BlockKind::Mud, BlockKind::Farmland];
+    for kind in no {
+      put_kind(&mut w, ground(), kind);
+      assert!(!w.can_survive(rose, here), "{kind:?} refuses it");
+    }
   }
 
   #[test]
@@ -1334,6 +2640,60 @@ mod tests {
       w.value(a, PropertyKey::ChestType),
       ChestType::Single.index()
     );
+  }
+
+  #[test]
+  fn r242_a_trapped_chest_pairs_only_with_a_trapped_chest() {
+    let mut w = flat_world();
+    w.place_block(&ctx(BlockKind::Chest, ground(), Direction::Up))
+      .expect("chest");
+    w.place_block(&ctx(
+      BlockKind::TrappedChest,
+      ground().add(1, 0, 0),
+      Direction::Up,
+    ))
+    .expect("trapped chest");
+    let chest = w.block(ground().offset(Direction::Up)).expect("loaded");
+    let trapped = w.block(ground().add(1, 1, 0)).expect("loaded");
+    let single = ChestType::Single.index();
+    assert_eq!(w.value(chest, PropertyKey::ChestType), single);
+    assert_eq!(w.value(trapped, PropertyKey::ChestType), single);
+    w.place_block(&ctx(
+      BlockKind::TrappedChest,
+      ground().add(2, 0, 0),
+      Direction::Up,
+    ))
+    .expect("trapped chest");
+    let first = w.block(ground().add(1, 1, 0)).expect("loaded");
+    let second = w.block(ground().add(2, 1, 0)).expect("loaded");
+    assert_ne!(w.value(first, PropertyKey::ChestType), single);
+    assert_ne!(w.value(second, PropertyKey::ChestType), single);
+  }
+
+  #[test]
+  fn r242_copper_chests_pair_only_within_their_own_stage() {
+    let mut w = flat_world();
+    let unaffected = BlockKind::CopperChest(CopperStage::Unaffected);
+    let exposed = BlockKind::CopperChest(CopperStage::Exposed);
+    w.place_block(&ctx(unaffected, ground(), Direction::Up))
+      .expect("copper chest");
+    w.place_block(&ctx(exposed, ground().add(1, 0, 0), Direction::Up))
+      .expect("exposed copper chest");
+    let single = ChestType::Single.index();
+    let a = w.block(ground().offset(Direction::Up)).expect("loaded");
+    let b = w.block(ground().add(1, 1, 0)).expect("loaded");
+    assert_eq!(w.value(a, PropertyKey::ChestType), single);
+    assert_eq!(w.value(b, PropertyKey::ChestType), single);
+    w.place_block(&ctx(unaffected, ground().add(2, 0, 0), Direction::Up))
+      .expect("copper chest");
+    let c = w.block(ground().add(2, 1, 0)).expect("loaded");
+    assert_eq!(w.value(c, PropertyKey::ChestType), single, "no pair");
+    w.place_block(&ctx(unaffected, ground().add(3, 0, 0), Direction::Up))
+      .expect("copper chest");
+    let c = w.block(ground().add(2, 1, 0)).expect("loaded");
+    let d = w.block(ground().add(3, 1, 0)).expect("loaded");
+    assert_ne!(w.value(c, PropertyKey::ChestType), single, "a pair");
+    assert_ne!(w.value(d, PropertyKey::ChestType), single, "a pair");
   }
 
   #[test]

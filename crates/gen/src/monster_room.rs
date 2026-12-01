@@ -1,0 +1,299 @@
+//! The monster room of Spec 2.11: a small cobblestone room with a monster
+//! spawner and chests, sealed in solid rock (R352).
+//!
+//! The rooms are the first feature of the underground structures step
+//! (Spec 2.12, L899). Each chunk makes 10 attempts at a height from 0 to
+//! 319, and 4 attempts from -58 to -1 [L884]. An attempt writes its room
+//! only when the whole box lies in raw stone, so a room never breaks into
+//! a cave (APPROX). The box lies inside the chunk, so only the chunk that
+//! makes the attempt writes it. Its two chests are pending with the
+//! monster room loot, which the session fills empty (R352).
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use haiku_content::{BlockKind, RockKind};
+use haiku_core::{BlockPos, Rng, CHUNK_WIDTH};
+use haiku_world::{ChestLoot, ChunkRegion};
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+/// Salt of the monster room stream (architecture 4.9, own value).
+const SALT: u64 = 10_300;
+
+/// Attempts per chunk at any height from `ANYWHERE_LOW` to `ANYWHERE_HIGH`
+/// [L884] (R352). The spec's count is read as attempts (APPROX).
+const ANYWHERE_ATTEMPTS: u32 = 10;
+
+/// The lowest attempt height of the anywhere band [L884].
+const ANYWHERE_LOW: i32 = 0;
+
+/// The highest attempt height of the anywhere band [L884].
+const ANYWHERE_HIGH: i32 = 319;
+
+/// Attempts per chunk in the deep band, from `DEEP_LOW` to `DEEP_HIGH`
+/// [L884] (R352). The spec's count is read as attempts (APPROX).
+const DEEP_ATTEMPTS: u32 = 4;
+
+/// The lowest attempt height of the deep band [L884].
+const DEEP_LOW: i32 = -58;
+
+/// The highest attempt height of the deep band [L884].
+const DEEP_HIGH: i32 = -1;
+
+/// The room's width along x, walls included (APPROX, R352): the spec
+/// gives "a small cobblestone room" [L884] and no size.
+const WIDTH: i32 = 7;
+
+/// The room's height from floor to roof, both included (APPROX, R352).
+const HEIGHT: i32 = 5;
+
+/// The room's depth along z, walls included (APPROX, R352).
+const DEPTH: i32 = 7;
+
+/// The local column of the spawner, on the first layer above the floor
+/// (APPROX, R352): the spec places a spawner in the room [L884] but not
+/// where.
+const SPAWNER_AT: (i32, i32) = (3, 3);
+
+/// The local columns of the two chests, on the first layer above the
+/// floor (APPROX, R352): the spec says "chests" [L884] and gives neither
+/// their number nor their place.
+const CHEST_AT: [(i32, i32); 2] = [(1, 1), (5, 5)];
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+/// Places the monster rooms that the attempts of the centre chunk of
+/// `region` reach (Spec 2.11, L884).
+///
+/// The anywhere band runs first, then the deep band, each drawing its
+/// heights from the chunk's own stream. A failed attempt draws the same
+/// values as a successful one, so the seed fixes every room.
+pub(crate) fn place(region: &mut ChunkRegion, seed: i64) {
+  let centre = region.center();
+  let mut rng = Rng::for_chunk(seed, SALT, centre);
+  attempts(region, &mut rng, ANYWHERE_ATTEMPTS, ANYWHERE_LOW, ANYWHERE_HIGH);
+  attempts(region, &mut rng, DEEP_ATTEMPTS, DEEP_LOW, DEEP_HIGH);
+}
+
+/// Makes `count` attempts at rooms in the centre chunk, each at a height
+/// from `low` to `high`, both included.
+fn attempts(
+  region: &mut ChunkRegion,
+  rng: &mut Rng,
+  count: u32,
+  low: i32,
+  high: i32,
+) {
+  let centre = region.center();
+  for _ in 0..count {
+    let x = centre.min_block_x() + rng.range_i32(0, CHUNK_WIDTH - WIDTH);
+    let z = centre.min_block_z() + rng.range_i32(0, CHUNK_WIDTH - DEPTH);
+    let y = rng.range_i32(low, high);
+    place_room(region, BlockPos::new(x, y, z));
+  }
+}
+
+/// Writes the room whose floor corner is `origin`, if its whole box lies
+/// in raw stone inside the region.
+///
+/// Every cell of the box is written, so the room replaces the stone it
+/// sits in. Each chest is recorded as pending with the monster room loot.
+fn place_room(region: &mut ChunkRegion, origin: BlockPos) {
+  if !is_solid_rock(region, origin) {
+    return;
+  }
+  let content = region.content();
+  for ly in 0..HEIGHT {
+    for lz in 0..DEPTH {
+      for lx in 0..WIDTH {
+        let kind = cell_kind(lx, ly, lz);
+        let pos = origin.add(lx, ly, lz);
+        region.set_block(pos, content.blocks.default_state(kind));
+        if kind == BlockKind::Chest {
+          region.push_pending_chest(pos, ChestLoot::MonsterRoom);
+        }
+      }
+    }
+  }
+}
+
+/// Whether every cell of the room box at `origin` lies inside the region
+/// and is raw stone.
+fn is_solid_rock(region: &ChunkRegion, origin: BlockPos) -> bool {
+  let stone = BlockKind::Rock(RockKind::Stone);
+  (0..HEIGHT).all(|ly| {
+    (0..DEPTH).all(|lz| {
+      (0..WIDTH).all(|lx| {
+        let pos = origin.add(lx, ly, lz);
+        region.contains(pos) && kind_at(region, pos) == stone
+      })
+    })
+  })
+}
+
+/// The block kind of the room cell (`lx`, `ly`, `lz`).
+///
+/// The shell is cobblestone: the floor, the roof and the four walls. The
+/// inside is air, except the spawner and the chests on the first layer
+/// above the floor.
+fn cell_kind(lx: i32, ly: i32, lz: i32) -> BlockKind {
+  let shell = lx == 0
+    || lx == WIDTH - 1
+    || lz == 0
+    || lz == DEPTH - 1
+    || ly == 0
+    || ly == HEIGHT - 1;
+  if shell {
+    BlockKind::Rock(RockKind::Cobblestone)
+  } else if ly != 1 {
+    BlockKind::Air
+  } else if (lx, lz) == SPAWNER_AT {
+    BlockKind::Spawner
+  } else if CHEST_AT.contains(&(lx, lz)) {
+    BlockKind::Chest
+  } else {
+    BlockKind::Air
+  }
+}
+
+/// The kind of the block at `pos`.
+///
+/// # Panics
+///
+/// When `pos` lies outside the region's columns.
+fn kind_at(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
+  region.content().blocks.kind_of(region.block(pos))
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::{place, HEIGHT};
+  use haiku_content::{BlockKind, Content, RockKind};
+  use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng, CHUNK_WIDTH};
+  use haiku_world::{ChestLoot, Chunk, ChunkRegion, World};
+
+  /// The seed of the tests.
+  const SEED: i64 = 7;
+
+  /// The highest stone of the test ground: stone lies at Y 63 and below.
+  const TOP: i32 = 63;
+
+  /// A region of stone from the bottom of the world up to `top`, around
+  /// `centre`. Above `top` the region is air.
+  fn rock_region(centre: ChunkPos, top: i32) -> ChunkRegion {
+    let content = Content::get();
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let state = content.blocks.default_state(stone);
+    let mut world = World::new(SEED, Rng::new(SEED as u64), content);
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        let pos = ChunkPos::new(centre.x + dx, centre.z + dz);
+        let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
+        for lz in 0..16_u8 {
+          for lx in 0..16_u8 {
+            for y in -64..=top {
+              chunk.set_raw(lx, y, lz, state, content);
+            }
+          }
+        }
+        world.insert_chunk(chunk);
+      }
+    }
+    world
+      .take_region(centre)
+      .expect("the nine chunks were inserted")
+  }
+
+  /// The kind of the block at `pos` in `region`.
+  fn kind(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
+    region.content().blocks.kind_of(region.block(pos))
+  }
+
+  /// The positions in the centre chunk of every block of kind `want`.
+  fn positions_of(region: &ChunkRegion, want: BlockKind) -> Vec<BlockPos> {
+    let heights = DimensionHeights::OVERWORLD;
+    let centre = region.center();
+    let mut out = Vec::new();
+    for y in heights.min_y..=heights.max_y() {
+      for z in centre.min_block_z()..centre.min_block_z() + CHUNK_WIDTH {
+        for x in centre.min_block_x()..centre.min_block_x() + CHUNK_WIDTH {
+          let pos = BlockPos::new(x, y, z);
+          if kind(region, pos) == want {
+            out.push(pos);
+          }
+        }
+      }
+    }
+    out
+  }
+
+  #[test]
+  fn r352_a_monster_room_is_underground_in_the_rock() {
+    let centre = ChunkPos::new(0, 0);
+    let mut region = rock_region(centre, TOP);
+    place(&mut region, SEED);
+    let spawners = positions_of(&region, BlockKind::Spawner);
+    assert!(!spawners.is_empty(), "no monster room in the chunk");
+    for at in spawners {
+      // The spawner lies on the first layer above the floor, so the roof
+      // is three layers above the spawner.
+      let roof = at.y + HEIGHT - 2;
+      assert!(roof <= TOP, "the room at {at:?} reaches the open air");
+      assert_eq!(at.chunk(), centre, "the room at {at:?} leaves the chunk");
+    }
+  }
+
+  #[test]
+  fn r352_a_monster_room_holds_two_chests_that_are_pending_and_empty() {
+    let mut region = rock_region(ChunkPos::new(0, 0), TOP);
+    place(&mut region, SEED);
+    let rooms = positions_of(&region, BlockKind::Spawner).len();
+    assert!(rooms > 0, "no monster room in the chunk");
+    let chests = region.take_pending_chests();
+    assert_eq!(chests.len(), 2 * rooms, "two chests per room");
+    for (at, loot) in &chests {
+      assert_eq!(*loot, ChestLoot::MonsterRoom, "the loot of {at:?}");
+      assert_eq!(kind(&region, *at), BlockKind::Chest, "no chest at {at:?}");
+    }
+  }
+
+  #[test]
+  fn r352_rooms_are_not_placed_in_air() {
+    let mut region = rock_region(ChunkPos::new(0, 0), -65);
+    place(&mut region, SEED);
+    let spawners = positions_of(&region, BlockKind::Spawner);
+    assert!(spawners.is_empty(), "a room was placed in air");
+  }
+
+  #[test]
+  fn r352_the_same_seed_gives_the_same_rooms() {
+    let centre = ChunkPos::new(0, 0);
+    let mut first = rock_region(centre, TOP);
+    let mut again = rock_region(centre, TOP);
+    place(&mut first, SEED);
+    place(&mut again, SEED);
+    let heights = DimensionHeights::OVERWORLD;
+    for y in heights.min_y..=heights.max_y() {
+      for z in centre.min_block_z()..centre.min_block_z() + CHUNK_WIDTH {
+        for x in centre.min_block_x()..centre.min_block_x() + CHUNK_WIDTH {
+          let pos = BlockPos::new(x, y, z);
+          assert_eq!(first.block(pos), again.block(pos), "at {pos:?}");
+        }
+      }
+    }
+  }
+}

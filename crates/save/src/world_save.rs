@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use haiku_content::{Content, ContentCodec, DecodeContext};
-use haiku_core::{BinReader, BinWriter, ChunkPos, Codec};
+use haiku_core::{BinReader, BinWriter, ChunkPos, Codec, DimensionId};
 use haiku_player::Player;
 
 use crate::atomic_write::write_keeping_old;
@@ -38,11 +38,8 @@ const PLAYER_DIR: &str = "players";
 /// The player file of the single player (architecture section 7).
 const PLAYER_FILE: &str = "player.dat";
 
-/// The folder of the overworld's storage (architecture section 7).
-const OVERWORLD_DIR: &str = "overworld";
-
-/// The folder of region files under the overworld (architecture
-/// section 7).
+/// The folder of region files under a dimension's folder (architecture
+/// section 7). The dimension folders are `DimensionId::folder` (R249).
 const REGION_DIR: &str = "region";
 
 // --------------------------------------------------------------------------
@@ -63,6 +60,8 @@ pub struct WorldSave {
   lock: SessionLock,
   queue: VecDeque<ChunkRecord>,
   notices: Vec<String>,
+  // The dimension whose chunks are read and written (R249).
+  dimension: DimensionId,
 }
 
 /// Records to write, as `(chunk index, payload)` pairs grouped by the
@@ -93,7 +92,7 @@ impl WorldSave {
       return Err(SaveError::AlreadyExists(dir));
     }
     make_dir(&dir.join(PLAYER_DIR))?;
-    make_dir(&dir.join(OVERWORLD_DIR).join(REGION_DIR))?;
+    make_dir(&region_dir(&dir, DimensionId::Overworld))?;
     let lock = SessionLock::acquire(&dir)?;
     let mut world = WorldSave {
       dir,
@@ -101,6 +100,7 @@ impl WorldSave {
       lock,
       queue: VecDeque::new(),
       notices: Vec::new(),
+      dimension: DimensionId::Overworld,
     };
     world.save_level(level)?;
     Ok(world)
@@ -155,6 +155,7 @@ impl WorldSave {
       lock,
       queue: VecDeque::new(),
       notices,
+      dimension: DimensionId::Overworld,
     };
     Ok((world, level, check))
   }
@@ -162,6 +163,26 @@ impl WorldSave {
   /// The world folder.
   pub fn dir(&self) -> &Path {
     &self.dir
+  }
+
+  /// The dimension whose chunks this save reads and writes (R249).
+  pub fn dimension(&self) -> DimensionId {
+    self.dimension
+  }
+
+  /// Makes chunk reads and writes go to `dimension`'s folder (R249).
+  ///
+  /// # Panics
+  ///
+  /// When records are still queued: they belong to the old dimension,
+  /// so the caller writes them first.
+  pub fn set_dimension(&mut self, dimension: DimensionId) {
+    assert!(
+      self.queue.is_empty(),
+      "{} queued chunk records would change dimension",
+      self.queue.len()
+    );
+    self.dimension = dimension;
   }
 
   /// Writes the level settings, keeping the previous copy as `_old`.
@@ -250,7 +271,8 @@ impl WorldSave {
       batch.insert((record.pos.x, record.pos.z), record);
     }
     let batch: Vec<&ChunkRecord> = batch.into_values().collect();
-    write_regions(&self.dir, &mut self.notices, batch)?;
+    let dir = region_dir(&self.dir, self.dimension);
+    write_regions(&dir, &mut self.notices, batch)?;
     self.queue.clear();
     Ok(())
   }
@@ -289,7 +311,8 @@ impl WorldSave {
   pub fn write_queued(&mut self, max: usize) -> Result<(), SaveError> {
     let take = max.min(self.queue.len());
     let batch: Vec<&ChunkRecord> = self.queue.iter().take(take).collect();
-    write_regions(&self.dir, &mut self.notices, batch)?;
+    let dir = region_dir(&self.dir, self.dimension);
+    write_regions(&dir, &mut self.notices, batch)?;
     self.queue.drain(..take);
     Ok(())
   }
@@ -315,7 +338,8 @@ impl WorldSave {
     pos: ChunkPos,
     game_time: u64,
   ) -> Result<ChunkLoad, SaveError> {
-    let path = region_path(&self.dir, RegionPos::of(pos));
+    let dir = region_dir(&self.dir, self.dimension);
+    let path = region_path(&dir, RegionPos::of(pos));
     if let Some(at) = self.queue.iter().position(|q| q.pos == pos) {
       let record =
         self.queue.remove(at).expect("the position was just found");
@@ -375,7 +399,7 @@ impl WorldSave {
 ///
 /// `Io` when a region file cannot be read or written.
 fn write_regions(
-  dir: &Path,
+  regions_dir: &Path,
   notices: &mut Vec<String>,
   records: Vec<&ChunkRecord>,
 ) -> Result<(), SaveError> {
@@ -389,20 +413,23 @@ fn write_regions(
   }
   let written = now_secs();
   for ((x, z), fresh) in regions {
-    make_dir(&dir.join(OVERWORLD_DIR).join(REGION_DIR))?;
-    let file = region_path(dir, RegionPos { x, z });
+    make_dir(regions_dir)?;
+    let file = region_path(regions_dir, RegionPos { x, z });
     let existing = open_region(&file, notices)?;
     RegionFile::write(&file, existing.as_ref(), &fresh, written)?;
   }
   Ok(())
 }
 
-/// The region file of `region` under the world folder `dir`.
-fn region_path(dir: &Path, region: RegionPos) -> PathBuf {
-  dir
-    .join(OVERWORLD_DIR)
-    .join(REGION_DIR)
-    .join(region.file_name())
+/// The folder of `dimension`'s region files under the world folder
+/// `dir` (architecture section 7, R249).
+fn region_dir(dir: &Path, dimension: DimensionId) -> PathBuf {
+  dir.join(dimension.folder()).join(REGION_DIR)
+}
+
+/// The region file of `region` in the region folder `regions_dir`.
+fn region_path(regions_dir: &Path, region: RegionPos) -> PathBuf {
+  regions_dir.join(region.file_name())
 }
 
 /// Reads a region file. A damaged one is set aside, with a notice, and
@@ -663,6 +690,8 @@ mod tests {
       rules: GameRules::new(),
       last_played_ms: 0,
       version_history: Vec::new(),
+      dimension: haiku_core::DimensionId::Overworld,
+      portals: Vec::new(),
     }
   }
 
@@ -730,6 +759,39 @@ mod tests {
   }
 
   #[test]
+  fn r249_each_dimension_keeps_its_own_regions() {
+    let c = content();
+    let l = layout("dimensions");
+    let pos = ChunkPos::new(3, -2);
+    let mut world =
+      WorldSave::create(&l, "world", &level("Nether"), c).expect("creates");
+    world.set_dimension(DimensionId::Nether);
+    world.save_chunks(vec![record(c, pos, 10)]).expect("saves");
+    let nether = l.world_dir("world").join("the_nether").join(REGION_DIR);
+    assert!(nether.is_dir(), "no nether region folder");
+    assert!(matches!(
+      world.load_chunk(pos, 10).expect("loads"),
+      ChunkLoad::Loaded(_)
+    ));
+    world.set_dimension(DimensionId::Overworld);
+    let loaded = world.load_chunk(pos, 10).expect("loads");
+    assert_eq!(loaded, ChunkLoad::Missing);
+    world.close().expect("closes");
+    remove_root(&l);
+  }
+
+  #[test]
+  #[should_panic(expected = "queued chunk records would change dimension")]
+  fn r249_queued_records_must_be_written_before_a_switch() {
+    let c = content();
+    let l = layout("switch");
+    let mut world =
+      WorldSave::create(&l, "world", &level("Q"), c).expect("creates");
+    world.queue_unloaded(vec![record(c, ChunkPos::new(1, 1), 5)]);
+    world.set_dimension(DimensionId::Nether);
+  }
+
+  #[test]
   fn spec_11_5_2_saved_chunk_loads_from_its_region() {
     let c = content();
     let l = layout("saved");
@@ -764,7 +826,7 @@ mod tests {
     world.close().expect("closes");
     let region = l
       .world_dir("world")
-      .join(OVERWORLD_DIR)
+      .join(DimensionId::Overworld.folder())
       .join(REGION_DIR)
       .join(RegionPos::of(pos).file_name());
     let mut image = fs::read(&region).expect("reads");

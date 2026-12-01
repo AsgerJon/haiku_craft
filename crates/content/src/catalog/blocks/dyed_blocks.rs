@@ -1,4 +1,4 @@
-//! Spec 4.4.9 (L1698-L1711): expected rows 177.
+//! Spec 4.4.9 (L1698-L1711): expected rows 194.
 //!
 //! Kinds: `Wool(c)`, `Carpet(c)`, `DyedTerracotta(c)`, `Concrete(c)`,
 //! `ConcretePowder(c)`, `Bed(c)`, `GlazedTerracotta(c)` (1.4 / 1.4,
@@ -8,7 +8,11 @@
 //! `ConcreteStairs(c)`, L1704) copy their base block (L1597, L1598); the
 //! concrete ones are APPROX in resistance. Beds use `PropertySpec::BED`,
 //! `BlockLoot::BedHead`, `item_stack: Some(1)` (L2367), bounce 0.75 and
-//! fall factor 0.5 (L1711).
+//! fall factor 0.5 (L1711). Candles (R235) are the plain `Candle` and the
+//! 16 `DyedCandle(c)`, at the end of the table, with
+//! `PropertySpec::CANDLES`. Candle Cakes (R260) are the plain
+//! `CandleCake` and the 16 `DyedCandleCake(c)`, after the candles, with
+//! `PropertySpec::LIT`; each drops one candle of its colour.
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -18,8 +22,8 @@
 
 use crate::blocks::block_row::BlockRow;
 use crate::{
-  BlockKind, BlockLoot, BlockModel, DyeColor, Flammability, PropertySpec,
-  StateFlags, ToolKind,
+  BlockKind, BlockLoot, BlockModel, DyeColor, Flammability, ItemKind,
+  PropertySpec, RenderLayer, StateFlags, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -31,6 +35,49 @@ use crate::{
 const PICKAXE: BlockRow = BlockRow {
   mineable: Some(ToolKind::Pickaxe),
   requires_tool: true,
+  ..BlockRow::SOLID
+};
+
+/// Shared rule for the candles (L1709, L1862, L1512, R235): 0.1 / 0.1, the
+/// `CANDLES` schema (one to four, lit, and water), and washed away by
+/// flowing fluids. Lit, a candle gives 3 light per candle (L1735, R236):
+/// `light` is that 3, and the registry multiplies it by the count.
+/// APPROX: no tool is named, so requires_tool is false. APPROX: the flags
+/// are WASHABLE only, as L1862 names the washing and no other flag. APPROX:
+/// no opacity is named, so the candle does not block light; the Cutout
+/// layer and the one-candle drop are APPROX too, as the spec gives neither.
+const CANDLE: BlockRow = BlockRow {
+  hardness: 0.1,
+  resistance: 0.1,
+  model: BlockModel::Candle,
+  properties: PropertySpec::CANDLES,
+  opacity: 0,
+  light: 3,
+  flags: StateFlags::WASHABLE,
+  render_layer: RenderLayer::Cutout,
+  ..BlockRow::SOLID
+};
+
+/// Shared rule for the Candle Cakes (L1709, L1735, L1564, R260): 0.5 / 0.5
+/// (L1709), the `LIT` schema, and light 3 while lit (L1735, `light` is not
+/// multiplied). The model is the cake with a candle on its top
+/// (`BlockModel::CandleCake`). Eating is not built (R239). APPROX: no tool
+/// is named, so requires_tool is false. APPROX: the stack of 1 is the
+/// Cake's (L2367), as the spec gives no stack for the Candle Cake. APPROX:
+/// the Cutout layer, as the candle's picture is cut out, and opacity 0, as
+/// the Cake's partial model. The flags are NONE: L1862 names candles for
+/// washing but not Candle Cakes. Gaps: the push rule (L2266), and the
+/// flint and steel lighting, since L2277 names Candles only.
+const CANDLE_CAKE: BlockRow = BlockRow {
+  hardness: 0.5,
+  resistance: 0.5,
+  model: BlockModel::CandleCake,
+  properties: PropertySpec::LIT,
+  opacity: 0,
+  light: 3,
+  flags: StateFlags::NONE,
+  render_layer: RenderLayer::Cutout,
+  item_stack: Some(1),
   ..BlockRow::SOLID
 };
 
@@ -2188,6 +2235,333 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     fall_damage_factor: 0.5,
     item_stack: Some(1),
     ..BlockRow::SOLID
+  },
+  // [L1709][L2836] Candle: the undyed candle, string over honeycomb (L2836).
+  // The APPROX rules of the shared CANDLE apply to every candle row below.
+  BlockRow {
+    kind: BlockKind::Candle,
+    name: "candle",
+    display_name: "Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] White Candle: a Candle dyed white (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::White),
+    name: "white_candle",
+    display_name: "White Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Orange Candle: a Candle dyed orange (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Orange),
+    name: "orange_candle",
+    display_name: "Orange Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Magenta Candle: a Candle dyed magenta (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Magenta),
+    name: "magenta_candle",
+    display_name: "Magenta Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Light Blue Candle: a Candle dyed light blue (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::LightBlue),
+    name: "light_blue_candle",
+    display_name: "Light Blue Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Yellow Candle: a Candle dyed yellow (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Yellow),
+    name: "yellow_candle",
+    display_name: "Yellow Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Lime Candle: a Candle dyed lime (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Lime),
+    name: "lime_candle",
+    display_name: "Lime Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Pink Candle: a Candle dyed pink (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Pink),
+    name: "pink_candle",
+    display_name: "Pink Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Gray Candle: a Candle dyed gray (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Gray),
+    name: "gray_candle",
+    display_name: "Gray Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Light Gray Candle: a Candle dyed light gray (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::LightGray),
+    name: "light_gray_candle",
+    display_name: "Light Gray Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Cyan Candle: a Candle dyed cyan (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Cyan),
+    name: "cyan_candle",
+    display_name: "Cyan Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Purple Candle: a Candle dyed purple (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Purple),
+    name: "purple_candle",
+    display_name: "Purple Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Blue Candle: a Candle dyed blue (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Blue),
+    name: "blue_candle",
+    display_name: "Blue Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Brown Candle: a Candle dyed brown (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Brown),
+    name: "brown_candle",
+    display_name: "Brown Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Green Candle: a Candle dyed green (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Green),
+    name: "green_candle",
+    display_name: "Green Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Red Candle: a Candle dyed red (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Red),
+    name: "red_candle",
+    display_name: "Red Candle",
+    ..CANDLE
+  },
+  // [L1709][L2836] Black Candle: a Candle dyed black (L2836).
+  BlockRow {
+    kind: BlockKind::DyedCandle(DyeColor::Black),
+    name: "black_candle",
+    display_name: "Black Candle",
+    ..CANDLE
+  },
+  // [L1709][L1735][L1564] Candle Cake: a Cake with the plain Candle on top
+  // (R260). It drops one Candle, and the cake is lost (L1709).
+  BlockRow {
+    kind: BlockKind::CandleCake,
+    name: "candle_cake",
+    display_name: "Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::Candle),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] White Candle Cake: a White Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::White),
+    name: "white_candle_cake",
+    display_name: "White Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::White)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Orange Candle Cake: an Orange Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Orange),
+    name: "orange_candle_cake",
+    display_name: "Orange Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Orange)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Magenta Candle Cake: a Magenta Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Magenta),
+    name: "magenta_candle_cake",
+    display_name: "Magenta Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Magenta)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Light Blue Candle Cake: a Light Blue Candle on a
+  // Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::LightBlue),
+    name: "light_blue_candle_cake",
+    display_name: "Light Blue Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::LightBlue)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Yellow Candle Cake: a Yellow Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Yellow),
+    name: "yellow_candle_cake",
+    display_name: "Yellow Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Yellow)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Lime Candle Cake: a Lime Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Lime),
+    name: "lime_candle_cake",
+    display_name: "Lime Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Lime)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Pink Candle Cake: a Pink Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Pink),
+    name: "pink_candle_cake",
+    display_name: "Pink Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Pink)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Gray Candle Cake: a Gray Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Gray),
+    name: "gray_candle_cake",
+    display_name: "Gray Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Gray)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Light Gray Candle Cake: a Light Gray Candle on a
+  // Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::LightGray),
+    name: "light_gray_candle_cake",
+    display_name: "Light Gray Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::LightGray)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Cyan Candle Cake: a Cyan Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Cyan),
+    name: "cyan_candle_cake",
+    display_name: "Cyan Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Cyan)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Purple Candle Cake: a Purple Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Purple),
+    name: "purple_candle_cake",
+    display_name: "Purple Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Purple)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Blue Candle Cake: a Blue Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Blue),
+    name: "blue_candle_cake",
+    display_name: "Blue Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Blue)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Brown Candle Cake: a Brown Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Brown),
+    name: "brown_candle_cake",
+    display_name: "Brown Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Brown)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Green Candle Cake: a Green Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Green),
+    name: "green_candle_cake",
+    display_name: "Green Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Green)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Red Candle Cake: a Red Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Red),
+    name: "red_candle_cake",
+    display_name: "Red Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Red)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
+  },
+  // [L1709][L1735][L1564] Black Candle Cake: a Black Candle on a Cake.
+  BlockRow {
+    kind: BlockKind::DyedCandleCake(DyeColor::Black),
+    name: "black_candle_cake",
+    display_name: "Black Candle Cake",
+    loot: BlockLoot::Item {
+      item: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Black)),
+      min: 1,
+      max: 1,
+    },
+    ..CANDLE_CAKE
   },
 ];
 

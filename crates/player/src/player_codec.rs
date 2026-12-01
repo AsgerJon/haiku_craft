@@ -14,6 +14,10 @@
 //!   Spec 11.5 (L5254) names what a player record holds, and none of
 //!   these is on it. A loaded player has no open menu, no hit window,
 //!   and no mining or item use in progress.
+//! - `recipes`: the recipe book (Spec 7.10, R404). Spec 11.5 (L5254)
+//!   names the recipe book in the record, but this record does not hold
+//!   it yet. A loaded player has the Crafting Table recipe unlocked, and
+//!   the recipes of the items it holds again after its first tick.
 //! - The body's private `sprinting`, `sneaking`, and `flying` flags:
 //!   `Player::tick` sets them again from the saved `Player::sprinting`,
 //!   `Player::sneaking`, and `Abilities::flying` before any movement

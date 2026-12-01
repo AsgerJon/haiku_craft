@@ -20,6 +20,24 @@ use crate::{
 // Constants
 // --------------------------------------------------------------------------
 
+/// The wooden slabs of every wood type that has one (L1646, L2833). A slot
+/// of a recipe that names "wooden slabs" takes any of them (R231).
+const WOODEN_SLABS: &[ItemKind] = &[
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Oak)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Spruce)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Birch)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Jungle)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Acacia)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Cherry)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::DarkOak)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::PaleOak)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Mangrove)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Poplar)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Bamboo)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Crimson)),
+  ItemKind::Block(BlockKind::WoodSlab(WoodType::Warped)),
+];
+
 /// Building, redstone, and food recipes (Spec 7.2.3).
 pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
   // [L2831] Oak Planks: 1 Oak Log gives 4.
@@ -100,6 +118,30 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       WoodType::Poplar,
     )))],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Poplar)),
+    count: 4,
+  },
+  // [L2831] Bamboo Planks: 1 Block of Bamboo gives 2.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
+      WoodType::Bamboo,
+    )))],
+    result: ItemKind::Block(BlockKind::Planks(WoodType::Bamboo)),
+    count: 2,
+  },
+  // [L2831] Crimson Planks: 1 Crimson Stem gives 4.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
+      WoodType::Crimson,
+    )))],
+    result: ItemKind::Block(BlockKind::Planks(WoodType::Crimson)),
+    count: 4,
+  },
+  // [L2831] Warped Planks: 1 Warped Stem gives 4.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
+      WoodType::Warped,
+    )))],
+    result: ItemKind::Block(BlockKind::Planks(WoodType::Warped)),
     count: 4,
   },
   // [L2831] Oak Wood: 4 logs in a square give 3.
@@ -206,6 +248,28 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       IngredientRow::Item(ItemKind::Block(BlockKind::Log(WoodType::Poplar))),
     )],
     result: ItemKind::Block(BlockKind::Wood(WoodType::Poplar)),
+    count: 3,
+  },
+  // [L2831] Crimson Hyphae: 4 stems in a square give 3.
+  RecipeRow::Shaped {
+    pattern: &["LL", "LL"],
+    key: &[(
+      'L',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Log(
+        WoodType::Crimson,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Wood(WoodType::Crimson)),
+    count: 3,
+  },
+  // [L2831] Warped Hyphae: 4 stems in a square give 3.
+  RecipeRow::Shaped {
+    pattern: &["LL", "LL"],
+    key: &[(
+      'L',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Log(WoodType::Warped))),
+    )],
+    result: ItemKind::Block(BlockKind::Wood(WoodType::Warped)),
     count: 3,
   },
   // [L2831] Stripped Oak Wood: 4 stripped logs give 3.
@@ -328,6 +392,30 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::StrippedWood(WoodType::Poplar)),
     count: 3,
   },
+  // [L2831] Stripped Crimson Hyphae: 4 stripped stems give 3.
+  RecipeRow::Shaped {
+    pattern: &["LL", "LL"],
+    key: &[(
+      'L',
+      IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+        WoodType::Crimson,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::StrippedWood(WoodType::Crimson)),
+    count: 3,
+  },
+  // [L2831] Stripped Warped Hyphae: 4 stripped stems give 3.
+  RecipeRow::Shaped {
+    pattern: &["LL", "LL"],
+    key: &[(
+      'L',
+      IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+        WoodType::Warped,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::StrippedWood(WoodType::Warped)),
+    count: 3,
+  },
   // [L2832] Stick: 2 planks vertically give 4.
   RecipeRow::Shaped {
     pattern: &["P", "P"],
@@ -349,6 +437,159 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     pattern: &["PPP", "P P", "PPP"],
     key: &[('P', IngredientRow::Tag(ItemTag::Planks))],
     result: ItemKind::Block(BlockKind::Chest),
+    count: 1,
+  },
+  // [L2833] Barrel: 6 planks and 2 wooden slabs (R223). APPROX: the spec
+  // gives no shape, so the recipe is shapeless; the slabs are oak, and 1 is
+  // yielded.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Item(ItemKind::Block(BlockKind::WoodSlab(
+        WoodType::Oak,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::WoodSlab(
+        WoodType::Oak,
+      ))),
+    ],
+    result: ItemKind::Block(BlockKind::Barrel),
+    count: 1,
+  },
+  // [L2833] Composter: 7 wooden slabs (R231). APPROX: the spec gives no
+  // shape or yield, so the recipe is shapeless, takes any wooden slab in
+  // each of its 7 slots, and yields 1.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::AnyOf(WOODEN_SLABS),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+    ],
+    result: ItemKind::Block(BlockKind::Composter),
+    count: 1,
+  },
+  // [L2853] Beehive: 6 planks and 3 honeycombs (R232). APPROX: the spec
+  // gives no shape or yield, so the recipe is shapeless, takes any planks
+  // in its 6 plank slots, and yields 1, as the Bookshelf row does.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Item(ItemKind::Honeycomb),
+      IngredientRow::Item(ItemKind::Honeycomb),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::Beehive),
+    count: 1,
+  },
+  // [L2833] Note Block: 8 planks and redstone. APPROX: the spec gives no
+  // shape or yield, so the recipe is shapeless and yields 1, as the
+  // Bookshelf row does (R233).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Item(ItemKind::Redstone),
+    ],
+    result: ItemKind::Block(BlockKind::NoteBlock),
+    count: 1,
+  },
+  // [L2833] Jukebox: 8 planks and a diamond. APPROX: the spec gives no
+  // shape or yield, so the recipe is shapeless and yields 1 (R233).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Item(ItemKind::Diamond),
+    ],
+    result: ItemKind::Block(BlockKind::Jukebox),
+    count: 1,
+  },
+  // [L2833] Smithing Table: 2 iron ingots over 4 planks. APPROX: the rows
+  // are read as 2 wide, with the ingots on the top row and the planks in
+  // the two rows below; the yield is 1 (R233).
+  RecipeRow::Shaped {
+    pattern: &["II", "PP", "PP"],
+    key: &[
+      ('I', IngredientRow::Item(ItemKind::IronIngot)),
+      ('P', IngredientRow::Tag(ItemTag::Planks)),
+    ],
+    result: ItemKind::Block(BlockKind::SmithingTable),
+    count: 1,
+  },
+  // [L2833] Fletching Table: 2 flint over 4 planks. APPROX: laid out as the
+  // Smithing Table, with the flint on top, and yields 1 (R233).
+  RecipeRow::Shaped {
+    pattern: &["FF", "PP", "PP"],
+    key: &[
+      ('F', IngredientRow::Item(ItemKind::Flint)),
+      ('P', IngredientRow::Tag(ItemTag::Planks)),
+    ],
+    result: ItemKind::Block(BlockKind::FletchingTable),
+    count: 1,
+  },
+  // [L2833] Cartography Table: 2 paper over 4 planks. APPROX: laid out as
+  // the Smithing Table, with the paper on top, and yields 1 (R233).
+  RecipeRow::Shaped {
+    pattern: &["AA", "PP", "PP"],
+    key: &[
+      ('A', IngredientRow::Item(ItemKind::Paper)),
+      ('P', IngredientRow::Tag(ItemTag::Planks)),
+    ],
+    result: ItemKind::Block(BlockKind::CartographyTable),
+    count: 1,
+  },
+  // [L2833] Loom: 2 string over 2 planks. APPROX: the string is the top
+  // row and the planks the row below, and the yield is 1 (R233).
+  RecipeRow::Shaped {
+    pattern: &["SS", "PP"],
+    key: &[
+      ('S', IngredientRow::Item(ItemKind::String)),
+      ('P', IngredientRow::Tag(ItemTag::Planks)),
+    ],
+    result: ItemKind::Block(BlockKind::Loom),
+    count: 1,
+  },
+  // [L2833] Grindstone: 2 sticks and a stone slab over 2 planks. APPROX:
+  // the sticks and slab form the top row, and the planks sit under the
+  // sticks in the bottom row; the yield is 1 (R233).
+  RecipeRow::Shaped {
+    pattern: &["SIS", "P P"],
+    key: &[
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+      (
+        'I',
+        IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+          RockKind::Stone,
+        ))),
+      ),
+      ('P', IngredientRow::Tag(ItemTag::Planks)),
+    ],
+    result: ItemKind::Block(BlockKind::Grindstone),
     count: 1,
   },
   // [L2833] Bowl: 3 planks in a V, yields 4.
@@ -373,6 +614,36 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       IngredientRow::Item(ItemKind::Book),
     ],
     result: ItemKind::Block(BlockKind::Bookshelf),
+    count: 1,
+  },
+  // [L2833] Chiseled Bookshelf: 6 planks and 3 wooden slabs (R239). APPROX:
+  // no shape or yield in the spec, so the recipe is shapeless, takes any
+  // planks in its 6 plank slots and any wooden slab in its 3 slab slots, and
+  // yields 1.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::Tag(ItemTag::Planks),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+      IngredientRow::AnyOf(WOODEN_SLABS),
+    ],
+    result: ItemKind::Block(BlockKind::ChiseledBookshelf),
+    count: 1,
+  },
+  // [L2853] Flower Pot: 3 bricks (R239). APPROX: no shape or yield in the
+  // spec, so the recipe is shapeless and yields 1.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Brick),
+      IngredientRow::Item(ItemKind::Brick),
+      IngredientRow::Item(ItemKind::Brick),
+    ],
+    result: ItemKind::Block(BlockKind::FlowerPot),
     count: 1,
   },
   // [L2833] Smoker: furnace among 4 logs (cross layout).
@@ -542,6 +813,66 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::WoodSlab(WoodType::Poplar)),
     count: 6,
   },
+  // [L2834] Bamboo Slab: 3 planks across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodSlab(WoodType::Bamboo)),
+    count: 6,
+  },
+  // [L2834] Crimson Slab: 3 planks across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodSlab(WoodType::Crimson)),
+    count: 6,
+  },
+  // [L2834] Warped Slab: 3 planks across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodSlab(WoodType::Warped)),
+    count: 6,
+  },
+  // [L2834] Bamboo Mosaic: 2 bamboo slabs stacked.
+  // APPROX: no yield in spec, 1 used; stacked read as a vertical column.
+  RecipeRow::Shaped {
+    pattern: &["S", "S"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::WoodSlab(
+        WoodType::Bamboo,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::BambooMosaic),
+    count: 1,
+  },
+  // [L2834] Bamboo Mosaic Slab: mosaic slab (6), yields 6.
+  // APPROX: input and layout not in spec; 3 across as for slabs.
+  RecipeRow::Shaped {
+    pattern: &["MMM"],
+    key: &[(
+      'M',
+      IngredientRow::Item(ItemKind::Block(BlockKind::BambooMosaic)),
+    )],
+    result: ItemKind::Block(BlockKind::BambooMosaicSlab),
+    count: 6,
+  },
   // [L2834] Oak Stairs: 6 planks in a stair shape, yields 4.
   RecipeRow::Shaped {
     pattern: &["X  ", "XX ", "XXX"],
@@ -658,6 +989,53 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       ))),
     )],
     result: ItemKind::Block(BlockKind::WoodStairs(WoodType::Poplar)),
+    count: 4,
+  },
+  // [L2834] Bamboo Stairs: 6 planks in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodStairs(WoodType::Bamboo)),
+    count: 4,
+  },
+  // [L2834] Crimson Stairs: 6 planks in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodStairs(WoodType::Crimson)),
+    count: 4,
+  },
+  // [L2834] Warped Stairs: 6 planks in a stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodStairs(WoodType::Warped)),
+    count: 4,
+  },
+  // [L2834] Bamboo Mosaic Stairs: mosaic stairs (4), yields 4.
+  // APPROX: input and layout not in spec; plank stair shape used.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::BambooMosaic)),
+    )],
+    result: ItemKind::Block(BlockKind::BambooMosaicStairs),
     count: 4,
   },
   // [L2834] Oak Fence: 4 planks and 2 sticks, yields 3.
@@ -862,6 +1240,69 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::Fence(WoodType::Poplar)),
     count: 3,
   },
+  // [L2834] Bamboo Fence: 4 planks and 2 sticks, yields 3.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+    ],
+    result: ItemKind::Block(BlockKind::Fence(WoodType::Bamboo)),
+    count: 3,
+  },
+  // [L2834] Crimson Fence: 4 planks and 2 sticks, yields 3.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+    ],
+    result: ItemKind::Block(BlockKind::Fence(WoodType::Crimson)),
+    count: 3,
+  },
+  // [L2834] Warped Fence: 4 planks and 2 sticks, yields 3.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+    ],
+    result: ItemKind::Block(BlockKind::Fence(WoodType::Warped)),
+    count: 3,
+  },
   // [L2834] Oak Fence Gate: 2 planks and 4 sticks, yields 1.
   RecipeRow::Shapeless {
     ingredients: &[
@@ -1026,6 +1467,57 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       IngredientRow::Item(ItemKind::Stick),
     ],
     result: ItemKind::Block(BlockKind::FenceGate(WoodType::Poplar)),
+    count: 1,
+  },
+  // [L2834] Bamboo Fence Gate: 2 planks and 4 sticks, yields 1.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+    ],
+    result: ItemKind::Block(BlockKind::FenceGate(WoodType::Bamboo)),
+    count: 1,
+  },
+  // [L2834] Crimson Fence Gate: 2 planks and 4 sticks, yields 1.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+    ],
+    result: ItemKind::Block(BlockKind::FenceGate(WoodType::Crimson)),
+    count: 1,
+  },
+  // [L2834] Warped Fence Gate: 2 planks and 4 sticks, yields 1.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Item(ItemKind::Stick),
+    ],
+    result: ItemKind::Block(BlockKind::FenceGate(WoodType::Warped)),
     count: 1,
   },
   // [L2835] White Bed: 3 wool over 3 planks.
@@ -1280,6 +1772,248 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       ('P', IngredientRow::Tag(ItemTag::Planks)),
     ],
     result: ItemKind::Block(BlockKind::Bed(DyeColor::Black)),
+    count: 1,
+  },
+  // [L2835] White Banner: 6 wool and a stick, one per colour (R375).
+  // APPROX: the spec names no grid and no yield, so the grid is ours and
+  // one banner is yielded. The wool sets the colour, as for the beds.
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::White,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::White)),
+    count: 1,
+  },
+  // [L2835] Orange Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Orange,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Orange)),
+    count: 1,
+  },
+  // [L2835] Magenta Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Magenta,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Magenta)),
+    count: 1,
+  },
+  // [L2835] Light Blue Banner: 6 wool and a stick (R375, APPROX).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::LightBlue,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::LightBlue)),
+    count: 1,
+  },
+  // [L2835] Yellow Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Yellow,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Yellow)),
+    count: 1,
+  },
+  // [L2835] Lime Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Lime,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Lime)),
+    count: 1,
+  },
+  // [L2835] Pink Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Pink,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Pink)),
+    count: 1,
+  },
+  // [L2835] Gray Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Gray,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Gray)),
+    count: 1,
+  },
+  // [L2835] Light Gray Banner: 6 wool and a stick (R375, APPROX).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::LightGray,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::LightGray)),
+    count: 1,
+  },
+  // [L2835] Cyan Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Cyan,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Cyan)),
+    count: 1,
+  },
+  // [L2835] Purple Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Purple,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Purple)),
+    count: 1,
+  },
+  // [L2835] Blue Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Blue,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Blue)),
+    count: 1,
+  },
+  // [L2835] Brown Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Brown,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Brown)),
+    count: 1,
+  },
+  // [L2835] Green Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Green,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Green)),
+    count: 1,
+  },
+  // [L2835] Red Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Red,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Red)),
+    count: 1,
+  },
+  // [L2835] Black Banner: 6 wool and a stick (R375; APPROX grid, yield 1).
+  RecipeRow::Shaped {
+    pattern: &["WWW", "WWW", " S "],
+    key: &[
+      (
+        'W',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Wool(
+          DyeColor::Black,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Banner(DyeColor::Black)),
     count: 1,
   },
   // [L2835] White Carpet: 2 wool, yields 3.
@@ -3640,6 +4374,18 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::RockSlab(RockKind::Sandstone)),
     count: 6,
   },
+  // [L2840] Smooth Quartz Slab: 3 across, yields 6 (R219).
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::SmoothQuartz,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::SmoothQuartz)),
+    count: 6,
+  },
   // [L2840] Smooth Sandstone Slab: 3 across, yields 6.
   RecipeRow::Shaped {
     pattern: &["XXX"],
@@ -3972,6 +4718,18 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       ))),
     )],
     result: ItemKind::Block(BlockKind::RockStairs(RockKind::Sandstone)),
+    count: 4,
+  },
+  // [L2840] Smooth Quartz Stairs: stair shape, yields 4 (R219).
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::SmoothQuartz,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::SmoothQuartz)),
     count: 4,
   },
   // [L2840] Smooth Sandstone Stairs: stair shape, yields 4.
@@ -4801,6 +5559,22 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::Rock(RockKind::RedSandstone)),
     count: 1,
   },
+  // [L2842] Diorite: 2 Cobblestone and 2 Nether Quartz diagonally, yields
+  // 2 (R255). The Nether Quartz item lifts the R75 absence of this row.
+  RecipeRow::Shaped {
+    pattern: &["CQ", "QC"],
+    key: &[
+      (
+        'C',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+          RockKind::Cobblestone,
+        ))),
+      ),
+      ('Q', IngredientRow::Item(ItemKind::NetherQuartz)),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::Diorite)),
+    count: 2,
+  },
   // [L2842] Andesite: Diorite plus Cobblestone, yields 2.
   RecipeRow::Shapeless {
     ingredients: &[
@@ -4813,6 +5587,18 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     ],
     result: ItemKind::Block(BlockKind::Rock(RockKind::Andesite)),
     count: 2,
+  },
+  // [L2842] Granite: Diorite plus Nether Quartz. APPROX: no yield in spec,
+  // 1 used (R255).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Diorite,
+      ))),
+      IngredientRow::Item(ItemKind::NetherQuartz),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::Granite)),
+    count: 1,
   },
   // [L2842] Coarse Dirt: 2 dirt and 2 gravel diagonally, yields 4.
   RecipeRow::Shaped {
@@ -4906,6 +5692,46 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     pattern: &["XXX", "XXX", "XXX"],
     key: &[('X', IngredientRow::Item(ItemKind::Wheat))],
     result: ItemKind::Block(BlockKind::HayBale),
+    count: 1,
+  },
+  // [L2843] Dried Kelp Block: 9 dried kelp in a 3x3.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Food(FoodKind::DriedKelp)),
+    )],
+    result: ItemKind::Block(BlockKind::DriedKelpBlock),
+    count: 1,
+  },
+  // [L2843] Nether Wart Block: 9 Nether Wart in a 3x3 (R256). The spec
+  // names the storage recipe and its yield of one block (L2843), but no
+  // layout, so the 3x3 of the storage rule is APPROX.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX", "XXX"],
+    key: &[('X', IngredientRow::Item(ItemKind::NetherWart))],
+    result: ItemKind::Block(BlockKind::NetherWartBlock),
+    count: 1,
+  },
+  // [L2843] Potent Sulfur: 9 sulfur in a 3x3. APPROX: the spec says the
+  // storage recipes are shapeless "in several cases", and does not say
+  // which, so the 3x3 shape is ours (R250).
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Sulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::PotentSulfur),
+    count: 1,
+  },
+  // [L2843] Slime Block: 9 slime balls in a 3x3.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX", "XXX"],
+    key: &[('X', IngredientRow::Item(ItemKind::SlimeBall))],
+    result: ItemKind::Block(BlockKind::SlimeBlock),
     count: 1,
   },
   // [L2843] Melon: 9 melon slices in a 3x3.
@@ -5032,6 +5858,38 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Wheat,
     count: 9,
   },
+  // [L2843] Dried Kelp Block: reverses into 9 dried kelp.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(
+      BlockKind::DriedKelpBlock,
+    ))],
+    result: ItemKind::Food(FoodKind::DriedKelp),
+    count: 9,
+  },
+  // [L2843] Nether Wart Block: reverses into 9 Nether Wart (R256).
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(
+      BlockKind::NetherWartBlock,
+    ))],
+    result: ItemKind::NetherWart,
+    count: 9,
+  },
+  // [L2843] Potent Sulfur: reverses into 9 sulfur (R250).
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(
+      BlockKind::PotentSulfur,
+    ))],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    count: 9,
+  },
+  // [L2843] Slime Block: reverses into 9 slime balls.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(
+      BlockKind::SlimeBlock,
+    ))],
+    result: ItemKind::SlimeBall,
+    count: 9,
+  },
   // [L2843] Melon: reverses into 9 melon slices.
   // APPROX: ingredient not in spec, inferred.
   RecipeRow::Shapeless {
@@ -5121,6 +5979,30 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::CopperIngot,
     count: 1,
   },
+  // [L2843] Honey Block: 4 honey bottles.
+  // APPROX: no yield in spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Food(FoodKind::HoneyBottle)),
+      IngredientRow::Item(ItemKind::Food(FoodKind::HoneyBottle)),
+      IngredientRow::Item(ItemKind::Food(FoodKind::HoneyBottle)),
+      IngredientRow::Item(ItemKind::Food(FoodKind::HoneyBottle)),
+    ],
+    result: ItemKind::Block(BlockKind::HoneyBlock),
+    count: 1,
+  },
+  // [L2843] Honeycomb Block: 4 honeycombs.
+  // APPROX: no yield in spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Honeycomb),
+      IngredientRow::Item(ItemKind::Honeycomb),
+      IngredientRow::Item(ItemKind::Honeycomb),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::HoneycombBlock),
+    count: 1,
+  },
   // [L2843] Snow Block: 4 snowballs.
   // APPROX: no yield in spec, 1 used.
   RecipeRow::Shapeless {
@@ -5133,6 +6015,18 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::SnowBlock),
     count: 1,
   },
+  // [L2843] Glowstone: 4 glowstone dust.
+  // APPROX: no yield in spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::GlowstoneDust),
+      IngredientRow::Item(ItemKind::GlowstoneDust),
+      IngredientRow::Item(ItemKind::GlowstoneDust),
+      IngredientRow::Item(ItemKind::GlowstoneDust),
+    ],
+    result: ItemKind::Block(BlockKind::Glowstone),
+    count: 1,
+  },
   // [L2843] Snow: 3 snow blocks, yields 6.
   RecipeRow::Shapeless {
     ingredients: &[
@@ -5143,6 +6037,349 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::SnowLayer),
     count: 6,
   },
+  // [L2847] Lever: stick over cobblestone (R301). APPROX: no yield in
+  // the spec, 1 used.
+  RecipeRow::Shaped {
+    pattern: &["S", "C"],
+    key: &[
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Cobblestone,
+      )))),
+    ],
+    result: ItemKind::Block(BlockKind::Lever),
+    count: 1,
+  },
+  // [L2834] Oak Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Oak,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Oak)),
+    count: 1,
+  },
+  // [L2834] Spruce Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Spruce,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Spruce)),
+    count: 1,
+  },
+  // [L2834] Birch Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Birch,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Birch)),
+    count: 1,
+  },
+  // [L2834] Jungle Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Jungle,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Jungle)),
+    count: 1,
+  },
+  // [L2834] Acacia Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Acacia,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Acacia)),
+    count: 1,
+  },
+  // [L2834] Cherry Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Cherry,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Cherry)),
+    count: 1,
+  },
+  // [L2834] Dark Oak Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::DarkOak,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::DarkOak)),
+    count: 1,
+  },
+  // [L2834] Pale Oak Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::PaleOak,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::PaleOak)),
+    count: 1,
+  },
+  // [L2834] Mangrove Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Mangrove,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Mangrove)),
+    count: 1,
+  },
+  // [L2834] Poplar Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Poplar,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Poplar)),
+    count: 1,
+  },
+  // [L2834] Bamboo Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Bamboo,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Bamboo)),
+    count: 1,
+  },
+  // [L2834] Crimson Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Crimson,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Crimson)),
+    count: 1,
+  },
+  // [L2834] Warped Button: 1 plank (R301). APPROX: no yield in the
+  // spec, 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+      WoodType::Warped,
+    )))],
+    result: ItemKind::Block(BlockKind::WoodButton(WoodType::Warped)),
+    count: 1,
+  },
+  // [L2847] Stone Button: one stone (R301). APPROX: L2847 names the
+  // button with no ingredient, so one stone is used, with 1 yielded.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+      RockKind::Stone,
+    )))],
+    result: ItemKind::Block(BlockKind::StoneButton),
+    count: 1,
+  },
+  // [L2847] Polished Blackstone Button: one polished blackstone (R301).
+  // APPROX: as the Stone Button.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+      RockKind::PolishedBlackstone,
+    )))],
+    result: ItemKind::Block(BlockKind::PolishedBlackstoneButton),
+    count: 1,
+  },
+  // [L2834] Pressure plates of the wooden types: 2 planks in a row
+  // (R302). APPROX: no yield in the spec, 1 used.
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Oak,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Oak)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Spruce,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Spruce)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Birch,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Birch)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Jungle,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Jungle)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Acacia,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Acacia)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Cherry,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Cherry)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::DarkOak,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::DarkOak)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::PaleOak,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::PaleOak)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Mangrove,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(
+      WoodType::Mangrove,
+    )),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Poplar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Poplar)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Bamboo)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Crimson)),
+    count: 1,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodPressurePlate(WoodType::Warped)),
+    count: 1,
+  },
+  // [L2847] Stone Pressure Plate: 2 stone in a row (R302). APPROX: no
+  // yield in the spec, 1 used.
+  RecipeRow::Shaped {
+    pattern: &["SS"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Stone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::StonePressurePlate),
+    count: 1,
+  },
+  // [L2847] Polished Blackstone Pressure Plate: 2 polished blackstone
+  // in a row (R302). APPROX: as the Stone Pressure Plate.
+  RecipeRow::Shaped {
+    pattern: &["SS"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::PolishedBlackstonePressurePlate),
+    count: 1,
+  },
+  // [L2847] Light Weighted Pressure Plate: 2 gold ingots in a row
+  // (R302). APPROX: no yield in the spec, 1 used.
+  RecipeRow::Shaped {
+    pattern: &["GG"],
+    key: &[(
+      'G',
+      IngredientRow::Item(ItemKind::GoldIngot),
+    )],
+    result: ItemKind::Block(BlockKind::LightWeightedPressurePlate),
+    count: 1,
+  },
+  // [L2847] Heavy Weighted Pressure Plate: 2 iron ingots in a row
+  // (R302). APPROX: no yield in the spec, 1 used.
+  RecipeRow::Shaped {
+    pattern: &["II"],
+    key: &[(
+      'I',
+      IngredientRow::Item(ItemKind::IronIngot),
+    )],
+    result: ItemKind::Block(BlockKind::HeavyWeightedPressurePlate),
+    count: 1,
+  },
   // [L2847] Torch: coal or charcoal over stick, yields 4.
   RecipeRow::Shaped {
     pattern: &["C", "S"],
@@ -5152,6 +6389,74 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     ],
     result: ItemKind::Block(BlockKind::Torch),
     count: 4,
+  },
+  // [L2847] Redstone Torch: redstone over stick. APPROX: the spec gives no
+  // yield, so one (R303).
+  RecipeRow::Shaped {
+    pattern: &["R", "S"],
+    key: &[
+      ('R', IngredientRow::Item(ItemKind::Redstone)),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::RedstoneTorch),
+    count: 1,
+  },
+  // [L2847] Repeater (R304): the spec names it with no ingredients, so this
+  // is ours (APPROX): a Redstone Torch, one Redstone, and two Stone, with 1
+  // yielded.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::RedstoneTorch)),
+      IngredientRow::Item(ItemKind::Redstone),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(RockKind::Stone))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(RockKind::Stone))),
+    ],
+    result: ItemKind::Block(BlockKind::Repeater),
+    count: 1,
+  },
+  // [L2847] Comparator (R304): the spec names it with no ingredients, so
+  // this is ours (APPROX): a Redstone Torch, one Redstone, and three Stone,
+  // with 1 yielded.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::RedstoneTorch)),
+      IngredientRow::Item(ItemKind::Redstone),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(RockKind::Stone))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(RockKind::Stone))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(RockKind::Stone))),
+    ],
+    result: ItemKind::Block(BlockKind::Comparator),
+    count: 1,
+  },
+  // [L2847] Tripwire Hook (R311): an iron ingot, a stick, and a plank, with
+  // 2 yielded (L2847). APPROX: the spec names the ingredients but no shape,
+  // so they are shapeless here.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::IronIngot),
+      IngredientRow::Item(ItemKind::Stick),
+      IngredientRow::Tag(ItemTag::Planks),
+    ],
+    result: ItemKind::Block(BlockKind::TripwireHook),
+    count: 2,
+  },
+  // [L2847] Daylight Detector (R306): the spec names it with no ingredients,
+  // so this is ours (APPROX): three Glass over Redstone between two Stone,
+  // with 1 yielded.
+  RecipeRow::Shaped {
+    pattern: &["GGG", "SRS"],
+    key: &[
+      ('G', IngredientRow::Item(ItemKind::Block(BlockKind::Glass))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+          RockKind::Stone,
+        ))),
+      ),
+      ('R', IngredientRow::Item(ItemKind::Redstone)),
+    ],
+    result: ItemKind::Block(BlockKind::DaylightDetector),
+    count: 1,
   },
   // [L2847] Lantern: torch among 8 iron nuggets.
   // APPROX: no yield in spec, 1 used.
@@ -5203,6 +6508,179 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       IngredientRow::Item(ItemKind::Wheat),
     ],
     result: ItemKind::Food(FoodKind::Bread),
+    count: 1,
+  },
+  // [L2853] Cake: 3 milk buckets, 2 sugar, 1 egg, 3 wheat (R239). APPROX:
+  // the spec gives no shape or yield, so the recipe is shapeless and yields
+  // 1. Gap: the milk buckets return no empty bucket, as the spec gives no
+  // crafting remainder rule.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::MilkBucket),
+      IngredientRow::Item(ItemKind::MilkBucket),
+      IngredientRow::Item(ItemKind::MilkBucket),
+      IngredientRow::Item(ItemKind::Sugar),
+      IngredientRow::Item(ItemKind::Sugar),
+      IngredientRow::Item(ItemKind::Egg),
+      IngredientRow::Item(ItemKind::Wheat),
+      IngredientRow::Item(ItemKind::Wheat),
+      IngredientRow::Item(ItemKind::Wheat),
+    ],
+    result: ItemKind::Block(BlockKind::Cake),
+    count: 1,
+  },
+  // [L2853] Respawn Anchor: 6 crying obsidian and 3 glowstone (R240).
+  // APPROX: the spec gives no shape or yield, so the glowstone is the middle
+  // row of a 3 by 3 and the yield is 1.
+  RecipeRow::Shaped {
+    pattern: &["OOO", "GGG", "OOO"],
+    key: &[
+      (
+        'O',
+        IngredientRow::Item(ItemKind::Block(BlockKind::CryingObsidian)),
+      ),
+      (
+        'G',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Glowstone)),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::RespawnAnchor),
+    count: 1,
+  },
+  // [L2853] Anvil: 3 Block of Iron over one Iron Ingot in the centre over 3
+  // Iron Ingots (R243). APPROX: the spec gives no yield, so 1. The Chipped
+  // and Damaged Anvils have no recipe (L2853 names the Anvil only).
+  RecipeRow::Shaped {
+    pattern: &["BBB", " I ", "III"],
+    key: &[
+      (
+        'B',
+        IngredientRow::Item(ItemKind::Block(BlockKind::MineralBlock(
+          MineralKind::Iron,
+        ))),
+      ),
+      ('I', IngredientRow::Item(ItemKind::IronIngot)),
+    ],
+    result: ItemKind::Block(BlockKind::Anvil),
+    count: 1,
+  },
+  // [L2853] Enchanting Table: book, 2 diamonds, 4 obsidian (R244). APPROX:
+  // the spec gives no shape, so the recipe is shapeless; the spec gives no
+  // yield, so 1. The Crafter has no recipe (L2847 names it with none).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Book),
+      IngredientRow::Item(ItemKind::Diamond),
+      IngredientRow::Item(ItemKind::Diamond),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Obsidian)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Obsidian)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Obsidian)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Obsidian)),
+    ],
+    result: ItemKind::Block(BlockKind::EnchantingTable),
+    count: 1,
+  },
+  // [L2853] Beacon: 5 glass, nether star, 3 obsidian (R258). APPROX: the
+  // spec gives no shape and no yield, so the recipe is shapeless and yields
+  // 1. Its nine ingredients are all in the catalogue.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Glass)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Glass)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Glass)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Glass)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Glass)),
+      IngredientRow::Item(ItemKind::NetherStar),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Obsidian)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Obsidian)),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Obsidian)),
+    ],
+    result: ItemKind::Block(BlockKind::Beacon),
+    count: 1,
+  },
+  // [L2853] Conduit: 8 nautilus shells around a heart of the sea (R258).
+  // APPROX: the spec gives no yield, so the recipe yields 1. The ring is
+  // the stated "around" layout.
+  RecipeRow::Shaped {
+    pattern: &["NNN", "NHN", "NNN"],
+    key: &[
+      ('N', IngredientRow::Item(ItemKind::NautilusShell)),
+      ('H', IngredientRow::Item(ItemKind::HeartOfTheSea)),
+    ],
+    result: ItemKind::Block(BlockKind::Conduit),
+    count: 1,
+  },
+  // [L2853] Cauldron: 7 iron ingots (R245). APPROX: the spec gives no shape
+  // or yield, so the recipe is shapeless and yields 1. The Brewing Stand's
+  // recipe (L2853) needs a blaze rod, an item since R257, but no recipe is
+  // added for it (R245, R257 gap).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::IronIngot),
+      IngredientRow::Item(ItemKind::IronIngot),
+      IngredientRow::Item(ItemKind::IronIngot),
+      IngredientRow::Item(ItemKind::IronIngot),
+      IngredientRow::Item(ItemKind::IronIngot),
+      IngredientRow::Item(ItemKind::IronIngot),
+      IngredientRow::Item(ItemKind::IronIngot),
+    ],
+    result: ItemKind::Block(BlockKind::Cauldron),
+    count: 1,
+  },
+  // [L2833] Lectern: 3 wooden slabs over a bookshelf over a wooden slab
+  // (R246). The spec gives the shape, so the pattern is the spec's, and any
+  // wooden slab fills a slab slot (WOODEN_SLABS). APPROX: the spec gives no
+  // yield, so 1.
+  RecipeRow::Shaped {
+    pattern: &["SSS", " B ", " S "],
+    key: &[
+      ('S', IngredientRow::AnyOf(WOODEN_SLABS)),
+      ('B', IngredientRow::Item(ItemKind::Block(BlockKind::Bookshelf))),
+    ],
+    result: ItemKind::Block(BlockKind::Lectern),
+    count: 1,
+  },
+  // [L2833] Campfire: 3 sticks, a coal at the centre, and 3 logs (R253).
+  // The spec names the items and not the layout, so the pattern is APPROX
+  // (sticks above and beside the coal, logs below it), as is the yield of 1.
+  // Any coal (`ItemTag::Coals`) and any log (`ItemTag::Logs`) fill their
+  // slots.
+  RecipeRow::Shaped {
+    pattern: &[" S ", "SCS", "LLL"],
+    key: &[
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+      ('C', IngredientRow::Tag(ItemTag::Coals)),
+      ('L', IngredientRow::Tag(ItemTag::Logs)),
+    ],
+    result: ItemKind::Block(BlockKind::Campfire),
+    count: 1,
+  },
+  // [L2833] Soul Campfire: the same as the Campfire, with Soul Sand or Soul
+  // Soil at the centre instead of coal (R253). The layout and yield are
+  // APPROX, as for the Campfire.
+  RecipeRow::Shaped {
+    pattern: &[" S ", "SCS", "LLL"],
+    key: &[
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+      (
+        'C',
+        IngredientRow::AnyOf(&[
+          ItemKind::Block(BlockKind::SoulSand),
+          ItemKind::Block(BlockKind::SoulSoil),
+        ]),
+      ),
+      ('L', IngredientRow::Tag(ItemTag::Logs)),
+    ],
+    result: ItemKind::Block(BlockKind::SoulCampfire),
+    count: 1,
+  },
+  // [L2853] Decorated Pot (simple): 4 bricks in a diamond shape (R253). The
+  // spec gives the diamond but no yield, so the yield is 1 (APPROX). The
+  // sherd recipe (L2870) is not built.
+  RecipeRow::Shaped {
+    pattern: &[" B ", "B B", " B "],
+    key: &[('B', IngredientRow::Item(ItemKind::Brick))],
+    result: ItemKind::Block(BlockKind::DecoratedPot),
     count: 1,
   },
   // [L2853] Pumpkin Pie: pumpkin, sugar, egg.
@@ -5805,6 +7283,60 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::CopperGrate(CopperStage::Oxidized)),
     count: 4,
   },
+  // [L2847] Copper Bulb: copper block, blaze rod, redstone; yields 4
+  // (R422). APPROX: the spec gives no shape, so the recipe is shapeless
+  // (as the Cake, L2853), and the copper block is of the bulb's own stage,
+  // as the grates are (L2849 names the four stages).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperBlock(
+        CopperStage::Unaffected,
+      ))),
+      IngredientRow::Item(ItemKind::BlazeRod),
+      IngredientRow::Item(ItemKind::Redstone),
+    ],
+    result: ItemKind::Block(BlockKind::CopperBulb(CopperStage::Unaffected)),
+    count: 4,
+  },
+  // [L2847] Exposed Copper Bulb: exposed copper block, blaze rod, redstone;
+  // yields 4 (R422). APPROX: shapeless, as the Copper Bulb.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperBlock(
+        CopperStage::Exposed,
+      ))),
+      IngredientRow::Item(ItemKind::BlazeRod),
+      IngredientRow::Item(ItemKind::Redstone),
+    ],
+    result: ItemKind::Block(BlockKind::CopperBulb(CopperStage::Exposed)),
+    count: 4,
+  },
+  // [L2847] Weathered Copper Bulb: weathered copper block, blaze rod,
+  // redstone; yields 4 (R422). APPROX: shapeless, as the Copper Bulb.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperBlock(
+        CopperStage::Weathered,
+      ))),
+      IngredientRow::Item(ItemKind::BlazeRod),
+      IngredientRow::Item(ItemKind::Redstone),
+    ],
+    result: ItemKind::Block(BlockKind::CopperBulb(CopperStage::Weathered)),
+    count: 4,
+  },
+  // [L2847] Oxidized Copper Bulb: oxidized copper block, blaze rod,
+  // redstone; yields 4 (R422). APPROX: shapeless, as the Copper Bulb.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperBlock(
+        CopperStage::Oxidized,
+      ))),
+      IngredientRow::Item(ItemKind::BlazeRod),
+      IngredientRow::Item(ItemKind::Redstone),
+    ],
+    result: ItemKind::Block(BlockKind::CopperBulb(CopperStage::Oxidized)),
+    count: 4,
+  },
   // [L2847] Lightning Rod: 3 copper ingots. APPROX: a column, and no
   // yield in spec, 1 used.
   RecipeRow::Shaped {
@@ -6018,6 +7550,2001 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     ))],
     result: ItemKind::Dye(DyeColor::Pink),
     count: 1,
+  },
+  // [L2854] Black Dye: Wither Rose. APPROX: no yield in spec, 1 used.
+  // Gap: the Ink Sac source of L2854 is not in this row (R259).
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Flower(
+      SmallFlower::WitherRose,
+    )))],
+    result: ItemKind::Dye(DyeColor::Black),
+    count: 1,
+  },
+  // [L2840] Blackstone Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Blackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::Blackstone)),
+    count: 6,
+  },
+  // [L2840] Blackstone Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Blackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::Blackstone)),
+    count: 4,
+  },
+  // [L2840] Blackstone Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Blackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::Blackstone)),
+    count: 6,
+  },
+  // [L2841] Polished Blackstone: 4 Blackstone in a square, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["XX", "XX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Blackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PolishedBlackstone)),
+    count: 4,
+  },
+  // [L2840] Polished Blackstone Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(
+      RockKind::PolishedBlackstone,
+    )),
+    count: 6,
+  },
+  // [L2840] Polished Blackstone Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PolishedBlackstone,
+    )),
+    count: 4,
+  },
+  // [L2840] Polished Blackstone Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(
+      RockKind::PolishedBlackstone,
+    )),
+    count: 6,
+  },
+  // [L2841] Polished Blackstone Bricks: 4 Polished Blackstone, yields 4.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstone,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstone,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstone,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstone,
+      ))),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 4,
+  },
+  // [L2840] Polished Blackstone Brick Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstoneBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 6,
+  },
+  // [L2840] Polished Blackstone Brick Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstoneBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 4,
+  },
+  // [L2840] Polished Blackstone Brick Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedBlackstoneBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 6,
+  },
+  // [L2841] Chiseled Polished Blackstone: 2 Polished Blackstone slabs
+  // stacked vertically, yields 1.
+  RecipeRow::Shaped {
+    pattern: &["S", "S"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+        RockKind::PolishedBlackstone,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::ChiseledPolishedBlackstone,
+    )),
+    count: 1,
+  },
+  // [L2841] Polished Basalt: 4 Basalt in a square, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["XX", "XX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Basalt,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PolishedBasalt)),
+    count: 4,
+  },
+  // [L2840] End Stone Brick Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::EndStoneBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::EndStoneBricks)),
+    count: 6,
+  },
+  // [L2840] End Stone Brick Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::EndStoneBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::EndStoneBricks)),
+    count: 4,
+  },
+  // [L2840] End Stone Brick Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::EndStoneBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::EndStoneBricks)),
+    count: 6,
+  },
+  // [L2840] Purpur Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PurpurBlock,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PurpurBlock)),
+    count: 6,
+  },
+  // [L2840] Purpur Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PurpurBlock,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::PurpurBlock)),
+    count: 4,
+  },
+  // [L2841] Quartz Block: 4 Nether Quartz, with no arrangement given.
+  // APPROX: no yield in spec, 1 used. The Nether Quartz item is R255.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::NetherQuartz),
+      IngredientRow::Item(ItemKind::NetherQuartz),
+      IngredientRow::Item(ItemKind::NetherQuartz),
+      IngredientRow::Item(ItemKind::NetherQuartz),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::QuartzBlock)),
+    count: 1,
+  },
+  // [L2841] Quartz Pillar: 2 Quartz Block vertically, yields 2.
+  RecipeRow::Shaped {
+    pattern: &["X", "X"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::QuartzBlock,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::QuartzPillar)),
+    count: 2,
+  },
+  // [L2841] Quartz Bricks: 4 Quartz Block, yields 4.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::QuartzBlock,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::QuartzBlock,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::QuartzBlock,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::QuartzBlock,
+      ))),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::QuartzBricks)),
+    count: 4,
+  },
+  // [L2841] Chiseled Quartz Block: 2 Quartz Block slabs stacked
+  // vertically, yields 1.
+  RecipeRow::Shaped {
+    pattern: &["S", "S"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+        RockKind::QuartzBlock,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::ChiseledQuartzBlock,
+    )),
+    count: 1,
+  },
+  // [L2840] Quartz Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::QuartzBlock,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::QuartzBlock)),
+    count: 6,
+  },
+  // [L2840] Quartz Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::QuartzBlock,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::QuartzBlock)),
+    count: 4,
+  },
+  // [L2841] Prismarine: 4 Prismarine Shard. APPROX: no yield in spec,
+  // 1 used.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::PrismarineShard),
+      IngredientRow::Item(ItemKind::PrismarineShard),
+      IngredientRow::Item(ItemKind::PrismarineShard),
+      IngredientRow::Item(ItemKind::PrismarineShard),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::Prismarine)),
+    count: 1,
+  },
+  // [L2841][L2843] Prismarine Bricks: 9 Prismarine Shard in a 3x3.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX", "XXX"],
+    key: &[('X', IngredientRow::Item(ItemKind::PrismarineShard))],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PrismarineBricks)),
+    count: 1,
+  },
+  // [L2843] Prismarine Bricks: reverses into 9 Prismarine Shard.
+  RecipeRow::Shapeless {
+    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+      RockKind::PrismarineBricks,
+    )))],
+    result: ItemKind::PrismarineShard,
+    count: 9,
+  },
+  // [L2841] Dark Prismarine: 8 Prismarine Shard around a Black Dye.
+  // APPROX: no yield in spec, 1 used.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XDX", "XXX"],
+    key: &[
+      ('X', IngredientRow::Item(ItemKind::PrismarineShard)),
+      ('D', IngredientRow::Item(ItemKind::Dye(DyeColor::Black))),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::DarkPrismarine)),
+    count: 1,
+  },
+  // [L2840] Prismarine Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Prismarine,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::Prismarine)),
+    count: 6,
+  },
+  // [L2840] Prismarine Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Prismarine,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::Prismarine)),
+    count: 4,
+  },
+  // [L2840] Prismarine Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Prismarine,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::Prismarine)),
+    count: 6,
+  },
+  // [L2840] Prismarine Brick Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PrismarineBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PrismarineBricks)),
+    count: 6,
+  },
+  // [L2840] Prismarine Brick Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PrismarineBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PrismarineBricks,
+    )),
+    count: 4,
+  },
+  // [L2840] Dark Prismarine Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::DarkPrismarine,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::DarkPrismarine)),
+    count: 6,
+  },
+  // [L2840] Dark Prismarine Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::DarkPrismarine,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::DarkPrismarine)),
+    count: 4,
+  },
+  // [L2841] Chiseled Nether Bricks: 2 Nether Bricks slabs stacked
+  // vertically, yields 1.
+  RecipeRow::Shaped {
+    pattern: &["S", "S"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+        RockKind::NetherBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::ChiseledNetherBricks,
+    )),
+    count: 1,
+  },
+  // [L2840] Nether Brick Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::NetherBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::NetherBricks)),
+    count: 6,
+  },
+  // [L2840] Nether Brick Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::NetherBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::NetherBricks)),
+    count: 4,
+  },
+  // [L2840] Nether Brick Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::NetherBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::NetherBricks)),
+    count: 6,
+  },
+  // [L2840] Red Nether Brick Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::RedNetherBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::RedNetherBricks)),
+    count: 6,
+  },
+  // [L2840] Red Nether Brick Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::RedNetherBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::RedNetherBricks,
+    )),
+    count: 4,
+  },
+  // [L2840] Red Nether Brick Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::RedNetherBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::RedNetherBricks)),
+    count: 6,
+  },
+  // [L2841] Chiseled Resin Bricks: 2 Resin Bricks slabs stacked
+  // vertically, yields 1.
+  RecipeRow::Shaped {
+    pattern: &["S", "S"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+        RockKind::ResinBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::ChiseledResinBricks,
+    )),
+    count: 1,
+  },
+  // [L2840] Resin Brick Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::ResinBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::ResinBricks)),
+    count: 6,
+  },
+  // [L2840] Resin Brick Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::ResinBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::ResinBricks)),
+    count: 4,
+  },
+  // [L2840] Resin Brick Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::ResinBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::ResinBricks)),
+    count: 6,
+  },
+  // [L2842] Dripstone Block: 4 Pointed Dripstone in a square, yields 1.
+  // APPROX: the spec gives only "4 pointed dripstone", so the square shape
+  // and the yield of 1 are ours (R250).
+  RecipeRow::Shaped {
+    pattern: &["XX", "XX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::PointedDripstone)),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::DripstoneBlock)),
+    count: 1,
+  },
+  // [L2841] Polished Sulfur: 4 Sulfur in a square, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["XX", "XX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Sulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PolishedSulfur)),
+    count: 4,
+  },
+  // [L2841] Sulfur Bricks: 4 Polished Sulfur, yields 4.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedSulfur,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedSulfur,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedSulfur,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedSulfur,
+      ))),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::SulfurBricks)),
+    count: 4,
+  },
+  // [L2841] Chiseled Sulfur: 2 Sulfur slabs stacked vertically, yields 1.
+  RecipeRow::Shaped {
+    pattern: &["S", "S"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+        RockKind::Sulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::ChiseledSulfur)),
+    count: 1,
+  },
+  // [L2840] Sulfur Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Sulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::Sulfur)),
+    count: 6,
+  },
+  // [L2840] Sulfur Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Sulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::Sulfur)),
+    count: 4,
+  },
+  // [L2840] Sulfur Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Sulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::Sulfur)),
+    count: 6,
+  },
+  // [L2840] Polished Sulfur Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedSulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PolishedSulfur)),
+    count: 6,
+  },
+  // [L2840] Polished Sulfur Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedSulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::PolishedSulfur)),
+    count: 4,
+  },
+  // [L2840] Polished Sulfur Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedSulfur,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::PolishedSulfur)),
+    count: 6,
+  },
+  // [L2840] Sulfur Brick Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::SulfurBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::SulfurBricks)),
+    count: 6,
+  },
+  // [L2840] Sulfur Brick Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::SulfurBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::SulfurBricks)),
+    count: 4,
+  },
+  // [L2840] Sulfur Brick Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::SulfurBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::SulfurBricks)),
+    count: 6,
+  },
+  // [L2841] Polished Cinnabar: 4 Cinnabar in a square, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["XX", "XX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Cinnabar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PolishedCinnabar)),
+    count: 4,
+  },
+  // [L2841] Cinnabar Bricks: 4 Polished Cinnabar, yields 4.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedCinnabar,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedCinnabar,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedCinnabar,
+      ))),
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedCinnabar,
+      ))),
+    ],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::CinnabarBricks)),
+    count: 4,
+  },
+  // [L2841] Chiseled Cinnabar: 2 Cinnabar slabs stacked vertically,
+  // yields 1.
+  RecipeRow::Shaped {
+    pattern: &["S", "S"],
+    key: &[(
+      'S',
+      IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+        RockKind::Cinnabar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::Rock(RockKind::ChiseledCinnabar)),
+    count: 1,
+  },
+  // [L2840] Cinnabar Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Cinnabar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::Cinnabar)),
+    count: 6,
+  },
+  // [L2840] Cinnabar Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Cinnabar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::Cinnabar)),
+    count: 4,
+  },
+  // [L2840] Cinnabar Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::Cinnabar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::Cinnabar)),
+    count: 6,
+  },
+  // [L2840] Polished Cinnabar Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedCinnabar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PolishedCinnabar)),
+    count: 6,
+  },
+  // [L2840] Polished Cinnabar Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedCinnabar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PolishedCinnabar,
+    )),
+    count: 4,
+  },
+  // [L2840] Polished Cinnabar Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::PolishedCinnabar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::PolishedCinnabar)),
+    count: 6,
+  },
+  // [L2840] Cinnabar Brick Slab: 3 across, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::CinnabarBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::CinnabarBricks)),
+    count: 6,
+  },
+  // [L2840] Cinnabar Brick Stairs: stair shape, yields 4.
+  RecipeRow::Shaped {
+    pattern: &["X  ", "XX ", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::CinnabarBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::CinnabarBricks,
+    )),
+    count: 4,
+  },
+  // [L2840] Cinnabar Brick Wall: 6 in a 3x2 block, yields 6.
+  RecipeRow::Shaped {
+    pattern: &["XXX", "XXX"],
+    key: &[(
+      'X',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+        RockKind::CinnabarBricks,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::CinnabarBricks)),
+    count: 6,
+  },
+  // [L2836] Candle: string over honeycomb. APPROX: no yield is given, so
+  // it yields 1 (R235).
+  RecipeRow::Shaped {
+    pattern: &["S", "H"],
+    key: &[
+      ('S', IngredientRow::Item(ItemKind::String)),
+      ('H', IngredientRow::Item(ItemKind::Honeycomb)),
+    ],
+    result: ItemKind::Block(BlockKind::Candle),
+    count: 1,
+  },
+  // [L2836] White Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::White)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::White)),
+    count: 1,
+  },
+  // [L2836] Orange Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Orange)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Orange)),
+    count: 1,
+  },
+  // [L2836] Magenta Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Magenta)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Magenta)),
+    count: 1,
+  },
+  // [L2836] Light Blue Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::LightBlue)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::LightBlue)),
+    count: 1,
+  },
+  // [L2836] Yellow Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Yellow)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Yellow)),
+    count: 1,
+  },
+  // [L2836] Lime Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Lime)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Lime)),
+    count: 1,
+  },
+  // [L2836] Pink Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Pink)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Pink)),
+    count: 1,
+  },
+  // [L2836] Gray Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Gray)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Gray)),
+    count: 1,
+  },
+  // [L2836] Light Gray Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::LightGray)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::LightGray)),
+    count: 1,
+  },
+  // [L2836] Cyan Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Cyan)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Cyan)),
+    count: 1,
+  },
+  // [L2836] Purple Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Purple)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Purple)),
+    count: 1,
+  },
+  // [L2836] Blue Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Blue)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Blue)),
+    count: 1,
+  },
+  // [L2836] Brown Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Brown)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Brown)),
+    count: 1,
+  },
+  // [L2836] Green Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Green)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Green)),
+    count: 1,
+  },
+  // [L2836] Red Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Red)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Red)),
+    count: 1,
+  },
+  // [L2836] Black Candle: a Candle plus a dye. APPROX: yields 1 (R235).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::Candle)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Black)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedCandle(DyeColor::Black)),
+    count: 1,
+  },
+  // [L2862] Dyed White: a plain Shulker Box and white dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::White)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::White)),
+    count: 1,
+  },
+  // [L2862] Dyed Orange: a plain Shulker Box and orange dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Orange)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Orange)),
+    count: 1,
+  },
+  // [L2862] Dyed Magenta: a plain Shulker Box and magenta dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Magenta)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Magenta)),
+    count: 1,
+  },
+  // [L2862] Dyed Light Blue: a plain Shulker Box and light blue dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::LightBlue)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::LightBlue)),
+    count: 1,
+  },
+  // [L2862] Dyed Yellow: a plain Shulker Box and yellow dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Yellow)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Yellow)),
+    count: 1,
+  },
+  // [L2862] Dyed Lime: a plain Shulker Box and lime dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Lime)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Lime)),
+    count: 1,
+  },
+  // [L2862] Dyed Pink: a plain Shulker Box and pink dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Pink)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Pink)),
+    count: 1,
+  },
+  // [L2862] Dyed Gray: a plain Shulker Box and gray dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Gray)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Gray)),
+    count: 1,
+  },
+  // [L2862] Dyed Light Gray: a plain Shulker Box and light gray dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::LightGray)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::LightGray)),
+    count: 1,
+  },
+  // [L2862] Dyed Cyan: a plain Shulker Box and cyan dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Cyan)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Cyan)),
+    count: 1,
+  },
+  // [L2862] Dyed Purple: a plain Shulker Box and purple dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Purple)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Purple)),
+    count: 1,
+  },
+  // [L2862] Dyed Blue: a plain Shulker Box and blue dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Blue)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Blue)),
+    count: 1,
+  },
+  // [L2862] Dyed Brown: a plain Shulker Box and brown dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Brown)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Brown)),
+    count: 1,
+  },
+  // [L2862] Dyed Green: a plain Shulker Box and green dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Green)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Green)),
+    count: 1,
+  },
+  // [L2862] Dyed Red: a plain Shulker Box and red dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Red)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Red)),
+    count: 1,
+  },
+  // [L2862] Dyed Black: a plain Shulker Box and black dye. APPROX:
+  // yields 1 (L2862 gives no count). The spec's "any shulker box"
+  // input is the plain box only (R237: the catalog has no group of
+  // dyed boxes). The contents are kept (L2862, R247).
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::ShulkerBox)),
+      IngredientRow::Item(ItemKind::Dye(DyeColor::Black)),
+    ],
+    result: ItemKind::Block(BlockKind::DyedShulkerBox(DyeColor::Black)),
+    count: 1,
+  },
+  // [L2848] Rail (R310): six iron ingots and a stick give 16 (L2848).
+  // APPROX: the spec names the ingredients, not the grid, so it is ours.
+  RecipeRow::Shaped {
+    pattern: &["I I", "ISI", "I I"],
+    key: &[
+      ('I', IngredientRow::Item(ItemKind::IronIngot)),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::Rail),
+    count: 16,
+  },
+  // [L2848] Powered Rail (R310): six gold ingots, a stick, and redstone give
+  // 6 (L2848). APPROX: the grid is ours, as for the Rail.
+  RecipeRow::Shaped {
+    pattern: &["G G", "GSG", "GRG"],
+    key: &[
+      ('G', IngredientRow::Item(ItemKind::GoldIngot)),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+      ('R', IngredientRow::Item(ItemKind::Redstone)),
+    ],
+    result: ItemKind::Block(BlockKind::PoweredRail),
+    count: 6,
+  },
+  // [L2848] Detector Rail (R310): six iron ingots, a stone pressure plate,
+  // and redstone give 6 (L2848). APPROX: the grid is ours, as for the Rail.
+  RecipeRow::Shaped {
+    pattern: &["I I", "IPI", "IRI"],
+    key: &[
+      ('I', IngredientRow::Item(ItemKind::IronIngot)),
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StonePressurePlate)),
+      ),
+      ('R', IngredientRow::Item(ItemKind::Redstone)),
+    ],
+    result: ItemKind::Block(BlockKind::DetectorRail),
+    count: 6,
+  },
+  // [L2848] Activator Rail (R310): six iron ingots, two sticks, and a
+  // redstone torch give 6 (L2848). APPROX: the grid is ours, as the Rail.
+  RecipeRow::Shaped {
+    pattern: &["ISI", "IRI", "ISI"],
+    key: &[
+      ('I', IngredientRow::Item(ItemKind::IronIngot)),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+      (
+        'R',
+        IngredientRow::Item(ItemKind::Block(BlockKind::RedstoneTorch)),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::ActivatorRail),
+    count: 6,
+  },
+  // [L2834] Oak Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(WoodType::Oak))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Oak)),
+    count: 3,
+  },
+  // [L2834] Spruce Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Spruce,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Spruce)),
+    count: 3,
+  },
+  // [L2834] Birch Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Birch,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Birch)),
+    count: 3,
+  },
+  // [L2834] Jungle Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Jungle,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Jungle)),
+    count: 3,
+  },
+  // [L2834] Acacia Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Acacia,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Acacia)),
+    count: 3,
+  },
+  // [L2834] Cherry Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Cherry,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Cherry)),
+    count: 3,
+  },
+  // [L2834] Dark Oak Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::DarkOak,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::DarkOak)),
+    count: 3,
+  },
+  // [L2834] Pale Oak Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::PaleOak,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::PaleOak)),
+    count: 3,
+  },
+  // [L2834] Mangrove Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Mangrove,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Mangrove)),
+    count: 3,
+  },
+  // [L2834] Poplar Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Poplar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Poplar)),
+    count: 3,
+  },
+  // [L2834] Bamboo Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Bamboo)),
+    count: 3,
+  },
+  // [L2834] Crimson Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Crimson)),
+    count: 3,
+  },
+  // [L2834] Warped Door: 6 planks in a 2x3 block, yields 3 (R372).
+  RecipeRow::Shaped {
+    pattern: &["PP", "PP", "PP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodDoor(WoodType::Warped)),
+    count: 3,
+  },
+  // [L2834] Oak Trapdoor: 6 planks, yields 2 (R373). APPROX: the spec names
+  // no grid, so the grid is ours: 3 across and 2 high.
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Oak,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Oak)),
+    count: 2,
+  },
+  // [L2834] Spruce Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Spruce,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Spruce)),
+    count: 2,
+  },
+  // [L2834] Birch Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Birch,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Birch)),
+    count: 2,
+  },
+  // [L2834] Jungle Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Jungle,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Jungle)),
+    count: 2,
+  },
+  // [L2834] Acacia Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Acacia,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Acacia)),
+    count: 2,
+  },
+  // [L2834] Cherry Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Cherry,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Cherry)),
+    count: 2,
+  },
+  // [L2834] Dark Oak Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::DarkOak,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::DarkOak)),
+    count: 2,
+  },
+  // [L2834] Pale Oak Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::PaleOak,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::PaleOak)),
+    count: 2,
+  },
+  // [L2834] Mangrove Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Mangrove,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Mangrove)),
+    count: 2,
+  },
+  // [L2834] Poplar Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Poplar,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Poplar)),
+    count: 2,
+  },
+  // [L2834] Bamboo Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Bamboo,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Bamboo)),
+    count: 2,
+  },
+  // [L2834] Crimson Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Crimson,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Crimson)),
+    count: 2,
+  },
+  // [L2834] Warped Trapdoor: 6 planks, yields 2 (R373, APPROX grid).
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP"],
+    key: &[(
+      'P',
+      IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+        WoodType::Warped,
+      ))),
+    )],
+    result: ItemKind::Block(BlockKind::WoodTrapdoor(WoodType::Warped)),
+    count: 2,
+  },
+  // [L2834] Signs, one per wood: 6 planks and a stick, yields 3 (R374).
+  // APPROX: the spec names no grid, so the grid is ours: planks over
+  // planks, a stick under the middle.
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Oak,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Oak)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Spruce,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Spruce)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Birch,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Birch)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Jungle,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Jungle)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Acacia,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Acacia)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Cherry,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Cherry)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::DarkOak,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::DarkOak)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::PaleOak,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::PaleOak)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Mangrove,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Mangrove)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Poplar,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Poplar)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Bamboo,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Bamboo)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Crimson,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Crimson)),
+    count: 3,
+  },
+  RecipeRow::Shaped {
+    pattern: &["PPP", "PPP", " S "],
+    key: &[
+      (
+        'P',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Planks(
+          WoodType::Warped,
+        ))),
+      ),
+      ('S', IngredientRow::Item(ItemKind::Stick)),
+    ],
+    result: ItemKind::Block(BlockKind::WoodSign(WoodType::Warped)),
+    count: 3,
+  },
+  // [L2834] Hanging Signs, one per wood: 6 stripped logs and 2 chains,
+  // yields 6 (R374). APPROX: the spec names no grid, so the grid is ours:
+  // a chain at each top corner, stripped logs in two rows of three.
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Oak,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Oak)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Spruce,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Spruce)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Birch,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Birch)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Jungle,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Jungle)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Acacia,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Acacia)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Cherry,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Cherry)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::DarkOak,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::DarkOak)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::PaleOak,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::PaleOak)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Mangrove,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Mangrove)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Poplar,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Poplar)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Bamboo,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Bamboo)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Crimson,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Crimson)),
+    count: 6,
+  },
+  RecipeRow::Shaped {
+    pattern: &["C C", "SSS", "SSS"],
+    key: &[
+      ('C', IngredientRow::Item(ItemKind::Block(BlockKind::IronChain))),
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::StrippedLog(
+          WoodType::Warped,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Warped)),
+    count: 6,
   },
 ];
 

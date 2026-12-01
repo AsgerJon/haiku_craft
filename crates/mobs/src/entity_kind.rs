@@ -5,12 +5,14 @@
 // --------------------------------------------------------------------------
 
 use crate::arrow::Arrow;
+use crate::ender_pearl::EnderPearl;
 use crate::experience_orb::ExperienceOrb;
 use crate::falling_block::FallingBlock;
 use crate::item_entity::ItemEntity;
 use crate::lightning_bolt::LightningBolt;
 use crate::mob::Mob;
 use crate::primed_tnt::PrimedTnt;
+use crate::thrown::Thrown;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -39,6 +41,11 @@ pub enum EntityKind {
   FallingBlock(FallingBlock),
   /// An arrow in flight or stuck in a block (Spec 10.6.1).
   Arrow(Arrow),
+  /// A thrown ender pearl (L3843).
+  EnderPearl(EnderPearl),
+  /// A thrown Snowball, Egg, Fire Charge, Wind Charge, or Experience
+  /// Bottle in flight (L3841 to L3850; R367).
+  Thrown(Thrown),
   /// A lightning bolt, never saved (Spec 8.10.7).
   LightningBolt(LightningBolt),
 }

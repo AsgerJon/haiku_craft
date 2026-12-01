@@ -4,6 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
+pub(crate) mod attach_face;
 pub(crate) mod bed_part;
 pub(crate) mod block_def;
 pub(crate) mod block_id;
@@ -16,8 +17,10 @@ pub(crate) mod block_shapes;
 pub(crate) mod block_state_id;
 pub(crate) mod chest_type;
 pub(crate) mod collision_rule;
+pub(crate) mod coral_kind;
 pub(crate) mod copper_stage;
 pub(crate) mod crop_kind;
+pub(crate) mod door_hinge;
 pub(crate) mod double_block_half;
 pub(crate) mod drop_context;
 pub(crate) mod dye_color;
@@ -28,10 +31,13 @@ pub(crate) mod half;
 pub(crate) mod leaf_type;
 pub(crate) mod mineral_kind;
 pub(crate) mod ore_kind;
+pub(crate) mod potted_plant;
 pub(crate) mod property_key;
 pub(crate) mod property_spec;
 pub(crate) mod property_value_error;
 pub(crate) mod render_layer;
+pub(crate) mod rail_shape;
+pub(crate) mod redstone_side;
 pub(crate) mod rock_kind;
 pub(crate) mod shape_id;
 pub(crate) mod slab_type;

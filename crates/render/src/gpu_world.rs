@@ -36,6 +36,7 @@ use crate::gpu_world_frame::WorldFrame;
 use crate::section_mesh::SectionMesh;
 use crate::sky_input::SkyInput;
 use crate::texture_atlas::TextureAtlas;
+use crate::texture_id::TextureId;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -81,6 +82,8 @@ pub(crate) struct GpuWorld {
   light: GpuLight,
   /// Group 2 for the terrain: sheet, light map, sampler, and tiles.
   terrain_group: wgpu::BindGroup,
+  /// The sheet and its tile table, kept to rewrite animated tiles (R254).
+  sheet: GpuAtlas,
   /// The frame uniform buffer.
   frame_buffer: wgpu::Buffer,
   /// Group 0: the frame uniform.
@@ -167,6 +170,7 @@ impl GpuWorld {
       sky,
       light,
       terrain_group,
+      sheet: gpu_atlas,
       frame_buffer,
       frame_group,
       draw_slots,
@@ -187,6 +191,15 @@ impl GpuWorld {
   /// Switches the clouds between thick and flat from the next frame on.
   pub(crate) fn set_fancy_clouds(&mut self, on: bool) {
     self.sky.set_fancy_clouds(on);
+  }
+
+  /// Rewrites the animated tiles `tiles` of `atlas` on the GPU (R254).
+  pub(crate) fn write_tiles(
+    &mut self,
+    atlas: &TextureAtlas,
+    tiles: &[TextureId],
+  ) {
+    self.sheet.write_tiles(&self.device.queue, atlas, tiles);
   }
 
   /// Uploads the layers of `mesh`, replacing the section's older buffers.

@@ -140,6 +140,24 @@ pub enum UiPrim {
     /// The fuel left from 0 to 1.
     fraction: f32,
   },
+  /// The brewing progress bar, filled as the brew runs (Spec 12.4; R402).
+  BrewProgress {
+    /// Left edge of the bar in canvas units.
+    x: i32,
+    /// Top edge of the bar in canvas units.
+    y: i32,
+    /// The brew done, from 0 to 1.
+    fraction: f32,
+  },
+  /// The brewing fuel gauge: the fuel uses left (Spec 12.4; R402).
+  BrewFuel {
+    /// Left edge of the gauge in canvas units.
+    x: i32,
+    /// Top edge of the gauge in canvas units.
+    y: i32,
+    /// The fuel uses left, from 0 to 1.
+    fraction: f32,
+  },
   /// A tooltip; each line has its own colour (12.4, 12.5.7).
   Tooltip {
     /// Left edge of the tooltip in canvas units.

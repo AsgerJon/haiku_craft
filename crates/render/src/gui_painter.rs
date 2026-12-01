@@ -17,7 +17,7 @@ use crate::framebuffer::Framebuffer;
 use crate::pack_image::PackImage;
 use crate::sky_renderer::SkyRenderer;
 use crate::texture_atlas::TextureAtlas;
-use crate::texture_id::TextureId;
+use crate::texture_id::{Front, TextureId};
 use crate::textured_items::{block_boxes, is_box_model};
 use crate::ui_sprite::UiSprite;
 
@@ -157,6 +157,15 @@ const FLAME_EMPTY: u32 = 0xFF_37_37_37;
 /// The lit part of a furnace flame (own palette, R21).
 const FLAME_FULL: u32 = 0xFF_FF_8A_1A;
 
+/// The empty part of a brewing bar and fuel gauge (own palette, R402).
+const BREW_EMPTY: u32 = 0xFF_37_37_37;
+
+/// The filled part of a brewing progress bar (own palette, R402).
+const BREW_FULL: u32 = 0xFF_B4_7A_E0;
+
+/// The filled part of a brewing fuel gauge (own palette, R402).
+const BREW_FUEL_FULL: u32 = 0xFF_FF_8A_1A;
+
 /// The durability bar back (own palette, R21).
 const DURABILITY_BACK: u32 = 0xFF_00_00_00;
 
@@ -278,6 +287,55 @@ impl<'a> GuiPainter<'a> {
         if argb >> 24 != 0 {
           let at = (x + tx as i32, y + ty as i32, 1, 1);
           self.fill(at, argb);
+        }
+      }
+    }
+  }
+
+  /// Blends `image` over the canvas scaled to `width` by `height` units,
+  /// with its top left at (`x`, `y`). The HUD is laid out in vanilla units,
+  /// and a pack may draw its pictures at another size: Faithful's HUD is
+  /// twice the vanilla size, so each picture is sampled to its layout size
+  /// (R206).
+  pub(crate) fn blit_fit(
+    &mut self,
+    x: i32,
+    y: i32,
+    image: &PackImage,
+    width: i32,
+    height: i32,
+  ) {
+    self.blit_fit_columns(x, y, image, width, height, width);
+  }
+
+  /// As `blit_fit`, drawing only the first `columns` units of the fitted
+  /// picture, so a bar fills from its left edge (R206).
+  ///
+  /// # Panics
+  ///
+  /// When `width` or `height` is 0.
+  pub(crate) fn blit_fit_columns(
+    &mut self,
+    x: i32,
+    y: i32,
+    image: &PackImage,
+    width: i32,
+    height: i32,
+    columns: i32,
+  ) {
+    assert!(width > 0 && height > 0, "a fitted picture needs a size");
+    let (pw, ph) = (i64::from(image.width()), i64::from(image.height()));
+    let (w, h) = (i64::from(width), i64::from(height));
+    let shown = columns.clamp(0, width);
+    for ty in 0..height {
+      // The centre of each source span, so a picture twice the size takes
+      // the middle texel of each two by two block.
+      let sy = (2 * i64::from(ty) + 1) * ph / (2 * h);
+      for tx in 0..shown {
+        let sx = (2 * i64::from(tx) + 1) * pw / (2 * w);
+        let argb = image.texel(sx as u32, sy as u32);
+        if argb >> 24 != 0 {
+          self.fill((x + tx, y + ty, 1, 1), argb);
         }
       }
     }
@@ -602,6 +660,39 @@ impl<'a> GuiPainter<'a> {
     self.fill((x, y + 14 - height, 14, height), FLAME_FULL);
   }
 
+  /// Draws the brewing progress bar, a 9 by 28 column filled from the
+  /// bottom to `fraction` (R402). APPROX: a plain bar, since the bubble
+  /// animation of Spec 12.4 is a gap.
+  ///
+  /// # Panics
+  ///
+  /// When `fraction` is outside 0 to 1.
+  pub fn brew_progress(&mut self, x: i32, y: i32, fraction: f32) {
+    assert!(
+      (0.0..=1.0).contains(&fraction),
+      "brew fraction outside 0 to 1"
+    );
+    self.fill((x, y, 9, 28), BREW_EMPTY);
+    let height = (28.0 * f64::from(fraction)).round() as i32;
+    self.fill((x, y + 28 - height, 9, height), BREW_FULL);
+  }
+
+  /// Draws the brewing fuel gauge, an 18 by 4 bar filled from the left to
+  /// `fraction` of the fuel uses left (R402).
+  ///
+  /// # Panics
+  ///
+  /// When `fraction` is outside 0 to 1.
+  pub fn brew_fuel(&mut self, x: i32, y: i32, fraction: f32) {
+    assert!(
+      (0.0..=1.0).contains(&fraction),
+      "fuel fraction outside 0 to 1"
+    );
+    self.fill((x, y, 18, 4), BREW_EMPTY);
+    let width = (18.0 * f64::from(fraction)).round() as i32;
+    self.fill((x, y, width, 4), BREW_FUEL_FULL);
+  }
+
   /// Draws a tooltip box with one coloured line of text per entry.
   pub fn tooltip(&mut self, x: i32, y: i32, lines: &[(String, Rgb)]) {
     if lines.is_empty() {
@@ -784,7 +875,12 @@ impl<'a> GuiPainter<'a> {
 
   /// The texture of one face of a block, with no biome tint applied.
   fn face_tile(&self, block: BlockId, face: Direction) -> TextureId {
-    TextureId::for_face(block, face, None)
+    // An icon shows the front of a block that faces the viewer (R200).
+    let front = Front {
+      direction: Direction::North,
+      lit: false,
+    };
+    TextureId::for_oriented(block, face, None, Some(front))
   }
 
   /// Draws the 16 by 16 sprite on atlas tile `tile`, leaving its holes
@@ -965,6 +1061,29 @@ mod tests {
   }
 
   #[test]
+  fn r248_a_shulker_box_icon_is_a_cube_not_a_flat_sprite() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut frame = Framebuffer::new(16, 16);
+    let shulker = ItemStack::of(
+      ItemKind::Block(BlockKind::ShulkerBox),
+      1,
+      content,
+    );
+    {
+      let mut painter =
+        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+      painter.item(0, 0, &shulker);
+    }
+    // The cube's hexagon leaves the corner of the icon empty, and its
+    // centre is filled. A flat sprite would fill the corner too.
+    assert_eq!(frame.color[0], 0, "the corner is filled, so it is flat");
+    assert_ne!(frame.color[8 * 16 + 8], 0, "the centre is empty");
+  }
+
+  #[test]
   fn a_pack_sprite_is_drawn_in_the_item_icon() {
     let content = Content::get();
     let pickaxe = haiku_content::ItemKind::Tool(
@@ -1087,6 +1206,49 @@ mod tests {
       slab < stairs && stairs < block,
       "slab {slab}, stairs {stairs}, block {block} pixels"
     );
+  }
+
+  #[test]
+  fn a_picture_twice_the_layout_size_is_sampled_to_its_units() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut frame = Framebuffer::new(4, 2);
+    // Four columns, red red blue blue, in both rows (Faithful's HUD is
+    // twice the layout's size, R206).
+    let (red, blue) = (0xFF_FF_00_00, 0xFF_00_00_FF);
+    let row = vec![red, red, blue, blue];
+    let image = PackImage::new(4, 2, [row.clone(), row].concat());
+    {
+      let mut painter =
+        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+      painter.blit_fit(0, 0, &image, 2, 1);
+    }
+    assert_eq!(frame.color[0], 0x00_FF_00_00);
+    assert_eq!(frame.color[1], 0x00_00_00_FF);
+    assert_eq!(frame.color[2], 0);
+  }
+
+  #[test]
+  fn a_fitted_bar_fills_only_the_first_columns() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut frame = Framebuffer::new(4, 1);
+    let image = PackImage::new(2, 1, vec![0xFF_FF_00_00, 0xFF_00_00_FF]);
+    {
+      let mut painter =
+        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+      painter.blit_fit_columns(0, 0, &image, 4, 1, 2);
+    }
+    // Four units from two texels: the first two units read red, and the
+    // columns past the bar's fill stay clear.
+    assert_eq!(frame.color[0], 0x00_FF_00_00);
+    assert_eq!(frame.color[1], 0x00_FF_00_00);
+    assert_eq!(frame.color[2], 0);
+    assert_eq!(frame.color[3], 0);
   }
 
   #[test]

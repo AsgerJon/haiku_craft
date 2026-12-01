@@ -140,7 +140,7 @@ mod tests {
   }
 
   fn furnace() -> BlockEntity {
-    BlockEntity::Furnace(Furnace::new(CookingStation::Furnace))
+    BlockEntity::Furnace(Box::new(Furnace::new(CookingStation::Furnace)))
   }
 
   #[test]

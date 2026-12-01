@@ -31,6 +31,8 @@ pub struct ArmorMaterialDef {
   pub toughness: f32,
   /// Knockback resistance of each piece.
   pub knockback_resistance: f32,
+  /// Enchantability of every piece of the material (L2563-L2570).
+  pub enchantability: u8,
 }
 
 // --------------------------------------------------------------------------

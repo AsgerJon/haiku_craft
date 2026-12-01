@@ -18,6 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use haiku_audio::Audio;
 use haiku_content::Content;
 use haiku_game::{CreateWorldOptions, Game, GameConfig, Key, KeyBindings};
 use haiku_player::GameMode;
@@ -75,7 +76,8 @@ impl Drop for TempDir {
 fn open_world(tag: &str, options: CreateWorldOptions) -> (TempDir, Game) {
   let dir = TempDir::new(tag);
   let config = GameConfig::in_game_dir(dir.path().to_path_buf(), 1);
-  let mut game = Game::new(config, Content::get()).expect("game starts");
+  let mut game =
+    Game::new(config, Content::get(), Audio::silent()).expect("game starts");
   game.create_world(options).expect("the world is created");
   (dir, game)
 }
@@ -197,7 +199,8 @@ fn spec_1_10_1_world_folder_is_chosen_uniquely() {
   let dir = TempDir::new("unique");
   for _ in 0..2 {
     let config = GameConfig::in_game_dir(dir.path().to_path_buf(), 1);
-    let mut game = Game::new(config, Content::get()).expect("game starts");
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
     game
       .create_world(fixed_options())
       .expect("a second New World is created");

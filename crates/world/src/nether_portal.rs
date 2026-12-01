@@ -1,0 +1,546 @@
+//! Nether Portal frames: lighting, survival, and building one at an
+//! arrival point (Spec 1.3.2, 1.3.3, 1.3.5, R249).
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use haiku_content::{BlockKind, BlockStateId, PropertyKey};
+use haiku_core::{Axis, BlockPos, DimensionType, Direction};
+
+use crate::block_updates::solid_face;
+use crate::portal_frame::{along_of, offset, PortalFrame};
+use crate::world::World;
+use crate::world_event::WorldEvent;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+/// The narrowest opening, 2 cells (Spec 1.3.2 (L137)).
+const MIN_WIDTH: i32 = 2;
+
+/// The shortest opening, 3 cells (Spec 1.3.2 (L137)).
+const MIN_HEIGHT: i32 = 3;
+
+/// The widest and tallest opening, 21 cells (Spec 1.3.2 (L137)).
+const MAX_SIDE: i32 = 21;
+
+/// How far from the arrival point a new portal's site is searched, in
+/// blocks (Spec 1.3.5 (L158)).
+const SITE_RADIUS: i32 = 16;
+
+/// The lowest layer a forced portal stands on (Spec 1.3.5 (L158), the
+/// minimum height 70 of L402; its use is inferred, APPROX R249).
+const FORCED_MIN_Y: i32 = 70;
+
+/// How far below the top of the travel layer a forced portal stays (Spec
+/// 1.3.5 (L158), "kept below the top by a margin"; the value 10 is
+/// APPROX, R249).
+const FORCED_TOP_MARGIN: i32 = 10;
+
+/// The interior of a built portal: 2 wide and 3 high, the smallest
+/// (Spec 1.3.5 (L158)).
+const BUILT_WIDTH: i32 = 2;
+
+/// The interior height of a built portal (Spec 1.3.5 (L158)).
+const BUILT_HEIGHT: i32 = 3;
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+/// Lights the frame around the empty cell `pos`, if it is a complete
+/// Obsidian frame in a dimension that allows portals (Spec 1.3.2, 1.3.3).
+/// The whole opening becomes Nether Portal blocks in one step, and a
+/// `PortalLit` event names it.
+pub(crate) fn light(w: &mut World, pos: BlockPos) -> Option<PortalFrame> {
+  if !portals_allowed(&w.dimension) {
+    return None;
+  }
+  let frame = [Axis::X, Axis::Z]
+    .into_iter()
+    .find_map(|axis| find_frame(w, pos, axis))?;
+  fill(w, &frame);
+  w.emit(WorldEvent::PortalLit { frame });
+  Some(frame)
+}
+
+/// Whether frames light in dimension `d`: the Overworld and the Nether
+/// only (Spec 1.3.2 (L140)).
+fn portals_allowed(d: &DimensionType) -> bool {
+  *d == DimensionType::OVERWORLD || *d == DimensionType::NETHER
+}
+
+/// The complete frame along `axis` whose opening holds `start`, or None.
+///
+/// The opening must hold only air and fire; an opening that already holds
+/// portal blocks is not lit again (Spec 1.3.2 (L138, L139)). Every side,
+/// the top, and the bottom must be Obsidian; the corners are not needed
+/// (L137, inferred).
+fn find_frame(
+  w: &World,
+  start: BlockPos,
+  axis: Axis,
+) -> Option<PortalFrame> {
+  if !empty(w, start) {
+    return None;
+  }
+  let along = along_of(axis);
+  let back = along.opposite();
+  let mut bottom = start;
+  for _ in 0..MAX_SIDE {
+    let below = bottom.offset(Direction::Down);
+    if !empty(w, below) {
+      break;
+    }
+    bottom = below;
+  }
+  if !obsidian(w, bottom.offset(Direction::Down)) {
+    return None;
+  }
+  let mut left = bottom;
+  for _ in 0..MAX_SIDE {
+    let next = left.offset(back);
+    if !(empty(w, next) && obsidian(w, next.offset(Direction::Down))) {
+      break;
+    }
+    left = next;
+  }
+  if !obsidian(w, left.offset(back)) {
+    return None;
+  }
+  let mut width = 1;
+  while width <= MAX_SIDE {
+    let next = offset(left, along, width);
+    if !(empty(w, next) && obsidian(w, next.offset(Direction::Down))) {
+      break;
+    }
+    width += 1;
+  }
+  if !(MIN_WIDTH..=MAX_SIDE).contains(&width)
+    || !obsidian(w, offset(left, along, width))
+  {
+    return None;
+  }
+  let mut height = 0;
+  while height <= MAX_SIDE {
+    let row = offset(left, Direction::Up, height);
+    if !(0..width).all(|i| empty(w, offset(row, along, i))) {
+      break;
+    }
+    let sides = obsidian(w, row.offset(back))
+      && obsidian(w, offset(row, along, width));
+    if !sides {
+      return None;
+    }
+    height += 1;
+  }
+  if !(MIN_HEIGHT..=MAX_SIDE).contains(&height) {
+    return None;
+  }
+  let top = offset(left, Direction::Up, height);
+  if !(0..width).all(|i| obsidian(w, offset(top, along, i))) {
+    return None;
+  }
+  Some(PortalFrame {
+    corner: left,
+    axis,
+    width,
+    height,
+  })
+}
+
+/// Whether the cell may lie in an opening being lit: air or fire.
+fn empty(w: &World, pos: BlockPos) -> bool {
+  matches!(w.kind_at(pos), Some(BlockKind::Air | BlockKind::Fire))
+}
+
+/// Whether the cell holds Obsidian, the only frame block (L135).
+fn obsidian(w: &World, pos: BlockPos) -> bool {
+  w.kind_at(pos) == Some(BlockKind::Obsidian)
+}
+
+/// Writes portal blocks into every cell of `frame`'s opening, then runs
+/// the neighbour updates once all of them stand.
+fn fill(w: &mut World, frame: &PortalFrame) {
+  let portal = w.state_of(BlockKind::NetherPortal);
+  let s = w.with(portal, PropertyKey::HorizontalAxis, frame.axis_value());
+  let cells = frame.cells();
+  for &p in &cells {
+    w.put_quiet(p, s);
+  }
+  w.notify(&cells);
+}
+
+/// Whether the portal block `s` at `pos` still stands: the cells above,
+/// below, and to both sides along its axis hold a portal block or
+/// Obsidian. A broken frame takes the whole surface with it, one block
+/// after another (Spec 1.3.3 (L144)). Unloaded cells count as standing.
+pub(crate) fn portal_supported(
+  w: &World,
+  s: BlockStateId,
+  pos: BlockPos,
+) -> bool {
+  let axis = axis_of(w.value(s, PropertyKey::HorizontalAxis));
+  let along = along_of(axis);
+  [Direction::Up, Direction::Down, along, along.opposite()]
+    .into_iter()
+    .all(|d| match w.kind_at(pos.offset(d)) {
+      None => true,
+      Some(BlockKind::Obsidian) => true,
+      Some(BlockKind::NetherPortal) => {
+        let n = w.block(pos.offset(d)).expect("the kind was read");
+        w.value(n, PropertyKey::HorizontalAxis) == axis_value(axis)
+      }
+      Some(_) => false,
+    })
+}
+
+/// The opening of the portal surface that holds `pos`, or None when no
+/// portal block stands there (Spec 1.3.5: a found portal).
+pub(crate) fn frame_at(w: &World, pos: BlockPos) -> Option<PortalFrame> {
+  let s = w.block(pos)?;
+  if w.kind_of(s) != BlockKind::NetherPortal {
+    return None;
+  }
+  let axis = axis_of(w.value(s, PropertyKey::HorizontalAxis));
+  let along = along_of(axis);
+  let is_portal =
+    |p: BlockPos| w.kind_at(p) == Some(BlockKind::NetherPortal);
+  let mut corner = pos;
+  while is_portal(corner.offset(Direction::Down)) {
+    corner = corner.offset(Direction::Down);
+  }
+  while is_portal(corner.offset(along.opposite())) {
+    corner = corner.offset(along.opposite());
+  }
+  let mut width = 1;
+  while is_portal(offset(corner, along, width)) {
+    width += 1;
+  }
+  let mut height = 1;
+  while is_portal(offset(corner, Direction::Up, height)) {
+    height += 1;
+  }
+  Some(PortalFrame {
+    corner,
+    axis,
+    width,
+    height,
+  })
+}
+
+/// Builds a new 2 by 3 portal near `target` and returns its opening
+/// (Spec 1.3.5 (L158)).
+///
+/// The search runs in square rings out to 16 blocks, and in each column
+/// from the top of the travel layer down. A site first needs solid ground
+/// and clear air three cells deep; then the portal's own plane is enough.
+/// With no site, a frame on a small Obsidian platform is forced in at a
+/// clamped height, clearing the cells around it (APPROX, R249).
+///
+/// # Panics
+///
+/// When a cell the forced portal writes is not loaded, which a caller
+/// that waits for the chunks around `target` never sees.
+pub(crate) fn create(
+  w: &mut World,
+  target: BlockPos,
+  axis: Axis,
+) -> PortalFrame {
+  let site = [true, false]
+    .into_iter()
+    .find_map(|strict| find_site(w, target, axis, strict));
+  let corner = match site {
+    Some(corner) => corner,
+    None => {
+      let corner = forced_corner(w, target);
+      clear_platform(w, corner, axis);
+      corner
+    }
+  };
+  build(w, corner, axis)
+}
+
+/// The first site in the search order, as the opening's corner.
+fn find_site(
+  w: &World,
+  target: BlockPos,
+  axis: Axis,
+  strict: bool,
+) -> Option<BlockPos> {
+  let (low, top) = travel_span(&w.dimension);
+  for r in 0..=SITE_RADIUS {
+    for (dx, dz) in ring(r) {
+      for y in (low + 1..=top - BUILT_HEIGHT).rev() {
+        let at = BlockPos::new(target.x + dx, y, target.z + dz);
+        if site_ok(w, at, axis, strict) {
+          return Some(at);
+        }
+      }
+    }
+  }
+  None
+}
+
+/// The lowest layer and the top of the travel layer (Spec 1.1.2 (L68),
+/// 1.3.5 (L158)).
+fn travel_span(d: &DimensionType) -> (i32, i32) {
+  let h = d.heights;
+  let top = h.max_y().min(h.min_y + h.logical_height - 1);
+  (h.min_y, top)
+}
+
+/// Whether a portal with its opening's corner at `corner` fits: solid
+/// ground under the 4 wide footprint and air in the 4 by 4 cells above
+/// it, in the portal's plane and, when `strict`, one cell to each side.
+fn site_ok(w: &World, corner: BlockPos, axis: Axis, strict: bool) -> bool {
+  let along = along_of(axis);
+  let side = side_of(axis);
+  let depth = if strict { 1 } else { 0 };
+  for d in -depth..=depth {
+    for a in -1..=BUILT_WIDTH {
+      let column = offset(offset(corner, along, a), side, d);
+      let floor = column.offset(Direction::Down);
+      let ground = w.is_loaded(floor)
+        && w.content().blocks.info(state(w, floor)).fluid.is_none()
+        && solid_face(w, floor, Direction::Up);
+      if !ground {
+        return false;
+      }
+      for up in 0..=BUILT_HEIGHT {
+        let cell = offset(column, Direction::Up, up);
+        if w.kind_at(cell) != Some(BlockKind::Air) {
+          return false;
+        }
+      }
+    }
+  }
+  true
+}
+
+/// The corner of a forced portal: `target` with its height clamped into
+/// the safe band (Spec 1.3.5 (L158), APPROX R249).
+fn forced_corner(w: &World, target: BlockPos) -> BlockPos {
+  let (low, top) = travel_span(&w.dimension);
+  let high = top - FORCED_TOP_MARGIN;
+  let floor = FORCED_MIN_Y.max(low + 1).min(high);
+  BlockPos::new(target.x, target.y.clamp(floor, high), target.z)
+}
+
+/// Lays a 4 by 3 Obsidian platform under a forced portal and clears the
+/// cells above it (Spec 1.3.5 (L158); the platform shape is APPROX).
+fn clear_platform(w: &mut World, corner: BlockPos, axis: Axis) {
+  let along = along_of(axis);
+  let side = side_of(axis);
+  let obsidian = w.state_of(BlockKind::Obsidian);
+  let mut cells = Vec::new();
+  for d in -1..=1 {
+    for a in -1..=BUILT_WIDTH {
+      let column = offset(offset(corner, along, a), side, d);
+      let floor = column.offset(Direction::Down);
+      w.put_quiet(floor, obsidian);
+      cells.push(floor);
+      for up in 0..=BUILT_HEIGHT {
+        let cell = offset(column, Direction::Up, up);
+        w.put_quiet(cell, BlockStateId::AIR);
+        cells.push(cell);
+      }
+    }
+  }
+  w.notify(&cells);
+}
+
+/// Writes a minimal portal, frame and opening, with its opening's corner
+/// at `corner`, and returns the opening.
+fn build(w: &mut World, corner: BlockPos, axis: Axis) -> PortalFrame {
+  let frame = PortalFrame {
+    corner,
+    axis,
+    width: BUILT_WIDTH,
+    height: BUILT_HEIGHT,
+  };
+  let along = along_of(axis);
+  let obsidian = w.state_of(BlockKind::Obsidian);
+  let mut cells = Vec::new();
+  for a in -1..=BUILT_WIDTH {
+    for up in -1..=BUILT_HEIGHT {
+      let edge =
+        a == -1 || a == BUILT_WIDTH || up == -1 || up == BUILT_HEIGHT;
+      if edge {
+        let cell = offset(offset(corner, along, a), Direction::Up, up);
+        w.put_quiet(cell, obsidian);
+        cells.push(cell);
+      }
+    }
+  }
+  w.notify(&cells);
+  fill(w, &frame);
+  frame
+}
+
+/// The state at a loaded `pos`.
+///
+/// # Panics
+///
+/// When `pos` is not loaded.
+fn state(w: &World, pos: BlockPos) -> BlockStateId {
+  w.block(pos).expect("the cell was checked to be loaded")
+}
+
+/// The horizontal direction across a portal along `axis`.
+fn side_of(axis: Axis) -> Direction {
+  match axis {
+    Axis::X => Direction::South,
+    _ => Direction::East,
+  }
+}
+
+/// The axis a `HorizontalAxis` value names: 0 is X, 1 is Z.
+fn axis_of(value: u8) -> Axis {
+  if value == 0 {
+    Axis::X
+  } else {
+    Axis::Z
+  }
+}
+
+/// The `HorizontalAxis` value of `axis`.
+fn axis_value(axis: Axis) -> u8 {
+  if axis == Axis::X {
+    0
+  } else {
+    1
+  }
+}
+
+/// The column offsets of square ring `r` around the centre.
+fn ring(r: i32) -> Vec<(i32, i32)> {
+  if r == 0 {
+    return vec![(0, 0)];
+  }
+  let mut out = Vec::new();
+  for i in -r..=r {
+    out.push((i, -r));
+    out.push((i, r));
+  }
+  for i in -r + 1..r {
+    out.push((-r, i));
+    out.push((r, i));
+  }
+  out
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::world::tests::{flat_world, put_kind, SURFACE};
+
+  /// Builds the Obsidian of a frame with an opening of `width` by
+  /// `height` along `axis`, its corner at `corner`.
+  fn frame(w: &mut World, corner: BlockPos, axis: Axis, size: (i32, i32)) {
+    let along = along_of(axis);
+    let (width, height) = size;
+    for a in -1..=width {
+      for up in -1..=height {
+        let edge = a == -1 || a == width || up == -1 || up == height;
+        if edge {
+          let p = offset(offset(corner, along, a), Direction::Up, up);
+          put_kind(w, p, BlockKind::Obsidian);
+        }
+      }
+    }
+  }
+
+  fn corner() -> BlockPos {
+    BlockPos::new(2, SURFACE + 2, 3)
+  }
+
+  #[test]
+  fn spec_1_3_3_fire_in_a_complete_frame_fills_it_with_portal() {
+    let mut w = flat_world();
+    frame(&mut w, corner(), Axis::X, (2, 3));
+    let lit = light(&mut w, corner()).expect("a complete frame lights");
+    assert_eq!(lit.width, 2);
+    assert_eq!(lit.height, 3);
+    for p in lit.cells() {
+      assert_eq!(w.kind_at(p), Some(BlockKind::NetherPortal), "{p:?}");
+    }
+    assert!(w
+      .drain_events()
+      .iter()
+      .any(|e| matches!(e, WorldEvent::PortalLit { .. })));
+  }
+
+  #[test]
+  fn spec_1_3_2_a_frame_along_z_and_a_large_one_light() {
+    let mut w = flat_world();
+    frame(&mut w, corner(), Axis::Z, (5, 7));
+    let inside = BlockPos::new(2, SURFACE + 5, 6);
+    let lit = light(&mut w, inside).expect("a 5 by 7 frame lights");
+    assert_eq!((lit.axis, lit.width, lit.height), (Axis::Z, 5, 7));
+  }
+
+  #[test]
+  fn spec_1_3_2_a_frame_with_a_gap_or_a_block_inside_does_not_light() {
+    let mut w = flat_world();
+    frame(&mut w, corner(), Axis::X, (2, 3));
+    let top = offset(corner(), Direction::Up, 3);
+    put_kind(&mut w, top, BlockKind::Air);
+    assert!(light(&mut w, corner()).is_none());
+    put_kind(&mut w, top, BlockKind::Obsidian);
+    let inside = offset(corner(), Direction::Up, 1);
+    put_kind(&mut w, inside, BlockKind::Dirt);
+    assert!(light(&mut w, corner()).is_none());
+  }
+
+  #[test]
+  fn spec_1_3_2_a_one_wide_opening_is_too_narrow() {
+    let mut w = flat_world();
+    frame(&mut w, corner(), Axis::X, (1, 3));
+    assert!(light(&mut w, corner()).is_none());
+  }
+
+  #[test]
+  fn spec_1_3_3_breaking_the_frame_removes_the_whole_surface() {
+    let mut w = flat_world();
+    frame(&mut w, corner(), Axis::X, (2, 3));
+    let lit = light(&mut w, corner()).expect("lights");
+    let side = offset(corner(), Direction::West, 1);
+    put_kind(&mut w, side, BlockKind::Air);
+    for p in lit.cells() {
+      assert_ne!(w.kind_at(p), Some(BlockKind::NetherPortal), "{p:?}");
+    }
+  }
+
+  #[test]
+  fn r249_a_lit_portal_reports_its_opening() {
+    let mut w = flat_world();
+    frame(&mut w, corner(), Axis::Z, (3, 4));
+    let lit = light(&mut w, corner()).expect("lights");
+    let top = BlockPos::new(2, SURFACE + 5, 5);
+    assert_eq!(frame_at(&w, top), Some(lit));
+  }
+
+  #[test]
+  fn spec_1_3_5_a_new_portal_stands_on_ground_near_the_target() {
+    let mut w = flat_world();
+    let target = BlockPos::new(8, SURFACE + 30, 8);
+    let built = create(&mut w, target, Axis::X);
+    assert_eq!(built.corner.y, SURFACE + 1);
+    for p in built.cells() {
+      assert_eq!(w.kind_at(p), Some(BlockKind::NetherPortal));
+    }
+    let below = built.corner.offset(Direction::Down);
+    assert_eq!(w.kind_at(below), Some(BlockKind::Obsidian));
+  }
+}

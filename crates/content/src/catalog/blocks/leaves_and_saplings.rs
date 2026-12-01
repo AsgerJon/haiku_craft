@@ -1,6 +1,6 @@
-//! Spec 4.4.6 (L1673-L1679): expected rows 22.
+//! Spec 4.4.6 (L1673-L1679): expected rows 24 (R218).
 //!
-//! Kinds: `Leaves(l)` for the 12 `LeafType`s (`PropertySpec::LEAVES`,
+//! Kinds: `Leaves(l)` for the 14 `LeafType`s (`PropertySpec::LEAVES`,
 //! `BlockLoot::Leaves` (L1677), 30 / 60) and `Sapling(w)` for the 10
 //! `WoodType`s (`BlockRow::PLANT`, `PropertySpec::SAPLING`; Mangrove uses
 //! `PropertySpec::PROPAGULE`).
@@ -335,6 +335,43 @@ pub(crate) const LEAVES_AND_SAPLINGS: &[BlockRow] = &[
     hardness: 0.0,
     resistance: 0.0,
     ..SAPLING_RULE
+  },
+  // [L818][L1675][L1677] Azalea Leaves 0.2 / 0.2, hoe (L1780), burns
+  // 30 / 60.
+  // Drop the Azalea as their sapling (L1677); the chance is the standard 5
+  // percent (APPROX). The azalea tree grows from an Oak log (L818), so the
+  // leaf's wood is Oak. Foliage tint (APPROX).
+  BlockRow {
+    kind: BlockKind::Leaves(LeafType::Azalea),
+    name: "azalea_leaves",
+    display_name: "Azalea Leaves",
+    hardness: 0.2,
+    resistance: 0.2,
+    loot: BlockLoot::Leaves {
+      sapling: Some(ItemKind::Block(BlockKind::Azalea)),
+      sapling_chance: 0.05,
+      stick_chance: 0.02,
+      apple_chance: 0.0,
+    },
+    tint: TintKind::Foliage,
+    ..LEAF_RULE
+  },
+  // [L818][L1675][L1677] Flowering Azalea Leaves: as Azalea Leaves (R218),
+  // dropping the Flowering Azalea as their sapling.
+  BlockRow {
+    kind: BlockKind::Leaves(LeafType::FloweringAzalea),
+    name: "flowering_azalea_leaves",
+    display_name: "Flowering Azalea Leaves",
+    hardness: 0.2,
+    resistance: 0.2,
+    loot: BlockLoot::Leaves {
+      sapling: Some(ItemKind::Block(BlockKind::FloweringAzalea)),
+      sapling_chance: 0.05,
+      stick_chance: 0.02,
+      apple_chance: 0.0,
+    },
+    tint: TintKind::Foliage,
+    ..LEAF_RULE
   },
 ];
 

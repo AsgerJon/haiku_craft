@@ -454,12 +454,14 @@ impl App {
           world: &session.world,
           player: &session.player,
           entities: &session.entities,
+          block_entities: &session.block_entities,
           partial_tick: self.game.partial_tick(now),
           target: session.target,
           show_hitboxes: self.game.hitboxes_shown(),
           show_chunk_borders: self.game.chunk_borders_shown(),
           hide_hand: self.game.hand_hidden(),
           seconds: self.started.elapsed().as_secs_f64(),
+          portal: session.portal_progress(),
         };
         renderer.draw_world(&scene);
         renderer.draw_hud(&scene, &hud, gui);
@@ -602,6 +604,7 @@ fn render_settings(settings: &Settings) -> RenderSettings {
     gamma: settings.gamma,
     render_scale: settings.render_scale,
     chunk_fade_seconds: CHUNK_FADE_SECONDS,
+    main_hand: settings.main_hand,
   }
 }
 

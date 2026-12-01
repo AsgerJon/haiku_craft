@@ -97,8 +97,9 @@ impl Furnace {
   /// its burn time divided by the station's burn divisor. While lit
   /// and cooking, progress rises by 1; at `cook_total` one input
   /// becomes one result and the recipe's experience is credited. Lit
-  /// with nothing to cook, progress resets to 0; unlit, it decays by
-  /// 2 per tick.
+  /// with nothing to cook, progress resets to 0 (APPROX: L2899 states
+  /// only the decay, so this reset is not in the spec); unlit, it
+  /// decays by 2 per tick.
   ///
   /// # Panics
   ///
@@ -214,7 +215,7 @@ impl Furnace {
 
   /// The recipe of the station's kind for the current input.
   fn recipe<'c>(&self, c: &'c Content) -> Option<&'c CookingRecipe> {
-    let input = self.input?;
+    let input = self.input.as_ref()?;
     c.cooking.find(self.station.kind(), input.item)
   }
 
@@ -225,7 +226,7 @@ impl Furnace {
 
   /// Whether one more result of `r` fits in the output slot.
   fn has_room(&self, r: &CookingRecipe, c: &Content) -> bool {
-    match self.output {
+    match &self.output {
       None => true,
       Some(out) => {
         let one = ItemStack::new(r.result, 1, c);
@@ -236,13 +237,16 @@ impl Furnace {
 
   /// Whether the fuel slot holds an item with a burn time (L2926).
   fn has_fuel(&self, c: &Content) -> bool {
-    self.fuel.is_some_and(|f| f.def(c).fuel_ticks > 0)
+    self.fuel.as_ref().is_some_and(|f| f.def(c).fuel_ticks > 0)
   }
 
   /// Burns one fuel item (L2898-L2899).
   fn ignite(&mut self, c: &Content) {
-    let fuel = self.fuel.expect("ignite is called with fuel present");
+    let fuel = self.fuel.clone().expect("ignite needs fuel present");
     let def = fuel.def(c);
+    // APPROX: an odd burn time rounds down when halved; L2898 gives no
+    // rounding rule (R400). Wool carpets (67) and Dried Kelp Block
+    // (4001) are the odd cases.
     let ticks = def.fuel_ticks / self.station.burn_divisor();
     assert!(
       ticks > 0,
@@ -266,7 +270,7 @@ impl Furnace {
 
   /// Turns one input into one result of `r`, crediting experience.
   fn cook(&mut self, r: &CookingRecipe, c: &Content) {
-    let input = self.input.expect("cook is called with an input");
+    let input = self.input.clone().expect("cook is called with an input");
     self.input = match input.count {
       1 => None,
       n => Some(ItemStack {
@@ -274,7 +278,7 @@ impl Furnace {
         ..input
       }),
     };
-    self.output = Some(match self.output {
+    self.output = Some(match self.output.clone() {
       None => ItemStack::new(r.result, 1, c),
       Some(out) => ItemStack {
         count: out.count + 1,
@@ -312,7 +316,7 @@ fn station_from_code(code: u8) -> Option<CookingStation> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::{BlockKind, FoodKind, ItemKind, OreKind};
+  use haiku_content::{BlockKind, CookingKind, FoodKind, ItemKind, OreKind};
 
   fn content() -> &'static Content {
     Content::get()
@@ -338,7 +342,7 @@ mod tests {
     let c = content();
     for t in 1..=limit {
       f.tick(c);
-      if f.output.is_some_and(|o| o.count >= n) {
+      if f.output.as_ref().is_some_and(|o| o.count >= n) {
         return Some(t);
       }
     }
@@ -353,8 +357,8 @@ mod tests {
     f.fuel = Some(stack(ItemKind::Coal, 1));
     assert_eq!(f.cook_total(c), 200);
     assert_eq!(ticks_until(&mut f, 1, 1000), Some(200));
-    assert_eq!(kind_of(f.output), Some((ItemKind::IronIngot, 1)));
-    assert_eq!(kind_of(f.input), Some((ItemKind::RawIron, 1)));
+    assert_eq!(kind_of(f.output.clone()), Some((ItemKind::IronIngot, 1)));
+    assert_eq!(kind_of(f.input.clone()), Some((ItemKind::RawIron, 1)));
     assert_eq!(ticks_until(&mut f, 2, 1000), Some(200));
   }
 
@@ -392,7 +396,7 @@ mod tests {
     for _ in 1..2000 {
       f.tick(c);
     }
-    assert_eq!(kind_of(f.output), Some((ItemKind::IronIngot, 8)));
+    assert_eq!(kind_of(f.output.clone()), Some((ItemKind::IronIngot, 8)));
     assert_eq!(f.burn_left, 0);
   }
 
@@ -407,7 +411,7 @@ mod tests {
     for _ in 1..1000 {
       f.tick(c);
     }
-    assert_eq!(kind_of(f.output), Some((ItemKind::IronIngot, 8)));
+    assert_eq!(kind_of(f.output.clone()), Some((ItemKind::IronIngot, 8)));
   }
 
   #[test]
@@ -418,7 +422,7 @@ mod tests {
     f.fuel = Some(stack(ItemKind::LavaBucket, 1));
     f.tick(c);
     assert_eq!(f.burn_total, 20_000);
-    assert_eq!(kind_of(f.fuel), Some((ItemKind::Bucket, 1)));
+    assert_eq!(kind_of(f.fuel.clone()), Some((ItemKind::Bucket, 1)));
   }
 
   #[test]
@@ -463,7 +467,7 @@ mod tests {
     f.input = Some(stack(ItemKind::RawIron, 1));
     f.fuel = Some(stack(ItemKind::IronIngot, 1));
     assert!(!f.tick(c).lit);
-    assert_eq!(kind_of(f.fuel), Some((ItemKind::IronIngot, 1)));
+    assert_eq!(kind_of(f.fuel.clone()), Some((ItemKind::IronIngot, 1)));
   }
 
   #[test]
@@ -476,7 +480,7 @@ mod tests {
     assert!(!f.tick(c).lit);
     f.output = Some(stack(ItemKind::Flint, 1));
     assert!(!f.tick(c).lit);
-    assert_eq!(kind_of(f.fuel), Some((ItemKind::Coal, 1)));
+    assert_eq!(kind_of(f.fuel.clone()), Some((ItemKind::Coal, 1)));
   }
 
   #[test]
@@ -629,5 +633,158 @@ mod tests {
     ] {
       assert_eq!(station_from_code(station_code(s)), Some(s));
     }
+  }
+
+  /// Whether `station` lights with one `kind` and coal in its fuel slot.
+  fn lit_with(station: CookingStation, kind: ItemKind) -> bool {
+    let mut f = Furnace::new(station);
+    f.input = Some(stack(kind, 1));
+    f.fuel = Some(stack(ItemKind::Coal, 1));
+    f.tick(content()).lit
+  }
+
+  #[test]
+  fn r400_coal_burns_1600_ticks_in_a_furnace_and_800_in_the_others() {
+    let c = content();
+    let cases = [
+      (CookingStation::Furnace, ItemKind::RawIron, 1600),
+      (CookingStation::BlastFurnace, ItemKind::RawIron, 800),
+      (CookingStation::Smoker, BEEF, 800),
+    ];
+    for (station, input, want) in cases {
+      let mut f = Furnace::new(station);
+      f.input = Some(stack(input, 1));
+      f.fuel = Some(stack(ItemKind::Coal, 1));
+      assert!(f.tick(c).lit, "{station:?} lights [L2898]");
+      assert_eq!(f.burn_total, want, "{station:?} coal burn time");
+      assert!(f.fuel.is_none(), "{station:?} took one coal");
+    }
+  }
+
+  #[test]
+  fn r400_progress_rises_one_per_lit_tick_at_the_spec_time() {
+    let c = content();
+    let cases = [
+      (CookingStation::Furnace, ItemKind::RawIron, 200),
+      (CookingStation::BlastFurnace, ItemKind::RawIron, 100),
+      (CookingStation::Smoker, BEEF, 100),
+    ];
+    for (station, input, total) in cases {
+      let mut f = Furnace::new(station);
+      f.input = Some(stack(input, 2));
+      f.fuel = Some(stack(ItemKind::Coal, 1));
+      assert_eq!(f.cook_total(c), total, "{station:?} cook time");
+      f.tick(c);
+      assert_eq!(f.progress, 1, "{station:?} after one tick");
+      for _ in 1..total - 1 {
+        f.tick(c);
+      }
+      assert_eq!(f.progress, total - 1, "{station:?} one tick short");
+      assert!(f.output.is_none(), "{station:?} not done yet");
+      f.tick(c);
+      assert_eq!(f.progress, 0, "{station:?} resets after a result");
+      assert_eq!(kind_of(f.output.clone()).map(|o| o.1), Some(1));
+    }
+  }
+
+  #[test]
+  fn r400_coal_cooks_8_items_in_each_station_at_its_rate() {
+    let mut furnace = Furnace::new(CookingStation::Furnace);
+    furnace.input = Some(stack(ItemKind::RawIron, 10));
+    furnace.fuel = Some(stack(ItemKind::Coal, 1));
+    assert_eq!(ticks_until(&mut furnace, 8, 3000), Some(1600));
+    let mut blast = Furnace::new(CookingStation::BlastFurnace);
+    blast.input = Some(stack(IRON_ORE, 10));
+    blast.fuel = Some(stack(ItemKind::Coal, 1));
+    assert_eq!(ticks_until(&mut blast, 8, 3000), Some(800));
+    let mut smoker = Furnace::new(CookingStation::Smoker);
+    smoker.input = Some(stack(BEEF, 10));
+    smoker.fuel = Some(stack(ItemKind::Coal, 1));
+    assert_eq!(ticks_until(&mut smoker, 8, 3000), Some(800));
+    assert!(smoker.fuel.is_none(), "the coal is spent");
+  }
+
+  #[test]
+  fn r400_the_blast_furnace_takes_only_blasting_recipes() {
+    let c = content();
+    let blasting = c
+      .cooking
+      .all()
+      .iter()
+      .filter(|r| r.kind == CookingKind::Blasting)
+      .count();
+    assert_eq!(blasting, 13, "the blasting rows of L2940");
+    for kind in [
+      ItemKind::ClayBall,
+      ItemKind::Block(BlockKind::Clay),
+      BEEF,
+    ] {
+      let refused = !lit_with(CookingStation::BlastFurnace, kind);
+      assert!(refused, "{kind:?} is not a blasting input");
+    }
+    for kind in [
+      IRON_ORE,
+      ItemKind::RawIron,
+      ItemKind::Block(BlockKind::NetherGoldOre),
+      ItemKind::Block(BlockKind::AncientDebris),
+      ItemKind::Block(BlockKind::NetherQuartzOre),
+    ] {
+      let taken = lit_with(CookingStation::BlastFurnace, kind);
+      assert!(taken, "{kind:?} is a blasting input");
+    }
+  }
+
+  #[test]
+  fn r400_each_station_takes_only_the_recipes_of_its_kind() {
+    let c = content();
+    let stations = [
+      CookingStation::Furnace,
+      CookingStation::BlastFurnace,
+      CookingStation::Smoker,
+    ];
+    for station in stations {
+      for r in c.cooking.all() {
+        for &id in &r.input.items {
+          let mut f = Furnace::new(station);
+          f.input = Some(ItemStack::new(id, 1, c));
+          f.fuel = Some(stack(ItemKind::Coal, 1));
+          let accepted = f.tick(c).lit;
+          let wanted = c.cooking.find(station.kind(), id).is_some();
+          assert_eq!(accepted, wanted, "{station:?} with {id:?}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r400_the_smoker_takes_only_food_recipes() {
+    let c = content();
+    let smoking: Vec<_> = c
+      .cooking
+      .all()
+      .iter()
+      .filter(|r| r.kind == CookingKind::Smoking)
+      .collect();
+    assert_eq!(smoking.len(), 9, "the nine smoking recipes (L2941)");
+    for r in smoking {
+      for &id in &r.input.items {
+        let kind = c.items.def(id).kind;
+        let food = matches!(
+          kind,
+          ItemKind::Food(_) | ItemKind::Block(BlockKind::Kelp)
+        );
+        assert!(food, "{kind:?} is not smokable food");
+        let lit = {
+          let mut f = Furnace::new(CookingStation::Smoker);
+          f.input = Some(ItemStack::new(id, 1, c));
+          f.fuel = Some(stack(ItemKind::Coal, 1));
+          f.tick(c).lit
+        };
+        assert!(lit, "{kind:?} smokes [L2941]");
+      }
+    }
+    assert!(!lit_with(CookingStation::Smoker, ItemKind::RawIron));
+    assert!(!lit_with(CookingStation::Smoker, IRON_ORE));
+    assert!(!lit_with(CookingStation::Smoker, ItemKind::ClayBall));
   }
 }

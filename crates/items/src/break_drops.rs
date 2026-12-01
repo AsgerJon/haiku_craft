@@ -1,0 +1,211 @@
+//! Break drops: the stacks a broken block leaves, with the contents of
+//! its block entity (Spec 4.4.12; R247).
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use haiku_content::Content;
+
+use crate::{BlockEntity, ItemStack};
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+/// The drops of a broken block, with the contents of its block entity.
+///
+/// A chest entity is a shulker box's slots (R247). They ride on the
+/// first shulker box drop that holds no contents yet, when the slots
+/// hold a stack (Spec 4.4.12, L1712, L1741). Otherwise they spill
+/// after the drops, as a chest's do (Spec 4.4.12, L1743, inferred).
+/// A furnace spills its input, fuel, and output in that order.
+pub fn drops_with_contents(
+  mut drops: Vec<ItemStack>,
+  entity: BlockEntity,
+  c: &Content,
+) -> Vec<ItemStack> {
+  match entity {
+    BlockEntity::Chest(chest) => {
+      let slots = chest.into_slots();
+      let holds_any = slots.iter().any(Option::is_some);
+      match drops.iter().position(|d| is_empty_shulker(d, c)) {
+        Some(i) if holds_any => {
+          drops[i] = drops[i].clone().with_contents(slots, c);
+          drops
+        }
+        _ => {
+          drops.extend(slots.into_iter().flatten());
+          drops
+        }
+      }
+    }
+    BlockEntity::Furnace(furnace) => {
+      drops.extend(
+        [furnace.input, furnace.fuel, furnace.output]
+          .into_iter()
+          .flatten(),
+      );
+      drops
+    }
+    // R307: a dispenser, dropper, or crafter spills its grid in slot order,
+    // as a chest does (Spec 4.4.12); no shulker box rides on it.
+    BlockEntity::Dispenser(grid)
+    | BlockEntity::Dropper(grid)
+    | BlockEntity::Crafter(grid) => {
+      drops.extend(grid.into_slots().into_iter().flatten());
+      drops
+    }
+    // R308: a hopper spills its five slots in order, as a chest does
+    // (Spec 4.4.12, L1743, inferred); no shulker box rides on it.
+    BlockEntity::Hopper(hopper) => {
+      drops.extend(hopper.into_store().into_slots().into_iter().flatten());
+      drops
+    }
+    // R402: a brewing stand spills its bottles, then its ingredient and
+    // fuel (APPROX: the order is ours, as a furnace's is).
+    BlockEntity::BrewingStand(stand) => {
+      let stand = *stand;
+      drops.extend(stand.bottles.into_iter().flatten());
+      drops.extend(stand.ingredient);
+      drops.extend(stand.fuel);
+      drops
+    }
+  }
+}
+
+/// Whether `stack` is a shulker box that holds no contents yet.
+fn is_empty_shulker(stack: &ItemStack, c: &Content) -> bool {
+  stack.contents.is_none() && stack.is_shulker_box(c)
+}
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::{Container, Furnace, Hopper};
+  use haiku_content::{BlockKind, CookingStation, ItemKind};
+
+  fn content() -> &'static Content {
+    Content::get()
+  }
+
+  fn shulker(c: &Content) -> ItemStack {
+    ItemStack::of(ItemKind::Block(BlockKind::ShulkerBox), 1, c)
+  }
+
+  fn chest_with_bones(c: &Content) -> Container {
+    let mut chest = Container::new(27);
+    *chest.slot_mut(4) = Some(ItemStack::of(ItemKind::Bone, 3, c));
+    chest
+  }
+
+  #[test]
+  fn r247_a_shulker_drop_takes_the_chest_slots() {
+    let c = content();
+    let entity = BlockEntity::Chest(chest_with_bones(c));
+    let out = drops_with_contents(vec![shulker(c)], entity, c);
+    assert_eq!(out.len(), 1, "the box is the only stack");
+    let slots = out[0].contents.as_ref().expect("the box keeps its slots");
+    assert_eq!(slots.len(), 27);
+    assert_eq!(slots[4], Some(ItemStack::of(ItemKind::Bone, 3, c)));
+  }
+
+  #[test]
+  fn r247_a_chest_spills_its_stacks_after_the_drops() {
+    let c = content();
+    let chest = ItemStack::of(ItemKind::Block(BlockKind::Chest), 1, c);
+    let entity = BlockEntity::Chest(chest_with_bones(c));
+    let out = drops_with_contents(vec![chest.clone()], entity, c);
+    let bones = ItemStack::of(ItemKind::Bone, 3, c);
+    assert_eq!(out, vec![chest, bones]);
+  }
+
+  #[test]
+  fn r247_a_shulker_entity_with_no_shulker_drop_spills() {
+    let c = content();
+    let chest = ItemStack::of(ItemKind::Block(BlockKind::Chest), 1, c);
+    let entity = BlockEntity::Chest(chest_with_bones(c));
+    let out = drops_with_contents(vec![chest.clone()], entity, c);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], chest);
+    assert_eq!(out[1], ItemStack::of(ItemKind::Bone, 3, c));
+    assert!(out.iter().all(|s| s.contents.is_none()));
+  }
+
+  #[test]
+  fn r247_an_empty_shulker_keeps_no_contents() {
+    let c = content();
+    let entity = BlockEntity::Chest(Container::new(27));
+    let out = drops_with_contents(vec![shulker(c)], entity, c);
+    assert_eq!(out, vec![shulker(c)]);
+    assert!(out[0].contents.is_none());
+  }
+
+  #[test]
+  fn r247_a_furnace_spills_input_fuel_then_output() {
+    let c = content();
+    let mut furnace = Furnace::new(CookingStation::Furnace);
+    furnace.input = Some(ItemStack::of(ItemKind::Bone, 1, c));
+    furnace.fuel = Some(ItemStack::of(ItemKind::Charcoal, 2, c));
+    furnace.output = Some(ItemStack::of(ItemKind::Flint, 4, c));
+    let entity = BlockEntity::Furnace(Box::new(furnace));
+    let out = drops_with_contents(Vec::new(), entity, c);
+    assert_eq!(
+      out,
+      vec![
+        ItemStack::of(ItemKind::Bone, 1, c),
+        ItemStack::of(ItemKind::Charcoal, 2, c),
+        ItemStack::of(ItemKind::Flint, 4, c),
+      ]
+    );
+  }
+
+  #[test]
+  fn r307_a_dispenser_dropper_or_crafter_spills_its_grid_in_order() {
+    let c = content();
+    let mut grid = Container::new(9);
+    *grid.slot_mut(0) = Some(ItemStack::of(ItemKind::Bone, 2, c));
+    *grid.slot_mut(7) = Some(ItemStack::of(ItemKind::Flint, 1, c));
+    let expected = vec![
+      ItemStack::of(ItemKind::Bone, 2, c),
+      ItemStack::of(ItemKind::Flint, 1, c),
+    ];
+    for entity in [
+      BlockEntity::Dispenser(grid.clone()),
+      BlockEntity::Dropper(grid.clone()),
+      BlockEntity::Crafter(grid.clone()),
+    ] {
+      let out = drops_with_contents(Vec::new(), entity, c);
+      assert_eq!(out, expected);
+    }
+  }
+
+  #[test]
+  fn r308_a_hopper_spills_its_five_slots_in_order() {
+    let c = content();
+    let mut hopper = Hopper::new();
+    *hopper.store_mut().slot_mut(1) =
+      Some(ItemStack::of(ItemKind::Bone, 3, c));
+    *hopper.store_mut().slot_mut(4) =
+      Some(ItemStack::of(ItemKind::Flint, 2, c));
+    let out =
+      drops_with_contents(Vec::new(), BlockEntity::Hopper(hopper), c);
+    let expected = vec![
+      ItemStack::of(ItemKind::Bone, 3, c),
+      ItemStack::of(ItemKind::Flint, 2, c),
+    ];
+    assert_eq!(out, expected);
+  }
+}

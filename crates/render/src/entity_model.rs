@@ -5,15 +5,19 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{ArmorMaterial, ArmorPiece, Content, ItemKind, MobKind};
+use haiku_content::{
+  ArmorMaterial, ArmorPiece, Content, ItemKind, MobKind, ThrownKind,
+};
 use haiku_core::{mix64, Aabb, Rgb, Vec3};
 use haiku_items::{EquipmentSlot, ItemStack};
 use haiku_mobs::{Entity, EntityKind};
-use haiku_player::{Body, Player};
+use haiku_player::{Body, MainHand, Player};
 
 use crate::armour_texture::armour_skin;
 use crate::camera::Camera;
-use crate::display_pose::FIRST_PERSON_FLAT;
+use crate::display_pose::{
+  DisplayPose, FIRST_PERSON_BLOCK, FIRST_PERSON_FLAT,
+};
 use crate::flat_batch::FlatBatch;
 use crate::gui_painter::name_hue;
 use crate::item_model::ItemModel;
@@ -189,33 +193,127 @@ const PREVIEW_TURN_DEG: f64 = 30.0;
 /// The hand arm colour, the skin colour (own palette, R21).
 const HAND_RGB: Rgb = SKIN_RGB;
 
-/// The swing time of the hand in ticks (own art, R21).
-const HAND_SWING_TURNS: f64 = 1.0;
-
-/// The corners of a held block in the hand, in model space, as the flat
-/// block box places it (own placement, R156).
-const HELD_BLOCK_MIN: Vec3 = Vec3::new(0.1, -0.3, 0.42);
-
-/// The far corner of a held block, as `HELD_BLOCK_MIN` (R156).
-const HELD_BLOCK_MAX: Vec3 = Vec3::new(0.35, -0.05, 0.6);
-
-/// Where the model origin of a held item sits in the view frame, in
-/// blocks: about the middle of the hand (own placement, R161).
-const HELD_ANCHOR: Vec3 = Vec3::new(0.52, -0.55, 0.72);
+/// The turn of the bare arm at the peak of a swing, in quarter turns
+/// about the shoulder (own art, R21, R216): half a quarter turn, 45
+/// degrees, so the fist strikes down and inward and stays in view beside
+/// the hotbar. A full quarter turn took it below the hotbar.
+const HAND_SWING_TURNS: f64 = 0.5;
 
 /// The tint of held geometry, which is not biome-tinted (R156).
 const HELD_TINT: [f32; 3] = [1.0; 3];
 
-/// The fixed arm box of the first-person hand in view space (own art,
-/// R21): x from 0.2 to 0.45, y from -0.6 to -0.25, z from 0.45 to 0.75.
-const ARM_MIN: Vec3 = Vec3::new(0.2, -0.6, 0.45);
+/// The first-person arm in view space (own art, R21, R212, R213, R216): a
+/// limb 0.75 blocks long, hanging from its shoulder `ARM_PIVOT` down to the
+/// wrist at the bottom of the box. The skin's arm rows run along this
+/// length, so the wrist (and the bracelet) sits at the hand end. x from
+/// 0.75 to 1.0, z from 0.75 to 1.05, y from -1.85 (the wrist) to -1.1 (the
+/// shoulder). R216 moved the whole arm 0.9 blocks to the left, from the
+/// corner of the screen to beside the hotbar.
+const ARM_MIN: Vec3 = Vec3::new(0.75, -1.85, 0.75);
 
-/// The far corner of the first-person arm box (see `ARM_MIN`, own art,
-/// R21).
-const ARM_MAX: Vec3 = Vec3::new(0.45, -0.25, 0.75);
+/// The far corner of the first-person arm box, the shoulder end (see
+/// `ARM_MIN`, own art, R21, R212, R213, R216).
+const ARM_MAX: Vec3 = Vec3::new(1.0, -1.1, 1.05);
 
-/// The pivot of the arm swing in view space (own art, R21).
-const ARM_PIVOT: Vec3 = Vec3::new(0.4, -0.5, 0.6);
+/// The shoulder: the pivot of the arm in view space, below the bottom edge
+/// to the right of the hotbar (own art, R212, R213, R216).
+const ARM_PIVOT: Vec3 = Vec3::new(1.0, -1.1, 0.8);
+
+/// The vertical field of view in degrees at which the arm's pose was fitted
+/// and approved (R213). The arm is drawn as at this field whatever the
+/// camera's own field, so, like the held item (spec 5917), it does not
+/// change with the field of view setting (R216).
+const ARM_POSE_FIELD_DEG: f64 = 105.6;
+
+/// The pitch of the first-person arm at rest, in radians about the
+/// shoulder: minus 135 degrees, so the arm points ahead, away from the eye
+/// (own art, R212, R213).
+const ARM_REST_LIFT: f64 = -2.356;
+
+/// The yaw of the first-person arm at rest, in radians about the shoulder's
+/// vertical axis: minus 35 degrees, which turns the forward arm to the
+/// left, toward the middle of the view (own art, R212, R213).
+const ARM_YAW: f64 = -0.6109;
+
+/// The field of view in degrees at which the hand and the held item are
+/// drawn, whatever the camera's own field (spec 5917).
+const HAND_FIELD_DEG: f64 = 70.0;
+
+/// The anchor of a held item in the hand frame, in blocks (own placement,
+/// R215). The hand frame has x to the right, y up, and z toward the viewer,
+/// the frame of the spec's display placements. Fitted to the reference clip
+/// (textures/tool_usage.mp4, a wooden pickaxe at rest): silhouette overlap
+/// 0.98, reached from two starting points (the clip now sits in textures/,
+/// R361).
+const HELD_ANCHOR: Vec3 = Vec3::new(0.545, -0.52, -0.735);
+
+/// How far a held item moves at the peak of a swing, in the hand frame:
+/// toward the middle of the view and up (own art, R215, fitted to the swing
+/// peak of the reference clip).
+const SWING_MOVE: Vec3 = Vec3::new(-0.365, 0.235, 0.0);
+
+/// The turn of a held item about x at the peak of a swing, in degrees: the
+/// chop that tips its head forward (own art, R215, fitted as `SWING_MOVE`).
+const SWING_CHOP_DEG: f64 = -81.0;
+
+/// The turn of a held item about y at the peak of a swing, in degrees, after
+/// the chop: it turns the item's face to the viewer (own art, R215, fitted
+/// as `SWING_MOVE`).
+const SWING_TURN_DEG: f64 = 34.0;
+
+/// The turn of the first-person arm for a swing: the rest pitch plus the
+/// swing turn (R212).
+fn hand_angle(swing: f64) -> f64 {
+  ARM_REST_LIFT + swing * HAND_SWING_TURNS * std::f64::consts::FRAC_PI_2
+}
+
+/// The point `p` turned by the arm's pitch `angle` about the shoulder
+/// `pivot`, then yawed by `ARM_YAW` about the same pivot (R212).
+fn hand_turn(p: Vec3, pivot: Vec3, angle: f64) -> Vec3 {
+  rot_y(rot_x(p - pivot, angle), ARM_YAW) + pivot
+}
+
+/// The hand frame point of `p`, a point of a held item's model placed by
+/// `pose`, for a swing of `swing`, 0 at rest and 1 at the peak (R215). The
+/// swing chops and turns the placed item about the anchor and moves it,
+/// each in proportion to `swing`.
+fn held_point(pose: &DisplayPose, swing: f64, p: Vec3) -> Vec3 {
+  let placed = pose.apply(p);
+  let chop = (SWING_CHOP_DEG * swing).to_radians();
+  let turn = (SWING_TURN_DEG * swing).to_radians();
+  rot_y(rot_x(placed, chop), turn) + HELD_ANCHOR + SWING_MOVE * swing
+}
+
+/// The scale of the hand frame's x and y that draws the hand as at the
+/// fixed `HAND_FIELD_DEG`, though it is projected with `cam`'s own field
+/// (spec 5917, R215). A point lands on the screen at x over its depth
+/// times the half tangent of the field, so scaling x and y by the ratio of
+/// the half tangents gives the picture of the fixed field.
+fn hand_field(cam: &Camera) -> f64 {
+  let half_tan = |deg: f64| (deg.to_radians() / 2.0).tan();
+  half_tan(f64::from(cam.fov_y_degrees)) / half_tan(HAND_FIELD_DEG)
+}
+
+/// The world point of `p` in the hand frame (R215). The hand frame's z
+/// points toward the viewer, so it is flipped into the view frame, and x
+/// and y are scaled by `field` (see `hand_field`).
+fn hand_to_world(axes: Axes, eye: Vec3, field: f64, p: Vec3) -> Vec3 {
+  to_view(axes, eye, Vec3::new(p.x * field, p.y * field, -p.z))
+}
+
+/// The scale of the arm's x and y that draws the arm as at
+/// `ARM_POSE_FIELD_DEG`, though it is projected with `cam`'s own field
+/// (R216; see `hand_field`).
+fn arm_field(cam: &Camera) -> f64 {
+  let half_tan = |deg: f64| (deg.to_radians() / 2.0).tan();
+  half_tan(f64::from(cam.fov_y_degrees)) / half_tan(ARM_POSE_FIELD_DEG)
+}
+
+/// The world point of the arm's view-space point `p` (z away from the
+/// eye), with x and y scaled by `field` (see `arm_field`, R216).
+fn arm_to_world(axes: Axes, eye: Vec3, field: f64, p: Vec3) -> Vec3 {
+  to_view(axes, eye, Vec3::new(p.x * field, p.y * field, p.z))
+}
 
 /// The thickness of a flat held item in blocks (own art, R21).
 const FLAT_ITEM_DEPTH: f64 = 0.03;
@@ -380,6 +478,26 @@ impl EntityModel {
         let pitch = -v.y.atan2(horizontal);
         let part: Part = (arrow_box(), ARROW_RGB, Vec3::ZERO, pitch);
         draw_parts(batch, feet, yaw, 0.0, &[part], None)
+      }
+      EntityKind::EnderPearl(_) => {
+        // A pearl is a small cube in its name's colour (APPROX, own art).
+        const PEARL_CUBE: f64 = 0.25;
+        let centre = feet + Vec3::new(0.0, 0.5 * PEARL_CUBE, 0.0);
+        cube(batch, centre, PEARL_CUBE, name_hue("ender_pearl"), 0.0)
+      }
+      EntityKind::Thrown(thrown) => {
+        // A thrown item is a small cube in its item's colour (APPROX, own
+        // art, R367).
+        const THROWN_CUBE: f64 = 0.25;
+        let name = match thrown.kind {
+          ThrownKind::Snowball => "snowball",
+          ThrownKind::Egg => "egg",
+          ThrownKind::FireCharge => "fire_charge",
+          ThrownKind::WindCharge => "wind_charge",
+          ThrownKind::ExperienceBottle => "experience_bottle",
+        };
+        let centre = feet + Vec3::new(0.0, 0.5 * THROWN_CUBE, 0.0);
+        cube(batch, centre, THROWN_CUBE, name_hue(name), 0.0)
       }
       EntityKind::LightningBolt(bolt) => {
         let life = u64::from(bolt.life as u32);
@@ -558,8 +676,8 @@ impl EntityModel {
 
   /// Records the first-person hand and the selected item in view space.
   ///
-  /// `swing` runs from 0 (rest) to 1 (the swing's end). Returns the
-  /// number of triangles recorded.
+  /// `side` is the hand drawn (R211). `swing` runs from 0 (rest) to 1
+  /// (the swing's end). Returns the number of triangles recorded.
   ///
   /// # Panics
   ///
@@ -568,17 +686,19 @@ impl EntityModel {
     &self,
     batch: &mut FlatBatch,
     cam: &Camera,
+    side: MainHand,
     held: Option<&ItemStack>,
     swing: f64,
   ) -> u32 {
-    let axes = view_basis(cam);
-    let angle = swing * HAND_SWING_TURNS * std::f64::consts::FRAC_PI_2;
+    let axes = hand_axes(cam, side);
+    let angle = hand_angle(swing);
     let Some(stack) = held else {
       return match self.skin.as_ref() {
-        Some(skin) => push_hand_skin(batch, cam, skin, angle),
+        Some(skin) => push_hand_skin(batch, cam, side, skin, angle),
         None => {
           let arm = view_box(ARM_MIN, ARM_MAX, ARM_PIVOT, angle);
-          let corners = arm.map(|c| to_view(axes, cam.eye, c));
+          let field = arm_field(cam);
+          let corners = arm.map(|c| arm_to_world(axes, cam.eye, field, c));
           draw_box(batch, &corners, HAND_RGB)
         }
       };
@@ -587,22 +707,22 @@ impl EntityModel {
     let hue = name_hue(stack.def(self.content).name);
     let is_block =
       matches!(stack.def(self.content).kind, ItemKind::Block(_));
+    let field = hand_field(cam);
     let item = if is_block {
-      (Vec3::new(0.1, -0.5, 0.45), Vec3::new(0.35, -0.25, 0.7))
+      held_block_corners(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0), swing)
     } else {
-      let z = ARM_MIN.z - 0.05;
-      (
-        Vec3::new(0.14, -0.5, z),
-        Vec3::new(0.34, -0.25, z + FLAT_ITEM_DEPTH),
-      )
+      // The sprite's plate, placed as a flat item's model is (R215).
+      let half = Vec3::new(0.5, 0.5, FLAT_ITEM_DEPTH / 2.0);
+      box_corners(Aabb::new(-half, half))
+        .map(|c| held_point(&FIRST_PERSON_FLAT, swing, c))
     };
-    let item_box = view_box(item.0, item.1, ARM_PIVOT, angle);
-    let corners = item_box.map(|c| to_view(axes, cam.eye, c));
+    let corners = item.map(|c| hand_to_world(axes, cam.eye, field, c));
     draw_box(batch, &corners, hue)
   }
 
   /// Adds the boxes of a held block to `batch`, each with the block's
   /// face tiles (R156, R183). `boxes` are in cell units of the block.
+  /// `side` is the hand holding it (R211).
   pub fn push_held_boxes(
     &self,
     batch: &mut TexturedBatch,
@@ -610,39 +730,36 @@ impl EntityModel {
     boxes: &[Aabb],
     tiles: [u32; 6],
     light: (f32, f32),
-    swing: f64,
+    (side, swing): (MainHand, f64),
   ) {
-    let axes = view_basis(cam);
-    let angle = swing * HAND_SWING_TURNS * std::f64::consts::FRAC_PI_2;
+    let axes = hand_axes(cam, side);
+    let field = hand_field(cam);
     for cell in boxes {
-      let min = held_point(cell.min);
-      let max = held_point(cell.max);
-      let corners = view_box(min, max, ARM_PIVOT, angle);
-      let world = corners.map(|c| to_view(axes, cam.eye, c));
+      let corners = held_block_corners(cell.min, cell.max, swing);
+      let world = corners.map(|c| hand_to_world(axes, cam.eye, field, c));
       batch.push_cell_box(world, *cell, tiles, light, HELD_TINT);
     }
   }
 
   /// Adds a held item's extruded model to `batch` (R161). The item is held
   /// with the first-person display of a flat item (spec 13.2.5), which a
-  /// handheld tool uses too. The swing turns it with the arm.
+  /// handheld tool uses too, about `HELD_ANCHOR`, and drawn at the fixed
+  /// hand field (spec 5917, R215). `side` is the hand holding it (R211).
   pub fn push_held_model(
     &self,
     batch: &mut TexturedBatch,
     cam: &Camera,
+    side: MainHand,
     model: &ItemModel,
     light: (f32, f32),
     swing: f64,
   ) {
-    let axes = view_basis(cam);
-    let angle = swing * HAND_SWING_TURNS * std::f64::consts::FRAC_PI_2;
+    let axes = hand_axes(cam, side);
+    let field = hand_field(cam);
     for tri in model.triangles() {
       let corners = tri.corners.map(|p| {
-        let m = FIRST_PERSON_FLAT.apply(p);
-        // The display frame has z toward the viewer, the view frame away.
-        let view = Vec3::new(m.x, m.y, -m.z) + HELD_ANCHOR;
-        let swung = rot_x(view - ARM_PIVOT, angle) + ARM_PIVOT;
-        to_view(axes, cam.eye, swung)
+        let hand = held_point(&FIRST_PERSON_FLAT, swing, p);
+        hand_to_world(axes, cam.eye, field, hand)
       });
       batch.push_triangle(TexturedTriangle {
         corners,
@@ -804,6 +921,31 @@ fn mob_colours(kind: MobKind) -> (Rgb, Rgb, Rgb) {
       Rgb::from_hex(0x2B_23_20),
       Rgb::from_hex(0x1F_1A_18),
     ),
+    // APPROX: a brown robe, skin head, and dark legs (R21, R430).
+    MobKind::Villager => (
+      Rgb::from_hex(0x6B_4A_2E),
+      Rgb::from_hex(0xC8_A2_7C),
+      Rgb::from_hex(0x3E_2C_1E),
+    ),
+    // APPROX: a grey coat, a paler head, and dark legs (R21, R433).
+    MobKind::Wolf => (
+      Rgb::from_hex(0xB8_B8_B8),
+      Rgb::from_hex(0xD8_D8_D8),
+      Rgb::from_hex(0x8A_8A_8A),
+    ),
+    // APPROX: a ginger tabby coat, a lighter head, and brown legs (R21,
+    // R433). The eleven cat variants of L3591 are a gap.
+    MobKind::Cat => (
+      Rgb::from_hex(0xD9_A0_5B),
+      Rgb::from_hex(0xE8_B8_78),
+      Rgb::from_hex(0x9A_6A_3A),
+    ),
+    // APPROX: a bay coat, a darker head, and dark legs (R21, R433).
+    MobKind::Horse => (
+      Rgb::from_hex(0x8B_5A_2B),
+      Rgb::from_hex(0x6B_44_23),
+      Rgb::from_hex(0x3E_2A_18),
+    ),
   }
 }
 
@@ -881,21 +1023,18 @@ fn armour_boxes(piece: ArmorPiece) -> &'static [(usize, f64)] {
 fn view_box(min: Vec3, max: Vec3, pivot: Vec3, pitch: f64) -> [Vec3; 8] {
   let mut corners = box_corners(Aabb::new(min, max));
   for c in corners.iter_mut() {
-    *c = rot_x(*c - pivot, pitch) + pivot;
+    *c = hand_turn(*c, pivot, pitch);
   }
   corners
 }
 
-/// The model-space point of cell point `p` on a held block, which spans
-/// `HELD_BLOCK_MIN` to `HELD_BLOCK_MAX` (R156, R183).
-fn held_point(p: Vec3) -> Vec3 {
-  let lo = HELD_BLOCK_MIN;
-  let hi = HELD_BLOCK_MAX;
-  Vec3::new(
-    lo.x + p.x * (hi.x - lo.x),
-    lo.y + p.y * (hi.y - lo.y),
-    lo.z + p.z * (hi.z - lo.z),
-  )
+/// The eight corners of the cell box `min` to `max` (in cell units) as a
+/// held block in the hand frame, placed by `FIRST_PERSON_BLOCK` and the
+/// swing (R156, R183, R215). The cell's middle is the model's middle.
+fn held_block_corners(min: Vec3, max: Vec3, swing: f64) -> [Vec3; 8] {
+  let centred = |p: Vec3| p - Vec3::new(0.5, 0.5, 0.5);
+  let cell = Aabb::new(centred(min), centred(max));
+  box_corners(cell).map(|c| held_point(&FIRST_PERSON_BLOCK, swing, c))
 }
 
 /// The eight corners of `aabb`, indexed by the bits of `FACES`.
@@ -918,10 +1057,31 @@ fn to_view(axes: Axes, eye: Vec3, p: Vec3) -> Vec3 {
   eye + axes.0 * p.z + axes.1 * p.x + axes.2 * p.y
 }
 
+/// The axes the first-person hand is built with (R211).
+///
+/// These are the camera's axes, with the right axis negated for a left
+/// hand. The negation mirrors the hand across the view's centre line, so
+/// a left hand is drawn on the left of the screen. The camera still
+/// projects the hand with its own axes.
+fn hand_axes(cam: &Camera, side: MainHand) -> Axes {
+  let (forward, right, up) = view_basis(cam);
+  match side {
+    MainHand::Right => (forward, right, up),
+    MainHand::Left => (forward, -right, up),
+  }
+}
+
 /// Rotates `v` about the X axis by `a` radians (the Y and Z plane).
 fn rot_x(v: Vec3, a: f64) -> Vec3 {
   let (s, c) = a.sin_cos();
   Vec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
+}
+
+/// Rotates `v` about the Y axis by `a` radians (the X and Z plane), for the
+/// yaw of the first-person arm (R212).
+fn rot_y(v: Vec3, a: f64) -> Vec3 {
+  let (s, c) = a.sin_cos();
+  Vec3::new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
 }
 
 /// Rotates `v` about the Z axis by `a` radians (the X and Y plane).
@@ -1054,24 +1214,36 @@ fn draw_box(batch: &mut FlatBatch, corners: &[Vec3; 8], colour: Rgb) -> u32 {
   count
 }
 
-/// Records the first-person arm as the skin's right arm, one flat quad per
-/// texel, swung by `angle` about the shoulder (R180). The view's axes turn
-/// the arm inside out, so the arm is reflected across its own box: its
-/// outer side then faces the right of the screen, as the player's right arm
-/// does. Returns the number of triangles recorded.
+/// Records the first-person arm from the skin: the right arm for a right
+/// hand and the left arm for a left hand (R211). Each texel is one flat
+/// quad, swung by `angle` about the shoulder (R180). The view's axes turn
+/// the right arm inside out, so that arm is reflected across its own box:
+/// its outer side then faces the right of the screen, as the player's
+/// right arm does. The left hand's axes already mirror its arm, so the
+/// left arm is not reflected (own choice, R211). Returns the number of
+/// triangles recorded.
 fn push_hand_skin(
   batch: &mut FlatBatch,
   cam: &Camera,
+  side: MainHand,
   skin: &Skin,
   angle: f64,
 ) -> u32 {
-  let axes = view_basis(cam);
+  let axes = hand_axes(cam, side);
+  let field = arm_field(cam);
   let mirror = ARM_MIN.x + ARM_MAX.x;
   let to_world = |p: Vec3| {
-    let flipped = Vec3::new(mirror - p.x, p.y, p.z);
-    to_view(axes, cam.eye, rot_x(flipped - ARM_PIVOT, angle) + ARM_PIVOT)
+    let flipped = match side {
+      MainHand::Right => Vec3::new(mirror - p.x, p.y, p.z),
+      MainHand::Left => p,
+    };
+    let turned = hand_turn(flipped, ARM_PIVOT, angle);
+    arm_to_world(axes, cam.eye, field, turned)
   };
-  let arm = PLAYER_SKIN_REGIONS[PART_RIGHT_ARM];
+  let arm = match side {
+    MainHand::Right => PLAYER_SKIN_REGIONS[PART_RIGHT_ARM],
+    MainHand::Left => PLAYER_SKIN_REGIONS[PART_LEFT_ARM],
+  };
   let base = push_texels(
     batch,
     skin,
@@ -1115,6 +1287,38 @@ mod tests {
   use crate::textured_items::{block_boxes, block_face_tiles};
   use haiku_content::{BlockKind, WoodType};
   use haiku_player::GameMode;
+
+  /// The plane of the arm's face at local x `x`, as a point on it and its
+  /// normal, taken through the arm's turn and the view of `side` (R211).
+  fn face_plane(cam: &Camera, side: MainHand, x: f64) -> (Vec3, Vec3) {
+    let axes = hand_axes(cam, side);
+    let field = arm_field(cam);
+    let at = |y: f64, z: f64| {
+      let p = Vec3::new(x, y, z);
+      let turned = hand_turn(p, ARM_PIVOT, hand_angle(0.0));
+      arm_to_world(axes, cam.eye, field, turned)
+    };
+    let origin = at(ARM_MIN.y, ARM_MIN.z);
+    let normal = (at(ARM_MAX.y, ARM_MIN.z) - origin)
+      .cross(at(ARM_MIN.y, ARM_MAX.z) - origin);
+    (origin, normal)
+  }
+
+  /// The colours of the triangles whose corners all lie on `plane`.
+  fn colours_on(batch: &FlatBatch, plane: (Vec3, Vec3)) -> Vec<Rgb> {
+    let (origin, normal) = plane;
+    let tolerance = 1e-6 * normal.length();
+    batch
+      .triangles()
+      .iter()
+      .filter(|t| {
+        t.corners
+          .iter()
+          .all(|c| ((*c - origin).dot(normal)).abs() < tolerance)
+      })
+      .map(|t| t.colour)
+      .collect()
+  }
 
   #[test]
   fn zero_yaw_faces_plus_z_and_right_is_minus_x() {
@@ -1312,19 +1516,16 @@ mod tests {
       far: 100.0,
     };
     let mut batch = FlatBatch::new();
-    model.draw_hand(&mut batch, &cam, None, 0.0);
-    // At yaw 0 the screen's right is -X: the outer side of the arm lies at
-    // X = -0.45 and its inner side at X = -0.2.
-    let colours_at = |x: f64| -> Vec<Rgb> {
-      batch
-        .triangles()
-        .iter()
-        .filter(|t| t.corners.iter().all(|c| (c.x - x).abs() < 1e-9))
-        .map(|t| t.colour)
-        .collect()
-    };
-    let outer = colours_at(-0.45);
-    let inner = colours_at(-0.2);
+    model.draw_hand(&mut batch, &cam, MainHand::Right, None, 0.0);
+    // The outer side of the arm is the box face at its outer x, and the
+    // inner side the face at its inner x, both taken through the arm's turn
+    // and the view (R211).
+    let (outer_plane, inner_plane) = (
+      face_plane(&cam, MainHand::Right, ARM_MAX.x),
+      face_plane(&cam, MainHand::Right, ARM_MIN.x),
+    );
+    let outer = colours_on(&batch, outer_plane);
+    let inner = colours_on(&batch, inner_plane);
     assert!(!outer.is_empty(), "the outer side of the arm is not drawn");
     assert!(!inner.is_empty(), "the inner side of the arm is not drawn");
     assert!(
@@ -1335,6 +1536,76 @@ mod tests {
       inner.iter().all(|c| c.g > c.r && c.g > c.b),
       "the inner side is not the skin's green"
     );
+  }
+
+  /// Own choice (R211): a left hand shows the left arm's outer side on
+  /// the left of the screen.
+  #[test]
+  fn the_left_hand_shows_its_outer_side_on_the_left() {
+    // The skin is green, except the outer side of the left arm, which is
+    // red. The outer layer is transparent.
+    let side = SKIN_SIDE as usize;
+    let mut texels = vec![0_u32; side * side];
+    for y in 48..64 {
+      for x in 32..48 {
+        texels[y * side + x] = 0xFF_00_E0_00;
+      }
+    }
+    for y in 52..64 {
+      for x in 40..44 {
+        texels[y * side + x] = 0xFF_E0_00_00;
+      }
+    }
+    let mut model = EntityModel::new(Content::get());
+    model.set_skin(Some(Skin::from_texels(texels)));
+    let cam = Camera {
+      eye: Vec3::ZERO,
+      yaw: 0.0,
+      pitch: 0.0,
+      roll: 0.0,
+      fov_y_degrees: 70.0,
+      near: 0.05,
+      far: 100.0,
+    };
+    let mut batch = FlatBatch::new();
+    model.draw_hand(&mut batch, &cam, MainHand::Left, None, 0.0);
+    // The outer side of the arm is the box face at its outer x, and the
+    // inner side the face at its inner x, both taken through the arm's turn
+    // and the view (R211).
+    let (outer_plane, inner_plane) = (
+      face_plane(&cam, MainHand::Left, ARM_MAX.x),
+      face_plane(&cam, MainHand::Left, ARM_MIN.x),
+    );
+    let outer = colours_on(&batch, outer_plane);
+    let inner = colours_on(&batch, inner_plane);
+    assert!(!outer.is_empty(), "the outer side of the arm is not drawn");
+    assert!(!inner.is_empty(), "the inner side of the arm is not drawn");
+    assert!(
+      outer.iter().all(|c| c.r > c.g && c.r > c.b),
+      "the outer side is not the skin's red"
+    );
+    assert!(
+      inner.iter().all(|c| c.g > c.r && c.g > c.b),
+      "the inner side is not the skin's green"
+    );
+  }
+
+  /// Own choice (R211): the left hand's basis is the right hand's with
+  /// the right axis negated, which mirrors the hand on the screen.
+  #[test]
+  fn the_left_hand_basis_is_the_right_hand_basis_with_right_negated() {
+    let cam = Camera {
+      eye: Vec3::ZERO,
+      yaw: 30.0,
+      pitch: 20.0,
+      roll: 5.0,
+      fov_y_degrees: 70.0,
+      near: 0.05,
+      far: 100.0,
+    };
+    let (forward, right, up) = view_basis(&cam);
+    assert_eq!(hand_axes(&cam, MainHand::Right), (forward, right, up));
+    assert_eq!(hand_axes(&cam, MainHand::Left), (forward, -right, up));
   }
 
   #[test]
@@ -1463,12 +1734,115 @@ mod tests {
       boxes,
       tiles,
       (15.0, 15.0),
-      0.0,
+      (MainHand::Right, 0.0),
     );
     assert_eq!(batch.triangles().len(), 12 * boxes.len());
     for (i, face) in batch.triangles().chunks(2).enumerate() {
       let tile = tiles[i % 6];
       assert!(face.iter().all(|t| t.tile == tile), "face {i} has tile");
     }
+  }
+
+  /// A camera at the origin facing +Z with a vertical field of `fov`.
+  fn hand_camera(fov: f32) -> Camera {
+    Camera {
+      eye: Vec3::ZERO,
+      yaw: 0.0,
+      pitch: 0.0,
+      roll: 0.0,
+      fov_y_degrees: fov,
+      near: 0.05,
+      far: 100.0,
+    }
+  }
+
+  /// Where the held flat item's model point `p` lands on the screen of
+  /// `cam`, as x and y over depth times the half tangent of the vertical
+  /// field (so x is the normalised x times the aspect).
+  fn held_on_screen(
+    cam: &Camera,
+    side: MainHand,
+    swing: f64,
+    p: Vec3,
+  ) -> (f64, f64) {
+    let axes = hand_axes(cam, side);
+    let hand = held_point(&FIRST_PERSON_FLAT, swing, p);
+    let world = hand_to_world(axes, cam.eye, hand_field(cam), hand);
+    let (forward, right, up) = view_basis(cam);
+    let v = world - cam.eye;
+    let t = (f64::from(cam.fov_y_degrees).to_radians() / 2.0).tan();
+    let depth = v.dot(forward);
+    (v.dot(right) / (depth * t), v.dot(up) / (depth * t))
+  }
+
+  #[test]
+  fn r215_the_held_item_keeps_its_place_on_screen_whatever_the_field() {
+    // The hand is drawn at a fixed 70 degree field (spec 5917).
+    let p = Vec3::new(0.3, -0.2, 0.02);
+    let at_70 = held_on_screen(&hand_camera(70.0), MainHand::Right, 0.0, p);
+    let wide = held_on_screen(&hand_camera(105.6), MainHand::Right, 0.0, p);
+    assert!((at_70.0 - wide.0).abs() < 1e-9, "{at_70:?} {wide:?}");
+    assert!((at_70.1 - wide.1).abs() < 1e-9, "{at_70:?} {wide:?}");
+  }
+
+  #[test]
+  fn r215_a_held_tool_at_rest_sits_low_on_the_right() {
+    let cam = hand_camera(70.0);
+    let (x, y) = held_on_screen(&cam, MainHand::Right, 0.0, Vec3::ZERO);
+    assert!(x > 0.5, "the item sits right of the middle, x {x}");
+    assert!(y < -0.4, "the item sits below the middle, y {y}");
+  }
+
+  #[test]
+  fn r215_the_swing_peak_brings_the_held_item_toward_the_middle() {
+    let cam = hand_camera(70.0);
+    let rest = held_on_screen(&cam, MainHand::Right, 0.0, Vec3::ZERO);
+    let peak = held_on_screen(&cam, MainHand::Right, 1.0, Vec3::ZERO);
+    assert!(peak.0 < rest.0 / 2.0, "rest {rest:?} peak {peak:?}");
+    assert!(peak.1 > rest.1, "rest {rest:?} peak {peak:?}");
+  }
+
+  #[test]
+  fn r215_the_left_hand_holds_its_item_on_the_left() {
+    let cam = hand_camera(70.0);
+    let right = held_on_screen(&cam, MainHand::Right, 0.0, Vec3::ZERO);
+    let left = held_on_screen(&cam, MainHand::Left, 0.0, Vec3::ZERO);
+    assert!((left.0 + right.0).abs() < 1e-9, "{left:?} {right:?}");
+    assert!((left.1 - right.1).abs() < 1e-9, "{left:?} {right:?}");
+  }
+
+  /// Where the middle of the arm's wrist lands on the screen of `cam` at
+  /// rest, as `held_on_screen` measures it.
+  fn wrist_on_screen(cam: &Camera) -> (f64, f64) {
+    let axes = hand_axes(cam, MainHand::Right);
+    let wrist = Vec3::new(
+      (ARM_MIN.x + ARM_MAX.x) / 2.0,
+      ARM_MIN.y,
+      (ARM_MIN.z + ARM_MAX.z) / 2.0,
+    );
+    let turned = hand_turn(wrist, ARM_PIVOT, hand_angle(0.0));
+    let world = arm_to_world(axes, cam.eye, arm_field(cam), turned);
+    let (forward, right, up) = view_basis(cam);
+    let v = world - cam.eye;
+    let t = (f64::from(cam.fov_y_degrees).to_radians() / 2.0).tan();
+    let depth = v.dot(forward);
+    (v.dot(right) / (depth * t), v.dot(up) / (depth * t))
+  }
+
+  #[test]
+  fn r216_the_arm_keeps_its_place_on_screen_whatever_the_field() {
+    let at_70 = wrist_on_screen(&hand_camera(70.0));
+    let wide = wrist_on_screen(&hand_camera(105.6));
+    assert!((at_70.0 - wide.0).abs() < 1e-9, "{at_70:?} {wide:?}");
+    assert!((at_70.1 - wide.1).abs() < 1e-9, "{at_70:?} {wide:?}");
+  }
+
+  #[test]
+  fn r216_the_wrist_sits_beside_the_hotbar_not_in_the_corner() {
+    // On a 16 by 9 screen the normalised x is the measure over the aspect.
+    let (x, y) = wrist_on_screen(&hand_camera(105.6));
+    let ndc_x = x / (16.0 / 9.0);
+    assert!(ndc_x > 0.1 && ndc_x < 0.4, "wrist x {ndc_x}");
+    assert!(y < -0.2, "the wrist sits low, y {y}");
   }
 }

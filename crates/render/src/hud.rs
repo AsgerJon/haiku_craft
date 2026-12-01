@@ -8,7 +8,9 @@
 use haiku_content::{ArmorMaterial, Content, EffectCategory, StatusEffect};
 use haiku_core::{Rgb, GLYPH_ADVANCE};
 use haiku_items::{Hand, PlayerInventory};
-use haiku_player::{EffectInstance, GameMode, Perspective, Player};
+use haiku_player::{
+  EffectInstance, GameMode, MainHand, Perspective, Player,
+};
 
 use crate::chat_line_view::ChatLineView;
 use crate::gui_painter::{text_span, GuiPainter, LINE_HEIGHT};
@@ -40,6 +42,10 @@ const ICON_INSET: i32 = 3;
 
 /// The side of the selected slot's highlight frame, 24 (L5563).
 const SELECT_FRAME: i32 = 24;
+
+/// The height of the selected slot's highlight picture, 23 (the vanilla
+/// picture is 24 by 23; the pack's picture is drawn to this size, R206).
+const SELECTION_HEIGHT: i32 = 23;
 
 /// The side of the off-hand slot background, 22 (own layout, R122).
 const OFFHAND_SIDE: i32 = 22;
@@ -315,11 +321,13 @@ const BLACK: Rgb = Rgb::from_hex(0x00_00_00);
 ///
 /// Elements that depend on the game mode follow 12.5.3: vitals and the
 /// experience bar show in Survival and Adventure only, and the hotbar
-/// is not drawn in Spectator, which shows its own menu.
+/// is not drawn in Spectator, which shows its own menu. `main_hand` sets
+/// the side of the off-hand slot (R211).
 pub(crate) fn draw(
   gui: &mut GuiPainter<'_>,
   scene: &Scene<'_>,
   hud: &HudState,
+  main_hand: MainHand,
 ) {
   let (cw, ch) = gui.canvas();
   let player = scene.player;
@@ -330,7 +338,7 @@ pub(crate) fn draw(
   let hb_x = (cw - HOTBAR_WIDTH) / 2;
   let hb_y = ch - HOTBAR_HEIGHT;
   if mode != GameMode::Spectator {
-    hotbar(gui, hb_x, hb_y, player);
+    hotbar(gui, hb_x, hb_y, player, main_hand);
   }
   if survival_like {
     experience(gui, hb_x, hb_y, player);
@@ -355,10 +363,19 @@ pub(crate) fn draw(
 }
 
 /// The hotbar: background, nine slots with their items, the selected
-/// frame, and the off-hand slot when it holds an item.
-fn hotbar(gui: &mut GuiPainter<'_>, hb_x: i32, hb_y: i32, player: &Player) {
+/// frame, and the off-hand slot when it holds an item. The off-hand slot
+/// sits on the side opposite `main_hand` (R211).
+fn hotbar(
+  gui: &mut GuiPainter<'_>,
+  hb_x: i32,
+  hb_y: i32,
+  player: &Player,
+  main_hand: MainHand,
+) {
   match gui.ui_sprite(UiSprite::Hotbar) {
-    Some(image) => gui.blit(hb_x, hb_y, image),
+    Some(image) => {
+      gui.blit_fit(hb_x, hb_y, image, HOTBAR_WIDTH, HOTBAR_HEIGHT)
+    }
     None => gui.fill((hb_x, hb_y, HOTBAR_WIDTH, HOTBAR_HEIGHT), HOTBAR_FILL),
   }
   let inv = &player.inventory;
@@ -374,8 +391,9 @@ fn hotbar(gui: &mut GuiPainter<'_>, hb_x: i32, hb_y: i32, player: &Player) {
       let fy = hb_y + ICON_INSET + 8 - SELECT_FRAME / 2;
       match gui.ui_sprite(UiSprite::HotbarSelection) {
         Some(image) => {
-          let (w, h) = (image.width() as i32, image.height() as i32);
-          gui.blit(sx + 8 - w / 2, hb_y + ICON_INSET + 8 - h / 2, image);
+          let (w, h) = (SELECT_FRAME, SELECTION_HEIGHT);
+          let (x, y) = (sx + 8 - w / 2, hb_y + ICON_INSET + 8 - h / 2);
+          gui.blit_fit(x, y, image, w, h);
         }
         None => {
           frame_outline(
@@ -388,7 +406,12 @@ fn hotbar(gui: &mut GuiPainter<'_>, hb_x: i32, hb_y: i32, player: &Player) {
     }
   }
   if let Some(stack) = inv.hand(Hand::Off) {
-    let ox = hb_x - OFFHAND_GAP;
+    // Own placement (R211): with the main hand on the left, the off-hand
+    // slot mirrors its right-hand place about the centre of the hotbar.
+    let ox = match main_hand {
+      MainHand::Right => hb_x - OFFHAND_GAP,
+      MainHand::Left => hb_x + HOTBAR_WIDTH + OFFHAND_GAP - OFFHAND_SIDE,
+    };
     gui.fill((ox, hb_y, OFFHAND_SIDE, OFFHAND_SIDE), HOTBAR_FILL);
     gui.item(ox + 3, hb_y + 3, stack);
   }
@@ -417,13 +440,18 @@ fn experience(
 ) {
   let y = hb_y - BAR_TOP_GAP - XP_BAR_HEIGHT;
   match gui.ui_sprite(UiSprite::ExperienceBack) {
-    Some(image) => gui.blit(hb_x, y, image),
+    Some(image) => {
+      gui.blit_fit(hb_x, y, image, HOTBAR_WIDTH, XP_BAR_HEIGHT)
+    }
     None => gui.fill((hb_x, y, HOTBAR_WIDTH, XP_BAR_HEIGHT), XP_TRACK_RGB),
   }
   let progress = player.experience.progress.clamp(0.0, 1.0);
   let filled = (HOTBAR_WIDTH as f32 * progress).round() as i32;
   match gui.ui_sprite(UiSprite::ExperienceFront) {
-    Some(image) => gui.blit_columns(hb_x, y, image, filled),
+    Some(image) => {
+      let (w, h) = (HOTBAR_WIDTH, XP_BAR_HEIGHT);
+      gui.blit_fit_columns(hb_x, y, image, w, h, filled);
+    }
     None => gui.fill((hb_x, y, filled, XP_BAR_HEIGHT), XP_RGB),
   }
   let level = player.experience.level;
@@ -461,7 +489,9 @@ fn vitals(
         (0, EMPTY_ICON_RGB)
       };
       match icon_picture(gui, ARMOUR_PICTURES, on) {
-        Some(image) => gui.blit(x, armour_y, image),
+        Some(image) => {
+          gui.blit_fit(x, armour_y, image, ICON_SIDE, ICON_SIDE);
+        }
         None => {
           sprite(gui, x, armour_y, &ARMOUR_MASK, colour, EMPTY_ICON_RGB, on);
         }
@@ -542,7 +572,9 @@ fn hearts(
         (0, CONTAINER_RGB)
       };
       match icon_picture(gui, HEART_PICTURES, on) {
-        Some(image) => gui.blit(heart_x, row_y, image),
+        Some(image) => {
+          gui.blit_fit(heart_x, row_y, image, ICON_SIDE, ICON_SIDE);
+        }
         None => {
           sprite(
             gui,
@@ -603,7 +635,9 @@ fn food(
       (0, EMPTY_ICON_RGB)
     };
     match icon_picture(gui, FOOD_PICTURES, on) {
-      Some(image) => gui.blit(icon_x, y + jitter, image),
+      Some(image) => {
+        gui.blit_fit(icon_x, y + jitter, image, ICON_SIDE, ICON_SIDE);
+      }
       None => sprite(
         gui,
         icon_x,
@@ -680,9 +714,9 @@ fn held_name(
 /// gives one.
 fn crosshair(gui: &mut GuiPainter<'_>, cw: i32, ch: i32) {
   if let Some(image) = gui.ui_sprite(UiSprite::Crosshair) {
-    let x0 = (cw - image.width() as i32) / 2;
-    let y0 = (ch - image.height() as i32) / 2;
-    gui.blit(x0, y0, image);
+    let x0 = (cw - CROSSHAIR_SIDE) / 2;
+    let y0 = (ch - CROSSHAIR_SIDE) / 2;
+    gui.blit_fit(x0, y0, image, CROSSHAIR_SIDE, CROSSHAIR_SIDE);
     return;
   }
   let x0 = (cw - CROSSHAIR_SIDE) / 2;

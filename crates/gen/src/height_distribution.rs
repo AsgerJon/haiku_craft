@@ -52,6 +52,14 @@ impl HeightDistribution {
       HeightDistribution::Triangular { lo, hi } => rng.triangular(lo, hi),
     }
   }
+
+  /// The lowest and the highest height of the range, both included.
+  pub(crate) fn bounds(self) -> (i32, i32) {
+    match self {
+      HeightDistribution::Uniform { lo, hi }
+      | HeightDistribution::Triangular { lo, hi } => (lo, hi),
+    }
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -98,5 +106,13 @@ mod tests {
       }
     }
     assert!(middle > edge, "middle {middle} against edges {edge}");
+  }
+
+  #[test]
+  fn r370_bounds_are_the_range_ends() {
+    let uniform = HeightDistribution::Uniform { lo: -3, hi: 5 };
+    let tri = HeightDistribution::Triangular { lo: -144, hi: 16 };
+    assert_eq!(uniform.bounds(), (-3, 5));
+    assert_eq!(tri.bounds(), (-144, 16));
   }
 }

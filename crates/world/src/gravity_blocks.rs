@@ -125,6 +125,59 @@ mod tests {
   }
 
   #[test]
+  fn r240_a_dragon_egg_falls_one_check_after_its_support_goes() {
+    let mut w = flat_world();
+    let p = BlockPos::new(0, SURFACE + 3, 0);
+    put_kind(&mut w, p.offset(Direction::Down), BlockKind::Dirt);
+    put_kind(&mut w, p, BlockKind::DragonEgg);
+    run(&mut w, 5);
+    assert_eq!(w.kind_at(p), Some(BlockKind::DragonEgg));
+    put_kind(&mut w, p.offset(Direction::Down), BlockKind::Air);
+    run(&mut w, 1);
+    assert_eq!(w.kind_at(p), Some(BlockKind::DragonEgg));
+    run(&mut w, 1);
+    assert_eq!(w.kind_at(p), Some(BlockKind::Air));
+  }
+
+  #[test]
+  fn r243_the_anvils_fall_one_check_after_their_support_goes() {
+    for kind in [
+      BlockKind::Anvil,
+      BlockKind::ChippedAnvil,
+      BlockKind::DamagedAnvil,
+    ] {
+      let mut w = flat_world();
+      let p = BlockPos::new(0, SURFACE + 3, 0);
+      put_kind(&mut w, p.offset(Direction::Down), BlockKind::Dirt);
+      put_kind(&mut w, p, kind);
+      run(&mut w, 5);
+      assert_eq!(w.kind_at(p), Some(kind), "{kind:?} rests on dirt");
+      put_kind(&mut w, p.offset(Direction::Down), BlockKind::Air);
+      run(&mut w, 1);
+      assert_eq!(w.kind_at(p), Some(kind), "{kind:?} waits one check");
+      run(&mut w, 1);
+      assert_eq!(w.kind_at(p), Some(BlockKind::Air), "{kind:?} falls");
+    }
+  }
+
+  #[test]
+  fn r241_suspicious_sand_and_gravel_fall_like_sand() {
+    for kind in [BlockKind::SuspiciousSand, BlockKind::SuspiciousGravel] {
+      let mut w = flat_world();
+      let p = BlockPos::new(0, SURFACE + 3, 0);
+      put_kind(&mut w, p.offset(Direction::Down), BlockKind::Dirt);
+      put_kind(&mut w, p, kind);
+      run(&mut w, 5);
+      assert_eq!(w.kind_at(p), Some(kind), "{kind:?} rests on dirt");
+      put_kind(&mut w, p.offset(Direction::Down), BlockKind::Air);
+      run(&mut w, 1);
+      assert_eq!(w.kind_at(p), Some(kind), "{kind:?} waits one check");
+      run(&mut w, 1);
+      assert_eq!(w.kind_at(p), Some(BlockKind::Air), "{kind:?} falls");
+    }
+  }
+
+  #[test]
   fn spec_5_4_2_snow_layers_and_fluids_are_free() {
     let mut w = flat_world();
     let p = BlockPos::new(0, SURFACE + 1, 0);

@@ -9,10 +9,10 @@ use haiku_content::{
   DamageSource, DamageType, FluidKind, ItemKind, ItemUse, MobKind,
   PropertyKey, ToolKind,
 };
-use haiku_core::{Aabb, BlockPos, DimensionType, Direction, Vec3};
+use haiku_core::{Aabb, BlockPos, DimensionType, Direction, Rng, Vec3};
 use haiku_items::{
-  BlockEntities, BlockEntity, Container, Furnace, Hand, ItemStack, Menu,
-  PlayerInventory,
+  counts_as_shelf, is_clear_middle, shelf_power, BlockEntities, BlockEntity,
+  BrewingStand, Container, Furnace, Hand, ItemStack, Menu, PlayerInventory,
 };
 use haiku_world::{
   BlockHit, Explosion, ExplosionInteraction, PlaceContext, SetBlockFlags,
@@ -21,6 +21,7 @@ use haiku_world::{
 
 use crate::body::Body;
 use crate::player_event::PlayerEvent;
+use crate::player_tick_context::PlayerTickContext;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -69,6 +70,9 @@ pub(crate) struct Interaction {
   pub menu: Option<Menu>,
   /// A bed blast for the caller to run like any explosion (L4104).
   pub blast: Option<Explosion>,
+  /// The slots of a shulker box just placed, for `use_on_block` to keep
+  /// as the box's block entity at the placed cell (R247).
+  pub placed_contents: Option<Vec<Option<ItemStack>>>,
 }
 
 // --------------------------------------------------------------------------
@@ -77,12 +81,16 @@ pub(crate) struct Interaction {
 
 /// Applies the block rules to a use on `hit` with the item in `hand`.
 ///
-/// Beds, containers, and the crafting table act first, since the block
-/// takes the use itself (Spec 9.16). Otherwise the held item's use rule
-/// applies. `body` is the player: its feet are where spilled stacks land
-/// and where a placed block may not lie, and its yaw and pitch give the
-/// facing of a placed block. `infinite` is the infinite materials
-/// ability (Spec 9.10): held consumables are then kept.
+/// Levers, buttons, repeaters, comparators, and the daylight detector
+/// act first (R301, R304, R306). Beds, containers, and the crafting table
+/// act next, since the block takes the use itself (Spec 9.16). Otherwise
+/// the held item's use rule applies. `ctx` gives the world, the block
+/// entities, and the
+/// enchantment seed of the tick. `body` is the player: its feet are
+/// where spilled stacks land and where a placed block may not lie, and
+/// its yaw and pitch give the facing of a placed block. `infinite` is
+/// the infinite materials ability (Spec 9.10): held consumables are then
+/// kept.
 ///
 /// # Panics
 ///
@@ -91,16 +99,36 @@ pub(crate) fn use_on_block(
   hit: BlockHit,
   hand: Hand,
   inv: &mut PlayerInventory,
-  blocks: &mut BlockEntities,
-  world: &mut World,
+  ctx: &mut PlayerTickContext<'_>,
   body: &Body,
   infinite: bool,
 ) -> Interaction {
-  let c = world.content();
-  let state = state_at(world, hit.pos);
+  let c = ctx.world.content();
+  let state = state_at(ctx.world, hit.pos);
   let mut out = Interaction::default();
-  out.applied = open_block(c, world, state, hit.pos, blocks, &mut out)
-    || held_rule(hit, hand, inv, world, body, infinite, &mut out);
+  // A lever or button takes the use first (Spec 5.7.2, R301), then a
+  // repeater or comparator (R304) and the daylight detector (R306).
+  out.applied = ctx.world.use_switch(hit.pos)
+    || ctx.world.use_diode(hit.pos)
+    || ctx.world.use_daylight_detector(hit.pos)
+    || open_block(
+      c,
+      ctx.world,
+      state,
+      hit.pos,
+      ctx.block_entities,
+      ctx.enchant_seed,
+      &mut out,
+    )
+    || frame_eye(hit, hand, inv, ctx.world, c, infinite)
+    || held_rule(hit, hand, inv, ctx, body, infinite, &mut out);
+  if let Some(slots) = out.placed_contents.take() {
+    let chest = Container::from_slots(slots);
+    ctx.block_entities.insert(
+      hit.pos.offset(hit.face),
+      BlockEntity::Chest(chest),
+    );
+  }
   out
 }
 
@@ -115,19 +143,46 @@ fn state_at(world: &World, pos: BlockPos) -> BlockStateId {
 
 /// Opens the screen or sleep request of a block the use lands on.
 ///
-/// Returns false for blocks that take no use of their own.
+/// Returns false for blocks that take no use of their own. An Enchanting
+/// Table opens with `seed` as its enchantment seed, and with the
+/// bookshelves around it counted (Spec 7.9.1, R334).
 fn open_block(
   c: &Content,
   world: &World,
   state: BlockStateId,
   pos: BlockPos,
   blocks: &mut BlockEntities,
+  seed: u64,
   out: &mut Interaction,
 ) -> bool {
   match c.blocks.kind_of(state) {
-    BlockKind::Chest => {
+    // The Trapped Chest and the Copper Chests open as the Chest does (R242).
+    kind if kind.is_chest() => {
       let halves = chest_halves(c, state, pos, blocks);
       out.menu = Some(Menu::chest(halves));
+    }
+    BlockKind::Barrel => {
+      // A barrel keeps its slots in the chest's container entity (R223).
+      if blocks.get(pos).is_none() {
+        blocks.insert(pos, BlockEntity::Chest(Container::new(CHEST_SLOTS)));
+      }
+      out.menu = Some(Menu::barrel(pos));
+    }
+    BlockKind::ShulkerBox | BlockKind::DyedShulkerBox(_) => {
+      // A shulker box keeps its slots in the chest's container entity
+      // (R237).
+      if blocks.get(pos).is_none() {
+        blocks.insert(pos, BlockEntity::Chest(Container::new(CHEST_SLOTS)));
+      }
+      out.menu = Some(Menu::shulker_box(pos));
+    }
+    // R307: a Dispenser, Dropper, or Crafter opens its 3 by 3 grid.
+    kind if kind.is_triggered_block() => {
+      grid_screen(kind, pos, blocks, out);
+    }
+    // R308: a Hopper opens its row of five slots.
+    BlockKind::Hopper => {
+      hopper_screen(pos, blocks, out);
     }
     BlockKind::Furnace => {
       furnace_screen(CookingStation::Furnace, pos, blocks, out);
@@ -138,11 +193,32 @@ fn open_block(
     BlockKind::Smoker => {
       furnace_screen(CookingStation::Smoker, pos, blocks, out);
     }
+    // R402: a Brewing Stand opens its bottles, ingredient, and fuel.
+    BlockKind::BrewingStand => {
+      brewing_screen(pos, blocks, out);
+    }
     BlockKind::CraftingTable => {
       out.menu = Some(Menu::crafting_table());
     }
     BlockKind::Stonecutter => {
       out.menu = Some(Menu::stonecutter());
+    }
+    BlockKind::EnchantingTable => {
+      let shelves = enchant_shelves(c, world, pos);
+      out.menu = Some(Menu::enchanting(shelves, seed));
+    }
+    BlockKind::Anvil | BlockKind::ChippedAnvil | BlockKind::DamagedAnvil => {
+      out.menu = Some(Menu::anvil(pos));
+    }
+    BlockKind::SmithingTable => {
+      out.menu = Some(Menu::smithing_table(pos));
+    }
+    // R403: a Grindstone and a Cartography Table open their screens.
+    BlockKind::Grindstone => {
+      out.menu = Some(Menu::grindstone());
+    }
+    BlockKind::CartographyTable => {
+      out.menu = Some(Menu::cartography_table());
     }
     BlockKind::Bed(_) => {
       if world.dimension == DimensionType::OVERWORLD {
@@ -166,9 +242,80 @@ fn furnace_screen(
   out: &mut Interaction,
 ) {
   if blocks.get(pos).is_none() {
-    blocks.insert(pos, BlockEntity::Furnace(Furnace::new(station)));
+    let furnace = Furnace::new(station);
+    blocks.insert(pos, BlockEntity::Furnace(Box::new(furnace)));
   }
   out.menu = Some(Menu::furnace(station, pos));
+}
+
+/// Opens the screen of the brewing stand at `pos`, adding an empty stand
+/// entity when the block has none (R402).
+fn brewing_screen(
+  pos: BlockPos,
+  blocks: &mut BlockEntities,
+  out: &mut Interaction,
+) {
+  if blocks.get(pos).is_none() {
+    let stand = BrewingStand::new();
+    blocks.insert(pos, BlockEntity::BrewingStand(Box::new(stand)));
+  }
+  out.menu = Some(Menu::brewing_stand(pos));
+}
+
+/// The bookshelf power of the Enchanting Table at `table` (Spec 7.9.1,
+/// L3073): the plain bookshelves of its ring whose middle cell is empty
+/// or replaceable, capped at 15 (`shelf_power`).
+///
+/// APPROX: a ring or middle cell in an unloaded chunk counts as no shelf
+/// and as no clear middle. The spec does not say what such a cell holds.
+/// This follows the explosion rule, which skips unloaded cells, so a
+/// table on the edge of the loaded chunks still opens its menu.
+fn enchant_shelves(c: &Content, world: &World, table: BlockPos) -> u8 {
+  shelf_power(
+    table,
+    |cell| {
+      world
+        .block(cell)
+        .is_some_and(|s| counts_as_shelf(c.blocks.kind_of(s)))
+    },
+    |cell| {
+      world
+        .block(cell)
+        .is_some_and(|s| is_clear_middle(c.blocks.info(s).flags))
+    },
+  )
+}
+
+/// Opens the screen of the Dispenser, Dropper, or Crafter `kind` at `pos`,
+/// adding its empty grid when the block has none (R307, as R159 does for
+/// a furnace).
+fn grid_screen(
+  kind: BlockKind,
+  pos: BlockPos,
+  blocks: &mut BlockEntities,
+  out: &mut Interaction,
+) {
+  if blocks.get(pos).is_none() {
+    let entity = BlockEntity::empty_for(kind)
+      .expect("a Dispenser, Dropper, or Crafter keeps a grid");
+    blocks.insert(pos, entity);
+  }
+  out.menu = Some(Menu::block_grid(kind, pos));
+}
+
+/// Opens the screen of the Hopper at `pos`, adding its empty store when the
+/// block has none (R308, as R159 does for a furnace).
+fn hopper_screen(
+  pos: BlockPos,
+  blocks: &mut BlockEntities,
+  out: &mut Interaction,
+) {
+  if blocks.get(pos).is_none() {
+    let entity = BlockEntity::empty_for(BlockKind::Hopper)
+      .expect("a hopper keeps a store");
+    blocks.insert(pos, entity);
+  }
+  out.menu = Some(Menu::hopper(pos));
 }
 
 /// The chest halves a screen shows, the left half first (L1741). A half
@@ -235,16 +382,42 @@ fn ccw(d: Direction) -> Direction {
   d.rotate_cw().rotate_cw().rotate_cw()
 }
 
+/// Puts a held Eye of Ender into the End Portal Frame at `hit` when the
+/// frame is empty (Spec 1.3.6, R392). The eye is used up unless the player
+/// has infinite materials. Returns true when the eye went in.
+fn frame_eye(
+  hit: BlockHit,
+  hand: Hand,
+  inv: &mut PlayerInventory,
+  world: &mut World,
+  c: &Content,
+  infinite: bool,
+) -> bool {
+  match inv.hand(hand) {
+    Some(stack) if stack.def(c).kind == ItemKind::EyeOfEnder => {}
+    _ => return false,
+  }
+  if !world.place_eye(hit.pos) {
+    return false;
+  }
+  if !infinite {
+    consume_held(inv, hand);
+  }
+  true
+}
+
 /// Applies the use rule of the held item to the block at `hit`.
 fn held_rule(
   hit: BlockHit,
   hand: Hand,
   inv: &mut PlayerInventory,
-  world: &mut World,
+  ctx: &mut PlayerTickContext<'_>,
   body: &Body,
   infinite: bool,
   out: &mut Interaction,
 ) -> bool {
+  let world = &mut *ctx.world;
+  let rng = &mut *ctx.rng;
   let c = world.content();
   let feet = body.pos;
   let (kind, rule) = match inv.hand(hand) {
@@ -252,23 +425,32 @@ fn held_rule(
     None => return false,
   };
   match rule {
-    ItemUse::ToolAction => tool_action(world, inv, hand, hit.pos, kind),
+    ItemUse::ToolAction => {
+      tool_action(world, inv, hand, hit.pos, kind, rng)
+    }
     ItemUse::FillBucket => {
       fill_bucket(world, inv, hand, hit.pos, feet, infinite, out)
     }
     ItemUse::EmptyBucket(fluid) => {
+      // Water evaporates in an ultrawarm dimension: the bucket empties
+      // and no block is placed (Spec 1.2.2 (L99), R249).
+      if fluid == FluidKind::Water && world.dimension.ultrawarm {
+        swap_bucket(world, inv, hand, infinite, feet, out);
+        return true;
+      }
       let block = match fluid {
         FluidKind::Water => BlockKind::Water,
         FluidKind::Lava => BlockKind::Lava,
       };
-      let placed = place_against(world, hit, block, body);
+      let placed = place_against(world, hit, block, body).is_some();
       if placed {
         swap_bucket(world, inv, hand, infinite, feet, out);
       }
       placed
     }
     ItemUse::PlacePowderSnow => {
-      let placed = place_against(world, hit, BlockKind::PowderSnow, body);
+      let placed =
+        place_against(world, hit, BlockKind::PowderSnow, body).is_some();
       if placed {
         swap_bucket(world, inv, hand, infinite, feet, out);
       }
@@ -279,14 +461,24 @@ fn held_rule(
       let Some(block) = block else {
         return false;
       };
+      // The contents are read before the stack may be consumed (R247).
+      let contents = inv.hand(hand).and_then(|s| s.contents.clone());
       let placed = place_against(world, hit, block, body);
-      if placed && !infinite {
+      if let Some(state) = placed {
+        out.placed_contents = contents;
+        out.events.push(PlayerEvent::BlockPlaced {
+          pos: hit.pos.offset(hit.face),
+          state,
+        });
+      }
+      if placed.is_some() && !infinite {
         consume_held(inv, hand);
       }
-      placed
+      placed.is_some()
     }
-    ItemUse::Ignite => ignite(hit, world, inv, hand, body, out),
+    ItemUse::Ignite => ignite(hit, world, inv, hand, body, out, rng),
     ItemUse::BoneMeal => bone_meal(world, inv, hand, hit.pos, infinite),
+    ItemUse::WaxOn => wax_on(world, inv, hand, hit.pos, infinite),
     ItemUse::SpawnEgg(mob) => spawn_egg(hit, mob, inv, hand, infinite, out),
     _ => false,
   }
@@ -300,6 +492,7 @@ fn tool_action(
   hand: Hand,
   pos: BlockPos,
   kind: ItemKind,
+  rng: &mut Rng,
 ) -> bool {
   let ItemKind::Tool(tool, _) = kind else {
     return false;
@@ -307,6 +500,11 @@ fn tool_action(
   let c = world.content();
   let state = state_at(world, pos);
   let from = c.blocks.kind_of(state);
+  // An axe takes the wax off copper, or else scrapes one stage (R421).
+  if tool == ToolKind::Axe && world.scrape_copper(pos) {
+    wear_held(c, inv, hand, TOOL_ACTION_WEAR, rng);
+    return true;
+  }
   let to = match tool {
     ToolKind::Axe => c.stripped(from),
     ToolKind::Hoe => c.tilled(from),
@@ -318,7 +516,7 @@ fn tool_action(
   };
   let next = convert(c, state, to);
   set_block(world, pos, next);
-  wear_held(c, inv, hand, TOOL_ACTION_WEAR);
+  wear_held(c, inv, hand, TOOL_ACTION_WEAR, rng);
   true
 }
 
@@ -378,12 +576,13 @@ fn fill_bucket(
 ///
 /// A refusal by `World::place_block` is an answer, not a fault: the
 /// rule then does not apply and the caller may try something else.
+/// Returns the state placed, or `None` when the placement is refused.
 fn place_against(
   world: &mut World,
   hit: BlockHit,
   block: BlockKind,
   body: &Body,
-) -> bool {
+) -> Option<BlockStateId> {
   let ctx = PlaceContext {
     block,
     pos: hit.pos.offset(hit.face),
@@ -395,7 +594,7 @@ fn place_against(
     sneaking: false,
     blockers: vec![player_box(body.pos)],
   };
-  world.place_block(&ctx).is_ok()
+  world.place_block(&ctx).ok()
 }
 
 /// Returns the empty bucket after a placement (Spec 9.16).
@@ -417,7 +616,8 @@ fn swap_bucket(
   give(c, inv, ItemStack::of(ItemKind::Bucket, 1, c), feet, out);
 }
 
-/// Lights TNT, or the cell in front of the clicked face (Spec 5.6.4).
+/// Lights TNT, an unlit candle, or the cell in front of the clicked face
+/// (Spec 5.6.4, L2277).
 fn ignite(
   hit: BlockHit,
   world: &mut World,
@@ -425,6 +625,7 @@ fn ignite(
   hand: Hand,
   body: &Body,
   out: &mut Interaction,
+  rng: &mut Rng,
 ) -> bool {
   let c = world.content();
   if c.blocks.kind_of(state_at(world, hit.pos)) == BlockKind::Tnt {
@@ -435,14 +636,43 @@ fn ignite(
     }
     set_block(world, hit.pos, BlockStateId::AIR);
     out.events.push(PlayerEvent::TntIgnited { pos: hit.pos });
-    wear_held(c, inv, hand, FLINT_WEAR);
+    wear_held(c, inv, hand, FLINT_WEAR, rng);
     return true;
   }
-  let lit = place_against(world, hit, BlockKind::Fire, body);
+  // A candle takes the flame on its wick, not a fire in front of it (R235).
+  if let Some(kindled) = lit_candle(c, state_at(world, hit.pos)) {
+    set_block(world, hit.pos, kindled);
+    wear_held(c, inv, hand, FLINT_WEAR, rng);
+    return true;
+  }
+  // The cell in front of the clicked face may be the opening of an
+  // Obsidian frame: lighting it needs no fire to stand there first
+  // (Spec 1.3.3 (L143), R249).
+  let front = hit.pos.offset(hit.face);
+  if world.light_portal(front).is_some() {
+    wear_held(c, inv, hand, FLINT_WEAR, rng);
+    return true;
+  }
+  let lit = place_against(world, hit, BlockKind::Fire, body).is_some();
   if lit {
-    wear_held(c, inv, hand, FLINT_WEAR);
+    wear_held(c, inv, hand, FLINT_WEAR, rng);
   }
   lit
+}
+
+/// The state of `state` with its wick lit, when it is an unlit candle, or
+/// None for any other state (L2277, R235). Water and wind putting a
+/// candle out are not built.
+fn lit_candle(c: &Content, state: BlockStateId) -> Option<BlockStateId> {
+  let candle = matches!(
+    c.blocks.kind_of(state),
+    BlockKind::Candle | BlockKind::DyedCandle(_)
+  );
+  if candle && c.blocks.value(state, PropertyKey::Lit) == Some(0) {
+    Some(c.blocks.with_value(state, PropertyKey::Lit, 1))
+  } else {
+    None
+  }
 }
 
 /// Applies bone meal to the block at `pos` (Spec 4.4.3 to 4.4.7).
@@ -456,6 +686,24 @@ fn bone_meal(
   infinite: bool,
 ) -> bool {
   if !world.apply_bone_meal(pos) {
+    return false;
+  }
+  if !infinite {
+    consume_held(inv, hand);
+  }
+  true
+}
+
+/// Waxes the copper block at `pos` with the honeycomb in hand (L4454;
+/// R421). The honeycomb is used up only when the world reports the wax.
+fn wax_on(
+  world: &mut World,
+  inv: &mut PlayerInventory,
+  hand: Hand,
+  pos: BlockPos,
+  infinite: bool,
+) -> bool {
+  if !world.apply_wax(pos) {
     return false;
   }
   if !infinite {
@@ -536,10 +784,11 @@ fn wear_held(
   inv: &mut PlayerInventory,
   hand: Hand,
   amount: u16,
+  rng: &mut Rng,
 ) {
   let slot = inv.hand_mut(hand);
   let stack = slot.as_mut().expect("the held item was read before use");
-  if stack.wear(amount, c) {
+  if stack.wear(amount, c, rng) {
     *slot = None;
   }
 }
@@ -631,15 +880,17 @@ mod tests {
       face: Direction::Up,
       point: Vec3::new(0.5, 11.0, 0.5),
     };
-    let out = use_on_block(
-      hit,
-      Hand::Main,
-      &mut inv,
-      &mut blocks,
-      &mut w,
-      &body,
-      false,
-    );
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
     assert!(out.applied, "the stairs were not placed");
     let cell = BlockPos::new(0, 11, 0);
     let state = w.block(cell).expect("the cell lies in a loaded chunk");
@@ -679,6 +930,18 @@ mod tests {
   }
 
   #[test]
+  fn r402_opening_a_brewing_stand_adds_an_empty_stand() {
+    let mut blocks = BlockEntities::new();
+    let pos = BlockPos::new(2, 64, 2);
+    let mut out = Interaction::default();
+    brewing_screen(pos, &mut blocks, &mut out);
+    assert!(matches!(blocks.get(pos), Some(BlockEntity::BrewingStand(_))));
+    let menu = out.menu.expect("the brewing stand screen opens");
+    assert_eq!(menu.kind, MenuKind::BrewingStand);
+    assert_eq!(menu.targets, vec![pos]);
+  }
+
+  #[test]
   fn opening_a_chest_with_no_entity_adds_an_empty_one() {
     let c = Content::get();
     let state = c.blocks.default_state(BlockKind::Chest);
@@ -686,6 +949,144 @@ mod tests {
     let pos = BlockPos::new(1, 64, 1);
     let halves = chest_halves(c, state, pos, &mut blocks);
     assert_eq!(halves, vec![pos]);
+    assert!(matches!(blocks.get(pos), Some(BlockEntity::Chest(_))));
+  }
+
+  #[test]
+  fn r223_right_click_on_a_barrel_opens_a_barrel_menu_with_its_slots() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = c.blocks.default_state(BlockKind::Barrel);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the barrel lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    let menu = out.menu.expect("a barrel opens a menu");
+    assert_eq!(menu.kind, MenuKind::Barrel);
+    assert_eq!(menu.targets, vec![pos]);
+    assert!(matches!(blocks.get(pos), Some(BlockEntity::Chest(_))));
+  }
+
+  #[test]
+  fn r307_right_click_on_a_dispenser_opens_its_grid_and_adds_the_store() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = c.blocks.default_state(BlockKind::Dispenser);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the dispenser lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    let menu = out.menu.expect("a dispenser opens a menu");
+    assert_eq!(menu.kind, MenuKind::Dispenser);
+    assert_eq!(menu.targets, vec![pos]);
+    let Some(BlockEntity::Dispenser(grid)) = blocks.get(pos) else {
+      panic!("the dispenser adds its empty grid");
+    };
+    assert_eq!(grid.len(), 9, "a 3 by 3 grid");
+  }
+
+  #[test]
+  fn r308_right_click_on_a_hopper_opens_its_row_and_adds_the_store() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = c.blocks.default_state(BlockKind::Hopper);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the hopper lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    let menu = out.menu.expect("a hopper opens a menu");
+    assert_eq!(menu.kind, MenuKind::Hopper);
+    assert_eq!(menu.targets, vec![pos]);
+    let Some(BlockEntity::Hopper(hopper)) = blocks.get(pos) else {
+      panic!("the hopper adds its empty store");
+    };
+    assert_eq!(hopper.store().len(), 5, "one row of five");
+  }
+
+  #[test]
+  fn r237_right_click_on_a_shulker_box_opens_a_shulker_menu() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = c.blocks.default_state(BlockKind::ShulkerBox);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the shulker box lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    let menu = out.menu.expect("a shulker box opens a menu");
+    assert_eq!(menu.kind, MenuKind::ShulkerBox);
+    assert_eq!(menu.targets, vec![pos]);
     assert!(matches!(blocks.get(pos), Some(BlockEntity::Chest(_))));
   }
 
@@ -705,17 +1106,221 @@ mod tests {
       face: Direction::Up,
       point: Vec3::new(0.5, 11.0, 0.5),
     };
-    let out = use_on_block(
-      hit,
-      Hand::Main,
-      &mut inv,
-      &mut blocks,
-      &mut w,
-      &body,
-      false,
-    );
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
     let menu = out.menu.expect("a stonecutter opens a menu");
     assert_eq!(menu.kind, MenuKind::Stonecutter);
+  }
+
+  #[test]
+  fn r334_right_click_on_an_enchanting_table_opens_its_menu() {
+    // [L5525] the table opens its menu, and takes the session's seed.
+    let c = Content::get();
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = c.blocks.default_state(BlockKind::EnchantingTable);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the table lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 9,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    assert!(out.applied, "the table takes the use itself");
+    let menu = out.menu.expect("an enchanting table opens a menu");
+    assert_eq!(menu.kind, MenuKind::EnchantingTable);
+    assert_eq!(menu.enchant_seed(), Some(9), "the table takes the seed");
+  }
+
+  #[test]
+  fn r334_only_plain_bookshelves_with_a_clear_middle_are_counted() {
+    // [L3073] the ring two blocks out at the table's height or one up,
+    // with the middle cell empty. A Chiseled Bookshelf does not count.
+    let c = Content::get();
+    let mut w = floor_world();
+    let shelf = c.blocks.default_state(BlockKind::Bookshelf);
+    let chiseled = c.blocks.default_state(BlockKind::ChiseledBookshelf);
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    let table_state = c.blocks.default_state(BlockKind::EnchantingTable);
+    let table = BlockPos::new(4, 11, 4);
+    // Counted: the middle cells (5, 11, 4) and (3, 11, 3) are air.
+    // Not counted: the chiseled shelf, and the shelf at (4, 11, 2),
+    // whose middle cell (4, 11, 3) is stone.
+    let cells = [
+      (table, table_state),
+      (BlockPos::new(6, 11, 4), shelf),
+      (BlockPos::new(2, 11, 2), shelf),
+      (BlockPos::new(4, 11, 6), chiseled),
+      (BlockPos::new(4, 11, 2), shelf),
+      (BlockPos::new(4, 11, 3), stone),
+    ];
+    for (cell, state) in cells {
+      w.set_block(cell, state, SetBlockFlags::RAW)
+        .expect("the cell lies in a loaded chunk");
+    }
+    assert_eq!(enchant_shelves(c, &w, table), 2);
+  }
+
+  #[test]
+  fn r334_ring_cells_in_unloaded_chunks_count_as_no_shelf() {
+    // [L3073] with APPROX: the ring cells at x = -2 and x = -1 lie in
+    // the unloaded chunk to the west, so they are no shelf. The shelf at
+    // (2, 10, 0) lies in the loaded chunk and counts.
+    let c = Content::get();
+    let mut w = floor_world();
+    let shelf = c.blocks.default_state(BlockKind::Bookshelf);
+    let table_state = c.blocks.default_state(BlockKind::EnchantingTable);
+    let table = BlockPos::new(0, 10, 0);
+    w.set_block(table, table_state, SetBlockFlags::RAW)
+      .expect("the table lies in a loaded chunk");
+    w.set_block(BlockPos::new(2, 10, 0), shelf, SetBlockFlags::RAW)
+      .expect("the shelf lies in a loaded chunk");
+    assert_eq!(enchant_shelves(c, &w, table), 1);
+  }
+
+  /// A shulker box stack holding one bone stack in slot 5.
+  fn loaded_box(c: &Content) -> (ItemStack, Vec<Option<ItemStack>>) {
+    let mut slots = vec![None; 27];
+    slots[5] = Some(ItemStack::of(ItemKind::Bone, 4, c));
+    let item = ItemStack::of(ItemKind::Block(BlockKind::ShulkerBox), 1, c);
+    (item.with_contents(slots.clone(), c), slots)
+  }
+
+  /// A right-click on the floor's top face with the box in the main hand.
+  fn place_box(
+    inv: &mut PlayerInventory,
+    blocks: &mut BlockEntities,
+    w: &mut World,
+    infinite: bool,
+  ) -> bool {
+    let hit = BlockHit {
+      pos: BlockPos::new(0, 10, 0),
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: w,
+      block_entities: blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out = use_on_block(hit, Hand::Main, inv, &mut ctx, &body, infinite);
+    out.applied
+  }
+
+  #[test]
+  fn r247_placing_a_box_with_contents_restores_them() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let mut inv = PlayerInventory::new();
+    let (item, slots) = loaded_box(c);
+    *inv.hand_mut(Hand::Main) = Some(item);
+    let mut blocks = BlockEntities::new();
+    assert!(place_box(&mut inv, &mut blocks, &mut w, false));
+    let cell = BlockPos::new(0, 11, 0);
+    let Some(BlockEntity::Chest(chest)) = blocks.get(cell) else {
+      panic!("the placed box has no block entity");
+    };
+    assert_eq!(chest.clone().into_slots(), slots);
+    assert!(inv.hand(Hand::Main).is_none(), "the held box is used up");
+  }
+
+  #[test]
+  fn r247_infinite_placement_copies_the_contents_and_keeps_the_box() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let mut inv = PlayerInventory::new();
+    let (item, slots) = loaded_box(c);
+    *inv.hand_mut(Hand::Main) = Some(item.clone());
+    let mut blocks = BlockEntities::new();
+    assert!(place_box(&mut inv, &mut blocks, &mut w, true));
+    assert_eq!(inv.hand(Hand::Main), Some(&item), "the box is kept");
+    let cell = BlockPos::new(0, 11, 0);
+    let Some(BlockEntity::Chest(chest)) = blocks.get(cell) else {
+      panic!("the placed box has no block entity");
+    };
+    assert_eq!(chest.clone().into_slots(), slots);
+  }
+
+  /// A right-click on the frame at (0, 10, 0) with `count` eyes in the
+  /// main hand; returns the eyes left in hand and whether one went in.
+  fn use_eye(count: u8, infinite: bool) -> (Option<u8>, bool) {
+    let c = Content::get();
+    let mut w = floor_world();
+    let frame = BlockPos::new(0, 10, 0);
+    let state = c.blocks.default_state(BlockKind::EndPortalFrame);
+    w.set_block(frame, state, SetBlockFlags::RAW)
+      .expect("the frame lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let eyes = ItemStack::of(ItemKind::EyeOfEnder, count, c);
+    *inv.hand_mut(Hand::Main) = Some(eyes);
+    let hit = BlockHit {
+      pos: frame,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let went_in = frame_eye(hit, Hand::Main, &mut inv, &mut w, c, infinite);
+    let left = inv.hand(Hand::Main).map(|s| s.count);
+    (left, went_in)
+  }
+
+  #[test]
+  fn r392_an_eye_fills_an_end_portal_frame_and_is_used_up() {
+    let (left, went_in) = use_eye(2, false);
+    assert!(went_in, "the eye goes into the empty frame");
+    assert_eq!(left, Some(1), "one eye of two is used up");
+  }
+
+  #[test]
+  fn r392_infinite_materials_keep_the_eye_in_hand() {
+    let (left, went_in) = use_eye(2, true);
+    assert!(went_in, "the eye goes into the empty frame");
+    assert_eq!(left, Some(2), "the eye stays in hand");
+  }
+
+  #[test]
+  fn r392_a_held_eye_on_a_stone_block_does_nothing() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let mut inv = PlayerInventory::new();
+    let eyes = ItemStack::of(ItemKind::EyeOfEnder, 1, c);
+    *inv.hand_mut(Hand::Main) = Some(eyes);
+    let hit = BlockHit {
+      pos: BlockPos::new(0, 10, 0),
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let went_in = frame_eye(hit, Hand::Main, &mut inv, &mut w, c, false);
+    assert!(!went_in, "stone is not a frame");
+    let left = inv.hand(Hand::Main).map(|s| s.count);
+    assert_eq!(left, Some(1), "the eye is kept");
   }
 
   #[test]

@@ -13,7 +13,7 @@ use haiku_world::World;
 
 use crate::display_pose::GROUND_FLAT;
 use crate::texture_atlas::TextureAtlas;
-use crate::texture_id::TextureId;
+use crate::texture_id::{Front, TextureId};
 use crate::textured_batch::{box_corners, TexturedBatch};
 use crate::textured_triangle::TexturedTriangle;
 
@@ -147,7 +147,13 @@ pub(crate) fn push_crack(
 /// The atlas tiles of the six faces of `block`, in the order the batch
 /// takes them: Up, Down, North, South, West, East (R156).
 pub(crate) fn block_face_tiles(block: BlockId) -> [u32; 6] {
-  FACES.map(|f| TextureId::for_face(block, f, None).index() as u32)
+  FACES.map(|f| {
+    let front = Front {
+      direction: Direction::North,
+      lit: false,
+    };
+    TextureId::for_oriented(block, f, None, Some(front)).index() as u32
+  })
 }
 
 /// The block and sky light of cell `pos`, from 0 to 15. A cell that is
@@ -191,8 +197,10 @@ fn turn_y(p: Vec3, centre: Vec3, angle: f64) -> Vec3 {
 }
 
 /// Whether a block model is drawn as boxes with its face tiles: a full
-/// cube, a column, a fluid, a slab, or stairs. Other models, such as
-/// torches, are drawn as their item sprite (R167, R183).
+/// cube, a column, a fluid, a slab, stairs, or a shulker box. Other models,
+/// such as torches, are drawn as their item sprite (R167, R183). A shulker
+/// box is a code-made model, not a flat picture (L6093), so its item is a
+/// cube (R248).
 pub(crate) fn is_box_model(model: BlockModel) -> bool {
   matches!(
     model,
@@ -201,6 +209,7 @@ pub(crate) fn is_box_model(model: BlockModel) -> bool {
       | BlockModel::Fluid
       | BlockModel::Slab
       | BlockModel::Stairs
+      | BlockModel::ShulkerBox
   )
 }
 
@@ -263,6 +272,14 @@ mod tests {
     assert!(is_box_model(content.blocks.def(stairs).model));
     assert!(!is_box_model(content.blocks.def(torch).model));
     assert!(block_boxes(content, stairs).len() > 1);
+  }
+
+  #[test]
+  fn r248_a_shulker_box_is_drawn_as_one_cube() {
+    let content = Content::get();
+    let shulker = content.blocks.id(BlockKind::ShulkerBox);
+    assert!(is_box_model(content.blocks.def(shulker).model));
+    assert_eq!(block_boxes(content, shulker), &[UNIT_BOX]);
   }
 
   #[test]

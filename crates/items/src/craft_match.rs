@@ -18,7 +18,7 @@ use crate::ItemStack;
 
 /// The recipe a crafting grid holds and what one craft yields (Spec
 /// 7.2.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CraftMatch {
   /// The matched recipe.
   pub recipe: RecipeId,

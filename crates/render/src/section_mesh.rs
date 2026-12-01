@@ -6,8 +6,9 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::RenderLayer;
-use haiku_core::SectionPos;
+use haiku_core::{BlockPos, SectionPos};
 
+use crate::lod::Lod;
 use crate::vertex::Vertex;
 
 // --------------------------------------------------------------------------
@@ -31,9 +32,14 @@ const CORNERS: usize = 3;
 pub struct SectionMesh {
   pos: SectionPos,
   revision: u32,
+  /// The level of detail the mesh was built at (R365).
+  lod: Lod,
   solid: Vec<Vertex>,
   cutout: Vec<Vertex>,
   translucent: Vec<Vertex>,
+  /// The chests and shulker boxes of the section, whose lids are drawn
+  /// apart from the mesh (R223, R237).
+  chests: Vec<BlockPos>,
 }
 
 // --------------------------------------------------------------------------
@@ -41,7 +47,7 @@ pub struct SectionMesh {
 // --------------------------------------------------------------------------
 
 impl SectionMesh {
-  /// Groups finished vertices of section `pos` by layer.
+  /// Groups finished vertices of section `pos` by layer, built at `lod`.
   ///
   /// # Panics
   ///
@@ -49,9 +55,11 @@ impl SectionMesh {
   pub fn new(
     pos: SectionPos,
     revision: u32,
+    lod: Lod,
     solid: Vec<Vertex>,
     cutout: Vec<Vertex>,
     translucent: Vec<Vertex>,
+    chests: Vec<BlockPos>,
   ) -> SectionMesh {
     for (name, layer) in [
       ("solid", &solid),
@@ -67,10 +75,23 @@ impl SectionMesh {
     SectionMesh {
       pos,
       revision,
+      lod,
       solid,
       cutout,
       translucent,
+      chests,
     }
+  }
+
+  /// The level of detail this mesh was built at (R365).
+  pub fn lod(&self) -> Lod {
+    self.lod
+  }
+
+  /// The chests and shulker boxes in this section, by block position
+  /// (R223, R237).
+  pub fn chests(&self) -> &[BlockPos] {
+    &self.chests
   }
 
   /// The section this mesh belongs to.
@@ -102,6 +123,7 @@ impl SectionMesh {
     self.solid.is_empty()
       && self.cutout.is_empty()
       && self.translucent.is_empty()
+      && self.chests.is_empty()
   }
 }
 
@@ -129,7 +151,8 @@ mod tests {
   #[test]
   fn empty_mesh_has_no_triangles() {
     let pos = SectionPos { x: 1, y: 0, z: -1 };
-    let mesh = SectionMesh::new(pos, 3, vec![], vec![], vec![]);
+    let mesh =
+      SectionMesh::new(pos, 3, Lod::Near, vec![], vec![], vec![], vec![]);
     assert!(mesh.is_empty());
     assert_eq!(mesh.triangle_count(), 0);
     assert_eq!(mesh.revision(), 3);
@@ -139,7 +162,15 @@ mod tests {
   fn layers_are_kept_apart() {
     let pos = SectionPos { x: 0, y: 0, z: 0 };
     let solid = vec![corner(); 6];
-    let mesh = SectionMesh::new(pos, 0, solid, vec![], vec![corner(); 3]);
+    let mesh = SectionMesh::new(
+      pos,
+      0,
+      Lod::Near,
+      solid,
+      vec![],
+      vec![corner(); 3],
+      vec![],
+    );
     assert_eq!(mesh.layer(RenderLayer::Solid).len(), 6);
     assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 0);
     assert_eq!(mesh.layer(RenderLayer::Translucent).len(), 3);
@@ -151,6 +182,23 @@ mod tests {
   #[should_panic(expected = "not whole triangles")]
   fn partial_triangle_panics() {
     let pos = SectionPos { x: 0, y: 0, z: 0 };
-    SectionMesh::new(pos, 0, vec![corner(); 4], vec![], vec![]);
+    SectionMesh::new(
+      pos,
+      0,
+      Lod::Near,
+      vec![corner(); 4],
+      vec![],
+      vec![],
+      vec![],
+    );
+  }
+
+  #[test]
+  fn r365_a_mesh_keeps_the_level_it_was_built_at() {
+    let pos = SectionPos { x: 0, y: 0, z: 0 };
+    let far =
+      SectionMesh::new(pos, 2, Lod::Far, vec![], vec![], vec![], vec![]);
+    assert_eq!(far.lod(), Lod::Far);
+    assert_eq!(far.revision(), 2);
   }
 }

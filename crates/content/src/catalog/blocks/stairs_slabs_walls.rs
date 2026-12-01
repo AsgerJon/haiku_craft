@@ -1,7 +1,7 @@
-//! Spec 4.4.2 (L1595-L1601): expected rows 70.
+//! Spec 4.4.2 (L1595-L1601): expected rows 120.
 //!
-//! Kinds: `RockStairs(k)` for the 24 `RockKind::WITH_STAIRS`, `RockSlab(k)`
-//! for the 27 `RockKind::WITH_SLAB`, `RockWall(k)` for the 18
+//! Kinds: `RockStairs(k)` for the 42 `RockKind::WITH_STAIRS`, `RockSlab(k)`
+//! for the 45 `RockKind::WITH_SLAB`, `RockWall(k)` for the 32
 //! `RockKind::WITH_WALL`, and PetrifiedOakSlab (2 / 6, pickaxe (L1599)).
 //! Each copies its base row in stone_and_rock.rs (L1597-L1600) except the
 //! slab overrides of (L1599). Schemas
@@ -176,6 +176,17 @@ pub(crate) const STAIRS_SLABS_WALLS: &[BlockRow] = &[
     properties: PropertySpec::STAIRS,
     ..PICKAXE
   },
+  // [L1597][L1576] Smooth Quartz Stairs: base 2 / 6 (R219).
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::SmoothQuartz),
+    name: "smooth_quartz_stairs",
+    display_name: "Smooth Quartz Stairs",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
   // [L1597][L1584] Red Sandstone Stairs: base 0.8 / 0.8.
   BlockRow {
     kind: BlockKind::RockStairs(RockKind::RedSandstone),
@@ -291,6 +302,204 @@ pub(crate) const STAIRS_SLABS_WALLS: &[BlockRow] = &[
     kind: BlockKind::RockStairs(RockKind::TuffBricks),
     name: "tuff_brick_stairs",
     display_name: "Tuff Brick Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1581] Blackstone Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::Blackstone),
+    name: "blackstone_stairs",
+    display_name: "Blackstone Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1581] Polished Blackstone Stairs: base 2 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::PolishedBlackstone),
+    name: "polished_blackstone_stairs",
+    display_name: "Polished Blackstone Stairs",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1581] Polished Blackstone Brick Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::PolishedBlackstoneBricks),
+    name: "polished_blackstone_brick_stairs",
+    display_name: "Polished Blackstone Brick Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1583] End Stone Brick Stairs: base 3 / 9.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::EndStoneBricks),
+    name: "end_stone_brick_stairs",
+    display_name: "End Stone Brick Stairs",
+    hardness: 3.0,
+    resistance: 9.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1583] Purpur Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::PurpurBlock),
+    name: "purpur_stairs",
+    display_name: "Purpur Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1584] Quartz Stairs: base 0.8 / 0.8.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::QuartzBlock),
+    name: "quartz_stairs",
+    display_name: "Quartz Stairs",
+    hardness: 0.8,
+    resistance: 0.8,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Prismarine Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::Prismarine),
+    name: "prismarine_stairs",
+    display_name: "Prismarine Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Prismarine Brick Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::PrismarineBricks),
+    name: "prismarine_brick_stairs",
+    display_name: "Prismarine Brick Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Dark Prismarine Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::DarkPrismarine),
+    name: "dark_prismarine_stairs",
+    display_name: "Dark Prismarine Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Nether Brick Stairs: base 2 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::NetherBricks),
+    name: "nether_brick_stairs",
+    display_name: "Nether Brick Stairs",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Red Nether Brick Stairs: base 2 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::RedNetherBricks),
+    name: "red_nether_brick_stairs",
+    display_name: "Red Nether Brick Stairs",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Resin Brick Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::ResinBricks),
+    name: "resin_brick_stairs",
+    display_name: "Resin Brick Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Sulfur Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::Sulfur),
+    name: "sulfur_stairs",
+    display_name: "Sulfur Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Polished Sulfur Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::PolishedSulfur),
+    name: "polished_sulfur_stairs",
+    display_name: "Polished Sulfur Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Sulfur Brick Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::SulfurBricks),
+    name: "sulfur_brick_stairs",
+    display_name: "Sulfur Brick Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Cinnabar Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::Cinnabar),
+    name: "cinnabar_stairs",
+    display_name: "Cinnabar Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Polished Cinnabar Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::PolishedCinnabar),
+    name: "polished_cinnabar_stairs",
+    display_name: "Polished Cinnabar Stairs",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Stairs,
+    properties: PropertySpec::STAIRS,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Cinnabar Brick Stairs: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockStairs(RockKind::CinnabarBricks),
+    name: "cinnabar_brick_stairs",
+    display_name: "Cinnabar Brick Stairs",
     hardness: 1.5,
     resistance: 6.0,
     model: BlockModel::Stairs,
@@ -449,6 +658,18 @@ pub(crate) const STAIRS_SLABS_WALLS: &[BlockRow] = &[
     kind: BlockKind::RockSlab(RockKind::SmoothSandstone),
     name: "smooth_sandstone_slab",
     display_name: "Smooth Sandstone Slab",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1598][L1576] Smooth Quartz Slab: base 2 / 6 (R219).
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::SmoothQuartz),
+    name: "smooth_quartz_slab",
+    display_name: "Smooth Quartz Slab",
     hardness: 2.0,
     resistance: 6.0,
     model: BlockModel::Slab,
@@ -623,6 +844,239 @@ pub(crate) const STAIRS_SLABS_WALLS: &[BlockRow] = &[
     display_name: "Cut Red Sandstone Slab",
     hardness: 2.0,
     resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1599][L1581] Blackstone Slab: hardness 2 override (L1599);
+  // resistance 6 from the base Blackstone 1.5 / 6 (L1581).
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::Blackstone),
+    name: "blackstone_slab",
+    display_name: "Blackstone Slab",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1581] Polished Blackstone Slab: base 2 / 6.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::PolishedBlackstone),
+    name: "polished_blackstone_slab",
+    display_name: "Polished Blackstone Slab",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1599][L1581] Polished Blackstone Brick Slab: hardness 2 override
+  // (L1599); resistance 6 from the base Polished Blackstone Bricks
+  // 1.5 / 6 (L1581).
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::PolishedBlackstoneBricks),
+    name: "polished_blackstone_brick_slab",
+    display_name: "Polished Blackstone Brick Slab",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1583] End Stone Brick Slab: base 3 / 9.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::EndStoneBricks),
+    name: "end_stone_brick_slab",
+    display_name: "End Stone Brick Slab",
+    hardness: 3.0,
+    resistance: 9.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1599][L1583] Purpur Slab: hardness 2 override (L1599); resistance
+  // 6 from the base Purpur Block 1.5 / 6 (L1583).
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::PurpurBlock),
+    name: "purpur_slab",
+    display_name: "Purpur Slab",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1599][L1584] Quartz Slab: hardness 2 override (L1599); resistance
+  // 0.8 from the base Quartz Block (L1584).
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::QuartzBlock),
+    name: "quartz_slab",
+    display_name: "Quartz Slab",
+    hardness: 2.0,
+    resistance: 0.8,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Prismarine Slab: base 1.5 / 6. APPROX: the slab
+  // copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::Prismarine),
+    name: "prismarine_slab",
+    display_name: "Prismarine Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Prismarine Brick Slab: base 1.5 / 6. APPROX: the
+  // slab copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::PrismarineBricks),
+    name: "prismarine_brick_slab",
+    display_name: "Prismarine Brick Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Dark Prismarine Slab: base 1.5 / 6. APPROX: the
+  // slab copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::DarkPrismarine),
+    name: "dark_prismarine_slab",
+    display_name: "Dark Prismarine Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Nether Brick Slab: base 2 / 6. APPROX: the slab
+  // copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::NetherBricks),
+    name: "nether_brick_slab",
+    display_name: "Nether Brick Slab",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Red Nether Brick Slab: base 2 / 6. APPROX: the slab
+  // copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::RedNetherBricks),
+    name: "red_nether_brick_slab",
+    display_name: "Red Nether Brick Slab",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1585] Resin Brick Slab: base 1.5 / 6. APPROX: the slab
+  // copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::ResinBricks),
+    name: "resin_brick_slab",
+    display_name: "Resin Brick Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Sulfur Slab: base 1.5 / 6. APPROX: the slab copies
+  // the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::Sulfur),
+    name: "sulfur_slab",
+    display_name: "Sulfur Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Polished Sulfur Slab: base 1.5 / 6. APPROX: the slab
+  // copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::PolishedSulfur),
+    name: "polished_sulfur_slab",
+    display_name: "Polished Sulfur Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Sulfur Brick Slab: base 1.5 / 6. APPROX: the slab
+  // copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::SulfurBricks),
+    name: "sulfur_brick_slab",
+    display_name: "Sulfur Brick Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Cinnabar Slab: base 1.5 / 6. APPROX: the slab copies
+  // the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::Cinnabar),
+    name: "cinnabar_slab",
+    display_name: "Cinnabar Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Polished Cinnabar Slab: base 1.5 / 6. APPROX: the
+  // slab copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::PolishedCinnabar),
+    name: "polished_cinnabar_slab",
+    display_name: "Polished Cinnabar Slab",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Slab,
+    properties: PropertySpec::SLAB,
+    loot: BlockLoot::Slab,
+    ..PICKAXE
+  },
+  // [L1601][L1587] Cinnabar Brick Slab: base 1.5 / 6. APPROX: the slab
+  // copies the base; L1599 lists only the overrides.
+  BlockRow {
+    kind: BlockKind::RockSlab(RockKind::CinnabarBricks),
+    name: "cinnabar_brick_slab",
+    display_name: "Cinnabar Brick Slab",
+    hardness: 1.5,
+    resistance: 6.0,
     model: BlockModel::Slab,
     properties: PropertySpec::SLAB,
     loot: BlockLoot::Slab,
@@ -820,6 +1274,160 @@ pub(crate) const STAIRS_SLABS_WALLS: &[BlockRow] = &[
     kind: BlockKind::RockWall(RockKind::TuffBricks),
     name: "tuff_brick_wall",
     display_name: "Tuff Brick Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1581] Blackstone Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::Blackstone),
+    name: "blackstone_wall",
+    display_name: "Blackstone Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1581] Polished Blackstone Wall: base 2 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::PolishedBlackstone),
+    name: "polished_blackstone_wall",
+    display_name: "Polished Blackstone Wall",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1581] Polished Blackstone Brick Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::PolishedBlackstoneBricks),
+    name: "polished_blackstone_brick_wall",
+    display_name: "Polished Blackstone Brick Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1583] End Stone Brick Wall: base 3 / 9.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::EndStoneBricks),
+    name: "end_stone_brick_wall",
+    display_name: "End Stone Brick Wall",
+    hardness: 3.0,
+    resistance: 9.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1585] Prismarine Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::Prismarine),
+    name: "prismarine_wall",
+    display_name: "Prismarine Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1585] Nether Brick Wall: base 2 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::NetherBricks),
+    name: "nether_brick_wall",
+    display_name: "Nether Brick Wall",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1585] Red Nether Brick Wall: base 2 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::RedNetherBricks),
+    name: "red_nether_brick_wall",
+    display_name: "Red Nether Brick Wall",
+    hardness: 2.0,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1585] Resin Brick Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::ResinBricks),
+    name: "resin_brick_wall",
+    display_name: "Resin Brick Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1587] Sulfur Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::Sulfur),
+    name: "sulfur_wall",
+    display_name: "Sulfur Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1587] Polished Sulfur Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::PolishedSulfur),
+    name: "polished_sulfur_wall",
+    display_name: "Polished Sulfur Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1587] Sulfur Brick Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::SulfurBricks),
+    name: "sulfur_brick_wall",
+    display_name: "Sulfur Brick Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1587] Cinnabar Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::Cinnabar),
+    name: "cinnabar_wall",
+    display_name: "Cinnabar Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1587] Polished Cinnabar Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::PolishedCinnabar),
+    name: "polished_cinnabar_wall",
+    display_name: "Polished Cinnabar Wall",
+    hardness: 1.5,
+    resistance: 6.0,
+    model: BlockModel::Wall,
+    properties: PropertySpec::WALL,
+    ..PICKAXE
+  },
+  // [L1600][L1587] Cinnabar Brick Wall: base 1.5 / 6.
+  BlockRow {
+    kind: BlockKind::RockWall(RockKind::CinnabarBricks),
+    name: "cinnabar_brick_wall",
+    display_name: "Cinnabar Brick Wall",
     hardness: 1.5,
     resistance: 6.0,
     model: BlockModel::Wall,

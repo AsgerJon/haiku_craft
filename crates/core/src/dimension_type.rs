@@ -1,4 +1,5 @@
-//! DimensionType: Overworld environment (Spec 1.2.1).
+//! DimensionType: the rules of the Overworld, the Nether, and the End
+//! (Spec 1.2.1 to 1.2.3).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -37,8 +38,27 @@ pub struct DimensionType {
   /// The highest block light at which monsters may spawn.
   pub monster_block_light_limit: u8,
   /// The top of the uniform 0 to N draw that local brightness must
-  /// not exceed for a monster to spawn.
+  /// not exceed for a monster to spawn, or the fixed threshold when
+  /// `monster_light_fixed` is set. The Overworld's and the End's top is
+  /// 0 by the R362 ruling (APPROX; the spec gives 7 in the Overworld and
+  /// a fixed 15 in the End, Spec 1.7.2 (L300)).
   pub monster_light_max: u8,
+  /// Whether `monster_light_max` is a fixed threshold instead of the top
+  /// of a draw (the Nether's fixed 7, Spec 1.2.2 (L102)).
+  pub monster_light_fixed: bool,
+  /// Horizontal blocks of the Overworld that one block here stands for:
+  /// 1 in the Overworld, 8 in the Nether (Spec 1.2.2 (L96), 1.3.5).
+  pub coordinate_scale: f64,
+  /// Whether water evaporates when placed and lava flows fast (the
+  /// Nether, Spec 1.2.2 (L100)).
+  pub ultrawarm: bool,
+  /// Whether the day clock leaves the light and the sky alone (Spec
+  /// 1.2.2 (L94): time is fixed in the Nether).
+  pub fixed_time: bool,
+  /// Whether the sky is the End's fixed starry void: black sky, purple
+  /// fog, no sun, moon, clouds, or day cycle (Spec 1.8.3 [L324], 13.1.5
+  /// [L6030], R394).
+  pub end_sky: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -51,7 +71,9 @@ impl DimensionType {
   /// Spec 1.2.1 [L84-L87]: layers -64 to 319, sea level 63, sky,
   /// skylight, weather, no ceiling, ambient light 0, clouds at 192.33.
   /// Spec 1.7.2 [L299-L300]: monsters need block light 0, and local
-  /// brightness at most a uniform draw from 0 to 7.
+  /// brightness at most a uniform draw from 0 to 7. R362 (user ruling
+  /// R360 item 3): the draw top is 0 (APPROX, the ruling), so a monster
+  /// spawns only where its light level is 0.
   pub const OVERWORLD: DimensionType = DimensionType {
     heights: DimensionHeights::OVERWORLD,
     sea_level: 63,
@@ -61,7 +83,82 @@ impl DimensionType {
     ambient_light: 0.0,
     cloud_height: 192.33,
     monster_block_light_limit: 0,
+    monster_light_max: 0,
+    monster_light_fixed: false,
+    coordinate_scale: 1.0,
+    ultrawarm: false,
+    fixed_time: false,
+    end_sky: false,
+  };
+
+  /// The Nether.
+  ///
+  /// Spec 1.2.2 [L93-L102]: layers 0 to 255 with logical height 128, a
+  /// ceiling, no skylight, no weather, fixed time, coordinate scale 8,
+  /// lava sea at layer 32, ambient light 0.1, water evaporates, and
+  /// monsters spawn at light 7 or lower with block light ignored (a limit
+  /// of 15). It has no clouds; `cloud_height` is 0 and never read.
+  pub const NETHER: DimensionType = DimensionType {
+    heights: DimensionHeights::NETHER,
+    sea_level: 32,
+    has_skylight: false,
+    has_ceiling: true,
+    has_weather: false,
+    ambient_light: 0.1,
+    cloud_height: 0.0,
+    monster_block_light_limit: 15,
     monster_light_max: 7,
+    monster_light_fixed: true,
+    coordinate_scale: 8.0,
+    ultrawarm: true,
+    fixed_time: true,
+    end_sky: false,
+  };
+
+  /// The End.
+  ///
+  /// Spec 1.2.3 [L104-L111] and the table of 1.1.2 [L67]: layers 0 to
+  /// 255 with logical height 256 (the height is the R390 user ruling),
+  /// no ceiling, skylight without weather, fixed time, coordinate scale
+  /// 1, ambient light 0.25, sea level 0, and monsters with block light
+  /// limit 0. The monster top is 0 by the R362 ruling, extended to the
+  /// End by the R390 track note (APPROX; the spec gives a fixed 15 here,
+  /// Spec 1.7.2 (L300) and 8.2.3 (L3337)). Endermen are exempt from
+  /// that rule in the End; the exemption is not part of this type.
+  pub const END: DimensionType = DimensionType {
+    // Layers 0 to 255, logical height 256 (Spec 1.1.2 [L67]; R390).
+    heights: DimensionHeights::END,
+    // Sea level 0 (Spec 1.2.3 [L109]).
+    sea_level: 0,
+    // Skylight, but no weather (Spec 1.2.3 [L105]).
+    has_skylight: true,
+    // No ceiling (Spec 1.2.3 [L105]).
+    has_ceiling: false,
+    // No weather, though it has skylight (Spec 1.2.3 [L105], 1.5.1
+    // [L226]).
+    has_weather: false,
+    // Ambient light 0.25 (Spec 1.2.3 [L106], 13.1.3 [L6010]).
+    ambient_light: 0.25,
+    // APPROX: the spec gives no cloud layer for the End (1.8.3 [L324]).
+    // The Nether uses 0 the same way; the code never reads it.
+    cloud_height: 0.0,
+    // Block light limit 0 (Spec 1.2.3 [L111], 1.7.2 [L299]).
+    monster_block_light_limit: 0,
+    // APPROX: the R362 ruling, 0 in place of the spec's fixed 15
+    // (Spec 1.7.2 [L300]). Endermen are exempt in the End (R390).
+    monster_light_max: 0,
+    // The draw top is 0, not a fixed threshold (R362, APPROX).
+    monster_light_fixed: false,
+    // Coordinate scale 1 (Spec 1.2.3 [L107]).
+    coordinate_scale: 1.0,
+    // APPROX: the spec gives fast lava and evaporating water for the
+    // Nether only (1.2.2 [L100]), so the End is taken as not ultrawarm.
+    ultrawarm: false,
+    // Fixed time, no day-night cycle (Spec 1.2.3 [L105], 1.4.5 [L220]).
+    fixed_time: true,
+    // The End's sky is a fixed starry void (Spec 1.8.3 [L324], 13.1.5
+    // [L6030]), so the renderer draws it without the clock (R394).
+    end_sky: true,
   };
 }
 
@@ -110,12 +207,135 @@ mod tests {
   }
 
   #[test]
-  fn spec_1_7_2_overworld_spawn_light_draw_is_0_to_7() {
-    assert_eq!(DimensionType::OVERWORLD.monster_light_max, 7);
+  fn r362_overworld_monster_draw_top_is_0_by_ruling_not_spec_7() {
+    // The spec's draw is 0 to 7 (L300). The user ruled on R360 item 3
+    // that hostile mobs spawn only at light 0, so the top is 0 (R362).
+    let d = DimensionType::OVERWORLD;
+    assert_eq!(d.monster_light_max, 0);
+    assert!(!d.monster_light_fixed);
+  }
+
+  #[test]
+  fn spec_1_2_2_nether_is_0_to_255_with_a_ceiling_and_scale_8() {
+    let d = DimensionType::NETHER;
+    assert_eq!(d.heights, DimensionHeights::NETHER);
+    assert_eq!(d.sea_level, 32);
+    assert!(d.has_ceiling && !d.has_skylight && !d.has_weather);
+    assert_eq!(d.coordinate_scale, 8.0);
+    assert_eq!(d.ambient_light, 0.1);
+    assert!(d.ultrawarm && d.fixed_time);
+  }
+
+  #[test]
+  fn spec_1_2_2_nether_monsters_ignore_block_light_and_need_7() {
+    let d = DimensionType::NETHER;
+    assert_eq!(d.monster_block_light_limit, 15);
+    assert_eq!(d.monster_light_max, 7);
+    assert!(d.monster_light_fixed);
   }
 
   #[test]
   fn derive_class_is_not_copy_since_it_exceeds_32_bytes() {
     assert!(std::mem::size_of::<DimensionType>() > 32);
+  }
+
+  #[test]
+  fn r390_end_height_is_256_from_layer_0_to_255() {
+    // The user ruling R390 fixes the height at 256; Spec 1.1.2 [L67]
+    // gives the same 0 to 255 span with logical height 256.
+    let h = DimensionType::END.heights;
+    assert_eq!(h, DimensionHeights::END);
+    assert_eq!(h.height, 256);
+    assert_eq!(h.min_y, 0);
+    assert_eq!(h.max_y(), 255);
+    assert_eq!(h.logical_height, 256);
+  }
+
+  #[test]
+  fn r390_end_sky_and_light_match_spec_1_2_3() {
+    let d = DimensionType::END;
+    assert!(d.has_skylight);
+    assert!(!d.has_ceiling);
+    assert!(!d.has_weather);
+    assert!(d.fixed_time);
+    assert!(!d.ultrawarm);
+    assert_eq!(d.ambient_light, 0.25);
+    assert_eq!(d.coordinate_scale, 1.0);
+    assert_eq!(d.sea_level, 0);
+  }
+
+  #[test]
+  fn r390_end_monsters_need_block_light_0_and_draw_top_0_by_ruling() {
+    // The spec gives a fixed 15 in the End (L300); the R362 ruling sets
+    // the top to 0 (APPROX), and endermen are exempt in the End (R390).
+    let d = DimensionType::END;
+    assert_eq!(d.monster_block_light_limit, 0);
+    assert_eq!(d.monster_light_max, 0);
+    assert!(!d.monster_light_fixed);
+  }
+
+  #[test]
+  fn r390_overworld_and_nether_values_are_unchanged() {
+    // The literal values both types held before the End was added.
+    let overworld = DimensionType {
+      heights: DimensionHeights::OVERWORLD,
+      sea_level: 63,
+      has_skylight: true,
+      has_ceiling: false,
+      has_weather: true,
+      ambient_light: 0.0,
+      cloud_height: 192.33,
+      monster_block_light_limit: 0,
+      monster_light_max: 0,
+      monster_light_fixed: false,
+      coordinate_scale: 1.0,
+      ultrawarm: false,
+      fixed_time: false,
+      end_sky: false,
+    };
+    let nether = DimensionType {
+      heights: DimensionHeights::NETHER,
+      sea_level: 32,
+      has_skylight: false,
+      has_ceiling: true,
+      has_weather: false,
+      ambient_light: 0.1,
+      cloud_height: 0.0,
+      monster_block_light_limit: 15,
+      monster_light_max: 7,
+      monster_light_fixed: true,
+      coordinate_scale: 8.0,
+      ultrawarm: true,
+      fixed_time: true,
+      end_sky: false,
+    };
+    assert_eq!(DimensionType::OVERWORLD, overworld);
+    assert_eq!(DimensionType::NETHER, nether);
+  }
+
+  #[test]
+  fn r390_end_is_neither_the_overworld_nor_the_nether() {
+    assert_ne!(DimensionType::END, DimensionType::OVERWORLD);
+    assert_ne!(DimensionType::END, DimensionType::NETHER);
+  }
+
+  #[test]
+  fn r394_only_the_end_has_the_end_sky() {
+    // The End's sky is the fixed starry void (Spec 1.8.3 [L324]); the
+    // Overworld has the day sky and the Nether has no sky at all.
+    let end = DimensionType::END;
+    let overworld = DimensionType::OVERWORLD;
+    let nether = DimensionType::NETHER;
+    assert!(end.end_sky);
+    assert!(!overworld.end_sky);
+    assert!(!nether.end_sky);
+  }
+
+  #[test]
+  fn r394_the_end_sky_has_fixed_time_and_no_weather() {
+    // No day cycle (Spec 1.2.3 [L105], 1.4.5 [L220]) and no weather in
+    // the End, so the sky never reads a clock or rain (R394).
+    let d = DimensionType::END;
+    assert!(d.end_sky && d.fixed_time && !d.has_weather);
   }
 }

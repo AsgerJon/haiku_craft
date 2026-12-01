@@ -24,8 +24,8 @@ use crate::{
 /// One row per overworld biome (Spec 2.6.2, 8.2.5).
 pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
   // [L620] Plains: temperature 0.8, humidity 0.4, rain.
-  // Not representable (no MobKind): Horse, Donkey, Zombie Horse,
-  // Zombie Villager, Slime, Enderman, Witch.
+  // Not built: Horse (a MobKind since R433, but no list here yet),
+  // Donkey, Zombie Horse, Zombie Villager, Slime, Enderman, Witch.
   BiomeDef {
     biome: Biome::Plains,
     name: "plains",
@@ -107,8 +107,8 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     ],
   },
   // [L627] Forest: temperature 0.7, humidity 0.8, rain.
-  // Not representable (no MobKind): Wolf, Zombie Villager, Slime,
-  // Enderman, Witch.
+  // Not built: Wolf (a MobKind since R433, but no list here yet),
+  // Zombie Villager, Slime, Enderman, Witch.
   BiomeDef {
     biome: Biome::Forest,
     name: "forest",
@@ -273,8 +273,8 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     ],
   },
   // [L634] Taiga: temperature 0.25, humidity 0.8.
-  // Not representable (no MobKind): Wolf, Rabbit, Fox, Zombie Villager,
-  // Slime, Enderman, Witch.
+  // Not built: Wolf (a MobKind since R433, but no list here yet),
+  // Rabbit, Fox, Zombie Villager, Slime, Enderman, Witch.
   BiomeDef {
     biome: Biome::Taiga,
     name: "taiga",
@@ -464,8 +464,9 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     flowers: &[],
   },
   // [L624] Savanna: temperature 2.0, dry. Farm set, Zombie 90.
-  // Not representable (no MobKind): Horse, Donkey, Armadillo, Zombie
-  // Horse, Zombie Villager, Slime, Enderman, Witch.
+  // Not built: Horse (a MobKind since R433, but no list here yet),
+  // Donkey, Armadillo, Zombie Horse, Zombie Villager, Slime, Enderman,
+  // Witch.
   BiomeDef {
     biome: Biome::Savanna,
     name: "savanna",

@@ -10,7 +10,9 @@ use haiku_content::{
   BiomeDef, BlockKind, Content, MobDef, MobKind, SpawnCategory, SpawnEntry,
   SpawnRule, StateFlags,
 };
-use haiku_core::{BlockPos, ChunkPos, Rng, Vec3, CHUNK_WIDTH};
+use haiku_core::{
+  BlockPos, ChunkPos, DimensionType, Rng, Vec3, CHUNK_WIDTH,
+};
 use haiku_player::Player;
 use haiku_world::{
   Difficulty, GameRuleKey, GameRuleValue, HeightmapKind, World,
@@ -47,8 +49,10 @@ const MAX_PACK_SIZE: u32 = 4;
 /// The sky roll is uniform from 0 to 31, so 32 sides (L3337).
 const SKY_ROLL_SIDES: u32 = 32;
 
-/// Sky light under a thunderstorm is capped at this level (L3337).
-const THUNDER_SKY_CAP: u8 = 10;
+/// The sky darkening that spawning takes during a thunderstorm (Spec
+/// 1.7.2 (L300), the reading ruled on in R360 and R362). It replaces the
+/// sky cap of Spec 8.2.3 (L3337).
+const THUNDER_DARKENING: u8 = 10;
 
 /// Animals need a light above this level (L3339).
 const ANIMAL_LIGHT_ABOVE: u8 = 8;
@@ -330,44 +334,102 @@ fn placement_ok(
     return false;
   };
   match def.spawn_rule {
-    SpawnRule::MonsterLight => {
+    SpawnRule::MonsterLight | SpawnRule::EnderLight => {
       let flags = w.content().blocks.info(floor).flags;
-      flags.contains(StateFlags::SPAWNABLE_ON) && monster_light(w, at, rng)
+      let exempt = brightness_exempt(&w.dimension, def.spawn_rule);
+      flags.contains(StateFlags::SPAWNABLE_ON)
+        && monster_light(w, at, exempt, rng)
     }
     SpawnRule::Animal => {
       let grass = w.content().blocks.kind_of(floor) == BlockKind::GrassBlock;
       grass && animal_light(w, at)
     }
+    // No biome list names such a mob (R430), so reaching this arm means
+    // a spawn list was edited wrongly: fail loudly rather than refuse.
+    SpawnRule::Structure => {
+      panic!("{} is placed by structures, not natural spawning", def.name)
+    }
   }
 }
 
-/// The monster light rule at `at` (L3337).
-fn monster_light(w: &World, at: BlockPos, rng: &mut Rng) -> bool {
+/// The monster light rule at `at` (Spec 1.7.2 (L298 to L300), R362).
+///
+/// `exempt` lifts the light-level-0 requirement (R393), see
+/// `brightness_exempt`.
+fn monster_light(
+  w: &World,
+  at: BlockPos,
+  exempt: bool,
+  rng: &mut Rng,
+) -> bool {
   let (Some(sky), Some(block)) = (w.sky_light(at), w.block_light(at)) else {
     return false;
   };
+  let darkening = darkening_for(w.weather.thundering, w.sky_darkening());
   monster_light_passes(
     sky,
     block,
-    w.weather.thundering,
+    darkening,
     w.dimension.monster_block_light_limit,
-    w.dimension.monster_light_max,
+    (
+      w.dimension.monster_light_max,
+      w.dimension.monster_light_fixed,
+    ),
+    exempt,
     rng,
   )
 }
 
-/// The monster light rule on given light levels (L3337).
+/// Whether a mob under `rule` in `dimension` is exempt from the
+/// light-level-0 requirement of R362 (R393).
 ///
-/// Sky light must not exceed a roll from 0 to 31. Block light must not
-/// exceed the dimension's limit. The larger of sky light (capped at 10
-/// in a thunderstorm) and block light must not exceed a roll from 0 to
-/// the dimension's monster light maximum.
+/// Only the `EnderLight` rule in the End is exempt (user ruling R390
+/// item 2). The End is identified by its rules, since `World` holds a
+/// `DimensionType` and not a `DimensionId`. Sky light (Spec 1.7.2 L298)
+/// and block light (L299) still apply in the End.
+fn brightness_exempt(dimension: &DimensionType, rule: SpawnRule) -> bool {
+  rule == SpawnRule::EnderLight && *dimension == DimensionType::END
+}
+
+/// The sky darkening that spawning uses (Spec 1.7.2 (L300), R362).
+///
+/// A thunderstorm takes the darkening as 10. Otherwise the current
+/// darkening of Spec 1.4.5 (L221) applies.
+fn darkening_for(thundering: bool, darkening: u8) -> u8 {
+  if thundering {
+    THUNDER_DARKENING
+  } else {
+    darkening
+  }
+}
+
+/// The monster brightness: the larger of block light and sky light after
+/// darkening (Spec 1.7.2 (L300), 1.7.1 (L290)).
+///
+/// Sky light at or below the darkening counts as 0 (the saturating
+/// subtraction), so a cell under cover at night has brightness 0.
+fn monster_brightness(sky: u8, block: u8, darkening: u8) -> u8 {
+  block.max(sky.saturating_sub(darkening))
+}
+
+/// The monster light rule on given light levels (Spec 1.7.2 (L298 to
+/// L300), R362).
+///
+/// Sky light must not exceed a roll from 0 to 31 (L298). Block light must
+/// not exceed the dimension's limit (L299). The monster brightness must
+/// not exceed a roll from 0 to the dimension's monster light maximum, or
+/// the maximum itself where the dimension fixes it (the Nether's 7, Spec
+/// 1.2.2 (L102)). The Overworld maximum is 0 by the R362 ruling (user
+/// ruling R360 item 3, in place of the spec's 7), so only brightness 0
+/// spawns there. `exempt` skips the brightness test altogether (R393,
+/// endermen in the End); the sky and block tests still run.
 fn monster_light_passes(
   sky: u8,
   block: u8,
-  thundering: bool,
+  darkening: u8,
   block_limit: u8,
-  level_max: u8,
+  (level_max, fixed): (u8, bool),
+  exempt: bool,
   rng: &mut Rng,
 ) -> bool {
   if u32::from(sky) > rng.below(SKY_ROLL_SIDES) {
@@ -376,12 +438,13 @@ fn monster_light_passes(
   if block > block_limit {
     return false;
   }
-  let sky = if thundering {
-    sky.min(THUNDER_SKY_CAP)
-  } else {
-    sky
-  };
-  let level = u32::from(sky.max(block));
+  if exempt {
+    return true;
+  }
+  let level = u32::from(monster_brightness(sky, block, darkening));
+  if fixed {
+    return level <= u32::from(level_max);
+  }
   level <= rng.below(u32::from(level_max) + 1)
 }
 
@@ -458,6 +521,9 @@ fn offset_axis(rng: &mut Rng) -> i32 {
 mod tests {
   use super::*;
 
+  /// The Overworld monster light: block light 0 and a draw top of 0 (R362).
+  const OVERWORLD: (u8, bool) = (0, false);
+
   fn entry(mob: MobKind, weight: u32) -> SpawnEntry {
     SpawnEntry {
       mob,
@@ -485,7 +551,9 @@ mod tests {
   fn spec_8_2_3_sky_light_above_the_roll_never_spawns() {
     let mut rng = Rng::new(7);
     for _ in 0..500 {
-      assert!(!monster_light_passes(32, 0, false, 0, 7, &mut rng));
+      assert!(!monster_light_passes(
+        32, 0, 0, 0, OVERWORLD, false, &mut rng
+      ));
     }
   }
 
@@ -493,7 +561,9 @@ mod tests {
   fn spec_8_2_3_block_light_above_the_limit_never_spawns() {
     let mut rng = Rng::new(8);
     for _ in 0..500 {
-      assert!(!monster_light_passes(0, 1, false, 0, 7, &mut rng));
+      assert!(!monster_light_passes(
+        0, 1, 0, 0, OVERWORLD, false, &mut rng
+      ));
     }
   }
 
@@ -501,17 +571,188 @@ mod tests {
   fn spec_8_2_3_full_darkness_always_passes() {
     let mut rng = Rng::new(9);
     for _ in 0..500 {
-      assert!(monster_light_passes(0, 0, false, 0, 7, &mut rng));
+      assert!(monster_light_passes(
+        0, 0, 0, 0, OVERWORLD, false, &mut rng
+      ));
     }
   }
 
   #[test]
-  fn spec_8_2_3_thunder_cap_never_relaxes_the_roll() {
-    let mut rng = Rng::new(10);
+  fn r362_light_1_or_more_never_spawns_in_the_overworld() {
+    let mut rng = Rng::new(12);
     for _ in 0..500 {
-      assert!(!monster_light_passes(8, 0, true, 0, 7, &mut rng));
-      assert!(!monster_light_passes(8, 0, false, 0, 7, &mut rng));
+      // Sky light 1 by day: brightness 1.
+      assert!(!monster_light_passes(
+        1, 0, 0, 0, OVERWORLD, false, &mut rng
+      ));
+      // Sky light 12 at night: brightness 1 after darkening 11.
+      assert!(!monster_light_passes(
+        12, 0, 11, 0, OVERWORLD, false, &mut rng
+      ));
     }
+    assert_eq!(monster_brightness(12, 0, 11), 1);
+  }
+
+  #[test]
+  fn r362_a_dark_cave_cell_at_light_0_spawns() {
+    let mut rng = Rng::new(13);
+    for _ in 0..500 {
+      assert!(monster_light_passes(
+        0, 0, 11, 0, OVERWORLD, false, &mut rng
+      ));
+    }
+    // Sky light 5 under night darkening 11 is brightness 0. It spawns
+    // whenever the sky roll passes, so over 500 tries it spawns at least
+    // once.
+    let mut spawned = false;
+    for _ in 0..500 {
+      spawned |=
+        monster_light_passes(5, 0, 11, 0, OVERWORLD, false, &mut rng);
+    }
+    assert!(spawned);
+  }
+
+  #[test]
+  fn r362_an_open_cell_at_night_has_light_4_and_does_not_spawn() {
+    let mut rng = Rng::new(14);
+    assert_eq!(monster_brightness(15, 0, 11), 4);
+    for _ in 0..500 {
+      assert!(!monster_light_passes(
+        15, 0, 11, 0, OVERWORLD, false, &mut rng
+      ));
+    }
+  }
+
+  #[test]
+  fn r362_thunder_takes_darkening_10_not_a_sky_cap() {
+    let mut rng = Rng::new(15);
+    assert_eq!(darkening_for(true, 0), 10);
+    assert_eq!(darkening_for(true, 11), 10);
+    assert_eq!(darkening_for(false, 11), 11);
+    assert_eq!(monster_brightness(11, 0, 10), 1);
+    assert_eq!(monster_brightness(10, 0, 10), 0);
+    for _ in 0..500 {
+      assert!(!monster_light_passes(
+        11, 0, 10, 0, OVERWORLD, false, &mut rng
+      ));
+    }
+    let mut spawned = false;
+    for _ in 0..500 {
+      spawned |=
+        monster_light_passes(10, 0, 10, 0, OVERWORLD, false, &mut rng);
+    }
+    assert!(spawned);
+  }
+
+  #[test]
+  fn r362_passive_light_rule_is_unchanged() {
+    assert!(!animal_light_passes(8, 8));
+    assert!(animal_light_passes(9, 0));
+    assert!(animal_light_passes(0, 9));
+    assert!(!animal_light_passes(0, 0));
+    // Animals ignore darkening: sky 9 is above 8 at night, where the
+    // monster brightness of the same cell is 0.
+    assert!(animal_light_passes(9, 0));
+    assert_eq!(monster_brightness(9, 0, 11), 0);
+  }
+
+  #[test]
+  fn spec_1_2_2_nether_spawns_at_light_7_and_never_at_8() {
+    let mut rng = Rng::new(11);
+    for _ in 0..200 {
+      assert!(monster_light_passes(
+        0, 7, 0, 15, (7, true), false, &mut rng
+      ));
+      assert!(!monster_light_passes(
+        0, 8, 0, 15, (7, true), false, &mut rng
+      ));
+    }
+  }
+
+  #[test]
+  fn r393_an_ender_light_mob_spawns_at_light_1_in_the_end() {
+    let mut rng = Rng::new(16);
+    let end = DimensionType::END;
+    let exempt = brightness_exempt(&end, SpawnRule::EnderLight);
+    assert!(exempt);
+    assert_eq!(monster_brightness(1, 0, 0), 1);
+    let top = end.monster_light_max;
+    let fixed = end.monster_light_fixed;
+    let mut spawned = false;
+    for _ in 0..500 {
+      spawned |= monster_light_passes(
+        1, 0, 0, end.monster_block_light_limit, (top, fixed), exempt,
+        &mut rng,
+      );
+    }
+    assert!(spawned);
+  }
+
+  #[test]
+  fn r393_an_ender_light_mob_does_not_spawn_at_light_1_in_the_overworld() {
+    let mut rng = Rng::new(17);
+    let over = DimensionType::OVERWORLD;
+    let exempt = brightness_exempt(&over, SpawnRule::EnderLight);
+    assert!(!exempt);
+    let top = over.monster_light_max;
+    let fixed = over.monster_light_fixed;
+    for _ in 0..500 {
+      assert!(!monster_light_passes(
+        1, 0, 0, over.monster_block_light_limit, (top, fixed), exempt,
+        &mut rng,
+      ));
+    }
+  }
+
+  #[test]
+  fn r393_other_hostiles_still_need_light_0_in_the_end() {
+    let mut rng = Rng::new(18);
+    let end = DimensionType::END;
+    let exempt = brightness_exempt(&end, SpawnRule::MonsterLight);
+    assert!(!exempt);
+    let top = end.monster_light_max;
+    let fixed = end.monster_light_fixed;
+    for _ in 0..500 {
+      assert!(!monster_light_passes(
+        1, 0, 0, end.monster_block_light_limit, (top, fixed), exempt,
+        &mut rng,
+      ));
+      assert!(monster_light_passes(
+        0, 0, 0, end.monster_block_light_limit, (top, fixed), exempt,
+        &mut rng,
+      ));
+    }
+  }
+
+  #[test]
+  fn r393_the_exemption_keeps_the_sky_and_block_tests() {
+    let mut rng = Rng::new(19);
+    let end = DimensionType::END;
+    let exempt = brightness_exempt(&end, SpawnRule::EnderLight);
+    assert!(exempt);
+    let top = end.monster_light_max;
+    let fixed = end.monster_light_fixed;
+    for _ in 0..500 {
+      assert!(!monster_light_passes(
+        32, 0, 0, end.monster_block_light_limit, (top, fixed), exempt,
+        &mut rng,
+      ));
+      assert!(!monster_light_passes(
+        0, 1, 0, end.monster_block_light_limit, (top, fixed), exempt,
+        &mut rng,
+      ));
+    }
+  }
+
+  #[test]
+  fn r393_the_exemption_needs_the_ender_rule_and_the_end() {
+    let end = DimensionType::END;
+    let over = DimensionType::OVERWORLD;
+    let nether = DimensionType::NETHER;
+    assert!(brightness_exempt(&end, SpawnRule::EnderLight));
+    assert!(!brightness_exempt(&end, SpawnRule::MonsterLight));
+    assert!(!brightness_exempt(&over, SpawnRule::EnderLight));
+    assert!(!brightness_exempt(&nether, SpawnRule::EnderLight));
   }
 
   #[test]

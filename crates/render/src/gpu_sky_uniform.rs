@@ -15,8 +15,8 @@ use crate::sky_input::SkyInput;
 use crate::sky_renderer::{
   cloud_colour, fog_colour, moon_shape, sun_direction, CLOUD_ALPHA,
   CLOUD_CELL, CLOUD_COVER, CLOUD_HEIGHT, CLOUD_SAMPLES, CLOUD_SIDE_SHADE,
-  CLOUD_THICKNESS, HORIZON_BAND, MOON_COLOUR, MOON_RADIUS_DEG, SUN_COLOUR,
-  SUN_RADIUS_DEG,
+  CLOUD_THICKNESS, END_FOG_COLOUR, END_SKY_COLOUR, END_STAR_LEVEL,
+  HORIZON_BAND, MOON_COLOUR, MOON_RADIUS_DEG, SUN_COLOUR, SUN_RADIUS_DEG,
 };
 
 // --------------------------------------------------------------------------
@@ -120,6 +120,26 @@ impl GpuSkyUniform {
     };
     let visible = (1.0 - f64::from(input.rain)).clamp(0.0, 1.0) as f32;
     let star_level = clock.star_brightness() * visible;
+    // A plain sky (the Nether) is its fog colour alone: no factor of the
+    // day, no glow, sun, moon, stars, or clouds (R249). The End sky is a
+    // fixed black sky over purple fog with the star field only (R394); its
+    // clock values above are not used, so it has no day cycle.
+    let overworld_sky = !input.plain && !input.end_sky;
+    let (zenith, horizon) = if input.plain {
+      (fog_base, fog_base)
+    } else if input.end_sky {
+      (END_SKY_COLOUR, END_FOG_COLOUR)
+    } else {
+      (sky_base.scale(factor), fog_colour(fog_base, factor))
+    };
+    let shown = if overworld_sky { 1.0 } else { 0.0 };
+    let star_level = if input.end_sky {
+      END_STAR_LEVEL
+    } else {
+      star_level * shown
+    };
+    let glow_alpha = glow_alpha * shown;
+    let cover = CLOUD_COVER as f32 * shown;
     GpuSkyUniform {
       eye_near: [
         cam.eye.x as f32,
@@ -131,11 +151,11 @@ impl GpuSkyUniform {
       right: vec_row(right, 0.0),
       up: vec_row(up, 0.0),
       view: [tan_x as f32, tan_y as f32, width as f32, height as f32],
-      sun: vec_row(sun, flag(sun.y > 0.0)),
-      moon: vec_row(moon, flag(moon.y > 0.0)),
+      sun: vec_row(sun, flag(sun.y > 0.0 && overworld_sky)),
+      moon: vec_row(moon, flag(moon.y > 0.0 && overworld_sky)),
       moon_shape: [illum as f32, side as f32, 0.0, 0.0],
-      zenith: rgb_row(sky_base.scale(factor), 0.0),
-      horizon: rgb_row(fog_colour(fog_base, factor), 0.0),
+      zenith: rgb_row(zenith, 0.0),
+      horizon: rgb_row(horizon, 0.0),
       cloud_bright: rgb_row(cloud, 0.0),
       cloud_side: rgb_row(cloud.scale(CLOUD_SIDE_SHADE), 0.0),
       sun_disc: rgb_row(SUN_COLOUR, reach(SUN_RADIUS_DEG)),
@@ -145,7 +165,7 @@ impl GpuSkyUniform {
         CLOUD_HEIGHT as f32,
         CLOUD_THICKNESS as f32,
         CLOUD_CELL as f32,
-        CLOUD_COVER as f32,
+        cover,
       ],
       params: [
         CLOUD_ALPHA,
@@ -242,7 +262,128 @@ mod tests {
       colours: (Rgb::from_hex(0x78_A7_FF), Rgb::from_hex(0xC0_D8_FF)),
       partial: 0.0,
       size: (64, 36),
+      plain: false,
+      end_sky: false,
     }
+  }
+
+  /// The input of an End frame: the plain frame's camera and colours
+  /// with the End sky on (R394).
+  fn end_input<'a>(cam: &'a Camera, clock: &'a Clock) -> SkyInput<'a> {
+    SkyInput {
+      end_sky: true,
+      ..plain_input(cam, clock)
+    }
+  }
+
+  /// A camera at the origin looking along +z, for the sky tests.
+  fn sky_camera() -> Camera {
+    Camera {
+      eye: Vec3::new(0.0, 0.0, 0.0),
+      yaw: 0.0,
+      pitch: 0.0,
+      roll: 0.0,
+      fov_y_degrees: 70.0,
+      near: 0.05,
+      far: 512.0,
+    }
+  }
+
+  #[test]
+  fn r394_the_end_sky_is_black_over_purple_fog_with_no_bodies() {
+    let cam = sky_camera();
+    let mut clock = Clock::new();
+    clock.set(6_000);
+    let u = GpuSkyUniform::of(&end_input(&cam, &clock), true);
+    assert_eq!(u.zenith, rgb_row(END_SKY_COLOUR, 0.0));
+    assert_eq!(u.horizon, rgb_row(END_FOG_COLOUR, 0.0));
+    assert_eq!(u.sun[3], 0.0);
+    assert_eq!(u.moon[3], 0.0);
+    assert_eq!(u.glow[3], 0.0);
+    assert_eq!(u.cloud[3], 0.0);
+  }
+
+  #[test]
+  fn r394_the_end_sky_picture_reads_no_day_cycle_and_no_rain() {
+    // The End has a fixed time and no weather (Spec 1.2.3 [L105]), so
+    // the fields that draw the frame are the same at day, at night, and
+    // in rain. The sun and moon directions and the cloud shades still
+    // follow the clock, but their flags and cloud cover are off, so the
+    // shader draws none of them (R394).
+    let cam = sky_camera();
+    let mut day = Clock::new();
+    day.set(6_000);
+    let mut night = Clock::new();
+    night.set(18_000);
+    let by_day = GpuSkyUniform::of(&end_input(&cam, &day), true);
+    let by_night = GpuSkyUniform::of(&end_input(&cam, &night), true);
+    let rained = SkyInput {
+      rain: 1.0,
+      ..end_input(&cam, &night)
+    };
+    let in_rain = GpuSkyUniform::of(&rained, true);
+    for other in [&by_night, &in_rain] {
+      assert_eq!(by_day.zenith, other.zenith);
+      assert_eq!(by_day.horizon, other.horizon);
+      assert_eq!(by_day.glow, other.glow);
+      assert_eq!(by_day.params, other.params);
+      assert_eq!(by_day.flags, other.flags);
+      assert_eq!(by_day.sun[3], other.sun[3]);
+      assert_eq!(by_day.moon[3], other.moon[3]);
+      assert_eq!(by_day.cloud[3], other.cloud[3]);
+    }
+  }
+
+  #[test]
+  fn r394_the_overworld_sky_still_changes_with_the_clock() {
+    let cam = sky_camera();
+    let mut day = Clock::new();
+    day.set(6_000);
+    let mut night = Clock::new();
+    night.set(18_000);
+    let by_day = GpuSkyUniform::of(&plain_input(&cam, &day), true);
+    let by_night = GpuSkyUniform::of(&plain_input(&cam, &night), true);
+    assert_ne!(by_day.zenith, by_night.zenith);
+    assert_eq!(by_night.zenith, rgb_row(Rgb::from_hex(0), 0.0));
+  }
+
+  #[test]
+  fn r394_the_end_stars_are_full_by_day_and_in_rain() {
+    let cam = sky_camera();
+    let mut clock = Clock::new();
+    clock.set(6_000);
+    let rained = SkyInput {
+      rain: 1.0,
+      ..end_input(&cam, &clock)
+    };
+    let u = GpuSkyUniform::of(&rained, true);
+    assert!(u.stars_on());
+    assert_eq!(u.params[3], END_STAR_LEVEL);
+  }
+
+  #[test]
+  fn r249_a_plain_sky_is_the_fog_colour_with_nothing_in_it() {
+    let cam = Camera {
+      eye: Vec3::new(0.0, 64.0, 0.0),
+      yaw: 0.0,
+      pitch: 0.0,
+      roll: 0.0,
+      fov_y_degrees: 70.0,
+      near: 0.05,
+      far: 512.0,
+    };
+    let mut clock = Clock::new();
+    clock.set(18_000);
+    let input = SkyInput {
+      plain: true,
+      ..plain_input(&cam, &clock)
+    };
+    let u = GpuSkyUniform::of(&input, true);
+    assert_eq!(u.zenith, u.horizon);
+    assert!(!u.stars_on());
+    assert_eq!(u.sun[3], 0.0);
+    assert_eq!(u.moon[3], 0.0);
+    assert_eq!(u.cloud[3], 0.0);
   }
 
   #[test]

@@ -3,12 +3,21 @@
 //! members. Each row is one use: the input is consumed and `count`
 //! of the result is given ("x2" in the spec is count 2).
 //!
-//! Expected rows: 204. The lines state 324 pairs in all; the spec
-//! total of 351 (L2889) does not match them (see the APPROX list).
+//! Expected rows: 204 from R190, plus 78 from R206 for the rock families
+//! that became blocks (282 in all). The lines state 324 pairs in all; the
+//! spec total of 351 (L2889) does not match them (see the APPROX list).
+//! The skipped list below is the R190 list; the R206 rows and their own
+//! skipped inputs (quartz blocks with no Quartz item, nether bricks with
+//! no Nether Brick item) are noted in the recipe rows themselves.
+//! R255 adds the Nether Quartz item. The R190 skips of the quartz pairs
+//! below were lifted by R206 and R219, which added their rows; R255 adds
+//! no stonecutter row, and the Quartz Block recipe (L2841) is a crafting
+//! row in building_recipes.rs.
 //!
 //! Skipped pairs (120), each with its reason:
 //! - L2880 Quartz Block (5): Chiseled Quartz Block, Quartz Bricks, Quartz
-//!   Pillar, Quartz Slab x2, Quartz Stairs. Reason: input absent: quartz is
+//!   Pillar, Quartz Slab x2, Quartz Stairs. Reason (R190 only, lifted by
+//!   R255): input absent: quartz is
 //!   Nether (R79).
 //! - L2880 Smooth Quartz (2): Slab x2, Stairs. Reason: input absent: quartz
 //!   is Nether (R79).
@@ -461,6 +470,18 @@ pub(crate) const STONECUTTING_RECIPES: &[StonecuttingRow] = &[
     input: ItemKind::Block(BlockKind::Rock(RockKind::CutRedSandstone)),
     result: ItemKind::Block(BlockKind::RockSlab(RockKind::CutRedSandstone)),
     count: 2,
+  },
+  // [L2880] Smooth Quartz to Smooth Quartz Slab x2 (R219).
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::SmoothQuartz)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::SmoothQuartz)),
+    count: 2,
+  },
+  // [L2880] Smooth Quartz to Smooth Quartz Stairs (R219).
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::SmoothQuartz)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::SmoothQuartz)),
+    count: 1,
   },
   // [L2879] Smooth Sandstone to Smooth Sandstone Slab x2.
   StonecuttingRow {
@@ -1376,6 +1397,514 @@ pub(crate) const STONECUTTING_RECIPES: &[StonecuttingRow] = &[
     result: ItemKind::Block(BlockKind::CutCopperStairs(
       CopperStage::Oxidized,
     )),
+    count: 1,
+  },
+  // [L2883] Blackstone to Polished Blackstone.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PolishedBlackstone)),
+    count: 1,
+  },
+  // [L2883] Blackstone to Polished Blackstone Bricks.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 1,
+  },
+  // [L2883] Blackstone to Chiseled Polished Blackstone.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::ChiseledPolishedBlackstone,
+    )),
+    count: 1,
+  },
+  // [L2883] Blackstone to Blackstone Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::Blackstone)),
+    count: 2,
+  },
+  // [L2883] Blackstone to Blackstone Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::Blackstone)),
+    count: 1,
+  },
+  // [L2883] Blackstone to Blackstone Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::Blackstone)),
+    count: 1,
+  },
+  // [L2883] Blackstone to Polished Blackstone Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockSlab(
+      RockKind::PolishedBlackstone,
+    )),
+    count: 2,
+  },
+  // [L2883] Blackstone to Polished Blackstone Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PolishedBlackstone,
+    )),
+    count: 1,
+  },
+  // [L2883] Blackstone to Polished Blackstone Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockWall(
+      RockKind::PolishedBlackstone,
+    )),
+    count: 1,
+  },
+  // [L2883] Blackstone to Polished Blackstone Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockSlab(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 2,
+  },
+  // [L2883] Blackstone to Polished Blackstone Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 1,
+  },
+  // [L2883] Blackstone to Polished Blackstone Brick Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Blackstone)),
+    result: ItemKind::Block(BlockKind::RockWall(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 1,
+  },
+  // [L2883] Polished Blackstone to Polished Blackstone Bricks.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(
+      RockKind::PolishedBlackstone,
+    )),
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::PolishedBlackstoneBricks,
+    )),
+    count: 1,
+  },
+  // [L2883] Polished Blackstone to Chiseled Polished Blackstone.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(
+      RockKind::PolishedBlackstone,
+    )),
+    result: ItemKind::Block(BlockKind::Rock(
+      RockKind::ChiseledPolishedBlackstone,
+    )),
+    count: 1,
+  },
+  // [L2886] Basalt to Polished Basalt.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Basalt)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PolishedBasalt)),
+    count: 1,
+  },
+  // [L2880] Quartz Block to Chiseled Quartz Block.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::QuartzBlock)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::ChiseledQuartzBlock)),
+    count: 1,
+  },
+  // [L2880] Quartz Block to Quartz Bricks.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::QuartzBlock)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::QuartzBricks)),
+    count: 1,
+  },
+  // [L2880] Quartz Block to Quartz Pillar.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::QuartzBlock)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::QuartzPillar)),
+    count: 1,
+  },
+  // [L2880] Quartz Block to Quartz Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::QuartzBlock)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::QuartzBlock)),
+    count: 2,
+  },
+  // [L2880] Quartz Block to Quartz Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::QuartzBlock)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::QuartzBlock)),
+    count: 1,
+  },
+  // [L2881] Purpur Block to Purpur Pillar.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PurpurBlock)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PurpurPillar)),
+    count: 1,
+  },
+  // [L2881] Purpur Block to Purpur Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PurpurBlock)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PurpurBlock)),
+    count: 2,
+  },
+  // [L2881] Purpur Block to Purpur Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PurpurBlock)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::PurpurBlock)),
+    count: 1,
+  },
+  // [L2881] End Stone to End Stone Bricks.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::EndStone)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::EndStoneBricks)),
+    count: 1,
+  },
+  // [L2881] End Stone Bricks to End Stone Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::EndStoneBricks)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::EndStoneBricks)),
+    count: 2,
+  },
+  // [L2881] End Stone Bricks to End Stone Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::EndStoneBricks)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::EndStoneBricks)),
+    count: 1,
+  },
+  // [L2881] End Stone Bricks to End Stone Brick Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::EndStoneBricks)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::EndStoneBricks)),
+    count: 1,
+  },
+  // [L2881] Red Nether Bricks to Red Nether Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::RedNetherBricks)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::RedNetherBricks)),
+    count: 2,
+  },
+  // [L2881] Red Nether Bricks to Red Nether Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::RedNetherBricks)),
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::RedNetherBricks,
+    )),
+    count: 1,
+  },
+  // [L2881] Red Nether Bricks to Red Nether Brick Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::RedNetherBricks)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::RedNetherBricks)),
+    count: 1,
+  },
+  // [L2881] Prismarine to Prismarine Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Prismarine)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::Prismarine)),
+    count: 2,
+  },
+  // [L2881] Prismarine to Prismarine Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Prismarine)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::Prismarine)),
+    count: 1,
+  },
+  // [L2881] Prismarine to Prismarine Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Prismarine)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::Prismarine)),
+    count: 1,
+  },
+  // [L2881] Prismarine Bricks to Prismarine Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PrismarineBricks)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PrismarineBricks)),
+    count: 2,
+  },
+  // [L2881] Prismarine Bricks to Prismarine Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PrismarineBricks)),
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PrismarineBricks,
+    )),
+    count: 1,
+  },
+  // [L2881] Dark Prismarine to Dark Prismarine Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::DarkPrismarine)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::DarkPrismarine)),
+    count: 2,
+  },
+  // [L2881] Dark Prismarine to Dark Prismarine Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::DarkPrismarine)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::DarkPrismarine)),
+    count: 1,
+  },
+  // [L2881] Nether Bricks to Chiseled Nether Bricks.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::NetherBricks)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::ChiseledNetherBricks)),
+    count: 1,
+  },
+  // [L2881] Resin Bricks to Resin Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::ResinBricks)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::ResinBricks)),
+    count: 2,
+  },
+  // [L2881] Resin Bricks to Resin Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::ResinBricks)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::ResinBricks)),
+    count: 1,
+  },
+  // [L2881] Resin Bricks to Resin Brick Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::ResinBricks)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::ResinBricks)),
+    count: 1,
+  },
+  // [L2881] Resin Bricks to Chiseled Resin Bricks.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::ResinBricks)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::ChiseledResinBricks)),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Polished Cinnabar.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PolishedCinnabar)),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Cinnabar Bricks.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::CinnabarBricks)),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Chiseled Cinnabar.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::ChiseledCinnabar)),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Cinnabar Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::Cinnabar)),
+    count: 2,
+  },
+  // [L2885] Cinnabar to Cinnabar Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::Cinnabar)),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Cinnabar Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::Cinnabar)),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Polished Cinnabar Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PolishedCinnabar)),
+    count: 2,
+  },
+  // [L2885] Cinnabar to Polished Cinnabar Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PolishedCinnabar,
+    )),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Polished Cinnabar Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::PolishedCinnabar)),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Cinnabar Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::CinnabarBricks)),
+    count: 2,
+  },
+  // [L2885] Cinnabar to Cinnabar Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::CinnabarBricks,
+    )),
+    count: 1,
+  },
+  // [L2885] Cinnabar to Cinnabar Brick Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Cinnabar)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::CinnabarBricks)),
+    count: 1,
+  },
+  // [L2885] Polished Cinnabar to Polished Cinnabar Slab x2.
+  // APPROX: the Polished and Bricks forms cut to their own slab, stairs,
+  // and wall, as the Tuff rows (L2884) do.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PolishedCinnabar)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PolishedCinnabar)),
+    count: 2,
+  },
+  // [L2885] Polished Cinnabar to Polished Cinnabar Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PolishedCinnabar)),
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::PolishedCinnabar,
+    )),
+    count: 1,
+  },
+  // [L2885] Polished Cinnabar to Polished Cinnabar Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PolishedCinnabar)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::PolishedCinnabar)),
+    count: 1,
+  },
+  // [L2885] Cinnabar Bricks to Cinnabar Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::CinnabarBricks)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::CinnabarBricks)),
+    count: 2,
+  },
+  // [L2885] Cinnabar Bricks to Cinnabar Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::CinnabarBricks)),
+    result: ItemKind::Block(BlockKind::RockStairs(
+      RockKind::CinnabarBricks,
+    )),
+    count: 1,
+  },
+  // [L2885] Cinnabar Bricks to Cinnabar Brick Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::CinnabarBricks)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::CinnabarBricks)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Polished Sulfur.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::PolishedSulfur)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Sulfur Bricks.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::SulfurBricks)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Chiseled Sulfur.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::Rock(RockKind::ChiseledSulfur)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Sulfur Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::Sulfur)),
+    count: 2,
+  },
+  // [L2885] Sulfur to Sulfur Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::Sulfur)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Sulfur Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::Sulfur)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Polished Sulfur Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PolishedSulfur)),
+    count: 2,
+  },
+  // [L2885] Sulfur to Polished Sulfur Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::PolishedSulfur)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Polished Sulfur Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::PolishedSulfur)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Sulfur Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::SulfurBricks)),
+    count: 2,
+  },
+  // [L2885] Sulfur to Sulfur Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::SulfurBricks)),
+    count: 1,
+  },
+  // [L2885] Sulfur to Sulfur Brick Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::Sulfur)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::SulfurBricks)),
+    count: 1,
+  },
+  // [L2885] Polished Sulfur to Polished Sulfur Slab x2.
+  // APPROX: the Polished and Bricks forms cut to their own slab, stairs,
+  // and wall, as the Tuff rows (L2884) do.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PolishedSulfur)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::PolishedSulfur)),
+    count: 2,
+  },
+  // [L2885] Polished Sulfur to Polished Sulfur Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PolishedSulfur)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::PolishedSulfur)),
+    count: 1,
+  },
+  // [L2885] Polished Sulfur to Polished Sulfur Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::PolishedSulfur)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::PolishedSulfur)),
+    count: 1,
+  },
+  // [L2885] Sulfur Bricks to Sulfur Brick Slab x2.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::SulfurBricks)),
+    result: ItemKind::Block(BlockKind::RockSlab(RockKind::SulfurBricks)),
+    count: 2,
+  },
+  // [L2885] Sulfur Bricks to Sulfur Brick Stairs.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::SulfurBricks)),
+    result: ItemKind::Block(BlockKind::RockStairs(RockKind::SulfurBricks)),
+    count: 1,
+  },
+  // [L2885] Sulfur Bricks to Sulfur Brick Wall.
+  StonecuttingRow {
+    input: ItemKind::Block(BlockKind::Rock(RockKind::SulfurBricks)),
+    result: ItemKind::Block(BlockKind::RockWall(RockKind::SulfurBricks)),
     count: 1,
   },
 ];

@@ -25,6 +25,12 @@ const BRIGHT_SLOPE: f32 = 3.0;
 /// Ambient light, about 4 percent of white (Spec 13.1.3 (L6008)).
 const AMBIENT: f32 = 0.04;
 
+/// The Nether's ambient light: its 0.1 brightness floor in a warm brown,
+/// added to the dark grey (Spec 13.1.3 (L6009); the colour is APPROX,
+/// R249).
+pub(crate) const NETHER_AMBIENT: [f32; 3] =
+  [AMBIENT + 0.1, AMBIENT + 0.075, AMBIENT + 0.05];
+
 /// Warm default tint of block light, 0x00RRGGBB (Spec 13.1.3 (L6002), R21).
 const BLOCK_TINT: u32 = 0xFFA85C;
 
@@ -67,6 +73,21 @@ impl LightMap {
   ///
   /// When `sky_factor` or `gamma` lies outside 0 to 1.
   pub fn build(sky_factor: f32, sky_colour: Rgb, gamma: f32) -> LightMap {
+    LightMap::build_in(sky_factor, sky_colour, gamma, [AMBIENT; 3])
+  }
+
+  /// The table as `build`, with the dimension's `ambient` colour as the
+  /// floor of every cell (Spec 13.1.3 step 2, R249).
+  ///
+  /// # Panics
+  ///
+  /// As `build`.
+  pub(crate) fn build_in(
+    sky_factor: f32,
+    sky_colour: Rgb,
+    gamma: f32,
+    ambient: [f32; 3],
+  ) -> LightMap {
     assert!(
       (0.0..=1.0).contains(&sky_factor),
       "sky factor {sky_factor} is outside 0..=1"
@@ -85,7 +106,7 @@ impl LightMap {
           sky_level as f32 / MAX_LEVEL,
           sky_factor,
           sky,
-          tint,
+          (tint, ambient),
           gamma,
         );
         colours.push(colour);
@@ -135,7 +156,7 @@ fn cell_colour(
   sky: f32,
   sky_factor: f32,
   sky_colour: [f32; 3],
-  tint: [f32; 3],
+  (tint, ambient): ([f32; 3], [f32; 3]),
   gamma: f32,
 ) -> Rgb {
   let block_bright = bright(block);
@@ -144,7 +165,7 @@ fn cell_colour(
   let mut out = [0_u8; 3];
   for (k, slot) in out.iter_mut().enumerate() {
     let warm = tint[k] + (1.0 - tint[k]) * mix;
-    let lit = AMBIENT
+    let lit = ambient[k]
       + sky_colour[k] * sky_bright * sky_factor
       + block_bright * warm;
     let c = lit.clamp(0.0, 1.0);
@@ -204,6 +225,14 @@ mod tests {
     let map = LightMap::build(0.0, Rgb::from_hex(0xFFFFFF), 0.0);
     let c = map.colour(0, 0);
     assert_eq!((c.r, c.g, c.b), (10, 10, 10));
+  }
+
+  #[test]
+  fn spec_13_1_3_the_nether_floor_is_a_warm_0_1_above_the_grey() {
+    let map =
+      LightMap::build_in(0.0, Rgb::from_hex(0xFFFFFF), 0.0, NETHER_AMBIENT);
+    let c = map.colour(0, 0);
+    assert!(c.r > 30 && c.r > c.g && c.g > c.b, "{c:?}");
   }
 
   #[test]

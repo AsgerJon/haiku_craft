@@ -32,6 +32,9 @@ pub struct PlayerTickContext<'a> {
   pub entity_boxes: &'a [Aabb],
   /// The world's random stream for this tick.
   pub rng: &'a mut Rng,
+  /// The per-player enchantment seed (Spec 7.9.2), which an Enchanting
+  /// Table opened this tick takes. The session keeps it (R334).
+  pub enchant_seed: u64,
 }
 
 // --------------------------------------------------------------------------

@@ -72,6 +72,19 @@ impl TickQueue {
     picked.into_iter().map(|k| self.remove(k)).collect()
   }
 
+  /// Removes the tick waiting for `block` at `pos`, if one waits, and
+  /// returns whether one did (R301: a button that leaves its cell takes
+  /// its release tick with it).
+  pub(crate) fn cancel(&mut self, pos: BlockPos, block: BlockId) -> bool {
+    match self.keys.get(&(pos, block)).copied() {
+      Some(key) => {
+        self.remove(key);
+        true
+      }
+      None => false,
+    }
+  }
+
   /// Copies of the ticks in chunk `pos`, in order.
   pub(crate) fn in_chunk(&self, pos: ChunkPos) -> Vec<ScheduledTick> {
     self

@@ -18,8 +18,12 @@ use std::path::PathBuf;
 /// section 3.11).
 #[derive(Clone, Debug, PartialEq)]
 pub enum CliMode {
-  /// The windowed game, when no arguments are given.
-  Window,
+  /// The windowed game, with no arguments or with `--no-audio` alone.
+  Window {
+    /// Whether the game runs silent: it accepts every sound and plays
+    /// none (`--no-audio`, R379).
+    no_audio: bool,
+  },
   /// Print the usage text and exit with status 0.
   Help,
   /// Run game ticks in one world folder with no window (section 9).

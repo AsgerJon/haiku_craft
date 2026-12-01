@@ -43,6 +43,17 @@ pub(crate) const GLASS: &[BlockRow] = &[
     resistance: 0.3,
     ..CLEAR_RULE
   },
+  // [L1696] Tinted Glass 0.3, a copy of glass that also blocks light, so
+  // its opacity is full (15).
+  BlockRow {
+    kind: BlockKind::TintedGlass,
+    name: "tinted_glass",
+    display_name: "Tinted Glass",
+    hardness: 0.3,
+    resistance: 0.3,
+    opacity: 15,
+    ..CLEAR_RULE
+  },
   // [L1696][L6045] Glass Pane 0.3 (one value, read as hardness and
   // resistance; the resistance is APPROX). Connects like Iron Bars.
   BlockRow {

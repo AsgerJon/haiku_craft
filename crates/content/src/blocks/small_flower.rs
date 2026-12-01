@@ -39,9 +39,16 @@ pub enum SmallFlower {
   Cornflower,
   /// Lily of the Valley (L1685).
   LilyOfTheValley,
+  /// Torchflower (Spec 4.4.7 (L1685)). Its stew effect and its seed crop
+  /// are not built (R206).
+  Torchflower,
   /// Golden Dandelion, crafted from a Dandelion (Spec 4.4.7 (L1685),
   /// 7.2.3 (L2853)).
   GoldenDandelion,
+  /// Wither Rose (Spec 4.4.7 (L1685)). It sits on dirt-type ground or on
+  /// Netherrack, Soul Sand, and Soul Soil (R259). Its stew effect and its
+  /// harm to creatures that touch it are not built (R259).
+  WitherRose,
 }
 
 // --------------------------------------------------------------------------
@@ -50,7 +57,7 @@ pub enum SmallFlower {
 
 impl SmallFlower {
   /// Every member in declaration order.
-  pub const ALL: [SmallFlower; 13] = [
+  pub const ALL: [SmallFlower; 15] = [
     SmallFlower::Dandelion,
     SmallFlower::Poppy,
     SmallFlower::BlueOrchid,
@@ -63,7 +70,9 @@ impl SmallFlower {
     SmallFlower::OxeyeDaisy,
     SmallFlower::Cornflower,
     SmallFlower::LilyOfTheValley,
+    SmallFlower::Torchflower,
     SmallFlower::GoldenDandelion,
+    SmallFlower::WitherRose,
   ];
 
   /// The snake_case name used in block and item names.
@@ -81,7 +90,9 @@ impl SmallFlower {
       SmallFlower::OxeyeDaisy => "oxeye_daisy",
       SmallFlower::Cornflower => "cornflower",
       SmallFlower::LilyOfTheValley => "lily_of_the_valley",
+      SmallFlower::Torchflower => "torchflower",
       SmallFlower::GoldenDandelion => "golden_dandelion",
+      SmallFlower::WitherRose => "wither_rose",
     }
   }
 }
@@ -89,3 +100,15 @@ impl SmallFlower {
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn r259_the_wither_rose_is_a_small_flower_named_wither_rose() {
+    assert_eq!(SmallFlower::ALL.len(), 15, "the v1 small flowers (R259)");
+    assert!(SmallFlower::ALL.contains(&SmallFlower::WitherRose));
+    assert_eq!(SmallFlower::WitherRose.name(), "wither_rose");
+  }
+}

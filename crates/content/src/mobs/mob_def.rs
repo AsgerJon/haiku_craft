@@ -5,7 +5,8 @@
 // --------------------------------------------------------------------------
 
 use crate::{
-  LootEntry, MobAttack, MobKind, SpawnCategory, SpawnRule, XpReward,
+  ItemKind, LootEntry, MobAttack, MobKind, SpawnCategory, SpawnRule,
+  TameRule, XpReward,
 };
 
 // --------------------------------------------------------------------------
@@ -49,6 +50,8 @@ pub struct MobDef {
   pub fall_immune: bool,
   /// Undead (healed by harm, hurt by healing).
   pub undead: bool,
+  /// Arthropod, the targets of Bane of Arthropods (L4841).
+  pub arthropod: bool,
   /// Catches fire in daylight.
   pub burns_in_daylight: bool,
   /// Spawns in Peaceful.
@@ -59,6 +62,12 @@ pub struct MobDef {
   pub xp: XpReward,
   /// Death loot, each entry rolled separately.
   pub loot: &'static [LootEntry],
+  /// Items that feed the mob into Love mode, and shorten a baby's
+  /// childhood (Spec 8.5.1). Empty for a mob that does not breed.
+  pub breed_foods: &'static [ItemKind],
+  /// Items that tame the mob, and the chance per use (Spec 8.5.2; R433).
+  /// `None` for a mob that items do not tame.
+  pub tame: Option<TameRule>,
 }
 
 // --------------------------------------------------------------------------

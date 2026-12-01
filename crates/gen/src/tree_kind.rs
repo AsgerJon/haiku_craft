@@ -255,7 +255,12 @@ impl TreeKind {
   /// The tree a sapling of `wood` grows into (L1679).
   ///
   /// Oak saplings grow fancy one time in `FANCY_SAPLING_ONE_IN`. Every
-  /// v1 wood has a tree, so every sapling grows.
+  /// tree wood has a sapling and a tree; the Bamboo, Crimson, and Warped
+  /// woods have neither (L1679, R207), so they panic here.
+  ///
+  /// # Panics
+  ///
+  /// For Bamboo, Crimson, or Warped, which have no sapling to grow.
   pub(crate) fn grown_from(wood: WoodType, rng: &mut Rng) -> TreeKind {
     match wood {
       WoodType::Oak => {
@@ -273,6 +278,9 @@ impl TreeKind {
       WoodType::DarkOak => TreeKind::DarkOak,
       WoodType::PaleOak => TreeKind::PaleOak,
       WoodType::Mangrove => TreeKind::Mangrove,
+      WoodType::Bamboo | WoodType::Crimson | WoodType::Warped => {
+        panic!("{wood:?} has no sapling, so no tree grows from it (L1679)")
+      }
       WoodType::Poplar => TreeKind::Poplar,
     }
   }
@@ -549,6 +557,12 @@ fn tree_attempts(biome: Biome, rng: &mut Rng) -> u32 {
     Biome::LukewarmOcean => return tree_attempts(Biome::Ocean, rng),
     Biome::DeepLukewarmOcean => return tree_attempts(Biome::Ocean, rng),
     Biome::WarmOcean => return tree_attempts(Biome::Ocean, rng),
+    // No Overworld tree grows in a Nether biome (R249).
+    Biome::NetherWastes
+    | Biome::SoulSandValley
+    | Biome::CrimsonForest
+    | Biome::WarpedForest
+    | Biome::BasaltDeltas => (0, 0, 0.0),
   };
   if rng.chance(chance) {
     high
@@ -625,6 +639,11 @@ fn species(biome: Biome) -> &'static [(TreeKind, u32)] {
     Biome::LukewarmOcean => species(Biome::Ocean),
     Biome::DeepLukewarmOcean => species(Biome::Ocean),
     Biome::WarmOcean => species(Biome::Ocean),
+    Biome::NetherWastes
+    | Biome::SoulSandValley
+    | Biome::CrimsonForest
+    | Biome::WarpedForest
+    | Biome::BasaltDeltas => &[],
   }
 }
 

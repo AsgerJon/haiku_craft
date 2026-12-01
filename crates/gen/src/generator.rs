@@ -11,15 +11,21 @@ use std::collections::HashMap;
 use haiku_content::{
   Biome, BlockKind, Content, FluidKind, RockKind, WoodType,
 };
-use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng, CHUNK_WIDTH};
+use haiku_core::{
+  BlockPos, ChunkPos, DimensionHeights, DimensionId, Rng, CHUNK_WIDTH,
+};
 use haiku_world::{Chunk, ChunkRegion, ChunkStatus, World};
 
 use crate::aquifer::Aquifer;
 use crate::biome_source::BiomeSource;
 use crate::climate_sample::ClimateSample;
+use crate::end_terrain::EndTerrain;
 use crate::feature_step::FeatureStep;
+use crate::nether_features::decorate_nether;
+use crate::nether_terrain::NetherTerrain;
 use crate::noise_router::NoiseRouter;
 use crate::plant_patch::decorate_plants;
+use crate::structure_starts;
 use crate::surface_builder::SurfaceBuilder;
 use crate::terrain_shaper::{TerrainShaper, SEA_LEVEL};
 use crate::tree_kind::{decorate_trees, TreeKind};
@@ -78,6 +84,14 @@ pub struct Generator {
   aquifer: Aquifer,
   /// The surface rules and the deepslate gradient (Spec 2.7).
   surface: SurfaceBuilder,
+  /// The dimension this generator fills (R249).
+  dimension: DimensionId,
+  /// The Nether's caverns and biomes, used when `dimension` is the
+  /// Nether (Spec 2.13, R249).
+  nether: NetherTerrain,
+  /// The End's islands, used when `dimension` is the End (Spec 2.13,
+  /// R391).
+  end: EndTerrain,
 }
 
 // --------------------------------------------------------------------------
@@ -85,8 +99,18 @@ pub struct Generator {
 // --------------------------------------------------------------------------
 
 impl Generator {
-  /// The generator of the world with `seed`, reading blocks from `content`.
+  /// The Overworld generator of the world with `seed`, reading blocks
+  /// from `content`.
   pub fn new(seed: i64, content: &'static Content) -> Generator {
+    Generator::for_dimension(DimensionId::Overworld, seed, content)
+  }
+
+  /// The generator of `dimension` in the world with `seed` (R249, R391).
+  pub fn for_dimension(
+    dimension: DimensionId,
+    seed: i64,
+    content: &'static Content,
+  ) -> Generator {
     Generator {
       seed,
       content,
@@ -95,7 +119,28 @@ impl Generator {
       biomes: BiomeSource::new(content),
       aquifer: Aquifer::new(seed),
       surface: SurfaceBuilder::new(seed),
+      dimension,
+      nether: NetherTerrain::new(seed),
+      end: EndTerrain::new(seed),
     }
+  }
+
+  /// The dimension this generator fills.
+  pub fn dimension(&self) -> DimensionId {
+    self.dimension
+  }
+
+  /// Panics when this generator fills the End, for a read that the End
+  /// does not have yet (Spec 2.13, R391).
+  ///
+  /// # Panics
+  ///
+  /// When `dimension` is the End.
+  fn refuse_end(&self, what: &str) {
+    assert!(
+      self.dimension != DimensionId::End,
+      "{what} is not built for the End (Spec 2.13, R391)"
+    );
   }
 
   /// The terrain of chunk `pos`, with status `Terrain` (Spec 2.12).
@@ -110,6 +155,12 @@ impl Generator {
   /// When the catalog lacks a block state this stage writes, which
   /// `Content::build` rules out.
   pub fn generate_terrain(&self, pos: ChunkPos) -> Chunk {
+    if self.dimension == DimensionId::Nether {
+      return self.nether.generate(pos, self.content);
+    }
+    if self.dimension == DimensionId::End {
+      return self.end.generate(pos, self.content);
+    }
     let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
     for cz in 0..CELLS_PER_SIDE {
       for cx in 0..CELLS_PER_SIDE {
@@ -138,6 +189,43 @@ impl Generator {
   /// When the region does not hold the centre chunk's columns, which a
   /// region taken from the world always does.
   pub fn decorate(&self, region: &mut ChunkRegion) {
+    // The biome of any column, for the candidates of the start stage. The
+    // chunks hold the same biome, so a candidate beyond the region is read
+    // as the world reads it (R357).
+    let biome = |at: BlockPos| Some(self.biome_at(at.x, at.y, at.z));
+    if self.dimension == DimensionId::Nether {
+      // The Nether structures (R356) are placed from their own floors, so
+      // their starts never read the overworld ground: this closure panics
+      // if one does. The surface and the underground decoration steps write
+      // them before the Nether features, as the overworld order does.
+      let no_ground = |x: i32, z: i32| -> i32 {
+        panic!("the Nether has no raw ground at ({x}, {z}) (R356)")
+      };
+      let starts =
+        structure_starts::collect(region, self.seed, &no_ground, &biome);
+      structure_starts::write_step(
+        region,
+        &starts,
+        FeatureStep::SurfaceStructures,
+        &no_ground,
+      );
+      structure_starts::write_step(
+        region,
+        &starts,
+        FeatureStep::UndergroundDecoration,
+        &no_ground,
+      );
+      decorate_nether(region, self.seed);
+      region.center_chunk_mut().status = ChunkStatus::Decorated;
+      return;
+    }
+    if self.dimension == DimensionId::End {
+      // The End's features are not built (R391 gap: chorus, End City,
+      // gateways). The overworld steps must not run on End Stone, so the
+      // centre chunk is marked decorated with nothing placed.
+      region.center_chunk_mut().status = ChunkStatus::Decorated;
+      return;
+    }
     let centre = region.center();
     let (x0, z0) = (centre.min_block_x(), centre.min_block_z());
     let mut biomes = Vec::new();
@@ -166,8 +254,39 @@ impl Generator {
       decorate_trees(region, &mut rng);
       decorate_plants(region, grass, &mut rng);
     };
+    // The starts are fixed from the raw ground before any step writes, so
+    // every chunk a footprint reaches derives the same start (R351).
+    let ground =
+      |x: i32, z: i32| self.shaper.preliminary_surface(&self.router, x, z);
+    let starts =
+      structure_starts::collect(region, self.seed, &ground, &biome);
+    // The carvers ask for the aquifer fluid of each centre block (Spec 2.4,
+    // R368). The climate and the preliminary surface of the 256 centre
+    // columns are read once here, so each block costs one aquifer lookup.
+    let columns: Vec<(ClimateSample, i32)> = (0..CHUNK_WIDTH * CHUNK_WIDTH)
+      .map(|i| {
+        let x = x0 + i % CHUNK_WIDTH;
+        let z = z0 + i / CHUNK_WIDTH;
+        let climate = self.router.column_climate(x, z);
+        (climate, self.shaper.preliminary_surface(&self.router, x, z))
+      })
+      .collect();
+    let fluid = |at: BlockPos| -> Option<Option<FluidKind>> {
+      let index = (at.z - z0) * CHUNK_WIDTH + (at.x - x0);
+      let (climate, surface) = &columns[index as usize];
+      let here = climate.clone().with_height(at.y);
+      self.aquifer.fluid_at(at, &here, *surface)
+    };
     for step in FeatureStep::ALL {
-      step.run(region, self.seed, &temperature, &vegetal);
+      step.run(
+        region,
+        self.seed,
+        &temperature,
+        &vegetal,
+        &starts,
+        &ground,
+        &fluid,
+      );
     }
     region.center_chunk_mut().status = ChunkStatus::Decorated;
   }
@@ -177,12 +296,25 @@ impl Generator {
   /// The biome is chosen once per 4 by 4 cell, so every column of a cell
   /// gets the cell's biome. Height does not change the biome, since v1 has
   /// no cave biomes and depth is ignored (decision R7).
+  ///
+  /// # Panics
+  ///
+  /// When this generator fills the End, whose biomes are not built (R391).
   pub fn biome_at(&self, x: i32, _y: i32, z: i32) -> Biome {
+    if self.dimension == DimensionId::Nether {
+      return self.nether.biome(x, z);
+    }
+    self.refuse_end("biome_at");
     self.biome_of_column(x, z)
   }
 
   /// The climate at a block position, for the F3 overlay (Spec 2.5.1).
+  ///
+  /// # Panics
+  ///
+  /// When this generator fills the End, whose climate is not built (R391).
   pub fn climate_at(&self, x: i32, y: i32, z: i32) -> ClimateSample {
+    self.refuse_end("climate_at");
     self.router.climate(BlockPos::new(x, y, z))
   }
 
@@ -194,8 +326,10 @@ impl Generator {
   ///
   /// # Panics
   ///
-  /// When no dry column lies within `SPAWN_SEARCH_RADIUS` of the origin.
+  /// When no dry column lies within `SPAWN_SEARCH_RADIUS` of the origin,
+  /// or when this generator fills the End (R391).
   pub fn find_spawn(&self) -> BlockPos {
+    self.refuse_end("find_spawn");
     self
       .spawn_within(SPAWN_SEARCH_RADIUS)
       .expect(SPAWN_NOT_FOUND)
@@ -405,9 +539,9 @@ fn ring(radius: i32) -> Vec<(i32, i32)> {
 
 #[cfg(test)]
 mod tests {
-  use haiku_content::Content;
-  use haiku_core::ChunkPos;
-  use haiku_world::ChunkStatus;
+  use haiku_content::{BlockKind, BlockStateId, Content, RockKind};
+  use haiku_core::{ChunkPos, DimensionId, Rng};
+  use haiku_world::{ChunkStatus, World};
 
   use super::{ring, Generator};
   use crate::terrain_shaper::SEA_LEVEL;
@@ -424,6 +558,54 @@ mod tests {
     let first = g.generate_terrain(pos);
     assert_eq!(first.status, ChunkStatus::Terrain);
     assert_eq!(first, g.generate_terrain(pos));
+  }
+
+  #[test]
+  fn r391_the_end_generator_builds_the_end_islands() {
+    let c = Content::get();
+    let g = Generator::for_dimension(DimensionId::End, 7, c);
+    assert_eq!(g.dimension(), DimensionId::End);
+    let pos = ChunkPos::new(0, 0);
+    let chunk = g.generate_terrain(pos);
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::EndStone));
+    assert_eq!(chunk.block(0, 64, 0), stone);
+    assert_ne!(chunk, generator(7).generate_terrain(pos));
+  }
+
+  #[test]
+  #[should_panic(expected = "biome_at is not built for the End")]
+  fn r391_the_end_biomes_are_refused_not_read_from_the_overworld() {
+    let g = Generator::for_dimension(DimensionId::End, 7, Content::get());
+    g.biome_at(0, 0, 0);
+  }
+
+  #[test]
+  fn r391_the_end_decorate_places_no_overworld_features() {
+    let c = Content::get();
+    let g = Generator::for_dimension(DimensionId::End, 7, c);
+    let mut world =
+      World::new_in(DimensionId::End.dimension_type(), 7, Rng::new(7), c);
+    for dx in -1..=1 {
+      for dz in -1..=1 {
+        world.insert_chunk(g.generate_terrain(ChunkPos::new(dx, dz)));
+      }
+    }
+    let centre = ChunkPos::new(0, 0);
+    let mut region = world.take_region(centre).expect("region is loaded");
+    g.decorate(&mut region);
+    world.put_region(region);
+    let decorated = world.chunk(centre).expect("centre is loaded");
+    assert_eq!(decorated.status, ChunkStatus::Decorated);
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::EndStone));
+    for y in 0..256 {
+      for lz in 0..16 {
+        for lx in 0..16 {
+          let b = decorated.block(lx, y, lz);
+          let plain = b == BlockStateId::AIR || b == stone;
+          assert!(plain, "a feature block at {lx}, {y}, {lz}");
+        }
+      }
+    }
   }
 
   #[test]

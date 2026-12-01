@@ -285,6 +285,12 @@ impl Body {
     self.prev_pos.lerp(self.pos, f64::from(partial))
   }
 
+  /// The kind of the block under the feet, read the way the support is
+  /// read (R385), or `None` in an unloaded chunk.
+  pub fn ground_kind(&self, w: &World) -> Option<BlockKind> {
+    ground_state(w, self.pos).map(|s| w.content().blocks.kind_of(s))
+  }
+
   /// Starts a jump and returns whether one started (Spec 9.6.1).
   ///
   /// A jump needs ground underfoot and no water or lava around the body.
@@ -854,6 +860,25 @@ mod tests {
     let mut params = BodyParams::player();
     params.width = 0.0;
     Body::new(Vec3::ZERO, params);
+  }
+
+  #[test]
+  fn r385_ground_kind_reads_the_block_under_the_feet() {
+    let w = stone_world();
+    let standing =
+      Body::new(Vec3::new(8.5, 1.0, 8.5), BodyParams::player());
+    let stone = BlockKind::Rock(RockKind::Stone);
+    assert_eq!(standing.ground_kind(&w), Some(stone));
+    let falling =
+      Body::new(Vec3::new(8.5, 5.0, 8.5), BodyParams::player());
+    assert_eq!(falling.ground_kind(&w), Some(BlockKind::Air));
+  }
+
+  #[test]
+  fn r385_ground_kind_is_none_in_an_unloaded_chunk() {
+    let w = stone_world();
+    let far = Body::new(Vec3::new(400.5, 1.0, 400.5), BodyParams::player());
+    assert_eq!(far.ground_kind(&w), None);
   }
 
   #[test]

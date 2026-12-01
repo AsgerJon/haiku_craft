@@ -58,6 +58,25 @@ pub enum ClickAction {
     /// Index of the option, from 0 in table order.
     index: usize,
   },
+  /// Enchanting table: buy offer `offer` (Spec 7.9.3). Takes no item
+  /// from the cursor. The pure click spends `offer` Lapis Lazuli and
+  /// enchants the item slot; the levels are the game's, paid by
+  /// `buy_enchant` before this click. An offer that is blank, out of
+  /// range, or not paid for by Lapis, and a click on another menu, do
+  /// nothing.
+  Enchant {
+    /// Offer slot, 1 to 3. Also the Lapis and the level cost.
+    offer: u8,
+  },
+  /// Villager trading: complete the trade at offer `index` of the open
+  /// trading screen (Spec 7.11.5, 12.4.1). The payment comes from the
+  /// inventory, and the result goes to it. Takes no item from the
+  /// cursor. A trade that is refused (sold out, unpaid, or without room),
+  /// an index with no offer, and a click on another menu do nothing.
+  Trade {
+    /// Index of the offer, in the order the screen lists them.
+    index: usize,
+  },
 }
 
 // --------------------------------------------------------------------------

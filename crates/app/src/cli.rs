@@ -16,7 +16,7 @@ use crate::cli_mode::CliMode;
 /// The usage text, printed by `--help` and after a usage error.
 /// Own text, R133.
 pub const USAGE: &str = "\
-usage: haiku_craft [--help]
+usage: haiku_craft [--help] [--no-audio]
        haiku_craft --headless --world <dir> [--seed <s>] --ticks <n>
        haiku_craft --screenshot <out.png> [--seed <s>] [--size WxH]
                    [--time <t>] [--gpu] [--resource-pack <a;b>]
@@ -65,9 +65,14 @@ const RESOURCE_PACK_FLAG: &str = "--resource-pack";
 /// Own flag name, R133.
 const GEN_BENCH_FLAG: &str = "--gen-bench";
 
+/// The switch that runs the window with no sound output (R379).
+/// Own flag name, R379.
+const NO_AUDIO_FLAG: &str = "--no-audio";
+
 /// The flags that take no value.
 /// Own flag list, R133.
-const SWITCH_FLAGS: [&str; 3] = [HELP_FLAG, HEADLESS_FLAG, GPU_FLAG];
+const SWITCH_FLAGS: [&str; 4] =
+  [HELP_FLAG, HEADLESS_FLAG, GPU_FLAG, NO_AUDIO_FLAG];
 
 /// The flags that take a value.
 /// Own flag list, R133.
@@ -225,14 +230,15 @@ fn check_allowed(
 
 /// Chooses the mode from the flags.
 ///
+/// No flags, or `--no-audio` alone, select the window. `--help` selects
+/// the usage text.
+///
 /// # Errors
 ///
 /// The usage errors of the mode flags, `ConflictingModes` for two mode
-/// flags, and `NeedsMode` for flags given without a mode flag.
+/// flags, and the errors of `window_mode` for flags that belong to no
+/// mode.
 fn mode_of(flags: &[(String, String)]) -> Result<CliMode, AppError> {
-  let Some((first, _)) = flags.first() else {
-    return Ok(CliMode::Window);
-  };
   if has(flags, HELP_FLAG) {
     return Ok(CliMode::Help);
   }
@@ -249,8 +255,21 @@ fn mode_of(flags: &[(String, String)]) -> Result<CliMode, AppError> {
     [HEADLESS_FLAG] => headless_mode(flags),
     [SCREENSHOT_FLAG] => screenshot_mode(flags),
     [GEN_BENCH_FLAG] => gen_bench_mode(flags),
-    _ => Err(AppError::NeedsMode {
-      flag: first.clone(),
+    _ => window_mode(flags),
+  }
+}
+
+/// The window mode from its flags: none, or `--no-audio` alone (R379).
+///
+/// # Errors
+///
+/// `NeedsMode` for the first flag that belongs to no mode, such as
+/// `--world` given without a mode flag.
+fn window_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
+  match flags.iter().find(|(flag, _)| flag != NO_AUDIO_FLAG) {
+    Some((flag, _)) => Err(AppError::NeedsMode { flag: flag.clone() }),
+    None => Ok(CliMode::Window {
+      no_audio: has(flags, NO_AUDIO_FLAG),
     }),
   }
 }
@@ -428,7 +447,7 @@ mod tests {
   #[test]
   fn no_arguments_open_the_window() {
     let mode = mode_of_args(&[]).expect("no arguments parse");
-    assert_eq!(mode, CliMode::Window);
+    assert_eq!(mode, CliMode::Window { no_audio: false });
   }
 
   #[test]
@@ -667,5 +686,80 @@ mod tests {
       "p",
     ]);
     assert!(matches!(result, Err(AppError::FlagNotAllowed { .. })));
+  }
+
+  #[test]
+  fn r379_no_audio_alone_selects_the_silent_window() {
+    let mode = mode_of_args(&["--no-audio"]).expect("the switch parses");
+    assert_eq!(mode, CliMode::Window { no_audio: true });
+  }
+
+  #[test]
+  fn r379_the_window_has_sound_without_the_switch() {
+    let mode = mode_of_args(&[]).expect("no arguments parse");
+    assert_eq!(mode, CliMode::Window { no_audio: false });
+  }
+
+  #[test]
+  fn r379_no_audio_takes_no_value() {
+    let result = mode_of_args(&["--no-audio", "on"]);
+    assert!(matches!(result, Err(AppError::UnexpectedArgument { .. })));
+  }
+
+  #[test]
+  fn r379_no_audio_given_twice_is_a_repeated_flag() {
+    let result = mode_of_args(&["--no-audio", "--no-audio"]);
+    assert!(matches!(result, Err(AppError::RepeatedFlag { .. })));
+  }
+
+  #[test]
+  fn r379_no_audio_with_help_prints_the_usage() {
+    let mode = mode_of_args(&["--no-audio", "--help"]).expect("help parses");
+    assert_eq!(mode, CliMode::Help);
+  }
+
+  #[test]
+  fn r379_no_audio_is_not_allowed_in_headless_mode() {
+    let result = mode_of_args(&[
+      "--headless",
+      "--world",
+      "w",
+      "--ticks",
+      "1",
+      "--no-audio",
+    ]);
+    match result {
+      Err(AppError::FlagNotAllowed { flag, mode }) => {
+        assert_eq!(flag, "--no-audio");
+        assert_eq!(mode, "--headless");
+      }
+      other => panic!("expected FlagNotAllowed, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r379_no_audio_is_not_allowed_with_a_screenshot() {
+    let result = mode_of_args(&["--screenshot", "a.png", "--no-audio"]);
+    assert!(matches!(result, Err(AppError::FlagNotAllowed { .. })));
+  }
+
+  #[test]
+  fn r379_no_audio_is_not_allowed_with_the_bench() {
+    let result = mode_of_args(&["--gen-bench", "2", "--no-audio"]);
+    assert!(matches!(result, Err(AppError::FlagNotAllowed { .. })));
+  }
+
+  #[test]
+  fn r379_a_world_flag_beside_no_audio_is_named() {
+    let result = mode_of_args(&["--no-audio", "--world", "w"]);
+    match result {
+      Err(AppError::NeedsMode { flag }) => assert_eq!(flag, "--world"),
+      other => panic!("expected NeedsMode, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r379_the_usage_text_names_no_audio() {
+    assert!(USAGE.contains("[--no-audio]"));
   }
 }

@@ -35,6 +35,20 @@ pub enum BlockLoot {
     /// Largest count.
     max: u8,
   },
+  /// `min..=max` of `item` with probability `chance`, else nothing
+  /// (Gilded Blackstone: 2 to 5 Gold Nuggets at 0.10 (L1581)). Fortune
+  /// raises the chance and is DEFER; silk touch gives the block (L1581),
+  /// also DEFER.
+  ItemChance {
+    /// The dropped item.
+    item: ItemKind,
+    /// Smallest count.
+    min: u8,
+    /// Largest count.
+    max: u8,
+    /// Probability of the drop.
+    chance: f32,
+  },
   /// One `item` with probability `chance`, else one `otherwise`
   /// (Gravel: Flint at 0.1, else Gravel (L1609)).
   Chance {
@@ -118,6 +132,12 @@ pub enum BlockLoot {
   Amount {
     /// The integer property that counts the units.
     key: PropertyKey,
+  },
+  /// The flower pot and the plant it holds, one each (L1741; R377). The
+  /// pot is the flower pot item, and the plant is `plant`.
+  Potted {
+    /// The plant item the pot gives back.
+    plant: ItemKind,
   },
 }
 

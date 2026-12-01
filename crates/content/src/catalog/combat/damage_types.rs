@@ -28,6 +28,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -45,6 +48,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: true,
     bypasses_effects: true,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -62,6 +68,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: true,
     bypasses_effects: true,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -79,6 +88,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: true,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -96,6 +108,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -113,6 +128,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -130,6 +148,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -147,6 +168,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: true,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -165,6 +189,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -182,6 +209,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -199,6 +229,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: true,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -216,6 +249,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: true,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -233,6 +269,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: true,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -250,6 +289,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: true,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -267,6 +309,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -284,6 +329,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -302,6 +350,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -319,6 +370,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: true,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -336,6 +390,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: true,
     // APPROX: the spec gives no death message text.
@@ -353,6 +410,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -370,10 +430,35 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: false,
+    is_projectile: true,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
     death_message: "{victim} was shot",
+  },
+  // [L4625][L4022] Thrown: snowballs, eggs, and similar thrown objects
+  // (R367). Exhaustion 0.1 and scaling as the arrow (L4022). Only the
+  // Blaze's 3 damage (L3841) would use it, and no Blaze is built.
+  DamageTypeDef {
+    kind: DamageType::Thrown,
+    exhaustion: 0.1,
+    scaling: DamageScaling::WhenCausedByLivingNonPlayer,
+    fixed_amount: None,
+    ignores_armor: false,
+    pierces_shield: false,
+    no_knockback: false,
+    bypasses_invulnerability: false,
+    bypasses_effects: false,
+    is_fire: false,
+    is_explosion: false,
+    is_projectile: true,
+    is_fall: false,
+    hurts_helmet: false,
+    is_player_attack: false,
+    // APPROX: the spec gives no death message text.
+    death_message: "{victim} was hit by a thrown item",
   },
   // [L4633][L4023] Explosion: blast, always scaled.
   DamageTypeDef {
@@ -387,6 +472,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: true,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.
@@ -404,6 +492,9 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     bypasses_invulnerability: false,
     bypasses_effects: false,
     is_fire: false,
+    is_explosion: true,
+    is_projectile: false,
+    is_fall: false,
     hurts_helmet: false,
     is_player_attack: false,
     // APPROX: the spec gives no death message text.

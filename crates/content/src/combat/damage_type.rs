@@ -60,6 +60,8 @@ pub enum DamageType {
   MobAttack,
   /// An arrow (L4623).
   Arrow,
+  /// A thrown object, such as a snowball or an egg (L4625; R367).
+  Thrown,
   /// A blast (L4633).
   Explosion,
   /// A blast a player caused (L4633).
@@ -72,7 +74,7 @@ pub enum DamageType {
 
 impl DamageType {
   /// Every member in declaration order.
-  pub const ALL: [DamageType; 23] = [
+  pub const ALL: [DamageType; 24] = [
     DamageType::Generic,
     DamageType::GenericKill,
     DamageType::OutOfWorld,
@@ -94,6 +96,7 @@ impl DamageType {
     DamageType::PlayerAttack,
     DamageType::MobAttack,
     DamageType::Arrow,
+    DamageType::Thrown,
     DamageType::Explosion,
     DamageType::PlayerExplosion,
   ];
@@ -189,6 +192,33 @@ impl DamageType {
   /// When the table has no row for the type.
   pub fn is_fire(self) -> bool {
     self.def().is_fire
+  }
+
+  /// Whether the type is in the explosion category (Spec 10.1.2).
+  ///
+  /// # Panics
+  ///
+  /// When the table has no row for the type.
+  pub fn is_explosion(self) -> bool {
+    self.def().is_explosion
+  }
+
+  /// Whether the type is in the projectile category (Spec 10.1.2).
+  ///
+  /// # Panics
+  ///
+  /// When the table has no row for the type.
+  pub fn is_projectile(self) -> bool {
+    self.def().is_projectile
+  }
+
+  /// Whether the type is in the fall category (Spec 10.1.2).
+  ///
+  /// # Panics
+  ///
+  /// When the table has no row for the type.
+  pub fn is_fall(self) -> bool {
+    self.def().is_fall
   }
 
   /// Whether the type strikes helmets (Spec 10.1.3).

@@ -113,6 +113,15 @@ impl ArmorMaterial {
     self.def().knockback_resistance
   }
 
+  /// Enchantability of every piece of the material (Spec 6.1.4, 6.5.3).
+  ///
+  /// # Panics
+  ///
+  /// When the table has no row for the material.
+  pub fn enchantability(self) -> u8 {
+    self.def().enchantability
+  }
+
   /// Durability of piece `p`: unit durability times the multiplier
   /// (Spec 6.5.3, 6.5.4).
   ///

@@ -5,6 +5,7 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{BlockStateId, Content, DecodeContext};
+use haiku_content::ThrownKind;
 use haiku_core::{
   BinReader, BinWriter, BlockPos, ChunkPos, Codec, CodecError, EntityId,
   Vec3,
@@ -13,12 +14,14 @@ use haiku_items::ItemStack;
 use haiku_player::{Body, BodyParams};
 
 use crate::arrow::Arrow;
+use crate::ender_pearl::EnderPearl;
 use crate::entity_kind::EntityKind;
 use crate::experience_orb::ExperienceOrb;
 use crate::falling_block::FallingBlock;
 use crate::item_entity::ItemEntity;
 use crate::mob::Mob;
 use crate::primed_tnt::PrimedTnt;
+use crate::thrown::Thrown;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -41,6 +44,13 @@ const TAG_FALLING: u8 = 4;
 
 /// Chunk blob tag of an arrow (structural, R108).
 const TAG_ARROW: u8 = 5;
+
+/// The tag of a thrown ender pearl (R199).
+const TAG_PEARL: u8 = 6;
+
+/// The tag of a thrown item in flight, a Snowball, Egg, Fire Charge, Wind
+/// Charge, or Experience Bottle (R367). Its kind is one index byte.
+const TAG_THROWN: u8 = 7;
 
 // --------------------------------------------------------------------------
 // Types
@@ -90,7 +100,7 @@ impl Entity {
       EntityKind::Item(item) => {
         w.u8(TAG_ITEM);
         w.u32(self.age);
-        ItemStack::encode_slot(&Some(item.stack), w, c);
+        ItemStack::encode_slot(&Some(item.stack.clone()), w, c);
         w.i32(item.pickup_delay);
         w.f32(item.health);
         w.bool(item.no_expire);
@@ -127,6 +137,16 @@ impl Entity {
         w.u32(arrow.stuck_ticks);
         w.bool(arrow.pickup);
         w.bool(arrow.burning);
+      }
+      EntityKind::EnderPearl(pearl) => {
+        w.u8(TAG_PEARL);
+        w.u32(self.age);
+        w.u32(pearl.flight);
+      }
+      EntityKind::Thrown(thrown) => {
+        w.u8(TAG_THROWN);
+        w.u32(self.age);
+        w.u8(encode_index(&ThrownKind::ALL, &thrown.kind));
       }
       EntityKind::LightningBolt(_) => {
         panic!("a lightning bolt is never saved (Spec 8.10.7)");
@@ -215,6 +235,16 @@ impl Entity {
         arrow.stuck = stuck;
         arrow.stuck_ticks = stuck_ticks;
         (EntityKind::Arrow(arrow), Arrow::body_params())
+      }
+      TAG_PEARL => {
+        let flight = r.u32()?;
+        let pearl = EnderPearl::resumed(flight);
+        (EntityKind::EnderPearl(pearl), EnderPearl::body_params())
+      }
+      TAG_THROWN => {
+        let kind = decode_index(&ThrownKind::ALL, r.u8()?)?;
+        let thrown = Thrown::new(kind);
+        (EntityKind::Thrown(thrown), Thrown::body_params(kind))
       }
       other => {
         return Err(CodecError::InvalidValue {

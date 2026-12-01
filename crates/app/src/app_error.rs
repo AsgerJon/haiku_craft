@@ -9,6 +9,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use haiku_audio::AudioError;
 use haiku_game::GameError;
 use haiku_render::{ScreenshotError, TexturePackError};
 
@@ -120,6 +121,9 @@ pub enum AppError {
     /// The step and the error, in words.
     reason: String,
   },
+  /// The sound output did not open and `--no-audio` was not given. There
+  /// is no silent fallback (R379).
+  Audio(AudioError),
   /// The window system failed, with the step that failed named.
   Window {
     /// The step and the error, in words.
@@ -187,6 +191,9 @@ impl fmt::Display for AppError {
       AppError::Screenshot(e) => write!(f, "{e}"),
       AppError::ResourcePack(e) => write!(f, "resource pack: {e}"),
       AppError::Skin { reason } => write!(f, "skin: {reason}"),
+      AppError::Audio(e) => {
+        write!(f, "{e}; use --no-audio to run without sound")
+      }
       AppError::Io { path, source } => {
         write!(f, "{} failed: {source}", path.display())
       }
@@ -223,6 +230,7 @@ impl Error for AppError {
       AppError::Game(e) => Some(e),
       AppError::Screenshot(e) => Some(e),
       AppError::ResourcePack(e) => Some(e),
+      AppError::Audio(e) => Some(e),
       AppError::Io { source, .. } => Some(source),
       AppError::UnexpectedArgument { .. }
       | AppError::UnknownFlag { .. }
@@ -289,6 +297,18 @@ mod tests {
   fn game_error_is_wrapped_and_exposed() {
     let e: AppError = GameError::NoSession.into();
     assert_eq!(e.to_string(), "no world is open");
+    assert!(e.source().is_some());
+  }
+
+  #[test]
+  fn r379_the_audio_error_names_the_no_audio_flag() {
+    let e = AppError::Audio(AudioError::DeviceOpen {
+      reason: "Could not find any output device".to_string(),
+    });
+    let text = e.to_string();
+    assert!(text.ends_with("use --no-audio to run without sound"));
+    assert!(text.contains("--no-audio"));
+    assert!(!e.is_usage());
     assert!(e.source().is_some());
   }
 }

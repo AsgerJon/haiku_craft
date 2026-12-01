@@ -21,6 +21,8 @@ use haiku_items::ItemStack;
 use haiku_player::{Body, BodyParams, Player};
 use haiku_world::World;
 
+use crate::entity_event::EntityEvent;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -101,7 +103,7 @@ const ITEM_EYE: f64 = 0.125;
 /// `pickup_delay` counts down to zero, and `NEVER_PICKUP` stops it.
 /// `no_expire` keeps the item past its lifetime. `thrower` marks an item
 /// a player threw, for `THROWER_HOLD_TICKS` ticks.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ItemEntity {
   /// The stack the entity carries.
   pub stack: ItemStack,
@@ -159,13 +161,15 @@ impl ItemEntity {
   ///
   /// Order: pickup countdown, thrower hold, lifetime, hazards, pickup
   /// into `player` when the item touches the player's box grown by the
-  /// pickup reach (R151), then motion.
+  /// pickup reach (R151), then motion. A pickup, whole or in part, pushes
+  /// `EntityEvent::ItemPickedUp` into `events` (R380).
   pub(crate) fn tick(
     &mut self,
     body: &mut Body,
     age: u32,
     w: &World,
     player: &mut Player,
+    events: &mut Vec<EntityEvent>,
   ) -> bool {
     body.update_fluids(w);
     if self.pickup_delay > 0 && self.pickup_delay != NEVER_PICKUP {
@@ -194,9 +198,18 @@ impl ItemEntity {
       && !player.dead
       && body.aabb().intersects(&reach)
     {
-      match player.inventory.insert(self.stack, w.content()) {
-        None => return true,
-        Some(rest) => self.stack = rest,
+      let before = self.stack.count;
+      match player.inventory.insert(self.stack.clone(), w.content()) {
+        None => {
+          events.push(EntityEvent::ItemPickedUp);
+          return true;
+        }
+        Some(rest) => {
+          if rest.count < before {
+            events.push(EntityEvent::ItemPickedUp);
+          }
+          self.stack = rest;
+        }
       }
     }
     let (gravity, drag) = if body.in_water {
@@ -353,10 +366,10 @@ mod tests {
   use haiku_content::ItemKind;
   use haiku_player::GameMode;
 
-  /// Whether one tick of a stick lying `gap` blocks past the player's
-  /// side picks it up. The player stands on the origin, and the item lies
-  /// on the ground at the same height and depth.
-  fn picked_up_across(gap: f64) -> bool {
+  /// One tick of a stick lying `gap` blocks past the player's side: the
+  /// removal flag and the events the tick pushed. The player stands on the
+  /// origin, and the item lies on the ground at the same height and depth.
+  fn tick_across(gap: f64) -> (bool, Vec<EntityEvent>) {
     let content = Content::get();
     let world = World::new(1, Rng::new(1), content);
     let mut player =
@@ -368,7 +381,29 @@ mod tests {
     item.pickup_delay = 0;
     let at = Vec3::new(edge + gap + half, 0.0, 0.0);
     let mut body = Body::new(at, ItemEntity::body_params());
-    item.tick(&mut body, 0, &world, &mut player)
+    let mut events = Vec::new();
+    let removed = item.tick(&mut body, 0, &world, &mut player, &mut events);
+    (removed, events)
+  }
+
+  /// Whether one tick of a stick lying `gap` blocks past the player's
+  /// side picks it up.
+  fn picked_up_across(gap: f64) -> bool {
+    tick_across(gap).0
+  }
+
+  #[test]
+  fn r380_a_whole_stack_pickup_reports_the_item_pickup() {
+    let (removed, events) = tick_across(0.8);
+    assert!(removed);
+    assert_eq!(events, vec![EntityEvent::ItemPickedUp]);
+  }
+
+  #[test]
+  fn r380_a_missed_item_reports_no_pickup() {
+    let (removed, events) = tick_across(1.5);
+    assert!(!removed);
+    assert!(events.is_empty());
   }
 
   #[test]

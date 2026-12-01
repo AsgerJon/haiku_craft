@@ -8,23 +8,29 @@ use crate::chunk_region::region_order;
 use crate::light_engine::{bump_around, LightEngine};
 use crate::nibble_array::MAX_LIGHT;
 use crate::random_ticks::ticks_randomly;
+use crate::redstone_guard::RedstoneGuard;
 use crate::tick_queue::TickQueue;
 use crate::{
-  block_updates, collision, explosion_outcome, explosion_plan, fire_spread,
-  fluid_flow, gravity_blocks, random_ticks, weather_effects,
+  block_updates, collision, comparator, consumers, coral, daylight, diode,
+  end_portal, explosion_outcome, explosion_plan, fire_spread, fluid_flow,
+  gravity_blocks, nether_portal, observer, piston, pressure_plate,
+  random_ticks, redstone,
+  redstone_torch, switch, target, triggered, tripwire, weather_effects,
 };
 use crate::{
   BlockHit, BreakContext, BrokenBlock, Chunk, ChunkRegion, ChunkStatus,
   Clock, Difficulty, Explosion, ExplosionOutcome, ExplosionPlan, FluidMode,
   GameRules, HeightmapKind, MoveResult, PlaceContext, PlaceError,
-  ScheduledTick, SetBlockFlags, TimeMarker, Weather, WorldError, WorldEvent,
+  ContainerFullness, NoContainers, PortalFrame, ScheduledTick, SetBlockFlags,
+  TimeMarker, TripwireLinkError, Weather, WorldError, WorldEvent,
 };
 use haiku_content::{
   Biome, BlockId, BlockKind, BlockStateId, Content, DropContext, FluidState,
   Precipitation, PropertyKey, StateFlags, StateInfo,
 };
 use haiku_core::{
-  mix64, Aabb, BlockPos, ChunkPos, DimensionType, Direction, GradientNoise,
+  mix64, Aabb, Axis, BlockPos, ChunkPos, DimensionType, Direction,
+  GradientNoise,
   Rng, SectionPos, Vec3, CHUNK_WIDTH, SECTION_SIZE, SECTION_VOLUME,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -67,7 +73,7 @@ const BRIGHT_BELOW: u8 = 4;
 /// 15 above the top and 0 below the bottom.
 #[derive(Clone, Debug, PartialEq)]
 pub struct World {
-  /// The dimension's rules (the Overworld in v1).
+  /// The dimension's rules: the Overworld or the Nether (R249).
   pub dimension: DimensionType,
   /// The world seed.
   pub seed: i64,
@@ -96,6 +102,14 @@ pub struct World {
   updates: VecDeque<BlockPos>,
   updating: bool,
   rods: HashSet<BlockPos>,
+  /// The Hoppers in loaded chunks, by cell (R308). Kept as the rods are:
+  /// on each write and on each chunk load, so the session finds them.
+  hoppers: HashSet<BlockPos>,
+  /// The toggle records of the Redstone Torches, by cell (R303). Kept in
+  /// memory only (gap).
+  torches: HashMap<BlockPos, redstone_torch::TorchRecord>,
+  /// The per-cascade guard of the redstone wires (R312).
+  redstone: RedstoneGuard,
   climate: GradientNoise,
 }
 
@@ -107,10 +121,20 @@ impl World {
   /// An empty Overworld with default rules, Normal difficulty, a new
   /// clock, and fresh weather drawn from `rng`, which the world keeps
   /// for block ticks, weather, and explosions (architecture 4.9).
-  pub fn new(seed: i64, mut rng: Rng, content: &'static Content) -> World {
+  pub fn new(seed: i64, rng: Rng, content: &'static Content) -> World {
+    World::new_in(DimensionType::OVERWORLD, seed, rng, content)
+  }
+
+  /// An empty world of `dimension`, otherwise as `new` (R249). The
+  /// session copies the shared clock, weather, rules, and spawn into it.
+  pub fn new_in(
+    dimension: DimensionType,
+    seed: i64,
+    mut rng: Rng,
+    content: &'static Content,
+  ) -> World {
     let weather = Weather::new(&mut rng);
     let mut climate_rng = Rng::new(mix64(seed as u64 ^ CLIMATE_SALT));
-    let dimension = DimensionType::OVERWORLD;
     let spawn = BlockPos::new(0, dimension.sea_level + 1, 0);
     World {
       dimension,
@@ -132,6 +156,9 @@ impl World {
       updates: VecDeque::new(),
       updating: false,
       rods: HashSet::new(),
+      hoppers: HashSet::new(),
+      torches: HashMap::new(),
+      redstone: RedstoneGuard::new(),
       climate: GradientNoise::new(&mut climate_rng),
     }
   }
@@ -170,6 +197,7 @@ impl World {
       d.height
     );
     self.index_rods(&chunk);
+    self.index_hoppers(&chunk);
     let full = chunk.status == ChunkStatus::Full;
     self.chunks.insert(pos, chunk);
     if full {
@@ -189,6 +217,7 @@ impl World {
       "chunk {pos:?} still has scheduled ticks"
     );
     self.rods.retain(|r| r.chunk() != pos);
+    self.hoppers.retain(|h| h.chunk() != pos);
     self.chunks.remove(&pos)
   }
 
@@ -442,6 +471,55 @@ impl World {
     block_updates::can_survive(self, s, pos)
   }
 
+  /// Lights the Obsidian frame around the empty cell `pos` when it is
+  /// complete, filling its opening with portal blocks (Spec 1.3.2,
+  /// 1.3.3). Returns the opening, or None when nothing lit.
+  pub fn light_portal(&mut self, pos: BlockPos) -> Option<PortalFrame> {
+    nether_portal::light(self, pos)
+  }
+
+  /// The opening of the portal surface holding `pos`, or None when no
+  /// portal block stands there (Spec 1.3.5, R249).
+  pub fn portal_frame_at(&self, pos: BlockPos) -> Option<PortalFrame> {
+    nether_portal::frame_at(self, pos)
+  }
+
+  /// Builds a new minimal portal near `target` along `axis` (X or Z), on
+  /// the best site within 16 blocks or forced in place, and returns its
+  /// opening (Spec 1.3.5 (L158), R249).
+  ///
+  /// # Panics
+  ///
+  /// When a cell a forced portal writes is not loaded: callers wait for
+  /// the chunks around `target` first.
+  pub fn create_portal(
+    &mut self,
+    target: BlockPos,
+    axis: Axis,
+  ) -> PortalFrame {
+    nether_portal::create(self, target, axis)
+  }
+
+  /// Puts an Eye of Ender into the End Portal Frame at `pos`, when the
+  /// frame is empty. A ring of twelve eyed frames that is now complete
+  /// lights its opening with End Portal blocks. Returns true when the eye
+  /// went in (Spec 1.3.6, R392).
+  pub fn place_eye(&mut self, pos: BlockPos) -> bool {
+    end_portal::place_eye(self, pos)
+  }
+
+  /// Builds the End's arrival platform around `at`: a 5 by 5 Obsidian
+  /// floor one block below it, with three blocks of air above (Spec
+  /// 1.3.6, R392).
+  ///
+  /// # Panics
+  ///
+  /// When a cell of the platform is not loaded: callers wait for the
+  /// chunks around `at` first.
+  pub fn build_end_arrival(&mut self, at: BlockPos) {
+    end_portal::build_arrival(self, at)
+  }
+
   /// Bone meal on `pos`; true when the item is used up (Spec 4.4.3,
   /// 4.4.6, 4.4.7).
   pub fn apply_bone_meal(&mut self, pos: BlockPos) -> bool {
@@ -467,15 +545,33 @@ impl World {
     }
   }
 
-  /// Section 5 step 6: due scheduled ticks, then per chunk the
-  /// lightning roll, the ice and snow roll, and random ticks (Spec
-  /// 1.1.3, 1.5.5, 1.5.6). `players` holds player positions for the
-  /// fire spread radius (Spec 5.1).
+  /// Section 5 step 6 for a world with no block entities: the same as
+  /// `tick_blocks_with` with `NoContainers`, so every container reads as
+  /// nothing (R364).
   ///
   /// # Panics
   ///
   /// When a ticking chunk is not loaded or not `Full`.
   pub fn tick_blocks(&mut self, ticking: &[ChunkPos], players: &[Vec3]) {
+    self.tick_blocks_with(ticking, players, &NoContainers);
+  }
+
+  /// Section 5 step 6: due scheduled ticks, then per chunk the
+  /// lightning roll, the ice and snow roll, and random ticks (Spec
+  /// 1.1.3, 1.5.5, 1.5.6). `players` holds player positions for the
+  /// fire spread radius (Spec 5.1). `containers` gives the fullness of
+  /// the containers that a comparator reads (R364); the world keeps no
+  /// reference to it.
+  ///
+  /// # Panics
+  ///
+  /// When a ticking chunk is not loaded or not `Full`.
+  pub fn tick_blocks_with(
+    &mut self,
+    ticking: &[ChunkPos],
+    players: &[Vec3],
+    containers: &dyn ContainerFullness,
+  ) {
     for pos in ticking {
       let chunk = self
         .chunks
@@ -495,11 +591,35 @@ impl World {
           set.contains(&c)
         });
     for t in due {
-      self.run_scheduled(t, players);
+      self.run_scheduled(t, players, containers);
     }
+    // R312: the wires that a due tick queued settle in one cascade.
+    self.run_updates();
     for &pos in ticking {
       weather_effects::chunk_weather(self, pos);
       self.random_ticks_in(pos, players);
+    }
+  }
+
+  /// Queues each comparator whose rear is one of `cells` for its update,
+  /// so that it reads the fullness of a container that changed (R364).
+  /// A comparator that already waits keeps its wait, so a call costs
+  /// nothing more than one wait per comparator. The reading then comes
+  /// within 2 ticks (APPROX: the spec gives no timing for a container's
+  /// reading, and the game calls this each tick for every container).
+  pub fn queue_container_readers(&mut self, cells: &[BlockPos]) {
+    for &cell in cells {
+      for dir in Direction::HORIZONTAL {
+        let pos = cell.offset(dir);
+        let Some(s) = self.block(pos) else {
+          continue;
+        };
+        if self.kind_of(s) == BlockKind::Comparator
+          && diode::behind(self, pos, s) == cell
+        {
+          comparator::update(self, pos, s);
+        }
+      }
     }
   }
 
@@ -749,6 +869,34 @@ impl World {
     self.schedule_tick(pos, block, delay);
   }
 
+  /// The toggle record of the torch at `pos`, if it has one (R303).
+  pub(crate) fn torch_record(
+    &self,
+    pos: BlockPos,
+  ) -> Option<&redstone_torch::TorchRecord> {
+    self.torches.get(&pos)
+  }
+
+  /// The toggle record of the torch at `pos`, made empty when missing
+  /// (R303).
+  pub(crate) fn torch_record_mut(
+    &mut self,
+    pos: BlockPos,
+  ) -> &mut redstone_torch::TorchRecord {
+    self.torches.entry(pos).or_default()
+  }
+
+  /// Drops the toggle record of the torch at `pos` (R303).
+  pub(crate) fn clear_torch_record(&mut self, pos: BlockPos) {
+    self.torches.remove(&pos);
+  }
+
+  /// Removes the tick waiting for `block` at `pos`, if one waits (R302: a
+  /// plate that is occupied again keeps its power).
+  pub(crate) fn cancel_tick(&mut self, pos: BlockPos, block: BlockId) {
+    self.ticks.cancel(pos, block);
+  }
+
   /// The noise behind the temperature lapse and frozen patches.
   pub(crate) fn climate(&self) -> &GradientNoise {
     &self.climate
@@ -766,6 +914,19 @@ impl World {
       .copied()
       .filter(|r| r.distance_sq(pos) <= range * range)
       .min_by_key(|r| (r.distance_sq(pos), r.x, r.y, r.z))
+  }
+
+  /// The Hoppers in the chunks `chunks`, sorted by (x, y, z), so the session
+  /// visits them in the same order every tick (R308).
+  pub fn hoppers_in(&self, chunks: &[ChunkPos]) -> Vec<BlockPos> {
+    let mut out: Vec<BlockPos> = self
+      .hoppers
+      .iter()
+      .copied()
+      .filter(|h| chunks.contains(&h.chunk()))
+      .collect();
+    out.sort_by_key(|h| (h.x, h.y, h.z));
+    out
   }
 
   /// The light layer value at `pos`, with the out-of-height rules.
@@ -805,6 +966,31 @@ impl World {
     if old == s {
       return Ok(old);
     }
+    // R301, R302, R303, R304, R306: a button, plate, torch, diode, or
+    // daylight detector that leaves its cell takes its release, recheck,
+    // output, or update tick with it, so the tick of an old press cannot act
+    // on a later block. A torch also takes its toggle record.
+    let old_block = content.blocks.block_of(old);
+    let old_kind = content.blocks.kind_of(old);
+    // R307: a dispenser, dropper, or crafter that leaves its cell takes its
+    // action tick with it (L2274), so a later block of its kind is not hit.
+    if old_block != content.blocks.block_of(s) {
+      // R311: a tripwire string that leaves its cell takes its recheck too.
+      if old_kind.is_button()
+        || old_kind.is_pressure_plate()
+        || old_kind.is_redstone_torch()
+        || old_kind.is_diode()
+        || old_kind == BlockKind::DaylightDetector
+        || old_kind.is_triggered_block()
+        || old_kind.is_piston()
+        || old_kind == BlockKind::Tripwire
+      {
+        self.ticks.cancel(pos, old_block);
+      }
+      if old_kind.is_redstone_torch() {
+        self.torches.remove(&pos);
+      }
+    }
     let full = chunk.status == ChunkStatus::Full;
     bump_around(&mut self.chunks, pos);
     if self.is_rod(old) {
@@ -812,6 +998,14 @@ impl World {
     }
     if self.is_rod(s) {
       self.rods.insert(pos);
+    }
+    // R308: a Hopper that leaves its cell, or one that is placed, updates
+    // the hopper index the session reads.
+    if old_kind == BlockKind::Hopper {
+      self.hoppers.remove(&pos);
+    }
+    if content.blocks.kind_of(s) == BlockKind::Hopper {
+      self.hoppers.insert(pos);
     }
     let blocks = &content.blocks;
     let had_entity = blocks
@@ -825,6 +1019,29 @@ impl World {
     if f.contains(SetBlockFlags::LIGHT) && full {
       self.light.recheck(pos);
     }
+    // R305: an observer that faces this cell pulses when the cell changes
+    // (L2191, L2193), and a new observer that a neighbour powers pulses
+    // too (L2194). A block update has no direction, so the write does it.
+    observer::watch(self, pos);
+    if content.blocks.kind_of(s) == BlockKind::Observer
+      && old_kind != BlockKind::Observer
+    {
+      observer::placed(self, pos);
+    }
+    // R306: a new daylight detector schedules its first update (L2206).
+    if content.blocks.kind_of(s) == BlockKind::DaylightDetector
+      && old_kind != BlockKind::DaylightDetector
+    {
+      daylight::placed(self, pos);
+    }
+    // R311: a tripwire string or hook that changes queues the hooks of its
+    // line, since a hook's output is read from its line (L2217, L2218).
+    let tripwire_kind = |k: BlockKind| {
+      matches!(k, BlockKind::Tripwire | BlockKind::TripwireHook)
+    };
+    if tripwire_kind(old_kind) || tripwire_kind(content.blocks.kind_of(s)) {
+      tripwire::queue_hooks(self, pos);
+    }
     if f.contains(SetBlockFlags::NEIGHBORS) {
       self.queue_updates(pos);
       self.run_updates();
@@ -832,12 +1049,183 @@ impl World {
     Ok(old)
   }
 
-  /// Queues `pos` and its six neighbours for a neighbour update.
-  fn queue_updates(&mut self, pos: BlockPos) {
-    self.updates.push_back(pos);
+  /// Queues `pos` and its six neighbours for a neighbour update, and the
+  /// wires that link through `pos` (R300), and the rails that link through
+  /// it (R310).
+  pub(crate) fn queue_updates(&mut self, pos: BlockPos) {
+    self.push_update(pos);
     for d in Direction::ALL {
-      self.updates.push_back(pos.offset(d));
+      self.push_update(pos.offset(d));
     }
+    crate::redstone::queue_linked_wires(self, pos);
+    crate::rail::queue_linked_rails(self, pos);
+  }
+
+  /// Queues one cell for a neighbour update, without its neighbours
+  /// (R300).
+  pub(crate) fn queue_update(&mut self, pos: BlockPos) {
+    self.push_update(pos);
+  }
+
+  /// Puts one cell in the update queue. A redstone wire that is already
+  /// queued is not queued twice: it is taken after the change that queues
+  /// it again, so it reads the newer state (R312).
+  fn push_update(&mut self, pos: BlockPos) {
+    if self.kind_at(pos) == Some(BlockKind::RedstoneWire) {
+      if self.redstone.is_queued(pos) {
+        return;
+      }
+      self.redstone.mark_queued(pos);
+    }
+    self.updates.push_back(pos);
+  }
+
+  /// The redstone guard, for the wire updates of the running cascade
+  /// (R312).
+  pub(crate) fn redstone_mut(&mut self) -> &mut RedstoneGuard {
+    &mut self.redstone
+  }
+
+  /// The wire updates deferred to the next game tick since the world
+  /// began, because a cascade spent its budget of wire writes (R312).
+  pub fn redstone_deferred(&self) -> u64 {
+    self.redstone.deferred()
+  }
+
+  /// Takes a use on the lever, button, or wooden door at `pos` (Spec 5.7.2,
+  /// R301; L1655, R372). A lever toggles, a button is pressed for its hold
+  /// time, and a wooden door toggles with both halves. Returns `false` when
+  /// `pos` holds none of these, or lies in an unloaded chunk.
+  pub fn use_switch(&mut self, pos: BlockPos) -> bool {
+    if !self.is_loaded(pos) {
+      return false;
+    }
+    switch::use_at(self, pos)
+  }
+
+  /// Takes a use on the repeater or comparator at `pos` (Spec 5.8.2, 5.8.4;
+  /// R304). A repeater cycles its delay setting, and a comparator toggles
+  /// its mode. Returns `false` when `pos` holds neither, or lies in an
+  /// unloaded chunk.
+  pub fn use_diode(&mut self, pos: BlockPos) -> bool {
+    if !self.is_loaded(pos) {
+      return false;
+    }
+    diode::use_at(self, pos)
+  }
+
+  /// Takes a use on the daylight detector at `pos` (Spec 5.8.5 (L2205);
+  /// R306): it toggles between inverted and not. Returns `false` when `pos`
+  /// holds no detector, or lies in an unloaded chunk.
+  pub fn use_daylight_detector(&mut self, pos: BlockPos) -> bool {
+    if !self.is_loaded(pos) {
+      return false;
+    }
+    daylight::use_at(self, pos)
+  }
+
+  /// Takes a projectile's hit on the block `hit` (Spec 5.7.2, 5.8.6; R366).
+  /// A target is powered from where the hit lands, for 20 ticks after an
+  /// arrow (`pickup_style` true) and 8 ticks after another projectile
+  /// (L2211). A wooden button is pressed for its hold, as arrows press it
+  /// (L2136). A lever and a stone button take no hit (L2134, L2135). Returns
+  /// `false` when the block takes no hit, or lies in an unloaded chunk.
+  pub fn projectile_hit(
+    &mut self,
+    hit: BlockHit,
+    pickup_style: bool,
+  ) -> bool {
+    if !self.is_loaded(hit.pos) {
+      return false;
+    }
+    let Some(s) = self.block(hit.pos) else {
+      return false;
+    };
+    match self.kind_of(s) {
+      BlockKind::Target => target::strike(self, &hit, pickup_style),
+      BlockKind::WoodButton(_) => switch::use_at(self, hit.pos),
+      _ => false,
+    }
+  }
+
+  /// Takes a Fire Charge's hit on the block `hit` (L2011; R367). A
+  /// flammable block lights the cell in front of the hit face, which the
+  /// fire spread then takes. Returns `false` when no fire is placed.
+  pub fn fire_charge_hit(&mut self, hit: BlockHit) -> bool {
+    fire_spread::ignite_front(self, hit)
+  }
+
+  /// Takes a Wind Charge's burst at `centre` (L2085, L2134; R367). Every
+  /// lever and button whose cell centre lies within `radius` takes a use,
+  /// as a player's use would give it. Returns how many took it.
+  pub fn wind_burst(&mut self, centre: Vec3, radius: f64) -> u32 {
+    switch::burst_at(self, centre, radius)
+  }
+
+  /// The redstone power the cell at `pos` receives from its six
+  /// neighbours (Spec 5.7.1, R300). A wire gives its stored level, 0 to
+  /// 15. Returns 0 for a cell that is not loaded.
+  pub fn power_at(&self, pos: BlockPos) -> u8 {
+    if !self.is_loaded(pos) {
+      return 0;
+    }
+    crate::redstone::power_at(self, pos)
+  }
+
+  /// Settles the Tripwire string at `pos` against the entities touching it
+  /// (Spec 5.8.7; R311). `touched` says whether an entity touches it now;
+  /// the session calls this for each string touched now or at the last
+  /// tick. Returns whether the string is powered after the call, and `false`
+  /// for a cell that holds no string or lies in an unloaded chunk.
+  pub fn settle_tripwire(&mut self, pos: BlockPos, touched: bool) -> bool {
+    if !self.is_loaded(pos) {
+      return false;
+    }
+    tripwire::settle(self, pos, touched)
+  }
+
+  /// Whether the Tripwire string at `pos` runs along x (`Some(true)`) or
+  /// along z (`Some(false)`). `None` when `pos` holds no string, or lies in
+  /// an unloaded chunk (Spec 5.8.7; R311).
+  pub fn tripwire_runs_x(&self, pos: BlockPos) -> Option<bool> {
+    let s = self.block(pos)?;
+    if self.kind_of(s) != BlockKind::Tripwire {
+      return None;
+    }
+    Some(self.value(s, PropertyKey::HorizontalAxis) == 0)
+  }
+
+  /// Links the Tripwire Hooks at `a` and `b` with a string between them
+  /// (Spec 5.8.7; R311). The hooks face each other along one horizontal
+  /// line, 1 to 42 apart (L2216), with air between them. A refused pair
+  /// leaves the world unchanged.
+  ///
+  /// # Errors
+  ///
+  /// `TripwireLinkError` for a pair that is not a line of two hooks.
+  pub fn link_tripwire(
+    &mut self,
+    a: BlockPos,
+    b: BlockPos,
+  ) -> Result<(), TripwireLinkError> {
+    tripwire::link(self, a, b)
+  }
+
+  /// Settles the pressure plate at `pos` against the entities inside its
+  /// box (Spec 5.7.2; R302). `occupants` counts every entity inside and
+  /// `living` the living ones; the session calls this each tick. Returns
+  /// whether the plate still gives power. Returns `false` for a cell that
+  /// holds no plate or lies in an unloaded chunk.
+  pub fn settle_pressure_plate(
+    &mut self,
+    pos: BlockPos,
+    occupants: u32,
+    living: u32,
+  ) -> bool {
+    if !self.is_loaded(pos) {
+      return false;
+    }
+    pressure_plate::settle(self, pos, occupants, living)
   }
 
   /// Drains the neighbour update queue, unless already draining.
@@ -851,8 +1239,10 @@ impl World {
       return;
     }
     self.updating = true;
+    self.redstone.begin();
     let mut count = 0_usize;
     while let Some(p) = self.updates.pop_front() {
+      self.redstone.mark_taken(p);
       count += 1;
       assert!(
         count <= MAX_UPDATES_PER_CHANGE,
@@ -860,11 +1250,17 @@ impl World {
       );
       block_updates::update(self, p);
     }
+    self.redstone.end(count);
     self.updating = false;
   }
 
   /// Runs one due scheduled tick if its cell still holds its block.
-  fn run_scheduled(&mut self, t: ScheduledTick, players: &[Vec3]) {
+  fn run_scheduled(
+    &mut self,
+    t: ScheduledTick,
+    players: &[Vec3],
+    containers: &dyn ContainerFullness,
+  ) {
     let Some(s) = self.block(t.pos) else {
       return;
     };
@@ -876,6 +1272,42 @@ impl World {
       BlockKind::Leaves(_) => random_ticks::leaf_distance_tick(self, t.pos),
       BlockKind::Fire => fire_spread::fire_tick(self, t.pos, players),
       BlockKind::FrostedIce => random_ticks::frosted_ice_tick(self, t.pos),
+      // R301: a pressed button is released when its hold time is up.
+      k if k.is_button() => switch::release_tick(self, t.pos),
+      // R302: a plate is released when its hold time is up.
+      k if k.is_pressure_plate() => {
+        pressure_plate::release_tick(self, t.pos);
+      }
+      // R303: a torch toggles, or rechecks after a burnout, when its tick is
+      // due (L2180, L2182).
+      k if k.is_redstone_torch() => redstone_torch::tick(self, t.pos),
+      // R376: live coral dies when its tick is due and no water is beside
+      // it (L1753, APPROX delay).
+      k if k.is_live_coral() => coral::tick(self, t.pos),
+      // R304: a diode changes its output, or rechecks it, when its tick is
+      // due (L2198, L2190).
+      // R364: a comparator reads the containers that the tick is given.
+      k if k.is_diode() => diode::tick(self, t.pos, containers),
+      // R305: a lamp goes out 4 ticks after its power is lost (L2161), and
+      // an observer turns its pulse on, then off (L2194).
+      BlockKind::RedstoneLamp => consumers::tick(self, t.pos),
+      BlockKind::Observer => observer::tick(self, t.pos),
+      // R306: a daylight detector refreshes its output and schedules its
+      // next update, 20 ticks on (L2206).
+      BlockKind::DaylightDetector => daylight::tick(self, t.pos),
+      // R366: a target is released when its hold after a hit is up (L2211).
+      BlockKind::Target => target::release_tick(self, t.pos),
+      // R307: a dispenser, dropper, or crafter emits its action when its
+      // tick is due, 4 ticks after a rising signal (L2274, L2241).
+      k if k.is_triggered_block() => triggered::tick(self, t.pos),
+      // R309: a piston moves 2 ticks after its power changes (L2258).
+      k if k.is_piston() => piston::tick(self, t.pos),
+      // R311: a powered tripwire string rechecks its touch every 10 ticks
+      // (L2217).
+      BlockKind::Tripwire => tripwire::release_tick(self, t.pos),
+      // R312: a wire that the budget deferred is queued for a cascade in
+      // `tick_blocks`.
+      BlockKind::RedstoneWire => redstone::queue_deferred(self, t.pos),
       _ => {}
     }
     let info = self.content.blocks.info(s);
@@ -939,6 +1371,27 @@ impl World {
       }
     }
   }
+
+  /// Adds the Hoppers of `chunk` to the hopper index (R308).
+  fn index_hoppers(&mut self, chunk: &Chunk) {
+    let min_y = chunk.heights().min_y;
+    for si in 0..chunk.section_count() {
+      let Some(states) = chunk.section(si).states() else {
+        continue;
+      };
+      for (i, &s) in states.iter().enumerate() {
+        if s != BlockStateId::AIR
+          && self.content.blocks.kind_of(s) == BlockKind::Hopper
+        {
+          self.hoppers.insert(BlockPos::new(
+            chunk.pos.min_block_x() + (i & 15) as i32,
+            min_y + si as i32 * SECTION_SIZE + (i >> 8) as i32,
+            chunk.pos.min_block_z() + ((i >> 4) & 15) as i32,
+          ));
+        }
+      }
+    }
+  }
 }
 
 /// The local column of `pos` in its chunk.
@@ -966,14 +1419,20 @@ pub(crate) mod tests {
   /// A world of 5 by 5 lit flat chunks around the origin: bedrock at
   /// -64, stone to 59, dirt to 62, grass at 63, air above.
   pub(crate) fn flat_world() -> World {
+    flat_world_in(-2, 2)
+  }
+
+  /// A flat world of the chunks from `lo` to `hi` on each axis, inclusive,
+  /// built as `flat_world` builds its 5 by 5 chunks (R312).
+  pub(crate) fn flat_world_in(lo: i32, hi: i32) -> World {
     let c = Content::get();
     let mut w = World::new(1, Rng::new(1), c);
     let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
     let dirt = c.blocks.default_state(BlockKind::Dirt);
     let grass = c.blocks.default_state(BlockKind::GrassBlock);
     let bedrock = c.blocks.default_state(BlockKind::Bedrock);
-    for cz in -2..=2 {
-      for cx in -2..=2 {
+    for cz in lo..=hi {
+      for cx in lo..=hi {
         let mut chunk =
           Chunk::new(ChunkPos::new(cx, cz), DimensionHeights::OVERWORLD);
         for lz in 0..16 {
@@ -1001,6 +1460,24 @@ pub(crate) mod tests {
   /// Sets `k` at `pos` with all follow-up work and settles the light.
   pub(crate) fn put_kind(w: &mut World, pos: BlockPos, k: BlockKind) {
     let s = w.state_of(k);
+    w.set_block(pos, s, SetBlockFlags::DEFAULT).expect("loaded");
+    w.process_light(usize::MAX);
+  }
+
+  /// Places a diode of `kind` at `pos` facing `d` and settles the light
+  /// (R304). Its other states are the defaults of its schema.
+  pub(crate) fn put_diode(
+    w: &mut World,
+    pos: BlockPos,
+    kind: BlockKind,
+    d: Direction,
+  ) {
+    let index = Direction::HORIZONTAL
+      .iter()
+      .position(|&h| h == d)
+      .expect("a horizontal facing");
+    let s = w.state_of(kind);
+    let s = w.with(s, PropertyKey::HorizontalFacing, index as u8);
     w.set_block(pos, s, SetBlockFlags::DEFAULT).expect("loaded");
     w.process_light(usize::MAX);
   }
@@ -1232,5 +1709,60 @@ pub(crate) mod tests {
     let p = all_chunks(&w);
     assert_eq!(p.first(), Some(&ChunkPos::new(-2, -2)));
     assert_eq!(p.last(), Some(&ChunkPos::new(2, 2)));
+  }
+
+  #[test]
+  fn r308_a_hopper_is_listed_in_the_chunks_it_stands_in() {
+    let mut w = flat_world();
+    let high = BlockPos::new(1, 64, 1);
+    let low = BlockPos::new(-17, 64, 3);
+    put_kind(&mut w, high, BlockKind::Hopper);
+    put_kind(&mut w, low, BlockKind::Hopper);
+    let all = all_chunks(&w);
+    assert_eq!(w.hoppers_in(&all), vec![low, high], "sorted by x");
+    assert_eq!(w.hoppers_in(&[ChunkPos::new(0, 0)]), vec![high]);
+  }
+
+  #[test]
+  fn r308_a_hopper_leaves_the_index_when_its_cell_is_replaced() {
+    let mut w = flat_world();
+    let p = BlockPos::new(1, 64, 1);
+    put_kind(&mut w, p, BlockKind::Hopper);
+    put_kind(&mut w, p, BlockKind::Air);
+    assert!(w.hoppers_in(&all_chunks(&w)).is_empty());
+  }
+
+  #[test]
+  fn r308_the_hopper_index_is_dropped_with_its_chunk() {
+    let mut w = flat_world();
+    put_kind(&mut w, BlockPos::new(1, 64, 1), BlockKind::Hopper);
+    assert!(w.remove_chunk(ChunkPos::new(0, 0)).is_some());
+    assert!(w.hoppers_in(&all_chunks(&w)).is_empty());
+  }
+
+  #[test]
+  fn r308_a_hopper_in_a_loaded_chunk_is_indexed_on_load() {
+    let c = Content::get();
+    let mut w = World::new(1, Rng::new(1), c);
+    let mut chunk =
+      Chunk::new(ChunkPos::new(3, -1), DimensionHeights::OVERWORLD);
+    let hopper = c.blocks.default_state(BlockKind::Hopper);
+    chunk.set_raw(2, 70, 5, hopper, c);
+    w.insert_chunk(chunk);
+    let at = BlockPos::new(50, 70, -11);
+    assert_eq!(w.hoppers_in(&[ChunkPos::new(3, -1)]), vec![at]);
+  }
+  #[test]
+  fn r312_a_queued_wire_is_queued_once() {
+    let mut w = flat_world();
+    let p = BlockPos::new(0, 64, 0);
+    let wire = w.state_of(BlockKind::RedstoneWire);
+    w.set_block(p, wire, SetBlockFlags::LIGHT).expect("loaded");
+    w.queue_update(p);
+    w.queue_update(p);
+    assert_eq!(w.updates.len(), 1, "the second queue is dropped");
+    w.notify(&[]);
+    assert!(w.updates.is_empty(), "the cascade drains the queue");
+    assert_eq!(w.redstone_deferred(), 0);
   }
 }

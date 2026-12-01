@@ -9,6 +9,7 @@
 // --------------------------------------------------------------------------
 
 pub use arrow::Arrow;
+pub use ender_pearl::EnderPearl;
 pub use entity::Entity;
 pub use entity_event::EntityEvent;
 pub use entity_kind::EntityKind;
@@ -24,8 +25,11 @@ pub use natural_spawner::NaturalSpawner;
 pub use primed_tnt::PrimedTnt;
 pub use spawn_reason::SpawnReason;
 pub use summon_error::SummonError;
+pub use thrown::Thrown;
 
+mod ambient_timer;
 mod arrow;
+mod ender_pearl;
 mod entity;
 mod entity_event;
 mod entity_kind;
@@ -40,8 +44,10 @@ mod mob_brain;
 mod mob_tick_context;
 mod natural_spawner;
 mod primed_tnt;
+mod projectile;
 mod spawn_reason;
 mod summon_error;
+mod thrown;
 
 // --------------------------------------------------------------------------
 // Constants

@@ -26,7 +26,8 @@ use crate::app_error::AppError;
 // --------------------------------------------------------------------------
 
 /// The default resource pack stack as paths from the working folder: the
-/// Faithful pack first, then chill-pack for the files it lacks (R195).
+/// Faithful pack first, then chill-pack for the files it lacks (R195),
+/// both under `textures/` (R361).
 pub fn default_layers() -> Vec<PathBuf> {
   DEFAULT_RESOURCE_PACKS.iter().map(PathBuf::from).collect()
 }
@@ -103,8 +104,8 @@ mod tests {
     assert_eq!(
       layers,
       vec![
-        PathBuf::from("tmp/Faithful 32x - 26.3"),
-        PathBuf::from("tmp/chill-pack"),
+        PathBuf::from("textures/Faithful 32x - 26.3"),
+        PathBuf::from("textures/chill-pack"),
       ]
     );
     assert!(Path::new(&layers[0]).is_relative());

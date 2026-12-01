@@ -16,8 +16,10 @@ Owned rows (`docs/coverage.md`):
 | Sections | Label | What is here |
 |---|---|---|
 | 1.1.1 | MUST | `HORIZONTAL_LIMIT` (30,000,000), `BlockPos` cubes [x, x+1) |
-| 1.1.2 | MUST | `DimensionHeights::OVERWORLD`; `NETHER`, `END` as data only |
+| 1.1.2 | MUST | `DimensionHeights::OVERWORLD`, `NETHER`, and `END` (the End's height 256 is the R390 ruling) |
 | 1.2.1 | MUST | `DimensionType::OVERWORLD` (sea 63, sky, weather, clouds 192.33) |
+| 1.2.2 | MUST (R249) | `DimensionType::NETHER` (0 to 255, logical 128, sea 32, scale 8, ceiling, ultrawarm) |
+| 1.2.3 | MUST (R390) | `DimensionType::END` (0 to 255, skylight, no weather, fixed time, ambient 0.25, sea 0, scale 1; monster top 0 by R362, APPROX) and `DimensionId::End` (code 2 and folder `the_end` APPROX); terrain, portal travel, and sky are gaps |
 
 Supporting data for rows other crates own (labels from coverage):
 
@@ -25,7 +27,7 @@ Supporting data for rows other crates own (labels from coverage):
 |---|---|---|---|
 | 1.1.3 | MUST | `CHUNK_WIDTH`, `SECTION_SIZE`, `SECTION_VOLUME`, section counts | haiku_world |
 | 1.4.2 | MUST | `TICKS_PER_DAY` (24,000) | haiku_world |
-| 1.7.2 | MUST | monster light limits of `DimensionType::OVERWORLD` | haiku_world |
+| 1.7.2 | MUST (Overworld and End draw top 0 by the R362 ruling, APPROX) | monster light limits of `DimensionType::OVERWORLD` and `END` | haiku_world |
 | 1.10.1 | MUST | `WorldSeed::from_text` | haiku_game |
 | 2.2 | MUST (APPROX) | `GradientNoise`, `OctaveNoise` | haiku_gen |
 | 2.8.1 | MUST | `Rng::triangular` (inclusive, peaks at the midpoint) | haiku_gen |
@@ -58,8 +60,9 @@ Supporting data for rows other crates own (labels from coverage):
 
 ## DEFER and absent items
 
-- Nether and End are DEFER: only their height numbers exist, as data
-  (`DimensionHeights::NETHER`, `END`).
+- The End is DEFER: only its height numbers exist, as data
+  (`DimensionHeights::END`). The Nether is built (R249):
+  `DimensionType::NETHER` and `DimensionId`.
 - Not in this crate, since 3.1 has no member for them: the world
   border numbers of 1.1.1 (59,999,968 and 29,999,984; the border is
   SHOULD 1.9 in other crates), the vertical entity range of plus or
@@ -97,7 +100,9 @@ All items are re-exported from the crate root.
   ray), `Direction` (ALL, HORIZONTAL, offset, opposite, axis, index,
   from_index, from_yaw, rotate_cw), `Axis` (index, from_index).
 - Dimensions: `DimensionHeights` (OVERWORLD, NETHER, END, max_y,
-  section_count, min_section, contains_y), `DimensionType::OVERWORLD`.
+  section_count, min_section, contains_y), `DimensionType::OVERWORLD`
+  and `NETHER` (R249), `DimensionId` (Overworld, Nether; code, folder,
+  portal target; R249).
 - Randomness: `Rng` (new, fork, for_chunk, for_block, next_u64/u32,
   next_f64/f32, below, range_i32, triangular, chance), `mix64`,
   `hash_block`, `GradientNoise`, `OctaveNoise`, `WorldSeed`.

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use haiku_audio::Audio;
 use haiku_content::Content;
 use haiku_core::Vec3;
 use haiku_game::{CreateWorldOptions, Game, GameConfig};
@@ -54,7 +55,8 @@ fn scratch(tag: &str) -> PathBuf {
 
 fn open(tag: &str) -> Game {
   let config = GameConfig::in_game_dir(scratch(tag), 1);
-  let mut game = Game::new(config, Content::get()).expect("game starts");
+  let mut game =
+    Game::new(config, Content::get(), Audio::silent()).expect("game starts");
   game.settings.render_distance = TEST_RENDER_DISTANCE;
   let mut options = CreateWorldOptions::defaults();
   options.seed_text = "haiku".to_string();

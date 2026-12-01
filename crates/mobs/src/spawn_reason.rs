@@ -28,6 +28,13 @@ pub enum SpawnReason {
   SpawnEgg,
   /// A zombie called by a damaged zombie (L3452).
   Reinforcement,
+  /// A Chicken hatched from a thrown Egg (L3842; R367). The spec gives the
+  /// hatch odds but no reason name, so this reason is ours (APPROX).
+  Hatch,
+  /// A baby born to two animals in Love mode (L3611; R432). The spec
+  /// gives the breeding rule but no reason name, so this reason is ours
+  /// (APPROX).
+  Breed,
 }
 
 // --------------------------------------------------------------------------

@@ -39,6 +39,12 @@ pub struct DamageTypeDef {
   pub bypasses_effects: bool,
   /// In the fire category (L4601).
   pub is_fire: bool,
+  /// In the explosion category (L4633).
+  pub is_explosion: bool,
+  /// In the projectile category (L4623).
+  pub is_projectile: bool,
+  /// In the fall category (L4583).
+  pub is_fall: bool,
   /// Strikes helmets (L4645).
   pub hurts_helmet: bool,
   /// Counts as a player attack (L4620).

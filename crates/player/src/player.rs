@@ -5,15 +5,15 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockKind, Content, DamageSource, DamageType, ItemKind, ItemUse,
-  PropertyKey, StatusEffect, ToolDef, ToolKind,
+  BlockKind, Content, DamageSource, DamageType, Enchantment, ItemKind,
+  ItemUse, PropertyKey, StatusEffect, ThrownKind, ToolDef, ToolKind,
 };
 use haiku_core::{
-  Aabb, BlockPos, Direction, EntityId, Vec3, TICKS_PER_SECOND,
+  Aabb, BlockPos, Direction, EntityId, Rng, Vec3, TICKS_PER_SECOND,
 };
 use haiku_items::{
-  ArmorStats, BlockEntity, EquipmentSlot, Hand, ItemStack, Menu,
-  PlayerInventory,
+  drops_with_contents, ArmorStats, EquipmentSlot, Hand, ItemStack, Menu,
+  PlayerInventory, RecipeBookState,
 };
 use haiku_world::{
   BlockHit, BreakContext, Difficulty, FluidMode, HeightmapKind,
@@ -49,6 +49,17 @@ use crate::travel_outcome::TravelOutcome;
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
+
+/// The launch speed of a thrown ender pearl in blocks per tick (APPROX,
+/// own: the spec gives no launch speed).
+pub const PEARL_LAUNCH_SPEED: f64 = 1.5;
+
+/// The ticks between two thrown ender pearls (L2386).
+const PEARL_COOLDOWN_TICKS: u32 = 20;
+
+/// Ticks a Wind Charge waits after a throw before the next: 10 ticks, 0.5 s
+/// (L2386; R367). The cooldown is on the item kind, as the spec says.
+const WIND_CHARGE_COOLDOWN_TICKS: u32 = 10;
 
 /// Maximum health in points, 10 hearts (L3911).
 const PLAYER_MAX_HEALTH: f32 = 20.0;
@@ -96,6 +107,24 @@ const BARE_HAND_DAMAGE: f32 = 1.0;
 
 /// Hunger spent by one landed swing (L4708).
 const ATTACK_EXHAUSTION: f32 = 0.1;
+
+/// Hunger per metre walked on the ground, not sneaking or sprinting
+/// (APPROX, user ruling R360 item 4). The spec gives walking 0 [L3990],
+/// but the user ruled that walking accrues slowly. The spec gives no
+/// rate for it, so this is a tenth of the sprint rate [L3992].
+const WALK_EXHAUSTION_PER_METRE: f32 = 0.01;
+
+/// Hunger per metre sprinted on the ground [L3992, L2637].
+const SPRINT_EXHAUSTION_PER_METRE: f32 = 0.1;
+
+/// Hunger per jump [L3996, L2637].
+const JUMP_EXHAUSTION: f32 = 0.05;
+
+/// Hunger per jump made while sprinting [L3997, L2637].
+const SPRINT_JUMP_EXHAUSTION: f32 = 0.2;
+
+/// Hunger per block broken [L3998, L2637].
+const BLOCK_BREAK_EXHAUSTION: f32 = 0.005;
 
 /// Strength scale above which a swing may be a critical hit (L4706).
 const CRIT_STRENGTH: f32 = 0.9;
@@ -198,6 +227,8 @@ pub struct Player {
   pub body: Body,
   /// The inventory, with the hotbar selection.
   pub inventory: PlayerInventory,
+  /// The recipes unlocked so far, and the recipe book listing (R404).
+  pub recipes: RecipeBookState,
   /// The open menu, if any.
   pub menu: Option<Menu>,
   /// The current game mode.
@@ -206,6 +237,10 @@ pub struct Player {
   pub previous_game_mode: Option<GameMode>,
   /// The permissions of the current mode (L4166).
   pub abilities: Abilities,
+  /// Ticks until the next ender pearl may be thrown (L2386).
+  pearl_cooldown: u32,
+  /// Ticks until a Wind Charge may be thrown again (L2386; R367).
+  wind_cooldown: u32,
   /// Health in points, 0 to the maximum.
   pub health: f32,
   /// Absorption points, taken before health.
@@ -237,6 +272,14 @@ pub struct Player {
   pub perspective: Perspective,
   /// Ticks since the last swing or item change (L4698).
   pub ticks_since_swing: u32,
+  /// The hand of the last swing drawn in first person (R216).
+  pub swing_hand: Hand,
+  /// Ticks since the last swing drawn in first person: an attack, a
+  /// mining stroke, or a use that took effect, such as placing a block,
+  /// tilling, or making a path (R216). The attack cooldown keeps its own
+  /// count in `ticks_since_swing`, so a use does not restart it, and an
+  /// item change restarts it without swinging the hand.
+  pub ticks_since_hand_swing: u32,
   /// The block being mined, if any.
   pub mining: Option<MiningState>,
   /// The item being used with a hand, if any.
@@ -255,6 +298,9 @@ pub struct Player {
   death_reported: bool,
   /// The damage type of the last hit, for the death message.
   last_hurt: Option<DamageType>,
+  /// Whether a hit passed the invulnerability window since the session
+  /// last took the flag (`take_landed_hit`, R380).
+  landed_hit: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -272,10 +318,13 @@ impl Player {
     Player {
       body: Body::new(feet, BodyParams::player()),
       inventory: PlayerInventory::new(),
+      recipes: RecipeBookState::new(content),
       menu: None,
       game_mode: mode,
       previous_game_mode: None,
       abilities: mode.abilities(),
+      pearl_cooldown: 0,
+      wind_cooldown: 0,
       health: PLAYER_MAX_HEALTH,
       absorption: 0.0,
       food: FoodData::new(),
@@ -299,6 +348,8 @@ impl Player {
       sneaking: false,
       perspective: Perspective::FirstPerson,
       ticks_since_swing: 0,
+      swing_hand: Hand::Main,
+      ticks_since_hand_swing: u32::MAX,
       mining: None,
       using: None,
       dead: false,
@@ -308,6 +359,7 @@ impl Player {
       content,
       death_reported: false,
       last_hurt: None,
+      landed_hit: false,
     }
   }
 
@@ -327,6 +379,8 @@ impl Player {
     ctx: &mut PlayerTickContext<'_>,
   ) -> Vec<PlayerEvent> {
     let mut events = Vec::new();
+    self.pearl_cooldown = self.pearl_cooldown.saturating_sub(1);
+    self.wind_cooldown = self.wind_cooldown.saturating_sub(1);
     if self.dead {
       self.death_ticks = self.death_ticks.saturating_add(1);
       self.pose = Pose::Dying;
@@ -334,15 +388,19 @@ impl Player {
       return events;
     }
     self.score = self.experience.total;
+    // A held ingredient unlocks its recipes (L3096, L4515; R404).
+    self.recipes.sync(&self.inventory);
     self.damage_window.tick();
     self.advance_sleep();
     self.ticks_since_swing = self.ticks_since_swing.saturating_add(1);
+    self.ticks_since_hand_swing =
+      self.ticks_since_hand_swing.saturating_add(1);
     if let Some(using) = self.using.as_mut() {
       using.ticks = using.ticks.saturating_add(1);
     }
-    self.apply_effects(ctx.world);
+    self.apply_effects(ctx.world, ctx.rng);
     if !self.dead && self.game_mode != GameMode::Spectator {
-      self.apply_food(ctx.world);
+      self.apply_food(ctx.world, ctx.rng);
     }
     if self.dead {
       self.report_death(ctx.world, &mut events);
@@ -357,14 +415,16 @@ impl Player {
     if self.body.on_ground {
       self.walked += (self.body.pos - start).horizontal_length();
     }
-    self.apply_fall(&travel, ctx.world);
-    self.apply_air(ctx.world);
+    self.accrue_travel(start);
+    self.apply_fall(&travel, ctx.world, ctx.rng);
+    self.apply_air(ctx.world, ctx.rng);
     if self.dead {
       self.report_death(ctx.world, &mut events);
       return events;
     }
     let hit = self.block_hit(ctx.world);
-    if self.apply_attack(input, ctx.target, &mut events) {
+    self.apply_pick_block(input, hit, ctx.world);
+    if self.apply_attack(input, ctx.target, ctx.rng, &mut events) {
       self.mining = None;
     } else {
       self.apply_mining(input, hit, ctx, &mut events);
@@ -377,10 +437,11 @@ impl Player {
   ///
   /// `amount` is the damage before the victim's own rules; the player
   /// applies difficulty, sleep, shield, the invulnerability window,
-  /// armor, Resistance, absorption, the totem, and knockback. A dead
-  /// player takes nothing. A hit that a raised shield stops does not
-  /// move the player, and it wears the shield when it is 3 points or
-  /// more (L4747).
+  /// armor, Resistance, enchantment protection, absorption, the totem,
+  /// and knockback. `rng` is the stream a shield's Unbreaking draws on
+  /// when the shield wears (R335). A dead player takes nothing. A hit
+  /// that a raised shield stops does not move the player, and it wears
+  /// the shield when it is 3 points or more (L4747).
   ///
   /// APPROX: the knockback direction comes from `src.position`. With no
   /// position the push goes along the facing, since this path carries
@@ -395,6 +456,7 @@ impl Player {
     src: &DamageSource,
     amount: f32,
     world: &mut World,
+    rng: &mut Rng,
   ) -> HurtOutcome {
     let kind = src.kind;
     let nothing = HurtOutcome {
@@ -418,7 +480,7 @@ impl Player {
       self.wake_up(world);
     }
     if let Some(hand) = self.raised_shield(src) {
-      self.wear_shield(hand, scaled);
+      self.wear_shield(hand, scaled, rng);
       return HurtOutcome {
         dealt: 0.0,
         blocked: true,
@@ -438,7 +500,15 @@ impl Player {
       dealt *= self.effects.resistance_factor();
     }
     dealt = dealt.max(0.0);
+    if !kind.bypasses_invulnerability() {
+      // Protection is skipped for types that bypass invulnerability
+      // (L4682); Sonic Boom, which ignores it, is not in the v1 catalog.
+      let points =
+        ArmorStats::protection(&self.inventory, kind, self.content);
+      dealt = ArmorStats::protect(dealt, points);
+    }
     self.last_hurt = Some(kind);
+    self.landed_hit = true;
     let absorbed = dealt.min(self.absorption);
     self.absorption -= absorbed;
     self.health -= dealt - absorbed;
@@ -462,6 +532,16 @@ impl Player {
       blocked: false,
       killed,
     }
+  }
+
+  /// Returns whether a hit passed the invulnerability window since the
+  /// last call, and clears the flag (R380).
+  ///
+  /// The session calls it once per tick, so a tick plays the hurt sound
+  /// at most once, whatever the number of hits. A hit that a shield
+  /// blocks does not count, since the shield's sound plays instead.
+  pub fn take_landed_hit(&mut self) -> bool {
+    std::mem::take(&mut self.landed_hit)
   }
 
   /// Adds `amount` health points, up to the maximum.
@@ -838,7 +918,7 @@ impl Player {
   /// Wears the raised shield after it blocks `blocked` points: 1 plus
   /// the blocked amount rounded down, for hits of 3 points or more
   /// (L4747). A shield that breaks leaves its hand.
-  fn wear_shield(&mut self, hand: Hand, blocked: f32) {
+  fn wear_shield(&mut self, hand: Hand, blocked: f32, rng: &mut Rng) {
     if blocked < SHIELD_WEAR_MIN {
       return;
     }
@@ -846,7 +926,7 @@ impl Player {
     let wear = (1.0 + blocked.floor()).min(f32::from(u16::MAX)) as u16;
     let slot = self.inventory.hand_mut(hand);
     let stack = slot.as_mut().expect("a raised shield is held in its hand");
-    let broken = stack.wear(wear, c);
+    let broken = stack.wear(wear, c, rng);
     if broken {
       *slot = None;
       self.using = None;
@@ -890,7 +970,7 @@ impl Player {
 
   /// Applies the effect pulse of this tick: healing, exhaustion, and
   /// the magic damage of poison and similar effects.
-  fn apply_effects(&mut self, w: &mut World) {
+  fn apply_effects(&mut self, w: &mut World, rng: &mut Rng) {
     let pulse = self.effects.tick(false);
     self.absorption = self.absorption.min(self.effects.absorption_limit());
     self.food.add_exhaustion(pulse.exhaustion);
@@ -901,12 +981,12 @@ impl Player {
     let amount = pulse.magic_damage.min(room);
     if amount > 0.0 {
       let src = DamageSource::new(DamageType::Magic);
-      self.hurt(&src, amount, w);
+      self.hurt(&src, amount, w, rng);
     }
   }
 
   /// Applies hunger: the healing and starvation of the food pulse.
-  fn apply_food(&mut self, w: &mut World) {
+  fn apply_food(&mut self, w: &mut World, rng: &mut Rng) {
     let regen = w.rules.natural_regeneration;
     let pulse =
       self
@@ -915,7 +995,7 @@ impl Player {
     self.heal(pulse.heal);
     if pulse.starve > 0.0 {
       let src = DamageSource::new(DamageType::Starve);
-      self.hurt(&src, pulse.starve, w);
+      self.hurt(&src, pulse.starve, w, rng);
     }
   }
 
@@ -1060,12 +1140,47 @@ impl Player {
     if flying {
       local.y =
         f64::from(u8::from(input.jump)) - f64::from(u8::from(input.sneak));
-    } else if input.jump {
-      self.body.jump(w);
+    } else if input.jump && self.body.jump(w) {
+      let rate = if self.sprinting {
+        SPRINT_JUMP_EXHAUSTION
+      } else {
+        JUMP_EXHAUSTION
+      };
+      self.food.add_exhaustion(rate);
     }
     self.body.update_fluids(w);
     self.body.prev_pos = self.body.pos;
     self.body.travel(w, local, speed, flying)
+  }
+
+  /// Adds the walking or sprinting hunger of the horizontal distance
+  /// the body moved since `start` [L3990, L3992].
+  ///
+  /// Only movement on the ground counts, and not in flight or for a
+  /// spectator [L4004, L4177]. The distance is rounded to whole
+  /// centimetres [L4004], so a smaller move adds nothing. Sneaking
+  /// adds 0 [L3991].
+  fn accrue_travel(&mut self, start: Vec3) {
+    if !self.body.on_ground
+      || self.abilities.flying
+      || self.game_mode == GameMode::Spectator
+    {
+      return;
+    }
+    if self.sneaking && !self.sprinting {
+      return;
+    }
+    let metres = (self.body.pos - start).horizontal_length();
+    let distance = (metres * 100.0).round() / 100.0;
+    if distance <= 0.0 {
+      return;
+    }
+    let rate = if self.sprinting {
+      SPRINT_EXHAUSTION_PER_METRE
+    } else {
+      WALK_EXHAUSTION_PER_METRE
+    };
+    self.food.add_exhaustion(rate * (distance as f32));
   }
 
   /// Handles the attack button: resets the cooldown, then, when the
@@ -1078,6 +1193,7 @@ impl Player {
     &mut self,
     input: &PlayerInput,
     target: Option<EntityTarget>,
+    rng: &mut Rng,
     events: &mut Vec<PlayerEvent>,
   ) -> bool {
     if !input.attack {
@@ -1088,6 +1204,7 @@ impl Player {
     if self.game_mode == GameMode::Spectator {
       return false;
     }
+    self.start_swing(Hand::Main);
     let Some(t) = target else {
       return false;
     };
@@ -1098,7 +1215,7 @@ impl Player {
       return true;
     };
     self.food.add_exhaustion(ATTACK_EXHAUSTION);
-    self.wear_held_weapon();
+    self.wear_held_weapon(rng);
     if hit.sprint_hit {
       self.body.velocity.x *= SPRINT_SLOW;
       self.body.velocity.z *= SPRINT_SLOW;
@@ -1144,14 +1261,18 @@ impl Player {
     };
     if self.ticks_since_swing >= MINING_SWING_TICKS {
       self.ticks_since_swing = 0;
+      self.start_swing(Hand::Main);
     }
     let c = self.content;
     let state = ctx
       .world
       .block(hit.pos)
       .expect("the hit cell lies in a loaded chunk");
-    let held = self.inventory.hand(Hand::Main).map(|s| s.item);
-    let speed = c.mining_speed(held, state);
+    let held = self.inventory.hand(Hand::Main);
+    let efficiency = held.map_or(0, |s| s.level_of(Enchantment::Efficiency));
+    let speed = c
+      .mining_speed(held.map(|s| s.item), state)
+      .with_efficiency(efficiency);
     let hardness = c.blocks.def(c.blocks.block_of(state)).hardness;
     // Haste and Mining Fatigue are not in the v1 catalog (R79), so the
     // effect levels are 0.
@@ -1180,8 +1301,9 @@ impl Player {
   }
 
   /// Breaks the block at `pos` and emits its drops and experience. The
-  /// contents of a block entity the break removes join the drops
-  /// (architecture R48).
+  /// contents of a block entity the break removes join the drops, and a
+  /// shulker box's contents ride on its dropped item (architecture R48,
+  /// Spec 4.4.12, R247).
   fn break_block(
     &mut self,
     pos: BlockPos,
@@ -1207,15 +1329,14 @@ impl Player {
         },
       )
       .expect("the broken cell lies in a loaded chunk");
+    self.food.add_exhaustion(BLOCK_BREAK_EXHAUSTION);
     let mut drops: Vec<ItemStack> = broken
       .drops
       .iter()
       .map(|d| ItemStack::new(d.item, d.count, c))
       .collect();
-    if let Some(entity) = entity {
-      if drop_items {
-        drops.extend(entity_contents(entity));
-      }
+    if let Some(entity) = entity.filter(|_| drop_items) {
+      drops = drops_with_contents(drops, entity, c);
     }
     events.push(PlayerEvent::BlockBroken {
       pos,
@@ -1248,8 +1369,7 @@ impl Player {
           hit,
           hand,
           &mut self.inventory,
-          ctx.block_entities,
-          ctx.world,
+          ctx,
           &self.body,
           infinite,
         );
@@ -1258,15 +1378,130 @@ impl Player {
           self.menu = Some(menu);
         }
         if inter.applied {
+          // A use that took effect swings the hand that made it (R216).
+          self.start_swing(hand);
           self.end_item_use();
           return;
         }
       }
     }
+    if self.try_throw_pearl(events) || self.try_throw_item(events) {
+      self.end_item_use();
+      return;
+    }
     self.finish_meal(ctx);
     if self.using.is_none() {
       self.begin_item_use();
     }
+  }
+
+  /// Throws the main-hand ender pearl when the cooldown is over (L2386).
+  ///
+  /// The pearl starts at the eye and flies along the look direction, and
+  /// one is used up unless the player is in creative. Returns whether a
+  /// pearl was thrown.
+  fn try_throw_pearl(&mut self, events: &mut Vec<PlayerEvent>) -> bool {
+    if self.pearl_cooldown > 0 {
+      return false;
+    }
+    let Some(held) = self.inventory.hand(Hand::Main) else {
+      return false;
+    };
+    let item = held.item;
+    if !matches!(held.def(self.content).use_kind, ItemUse::ThrowPearl) {
+      return false;
+    }
+    events.push(PlayerEvent::PearlThrown {
+      pos: self.eye_pos(),
+      velocity: self.look() * PEARL_LAUNCH_SPEED,
+    });
+    self.pearl_cooldown = PEARL_COOLDOWN_TICKS;
+    if !self.abilities.infinite_materials {
+      self.inventory.remove(Some(item), 1);
+    }
+    self.start_swing(Hand::Main);
+    true
+  }
+
+  /// Throws the main-hand item when it is a thrown kind (R367): a Snowball,
+  /// Egg, Fire Charge, Wind Charge, or Experience Bottle. The item starts
+  /// at the eye and flies along the look direction at the pearl's launch
+  /// speed (APPROX: the spec gives no launch speed for these). A Wind
+  /// Charge waits out its cooldown (L2386). One is used up unless the
+  /// player is in creative. Returns whether an item was thrown.
+  fn try_throw_item(&mut self, events: &mut Vec<PlayerEvent>) -> bool {
+    let Some(held) = self.inventory.hand(Hand::Main) else {
+      return false;
+    };
+    let item = held.item;
+    let kind = match held.def(self.content).use_kind {
+      ItemUse::Throw(kind) => kind,
+      _ => return false,
+    };
+    if kind == ThrownKind::WindCharge && self.wind_cooldown > 0 {
+      return false;
+    }
+    events.push(PlayerEvent::Thrown {
+      kind,
+      pos: self.eye_pos(),
+      velocity: self.look() * PEARL_LAUNCH_SPEED,
+    });
+    if kind == ThrownKind::WindCharge {
+      self.wind_cooldown = WIND_CHARGE_COOLDOWN_TICKS;
+    }
+    if !self.abilities.infinite_materials {
+      self.inventory.remove(Some(item), 1);
+    }
+    self.start_swing(Hand::Main);
+    true
+  }
+
+  /// Pick Block on the middle button (R217, the spec's controls table).
+  ///
+  /// The block under the look ray becomes the selected item: a hotbar slot
+  /// that holds its item is selected, or a main slot that holds it swaps
+  /// with the selected slot. In creative, when no slot holds it, a full
+  /// stack is made in the selected slot. A block with no item form picks
+  /// nothing, and spectators pick nothing.
+  fn apply_pick_block(
+    &mut self,
+    input: &PlayerInput,
+    hit: Option<BlockHit>,
+    w: &World,
+  ) {
+    if !input.pick_block || self.game_mode == GameMode::Spectator {
+      return;
+    }
+    let Some(hit) = hit else {
+      return;
+    };
+    let c = self.content;
+    let state = w
+      .block(hit.pos)
+      .expect("the hit cell lies in a loaded chunk");
+    let Some(item) = c.items.block_item(c.blocks.block_of(state)) else {
+      return;
+    };
+    let held = self.inventory.hand(Hand::Main).map(|s| s.item);
+    if held == Some(item) {
+      return;
+    }
+    let picked = self.inventory.select_item(item);
+    if picked {
+      self.cancel_item_change();
+    } else if self.abilities.infinite_materials {
+      let max = c.items.def(item).max_stack;
+      *self.inventory.hand_mut(Hand::Main) =
+        Some(ItemStack::new(item, max, c));
+      self.cancel_item_change();
+    }
+  }
+
+  /// Starts the first-person swing of `hand` (R216). The attack cooldown
+  /// is left as it is.
+  fn start_swing(&mut self, hand: Hand) {
+    self.swing_hand = hand;
+    self.ticks_since_hand_swing = 0;
   }
 
   /// Starts an eating or blocking use of the main-hand item, when the
@@ -1350,7 +1585,12 @@ impl Player {
   /// # Panics
   ///
   /// When the landing names no block below, which the body rules out.
-  fn apply_fall(&mut self, travel: &TravelOutcome, w: &mut World) {
+  fn apply_fall(
+    &mut self,
+    travel: &TravelOutcome,
+    w: &mut World,
+    rng: &mut Rng,
+  ) {
     let Some(distance) = travel.landed else {
       return;
     };
@@ -1369,35 +1609,43 @@ impl Player {
     let points = points.floor();
     if points >= 1.0 {
       let src = DamageSource::new(DamageType::Fall);
-      self.hurt(&src, points as f32, w);
+      self.hurt(&src, points as f32, w, rng);
     }
   }
 
   /// Air and drowning for this tick (Spec 9.4). Water breathing and
   /// creative invulnerability keep the air up.
-  fn apply_air(&mut self, w: &mut World) {
+  fn apply_air(&mut self, w: &mut World, rng: &mut Rng) {
     // Water Breathing is not in the v1 catalog (R79); invulnerability
     // is the only grant.
     let breathes = self.abilities.invulnerable;
     if let Some(damage) = self.body.tick_air(breathes) {
       let src = DamageSource::new(DamageType::Drown);
-      self.hurt(&src, damage, w);
+      self.hurt(&src, damage, w, rng);
     }
   }
 
   /// The hit one swing at `t` makes at `strength` (Spec 10.3.2 steps
   /// 1 to 6), or `None` when the swing does nothing.
   ///
-  /// Absent: the enchantment bonuses (R6, R82: enchanting is DEFER),
-  /// the mace smash (SHOULD, R26), Strength and Weakness (no variant in
-  /// the v1 catalog, R79), and the sweep (SHOULD, 10.3.3): a sweep needs
-  /// damage routes to other creatures that `PlayerEvent` does not carry.
+  /// Present: the Sharpness, Smite, Bane of Arthropods, and Knockback
+  /// enchantments of the held weapon (R335). Absent: the other weapon
+  /// enchantments (R335 gaps), the mace smash (SHOULD, R26), Strength
+  /// and Weakness (no variant in the v1 catalog, R79), and the sweep
+  /// (SHOULD, 10.3.3): a sweep needs damage routes to other creatures
+  /// that `PlayerEvent` does not carry.
   fn melee_hit(&self, t: EntityTarget, strength: f32) -> Option<MeleeHit> {
     let tool = self.held_tool();
     let weapon =
       tool.map_or(0.0, |w| w.attack_damage + w.material.attack_bonus());
     let base = BARE_HAND_DAMAGE + weapon;
-    if base <= 0.0 {
+    let held = self.inventory.hand(Hand::Main);
+    let level = |e: Enchantment| held.map_or(0, |s| s.level_of(e));
+    // The Sharpness points are added after the critical multiplier, so
+    // they are kept apart from the base (L4703 to L4707).
+    let sharpness =
+      Enchantment::sharpness_points(level(Enchantment::Sharpness));
+    if base <= 0.0 && sharpness <= 0.0 {
       return None;
     }
     let scaled = base * (0.2 + 0.8 * strength * strength);
@@ -1407,13 +1655,18 @@ impl Player {
       && !self.body.in_water
       && !self.sprinting
       && t.living;
-    let damage = if critical {
+    let crit_base = if critical {
       scaled * CRIT_MULTIPLIER
     } else {
       scaled
     };
+    let damage = crit_base + sharpness * strength;
     let sprint_hit = self.sprinting && strength > CRIT_STRENGTH;
-    let knockback = if sprint_hit { SPRINT_KNOCKBACK } else { 0.0 };
+    // The push is (attribute plus the level) / 2 (L4741), plus the
+    // sprint bonus. APPROX: the attribute is taken as 0 (no item value).
+    let push = Enchantment::knockback_push(level(Enchantment::Knockback));
+    let knockback = push
+      + if sprint_hit { SPRINT_KNOCKBACK } else { 0.0 };
     let disables_shield = tool.is_some_and(|t| t.kind == ToolKind::Axe);
     Some(MeleeHit {
       source: DamageSource::new(DamageType::PlayerAttack)
@@ -1424,19 +1677,21 @@ impl Player {
       sprint_hit,
       disables_shield,
       strength,
+      smite: level(Enchantment::Smite),
+      bane: level(Enchantment::BaneOfArthropods),
     })
   }
 
   /// Wears the held tool by its attack wear, and clears it when it
   /// breaks.
-  fn wear_held_weapon(&mut self) {
+  fn wear_held_weapon(&mut self, rng: &mut Rng) {
     let Some(tool) = self.held_tool() else {
       return;
     };
     let c = self.content;
     let slot = self.inventory.hand_mut(Hand::Main);
     let stack = slot.as_mut().expect("a held tool is in the main hand");
-    let broken = stack.wear(tool.wear_per_attack, c);
+    let broken = stack.wear(tool.wear_per_attack, c, rng);
     if broken {
       *slot = None;
     }
@@ -1516,19 +1771,6 @@ fn timed_effect(
     show_icon: true,
     hidden: None,
     elapsed: 0,
-  }
-}
-
-/// The stacks of a block entity removed by a break (Spec 4.1.1).
-fn entity_contents(entity: BlockEntity) -> Vec<ItemStack> {
-  match entity {
-    BlockEntity::Chest(mut container) => container.take_all(),
-    BlockEntity::Furnace(furnace) => {
-      [furnace.input, furnace.fuel, furnace.output]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
   }
 }
 
@@ -1649,10 +1891,22 @@ fn world_spawn_feet(w: &World) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
-  use super::Player;
+  use haiku_items::{
+    ArmorStats, BlockEntities, BlockEntity, Container, Hand, ItemStack,
+    PlayerInventory,
+  };
+
+  use super::{Player, WIND_CHARGE_COOLDOWN_TICKS};
   use crate::game_mode::GameMode;
-  use haiku_content::Content;
-  use haiku_core::Vec3;
+  use crate::{EntityTarget, PlayerEvent, PlayerTickContext};
+  use haiku_content::{
+    ArmorMaterial, ArmorPiece, BlockKind, Content, DamageSource, DamageType,
+    Enchantment, ItemKind, ThrownKind, ToolKind, ToolMaterial,
+  };
+  use haiku_core::{
+    Aabb, BlockPos, ChunkPos, DimensionHeights, EntityId, Rng, Vec3,
+  };
+  use haiku_world::{Chunk, SetBlockFlags, World};
 
   fn player(mode: GameMode) -> Player {
     Player::new(Vec3::ZERO, mode, Content::get())
@@ -1706,5 +1960,365 @@ mod tests {
     assert_eq!(p.previous_game_mode, Some(GameMode::Survival));
     assert!(p.abilities.flying);
     assert!(p.abilities.invulnerable);
+  }
+
+  #[test]
+  fn a_held_ender_pearl_is_thrown_once_per_cooldown() {
+    let content = Content::get();
+    let mut player =
+      Player::new(Vec3::new(0.0, 64.0, 0.0), GameMode::Survival, content);
+    let pearl_kind = haiku_content::ItemKind::EnderPearl;
+    let pearl = content.items.id(pearl_kind);
+    *player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(pearl_kind, 2, content));
+    let mut events = Vec::new();
+    assert!(player.try_throw_pearl(&mut events));
+    assert!(!player.try_throw_pearl(&mut events), "the cooldown holds");
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], PlayerEvent::PearlThrown { .. }));
+    assert_eq!(player.inventory.count(pearl), 1);
+  }
+
+  #[test]
+  fn r367_a_held_wind_charge_is_thrown_once_per_cooldown() {
+    let content = Content::get();
+    let mut player =
+      Player::new(Vec3::new(0.0, 64.0, 0.0), GameMode::Survival, content);
+    let kind = haiku_content::ItemKind::WindCharge;
+    let wind = content.items.id(kind);
+    *player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(kind, 3, content));
+    let mut events = Vec::new();
+    assert!(player.try_throw_item(&mut events));
+    assert!(!player.try_throw_item(&mut events), "the cooldown holds");
+    assert_eq!(player.wind_cooldown, WIND_CHARGE_COOLDOWN_TICKS);
+    assert_eq!(events.len(), 1);
+    let thrown = matches!(
+      events[0],
+      PlayerEvent::Thrown { kind: ThrownKind::WindCharge, .. }
+    );
+    assert!(thrown, "the event names the wind charge");
+    assert_eq!(player.inventory.count(wind), 2, "one is used up");
+  }
+
+  #[test]
+  fn r367_a_held_snowball_has_no_cooldown() {
+    let content = Content::get();
+    let mut player =
+      Player::new(Vec3::new(0.0, 64.0, 0.0), GameMode::Survival, content);
+    let kind = haiku_content::ItemKind::Snowball;
+    let snow = content.items.id(kind);
+    *player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(kind, 2, content));
+    let mut events = Vec::new();
+    assert!(player.try_throw_item(&mut events));
+    assert!(player.try_throw_item(&mut events), "no cooldown");
+    assert_eq!(events.len(), 2);
+    assert_eq!(player.inventory.count(snow), 0, "both are used up");
+  }
+
+  #[test]
+  fn r216_a_new_player_is_not_swinging() {
+    let p = player(GameMode::Survival);
+    assert_eq!(p.ticks_since_hand_swing, u32::MAX);
+  }
+
+  #[test]
+  fn r216_a_thrown_pearl_swings_the_main_hand_but_keeps_the_cooldown() {
+    let content = Content::get();
+    let mut p =
+      Player::new(Vec3::new(0.0, 64.0, 0.0), GameMode::Survival, content);
+    let pearl = haiku_content::ItemKind::EnderPearl;
+    let stack = ItemStack::of(pearl, 1, content);
+    *p.inventory.hand_mut(Hand::Main) = Some(stack);
+    p.ticks_since_swing = 30;
+    p.swing_hand = Hand::Off;
+    assert!(p.try_throw_pearl(&mut Vec::new()));
+    assert_eq!(p.swing_hand, Hand::Main);
+    assert_eq!(p.ticks_since_hand_swing, 0);
+    assert_eq!(p.ticks_since_swing, 30, "the attack cooldown is kept");
+  }
+
+  #[test]
+  fn r216_an_item_change_restarts_the_cooldown_without_a_swing() {
+    let mut p = player(GameMode::Survival);
+    p.ticks_since_swing = 30;
+    p.ticks_since_hand_swing = 40;
+    p.cancel_item_change();
+    assert_eq!(p.ticks_since_swing, 0);
+    assert_eq!(p.ticks_since_hand_swing, 40, "the hand does not swing");
+  }
+
+  #[test]
+  fn r247_a_survival_shulker_break_keeps_the_contents_on_the_item() {
+    let content = Content::get();
+    let mut w = World::new(0, Rng::new(0), content);
+    let chunk = ChunkPos::new(0, 0);
+    w.insert_chunk(Chunk::new(chunk, DimensionHeights::OVERWORLD));
+    let pos = BlockPos::new(0, 10, 0);
+    let state = content.blocks.default_state(BlockKind::ShulkerBox);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the box lies in a loaded chunk");
+    let mut slots = vec![None; 27];
+    slots[7] = Some(ItemStack::of(ItemKind::Bone, 9, content));
+    let mut blocks = BlockEntities::new();
+    let chest = Container::from_slots(slots.clone());
+    blocks.insert(pos, BlockEntity::Chest(chest));
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let mut p = player(GameMode::Survival);
+    let mut events = Vec::new();
+    p.break_block(pos, true, &mut ctx, &mut events);
+    assert_eq!(events.len(), 1, "one break is announced");
+    let PlayerEvent::BlockBroken { drops, .. } = &events[0] else {
+      panic!("the break emits BlockBroken");
+    };
+    let shulker = content.items.id(ItemKind::Block(BlockKind::ShulkerBox));
+    assert_eq!(drops.len(), 1, "the box is the only stack");
+    assert_eq!(drops[0].item, shulker);
+    assert_eq!(drops[0].contents, Some(slots));
+    assert!(blocks.get(pos).is_none(), "the entity left with the break");
+  }
+
+  /// A world with one empty loaded chunk, for the hunger tests.
+  fn r363_world() -> World {
+    let mut w = World::new(0, Rng::new(0), Content::get());
+    w.insert_chunk(Chunk::new(
+      ChunkPos::new(0, 0),
+      DimensionHeights::OVERWORLD,
+    ));
+    w
+  }
+
+  /// Exhaustion after one `accrue_travel` over `metres` of travel.
+  fn r363_travel(p: &mut Player, metres: f64) -> f32 {
+    p.body.pos = Vec3::new(metres, 0.0, 0.0);
+    p.accrue_travel(Vec3::ZERO);
+    p.food.exhaustion
+  }
+
+  #[test]
+  fn r363_walking_one_metre_accrues_less_than_sprinting_one() {
+    let mut walk = player(GameMode::Survival);
+    walk.body.on_ground = true;
+    let walked = r363_travel(&mut walk, 1.0);
+    let mut run = player(GameMode::Survival);
+    run.body.on_ground = true;
+    run.sprinting = true;
+    let sprinted = r363_travel(&mut run, 1.0);
+    assert!((walked - 0.01).abs() < 1e-4, "walking 0.01 per metre");
+    assert!((sprinted - 0.1).abs() < 1e-4, "sprinting 0.1 per metre");
+    assert!(walked < sprinted);
+  }
+
+  #[test]
+  fn r363_air_sneak_flight_and_tiny_moves_add_no_walking_hunger() {
+    let mut air = player(GameMode::Survival);
+    air.body.on_ground = false;
+    assert_eq!(r363_travel(&mut air, 1.0), 0.0, "airborne");
+    let mut sneak = player(GameMode::Survival);
+    sneak.body.on_ground = true;
+    sneak.sneaking = true;
+    assert_eq!(r363_travel(&mut sneak, 1.0), 0.0, "sneaking");
+    let mut fly = player(GameMode::Survival);
+    fly.body.on_ground = true;
+    fly.abilities.flying = true;
+    assert_eq!(r363_travel(&mut fly, 1.0), 0.0, "flying");
+    let mut spec = player(GameMode::Spectator);
+    spec.body.on_ground = true;
+    assert_eq!(r363_travel(&mut spec, 1.0), 0.0, "spectator");
+    let mut tiny = player(GameMode::Survival);
+    tiny.body.on_ground = true;
+    assert_eq!(r363_travel(&mut tiny, 0.004), 0.0, "under a centimetre");
+  }
+
+  #[test]
+  fn r363_a_jump_accrues_and_a_sprint_jump_accrues_more() {
+    let mut w = r363_world();
+    let input = crate::player_input::PlayerInput {
+      jump: true,
+      ..crate::player_input::PlayerInput::default()
+    };
+    let mut plain = player(GameMode::Survival);
+    plain.body.on_ground = true;
+    plain.apply_movement(&input, &mut w);
+    assert!((plain.food.exhaustion - 0.05).abs() < 1e-4, "a jump is 0.05");
+    let mut sprint = player(GameMode::Survival);
+    sprint.body.on_ground = true;
+    sprint.sprinting = true;
+    sprint.apply_movement(&input, &mut w);
+    assert!((sprint.food.exhaustion - 0.2).abs() < 1e-4, "a sprint jump");
+  }
+
+  #[test]
+  fn r363_a_block_break_accrues_five_thousandths() {
+    let content = Content::get();
+    let mut w = r363_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = content.blocks.default_state(BlockKind::ShulkerBox);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the box lies in a loaded chunk");
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let mut p = player(GameMode::Survival);
+    let mut events = Vec::new();
+    p.break_block(pos, true, &mut ctx, &mut events);
+    assert_eq!(events.len(), 1, "the break is announced");
+    assert!((p.food.exhaustion - 0.005).abs() < 1e-6, "0.005 per block");
+  }
+
+  #[test]
+  fn r363_a_natural_heal_step_accrues_six_exhaustion() {
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let mut p = player(GameMode::Survival);
+    p.health = 18.0;
+    p.food.level = 18;
+    p.food.saturation = 0.0;
+    for _ in 0..80 {
+      p.apply_food(&mut w, &mut rng);
+    }
+    assert_eq!(p.health, 19.0, "one heal step in 80 ticks");
+    assert!((p.food.exhaustion - 6.0).abs() < 1e-4, "6 per heal");
+  }
+
+  #[test]
+  fn r363_taking_damage_accrues_no_hunger() {
+    let mut w = r363_world();
+    let mut p = player(GameMode::Survival);
+    let src = DamageSource::new(DamageType::PlayerAttack);
+    p.hurt(&src, 4.0, &mut w, &mut Rng::new(0));
+    assert!(p.health < 20.0, "the hit lands");
+    assert_eq!(p.food.exhaustion, 0.0, "damage adds no exhaustion");
+  }
+
+  #[test]
+  fn r380_a_landed_hit_sets_the_flag_until_it_is_taken() {
+    let mut w = r363_world();
+    let mut p = player(GameMode::Survival);
+    let src = DamageSource::new(DamageType::PlayerAttack);
+    assert!(!p.take_landed_hit(), "no hit yet");
+    p.hurt(&src, 4.0, &mut w, &mut Rng::new(0));
+    assert!(p.take_landed_hit(), "the hit landed");
+    assert!(!p.take_landed_hit(), "the flag is taken once");
+  }
+
+  #[test]
+  fn r380_a_hit_the_window_refuses_sets_no_flag() {
+    let mut w = r363_world();
+    let mut p = player(GameMode::Survival);
+    let src = DamageSource::new(DamageType::PlayerAttack);
+    p.hurt(&src, 4.0, &mut w, &mut Rng::new(0));
+    assert!(p.take_landed_hit());
+    p.hurt(&src, 4.0, &mut w, &mut Rng::new(0));
+    assert!(!p.take_landed_hit(), "an equal hit inside the window");
+  }
+
+  /// Puts one leather piece with `e` at `level` in each armour slot.
+  fn wear_all(p: &mut Player, c: &Content, e: Enchantment, level: u8) {
+    for (i, piece) in ArmorPiece::ALL.into_iter().enumerate() {
+      let kind = ItemKind::Armor(piece, ArmorMaterial::Leather);
+      let stack =
+        ItemStack::of(kind, 1, c).with_enchants(vec![(e, level)], c);
+      *p.inventory.slot_mut(PlayerInventory::ARMOR.start + i) = Some(stack);
+    }
+  }
+
+  /// A reach target one block in front of a new player.
+  fn target() -> EntityTarget {
+    EntityTarget {
+      id: EntityId(9),
+      point: Vec3::ZERO,
+      distance: 1.0,
+      aabb: Aabb::new(Vec3::ZERO, Vec3::new(1.0, 2.0, 1.0)),
+      living: true,
+    }
+  }
+
+  #[test]
+  fn r335_protection_takes_its_points_off_generic_damage() {
+    // [L4783], [L4682]: four Protection IV pieces give 16 points. Generic
+    // damage skips armor, so 10 points leave 10 times 9/25, i.e. 3.6.
+    let c = Content::get();
+    let mut w = World::new(0, Rng::new(0), c);
+    let mut p = player(GameMode::Survival);
+    wear_all(&mut p, c, Enchantment::Protection, 4);
+    let src = DamageSource::new(DamageType::Generic);
+    let out = p.hurt(&src, 10.0, &mut w, &mut Rng::new(0));
+    assert!((out.dealt - 3.6).abs() < 1e-4, "got {}", out.dealt);
+  }
+
+  #[test]
+  fn r335_fire_protection_caps_at_twenty_points_after_the_armor() {
+    // [L4682]: four Fire Protection IV pieces give 32 against fire, held
+    // to 20, so the damage left by armor is multiplied by 1 - 20/25.
+    let c = Content::get();
+    let mut w = World::new(0, Rng::new(0), c);
+    let mut p = player(GameMode::Survival);
+    wear_all(&mut p, c, Enchantment::FireProtection, 4);
+    let armored = ArmorStats::of(&p.inventory, c).reduce(10.0);
+    let src = DamageSource::new(DamageType::InFire);
+    let out = p.hurt(&src, 10.0, &mut w, &mut Rng::new(0));
+    let want = armored * 0.2;
+    assert!((out.dealt - want).abs() < 1e-4, "got {}", out.dealt);
+  }
+
+  #[test]
+  fn r335_a_type_that_bypasses_invulnerability_is_not_protected() {
+    // [L4682]: Out of World bypasses invulnerability, so protection never
+    // reduces it.
+    let c = Content::get();
+    let mut w = World::new(0, Rng::new(0), c);
+    let mut p = player(GameMode::Survival);
+    wear_all(&mut p, c, Enchantment::Protection, 4);
+    let src = DamageSource::new(DamageType::OutOfWorld);
+    let out = p.hurt(&src, 4.0, &mut w, &mut Rng::new(0));
+    assert_eq!(out.dealt, 4.0);
+  }
+
+  #[test]
+  fn r335_sharpness_adds_its_points_after_the_strength_scale() {
+    // [L4703]: a wooden sword is 4 at full strength. Sharpness V adds 3
+    // (1, 1.5, 2, 2.5, 3). At half strength the base is 4 times
+    // (0.2 + 0.8 / 4) = 1.6, and the bonus is 3 times 0.5 = 1.5.
+    let c = Content::get();
+    let mut p = player(GameMode::Survival);
+    let kind = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Wood);
+    let blade = ItemStack::of(kind, 1, c)
+      .with_enchants(vec![(Enchantment::Sharpness, 5)], c);
+    *p.inventory.hand_mut(Hand::Main) = Some(blade);
+    let full = p.melee_hit(target(), 1.0).expect("the sword hits");
+    assert!((full.damage - 7.0).abs() < 1e-4, "got {}", full.damage);
+    let half = p.melee_hit(target(), 0.5).expect("the sword hits");
+    assert!((half.damage - 3.1).abs() < 1e-4, "got {}", half.damage);
+  }
+
+  #[test]
+  fn r335_knockback_adds_half_a_block_per_level() {
+    // [L4741]: the attribute is 0, so the push is the level divided by 2.
+    let c = Content::get();
+    let mut p = player(GameMode::Survival);
+    let kind = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let blade = ItemStack::of(kind, 1, c)
+      .with_enchants(vec![(Enchantment::Knockback, 2)], c);
+    *p.inventory.hand_mut(Hand::Main) = Some(blade);
+    let hit = p.melee_hit(target(), 1.0).expect("the sword hits");
+    assert_eq!(hit.knockback, 1.0, "Knockback II pushes 1");
+    assert_eq!((hit.smite, hit.bane), (0, 0), "no Smite or Bane");
   }
 }

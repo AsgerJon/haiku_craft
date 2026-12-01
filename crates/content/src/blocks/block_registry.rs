@@ -29,8 +29,16 @@ const PIXELS: f64 = 16.0;
 /// The largest light level (Spec 4.1.6 (L1500)).
 const MAX_LIGHT: u8 = 15;
 
+/// The light each sea pickle beyond the first adds: 6, 9, 12, 15 (L1734,
+/// R238).
+const SEA_PICKLE_LIGHT_STEP: u8 = 3;
+
 /// Layers of a full snow block (L1520).
 const FULL_SNOW_LAYERS: u8 = 8;
+
+/// The Respawn Anchor's full charge, and the divisor of its light: the light
+/// is the row light times the charge, divided by this (L1520, L1725, R240).
+const MAX_CHARGE: u8 = 4;
 
 // --------------------------------------------------------------------------
 // Types
@@ -178,6 +186,42 @@ impl BlockRegistry {
     let submerged = row.model != BlockModel::Fluid && row.fluid.is_some();
     let emission = match get(PropertyKey::Lit) {
       Some(0) => 0,
+      _ if row.model == BlockModel::Candle => {
+        let count = get(PropertyKey::Candles)
+          .expect("the Candle model requires Candles (validated)");
+        row
+          .light
+          .checked_mul(count)
+          .filter(|&l| l <= MAX_LIGHT)
+          .expect("a candle's light times its count is 0..=15 (R236)")
+      }
+      // A sea pickle gives its row light for one pickle, plus the step for
+      // each pickle more, but only while it holds water (L1734, R238).
+      _ if row.model == BlockModel::SeaPickle => {
+        if waterlogged {
+          let count = get(PropertyKey::Pickles)
+            .expect("the Sea Pickle model requires Pickles (validated)");
+          row
+            .light
+            .checked_add(SEA_PICKLE_LIGHT_STEP * (count - 1))
+            .filter(|&l| l <= MAX_LIGHT)
+            .expect("a sea pickle's light is 0..=15 (R238)")
+        } else {
+          0
+        }
+      }
+      // A Respawn Anchor gives its light times its charge divided by 4, so
+      // charge 1 to 4 gives 3, 7, 11, and 15 (L1725, R240).
+      _ if get(PropertyKey::Charges).is_some() => {
+        let charge = get(PropertyKey::Charges)
+          .expect("the charge arm checked that Charges is set");
+        row
+          .light
+          .checked_mul(charge)
+          .map(|l| l / MAX_CHARGE)
+          .filter(|&l| l <= MAX_LIGHT)
+          .expect("a charged block's light is 0..=15 (R240)")
+      }
       _ => row.light,
     };
     let opacity = match row.model {
@@ -615,6 +659,12 @@ fn validate_loot(row: &BlockRow) {
     BlockLoot::Item { min, max, .. } => {
       assert!(min <= max, "{name}: loot count {min}..={max} is reversed");
     }
+    BlockLoot::ItemChance {
+      chance, min, max, ..
+    } => {
+      assert!(chance_ok(chance), "{name}: chance {chance} is not 0..=1");
+      assert!(min <= max, "{name}: loot count {min}..={max} is reversed");
+    }
     BlockLoot::Chance { chance, .. } => {
       assert!(chance_ok(chance), "{name}: chance {chance} is not 0..=1");
     }
@@ -673,7 +723,7 @@ fn validate_loot(row: &BlockRow) {
         "{name}: Amount needs the integer property {key:?}"
       );
     }
-    BlockLoot::Itself | BlockLoot::Nothing => {}
+    BlockLoot::Itself | BlockLoot::Nothing | BlockLoot::Potted { .. } => {}
   }
   if let Some((lo, hi)) = row.xp {
     assert!(lo <= hi, "{name}: experience {lo}..={hi} is reversed");

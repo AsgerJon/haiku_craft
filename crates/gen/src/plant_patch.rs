@@ -3,7 +3,8 @@
 //!
 //! A patch makes tries at random offsets around a centre. A try places
 //! a column of one plant, or a two-block plant, when the target space
-//! and the block below allow it.
+//! and the block below allow it. The ground each plant accepts follows
+//! the general plant rules (L1683) and the support tags (L1793).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -11,6 +12,7 @@
 
 use haiku_content::{
   Biome, BlockKind, BlockStateId, Content, DoubleBlockHalf, PropertyKey,
+  SmallFlower, TallFlower,
 };
 use haiku_core::{BlockPos, Direction, Rng, CHUNK_WIDTH};
 use haiku_world::{ChunkRegion, HeightmapKind};
@@ -50,12 +52,28 @@ const BIRCH_GRASS_PATCHES: u32 = 5;
 const TAIGA_GRASS_PATCHES: u32 = 7;
 /// Savanna short grass patches per chunk (L851).
 const SAVANNA_GRASS_PATCHES: u32 = 20;
+/// Badlands short grass patches per chunk (L851, "badlands (1)").
+const BADLANDS_GRASS_PATCHES: u32 = 1;
+/// Jungle short grass patches per chunk (L851, L642).
+const JUNGLE_GRASS_PATCHES: u32 = 25;
+/// Meadow short grass patches (APPROX: L851 gives the tries only).
+const MEADOW_GRASS_PATCHES: u32 = 1;
+/// Meadow short grass tries (L851).
+const MEADOW_GRASS_TRIES: u32 = 16;
+/// Cherry Grove short grass patches (APPROX: L623 names grass only).
+const CHERRY_GRASS_PATCHES: u32 = 1;
+/// Beach short grass patches (APPROX: L658 names grass only).
+const BEACH_GRASS_PATCHES: u32 = 1;
 /// Tries of a short grass patch (L851).
 const GRASS_TRIES: u32 = 32;
 /// Short grass to fern weight in taiga (L851).
 const TAIGA_GRASS_WEIGHT: u32 = 4;
 /// Fern weight in taiga (L851).
 const TAIGA_FERN_WEIGHT: u32 = 1;
+/// Short grass weight in jungle, from "Fern 1:3" (L851, APPROX reading).
+const JUNGLE_GRASS_WEIGHT: u32 = 3;
+/// Fern weight in jungle, from "Fern 1:3" (L851, APPROX reading).
+const JUNGLE_FERN_WEIGHT: u32 = 1;
 /// Tall grass patches: one chunk in this many (L852).
 const TALL_GRASS_ONE_IN: u32 = 32;
 /// Tries of a tall grass patch (L852).
@@ -66,11 +84,15 @@ const LARGE_FERN_ONE_IN: u32 = 5;
 const DEAD_BUSH_SWAMP_TRIES: u32 = 4;
 /// Dead bush patches per chunk in desert (L853).
 const DEAD_BUSH_DESERT_PATCHES: u32 = 2;
-/// Tries of a desert dead bush patch (L851, default).
+/// Dead bush patches per chunk in badlands (L853).
+const DEAD_BUSH_BADLANDS_PATCHES: u32 = 20;
+/// Tries of a dead bush patch (L851, default).
 const DEAD_BUSH_TRIES: u32 = 32;
-/// Dry grass: desert, one chunk in this many (L854).
-const DRY_GRASS_ONE_IN: u32 = 3;
-/// Tries of a dry grass patch (L854).
+/// Dry grass in desert: one chunk in this many (L854).
+const DRY_GRASS_DESERT_ONE_IN: u32 = 3;
+/// Dry grass in badlands: one chunk in this many (L854).
+const DRY_GRASS_BADLANDS_ONE_IN: u32 = 6;
+/// Tries of a dry grass patch (L854, badlands; desert is APPROX).
 const DRY_GRASS_TRIES: u32 = 64;
 /// Bush patches: one chunk in this many (L855).
 const BUSH_ONE_IN: u32 = 4;
@@ -80,6 +102,22 @@ const BUSH_TRIES: u32 = 24;
 const FLOWER_ONE_IN: u32 = 32;
 /// Tries of a flower patch (L857).
 const FLOWER_TRIES: u32 = 64;
+/// Warm flowers, jungle and savanna: one chunk in this many (L857).
+const WARM_FLOWER_ONE_IN: u32 = 16;
+/// Meadow flower tries (L857).
+const MEADOW_FLOWER_TRIES: u32 = 96;
+/// Sunflower patches: one chunk in this many (L858).
+const SUNFLOWER_ONE_IN: u32 = 3;
+/// Sunflower patch tries (L858).
+const SUNFLOWER_TRIES: u32 = 96;
+/// Flower Forest patches per chunk (L857).
+const FLOWER_FOREST_PATCHES: u32 = 3;
+/// Flower Forest patches: one chunk in this many (L857).
+const FLOWER_FOREST_ONE_IN: u32 = 2;
+/// Flower Forest tries (L857).
+const FLOWER_FOREST_TRIES: u32 = 96;
+/// Forest flowers: one chunk in this many (L857).
+const FOREST_FLOWER_ONE_IN: u32 = 7;
 /// Brown mushroom tries (L862).
 const MUSHROOM_TRIES: u32 = 96;
 /// Brown mushroom: one chunk in this many, normal biomes (L862).
@@ -96,12 +134,16 @@ const REED_NORMAL_ONE_IN: u32 = 6;
 const REED_SWAMP_ONE_IN: u32 = 3;
 /// Reeds: one chunk in this many, desert, which is every chunk (L863).
 const REED_DESERT_ONE_IN: u32 = 1;
+/// Reeds: one chunk in this many, badlands (L863).
+const REED_BADLANDS_ONE_IN: u32 = 5;
 /// Reed tries (L863).
 const REED_TRIES: u32 = 20;
 /// Reed column height range, biased low (L863).
 const REED_COLUMN: (u32, u32) = (2, 4);
-/// Cactus: one chunk in this many (L864).
+/// Cactus: one chunk in this many, desert (L864).
 const CACTUS_ONE_IN: u32 = 6;
+/// Cactus: one chunk in this many, badlands (L864).
+const CACTUS_BADLANDS_ONE_IN: u32 = 13;
 /// Cactus tries (L864).
 const CACTUS_TRIES: u32 = 10;
 /// Cactus column height range (L864).
@@ -124,27 +166,37 @@ const KELP_COLD_TRIES: u32 = 120;
 const KELP_WARM_TRIES: u32 = 80;
 /// Kelp stalk height range, the top tip extra (L870).
 const KELP_COLUMN: (u32, u32) = (1, 8);
-/// Ground under most land plants (L851, L1679 for dirt-type ground).
+/// The default vegetation ground (L1683, L1793).
+///
+/// Grass-type blocks read as Grass Block, Podzol and Mycelium (APPROX:
+/// the spec names no more). Farmland is in the list because L1683 names it.
 const GRASS_GROUND: &[BlockKind] = &[
   BlockKind::GrassBlock,
   BlockKind::Dirt,
   BlockKind::CoarseDirt,
+  BlockKind::RootedDirt,
+  BlockKind::MossBlock,
+  BlockKind::Mud,
+  BlockKind::Farmland,
   BlockKind::Podzol,
   BlockKind::Mycelium,
 ];
-/// Ground under cactus (L864).
-const SAND_GROUND: &[BlockKind] = &[BlockKind::Sand, BlockKind::RedSand];
-/// Ground under dead bush, dry grass and reeds (L853, L854, L863).
-const SOIL_GROUND: &[BlockKind] = &[
+/// Ground under sugar cane (L1683, L1793): the vegetation ground and Sand.
+const REED_GROUND: &[BlockKind] = &[
   BlockKind::Sand,
-  BlockKind::RedSand,
+  BlockKind::GrassBlock,
   BlockKind::Dirt,
   BlockKind::CoarseDirt,
-  BlockKind::GrassBlock,
+  BlockKind::RootedDirt,
+  BlockKind::MossBlock,
   BlockKind::Mud,
+  BlockKind::Farmland,
   BlockKind::Podzol,
+  BlockKind::Mycelium,
 ];
-/// Seabed under underwater plants (L870).
+/// Ground under cactus (L1683, L1793): Sand only, not Red Sand.
+const CACTUS_GROUND: &[BlockKind] = &[BlockKind::Sand];
+/// Ground under water-plant patches, the seabed (L870).
 const SEABED_GROUND: &[BlockKind] = &[
   BlockKind::Sand,
   BlockKind::Gravel,
@@ -180,6 +232,11 @@ const TAIGA_GRASS: &[(BlockKind, u32)] = &[
   (BlockKind::ShortGrass, TAIGA_GRASS_WEIGHT),
   (BlockKind::Fern, TAIGA_FERN_WEIGHT),
 ];
+/// Short grass and ferns in jungle, 3 to 1 (L851, APPROX reading).
+const JUNGLE_GRASS: &[(BlockKind, u32)] = &[
+  (BlockKind::ShortGrass, JUNGLE_GRASS_WEIGHT),
+  (BlockKind::Fern, JUNGLE_FERN_WEIGHT),
+];
 /// Tall grass (L852).
 const TALL_GRASS: &[(BlockKind, u32)] = &[(BlockKind::TallGrass, 1)];
 /// Large fern (L852).
@@ -195,7 +252,7 @@ const BUSH: &[(BlockKind, u32)] = &[(BlockKind::Bush, 1)];
 const BROWN_MUSHROOM: &[(BlockKind, u32)] = &[(BlockKind::BrownMushroom, 1)];
 /// Red mushroom (L862).
 const RED_MUSHROOM: &[(BlockKind, u32)] = &[(BlockKind::RedMushroom, 1)];
-/// Reed (L863).
+/// Reed, sugar cane (L863).
 const SUGAR_CANE: &[(BlockKind, u32)] = &[(BlockKind::SugarCane, 1)];
 /// Cactus (L864).
 const CACTUS: &[(BlockKind, u32)] = &[(BlockKind::Cactus, 1)];
@@ -205,6 +262,29 @@ const PUMPKIN: &[(BlockKind, u32)] = &[(BlockKind::Pumpkin, 1)];
 const LILY_PAD: &[(BlockKind, u32)] = &[(BlockKind::LilyPad, 1)];
 /// Kelp stalk (L870).
 const KELP: &[(BlockKind, u32)] = &[(BlockKind::KelpPlant, 1)];
+/// The default flower mix: Poppy 2 to Dandelion 1 (L857, R46).
+///
+/// The warm biomes plant this mix (L857 "same flowers"). The Jungle row of
+/// the catalog copies Swamp's Blue Orchid for the Stage A fold (R193), so
+/// the jungle family takes this list here instead (R371).
+const DEFAULT_FLOWERS: &[(BlockKind, u32)] = &[
+  (BlockKind::Flower(SmallFlower::Poppy), 2),
+  (BlockKind::Flower(SmallFlower::Dandelion), 1),
+];
+/// The Forest Flowers mix, equal weights (L857, APPROX: no weights given).
+const FOREST_FLOWERS: &[(BlockKind, u32)] = &[
+  (BlockKind::TallFlower(TallFlower::Lilac), 1),
+  (BlockKind::TallFlower(TallFlower::RoseBush), 1),
+  (BlockKind::TallFlower(TallFlower::Peony), 1),
+  (BlockKind::Flower(SmallFlower::LilyOfTheValley), 1),
+];
+/// Wildflowers, a flower bed of 1 to 4 per block (L857, L1685).
+const WILDFLOWERS: &[(BlockKind, u32)] = &[(BlockKind::Wildflowers, 1)];
+/// Pink Petals, a flower bed of 1 to 4 per block (L857, L1685).
+const PINK_PETALS: &[(BlockKind, u32)] = &[(BlockKind::PinkPetals, 1)];
+/// Sunflower, a two-block flower (L858, L1685).
+const SUNFLOWER: &[(BlockKind, u32)] =
+  &[(BlockKind::TallFlower(TallFlower::Sunflower), 1)];
 
 // --------------------------------------------------------------------------
 // Types
@@ -223,11 +303,13 @@ pub(crate) struct PlantPatch {
   spread_xz: i32,
   spread_y: i32,
   ground: &'static [BlockKind],
+  terracotta: bool,
   in_water: bool,
   column: (u32, u32),
   low_bias: bool,
   adjacent_water: bool,
   cap: Option<(BlockKind, f64)>,
+  random_amount: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -251,11 +333,13 @@ impl PlantPatch {
       spread_xz: PATCH_SPREAD_XZ,
       spread_y: PATCH_SPREAD_Y,
       ground,
+      terracotta: false,
       in_water: false,
       column: (1, 1),
       low_bias: false,
       adjacent_water: false,
       cap: None,
+      random_amount: false,
     }
   }
 
@@ -311,7 +395,11 @@ impl PlantPatch {
       return false;
     }
     for i in 0..fit {
-      let s = plant_state(c, kind, i, double);
+      let mut s = plant_state(c, kind, i, double);
+      if self.random_amount {
+        let amount = (1 + rng.below(4)) as u8;
+        s = c.blocks.with_value(s, PropertyKey::FlowerAmount, amount);
+      }
       target.set(base.add(0, i, 0), s);
     }
     if let Some((cap, chance)) = self.cap {
@@ -342,10 +430,18 @@ impl PlantPatch {
   ) -> bool {
     let ground = base.add(0, -1, 0);
     let on_ground = match target.block(ground) {
-      Some(s) => self.ground.contains(&c.blocks.kind_of(s)),
+      Some(s) => self.accepts(c.blocks.kind_of(s)),
       None => false,
     };
     on_ground && (!self.adjacent_water || water_beside(target, c, ground))
+  }
+
+  /// Whether `kind` is ground this plant grows on (L1683, L1793).
+  ///
+  /// The terracotta family is ground only for the drying plants (L1683).
+  fn accepts(&self, kind: BlockKind) -> bool {
+    self.ground.contains(&kind)
+      || (self.terracotta && is_terracotta(kind))
   }
 
   /// Whether the cell at `p` is free for this plant.
@@ -382,6 +478,13 @@ fn draw(range: (u32, u32), rng: &mut Rng) -> u32 {
   lo + rng.below(hi - lo + 1)
 }
 
+/// Whether `kind` is a terracotta block, plain or dyed (L1706).
+///
+/// Glazed Terracotta is a separate family and is not ground (R371).
+fn is_terracotta(kind: BlockKind) -> bool {
+  matches!(kind, BlockKind::Terracotta | BlockKind::DyedTerracotta(_))
+}
+
 /// Whether `kind` is a two-block plant (its `DoubleBlockHalf` property).
 fn is_double(c: &Content, kind: BlockKind) -> bool {
   let def = c.blocks.def(c.blocks.id(kind));
@@ -408,7 +511,10 @@ fn plant_state(
     .with_value(s, PropertyKey::DoubleBlockHalf, half.index())
 }
 
-/// Whether a horizontal neighbour of `ground` holds water.
+/// Whether a horizontal neighbour of `ground` holds water or Frosted Ice.
+///
+/// Sugar cane takes either: L1683 says "an adjacent water block (or
+/// Frosted Ice)".
 fn water_beside<T: TreeTarget>(
   target: &T,
   c: &Content,
@@ -417,7 +523,7 @@ fn water_beside<T: TreeTarget>(
   HORIZONTAL.iter().any(|&d| {
     let n = ground.offset(d);
     let kind = target.block(n).map(|s| c.blocks.kind_of(s));
-    matches!(kind, Some(BlockKind::Water))
+    matches!(kind, Some(BlockKind::Water | BlockKind::FrostedIce))
   })
 }
 
@@ -466,7 +572,17 @@ pub(crate) fn decorate_plants(
 /// The plant rules of `biome` (2.10.3, 2.10.4).
 ///
 /// Rows the spec gives without a biome go to the ordinary land biomes
-/// (APPROX). Flowers come from `BiomeDef.flowers` for every biome.
+/// (APPROX). A biome whose spec line names its own features gets only
+/// those (R371). A Stage A variant takes the rules of its fold, unless it
+/// has a rule of its own here. Flowers come from `BiomeDef.flowers` unless
+/// the rule names a mix.
+///
+/// Gaps, not built (R371): melons (L642, L643, L644, L865), sweet berry
+/// bushes (L634, L635, L866), red shrubs and leaf litter (L857), firefly
+/// bushes (L868), bamboo and vines (L866), and the Pale Garden closed
+/// Eyeblossom (L857, a range of one chunk in 8 to 32 with no choice given).
+/// Pale Garden keeps the Forest rules, which add Forest Flowers that its
+/// spec line does not name (APPROX, via the fold).
 fn patches_for(
   biome: Biome,
   c: &Content,
@@ -480,20 +596,66 @@ fn patches_for(
       } else {
         PLAINS_GRASS_HIGH
       };
-      out.push(short_grass(count));
+      out.push(short_grass(count, GRASS_TRIES));
       push_normal(&mut out);
+    }
+    Biome::SunflowerPlains => {
+      // L621: as Plains, with a Sunflower patch.
+      let mut out = patches_for(Biome::Plains, c, grass_noise);
+      out.push(sunflower());
+      return out;
+    }
+    Biome::Meadow => {
+      // L622: tall grass, grass, meadow flowers, wildflowers.
+      out.push(short_grass(MEADOW_GRASS_PATCHES, MEADOW_GRASS_TRIES));
+      out.push(tall_grass());
+      let flowers = c.biome(biome).flowers;
+      let tries = MEADOW_FLOWER_TRIES;
+      out.push(flower_patch(flowers, 1, FLOWER_ONE_IN, tries));
+      out.push(wildflowers());
+      return out;
+    }
+    Biome::CherryGrove => {
+      // L623: tall grass, grass, Pink Petals patches.
+      out.push(short_grass(CHERRY_GRASS_PATCHES, GRASS_TRIES));
+      out.push(tall_grass());
+      out.push(pink_petals());
+      return out;
     }
     Biome::Forest => {
-      out.push(short_grass(FOREST_GRASS_PATCHES));
+      // L627: forest flowers, bushes, flowers, grass.
+      out.push(short_grass(FOREST_GRASS_PATCHES, GRASS_TRIES));
       push_normal(&mut out);
+      out.push(forest_flowers());
     }
     Biome::BirchForest => {
-      out.push(short_grass(BIRCH_GRASS_PATCHES));
+      // L628: forest flowers and wildflowers.
+      out.push(short_grass(BIRCH_GRASS_PATCHES, GRASS_TRIES));
       push_normal(&mut out);
+      out.push(forest_flowers());
+      out.push(wildflowers());
+      return out;
+    }
+    Biome::FlowerForest => {
+      // L631: the full flower list, 3 patches one chunk in 2, 96 tries.
+      out.push(short_grass(FOREST_GRASS_PATCHES, GRASS_TRIES));
+      push_normal(&mut out);
+      out.push(forest_flowers());
+      let flowers = c.biome(biome).flowers;
+      out.push(flower_patch(
+        flowers,
+        FLOWER_FOREST_PATCHES,
+        FLOWER_FOREST_ONE_IN,
+        FLOWER_FOREST_TRIES,
+      ));
+      return out;
     }
     Biome::Savanna => {
-      out.push(short_grass(SAVANNA_GRASS_PATCHES));
+      // L624: savanna grass (20 clusters), warm flowers.
+      out.push(short_grass(SAVANNA_GRASS_PATCHES, GRASS_TRIES));
       push_normal(&mut out);
+      out.push(warm_flowers());
+      return out;
     }
     Biome::WindsweptHills => push_normal(&mut out),
     Biome::Taiga => {
@@ -510,13 +672,35 @@ fn patches_for(
     }
     Biome::Desert => {
       out.push(dead_bush(DEAD_BUSH_DESERT_PATCHES, DEAD_BUSH_TRIES));
-      out.push(dry_grass());
+      out.push(dry_grass(DRY_GRASS_DESERT_ONE_IN));
       out.push(reed(REED_DESERT_ONE_IN));
-      out.push(cactus());
+      out.push(cactus(CACTUS_ONE_IN));
     }
-    Biome::River | Biome::FrozenRiver => {
+    Biome::Badlands | Biome::ErodedBadlands | Biome::WoodedBadlands => {
+      // L648 and L649: grass, dry grass, dead bushes (20), cactus, sugar
+      // cane. The spec names no flowers here.
+      out.push(short_grass(BADLANDS_GRASS_PATCHES, GRASS_TRIES));
+      out.push(dry_grass(DRY_GRASS_BADLANDS_ONE_IN));
+      out.push(dead_bush(DEAD_BUSH_BADLANDS_PATCHES, DEAD_BUSH_TRIES));
+      out.push(cactus(CACTUS_BADLANDS_ONE_IN));
+      out.push(reed(REED_BADLANDS_ONE_IN));
+      return out;
+    }
+    Biome::Jungle | Biome::SparseJungle | Biome::BambooJungle => {
+      // L642: grass and ferns (25 attempts), warm flowers. The two
+      // variants name no grass or flower of their own (APPROX: they take
+      // the jungle rule).
+      out.push(jungle_grass());
+      out.push(warm_flowers());
+      return out;
+    }
+    Biome::River => {
+      // L661: seagrass (river), sugar cane. The sugar cane rate is the
+      // normal one (APPROX: L863 gives no River rate).
       out.push(seagrass(SEAGRASS_RIVER));
+      out.push(reed(REED_NORMAL_ONE_IN));
     }
+    Biome::FrozenRiver => out.push(seagrass(SEAGRASS_RIVER)),
     Biome::Ocean => {
       out.push(seagrass(SEAGRASS_NORMAL));
       out.push(kelp(KELP_WARM_TRIES));
@@ -525,13 +709,9 @@ fn patches_for(
       out.push(seagrass(SEAGRASS_NORMAL));
       out.push(kelp(KELP_COLD_TRIES));
     }
-    Biome::SnowyPlains | Biome::Beach => {}
+    Biome::Beach => out.push(short_grass(BEACH_GRASS_PATCHES, GRASS_TRIES)),
+    Biome::SnowyPlains => {}
     // Stage A variants reach the rules of their fold.
-    Biome::SunflowerPlains => {
-      return patches_for(Biome::Plains, c, grass_noise);
-    }
-    Biome::Meadow => return patches_for(Biome::Plains, c, grass_noise),
-    Biome::CherryGrove => return patches_for(Biome::Plains, c, grass_noise),
     Biome::SavannaPlateau => {
       return patches_for(Biome::Savanna, c, grass_noise);
     }
@@ -542,9 +722,6 @@ fn patches_for(
       return patches_for(Biome::BirchForest, c, grass_noise);
     }
     Biome::DarkForest => return patches_for(Biome::Forest, c, grass_noise),
-    Biome::FlowerForest => {
-      return patches_for(Biome::Forest, c, grass_noise)
-    }
     Biome::DappledForest => {
       return patches_for(Biome::Forest, c, grass_noise);
     }
@@ -562,16 +739,6 @@ fn patches_for(
     }
     Biome::WindsweptForest => {
       return patches_for(Biome::WindsweptHills, c, grass_noise);
-    }
-    Biome::Jungle => return patches_for(Biome::Swamp, c, grass_noise),
-    Biome::SparseJungle => return patches_for(Biome::Swamp, c, grass_noise),
-    Biome::BambooJungle => return patches_for(Biome::Swamp, c, grass_noise),
-    Biome::Badlands => return patches_for(Biome::Desert, c, grass_noise),
-    Biome::ErodedBadlands => {
-      return patches_for(Biome::Desert, c, grass_noise);
-    }
-    Biome::WoodedBadlands => {
-      return patches_for(Biome::Savanna, c, grass_noise);
     }
     Biome::IceSpikes => {
       return patches_for(Biome::SnowyPlains, c, grass_noise);
@@ -611,24 +778,24 @@ fn patches_for(
       return patches_for(Biome::Ocean, c, grass_noise);
     }
     Biome::WarmOcean => return patches_for(Biome::Ocean, c, grass_noise),
+    // The Nether biomes have no Overworld plant rules; the Nether's own
+    // decoration places its fungi and roots (R249).
+    Biome::NetherWastes
+    | Biome::SoulSandValley
+    | Biome::CrimsonForest
+    | Biome::WarpedForest
+    | Biome::BasaltDeltas => {}
   }
   let flowers = c.biome(biome).flowers;
   if !flowers.is_empty() {
-    out.push(flower_patch(flowers));
+    out.push(flower_patch(flowers, 1, FLOWER_ONE_IN, FLOWER_TRIES));
   }
   out
 }
 
 /// The rules of the ordinary land biomes (L855 to L865, APPROX).
 fn push_normal(out: &mut Vec<PlantPatch>) {
-  let tall = (TALL_GRASS_TRIES, TALL_GRASS_TRIES);
-  out.push(PlantPatch::new(
-    TALL_GRASS,
-    1,
-    TALL_GRASS_ONE_IN,
-    tall,
-    GRASS_GROUND,
-  ));
+  out.push(tall_grass());
   let bush_tries = (BUSH_TRIES, BUSH_TRIES);
   let bush = PlantPatch {
     spread_xz: BUSH_SPREAD_XZ,
@@ -656,9 +823,9 @@ fn push_normal(out: &mut Vec<PlantPatch>) {
   out.push(reed(REED_NORMAL_ONE_IN));
 }
 
-/// Short grass patches with the given count (L851).
-fn short_grass(count: u32) -> PlantPatch {
-  let tries = (GRASS_TRIES, GRASS_TRIES);
+/// Short grass patches with the given count and tries (L851).
+fn short_grass(count: u32, tries: u32) -> PlantPatch {
+  let tries = (tries, tries);
   PlantPatch::new(SHORT_GRASS, count, 1, tries, GRASS_GROUND)
 }
 
@@ -669,6 +836,19 @@ fn taiga_grass() -> PlantPatch {
   PlantPatch::new(blocks, TAIGA_GRASS_PATCHES, 1, tries, GRASS_GROUND)
 }
 
+/// Jungle grass: 25 patches of short grass and ferns, 3 to 1 (L851).
+fn jungle_grass() -> PlantPatch {
+  let tries = (GRASS_TRIES, GRASS_TRIES);
+  let count = JUNGLE_GRASS_PATCHES;
+  PlantPatch::new(JUNGLE_GRASS, count, 1, tries, GRASS_GROUND)
+}
+
+/// Tall grass patches, one chunk in 32 (L852).
+fn tall_grass() -> PlantPatch {
+  let tries = (TALL_GRASS_TRIES, TALL_GRASS_TRIES);
+  PlantPatch::new(TALL_GRASS, 1, TALL_GRASS_ONE_IN, tries, GRASS_GROUND)
+}
+
 /// Large fern patches in taiga (L852).
 fn large_fern() -> PlantPatch {
   let tries = (TALL_GRASS_TRIES, TALL_GRASS_TRIES);
@@ -676,27 +856,79 @@ fn large_fern() -> PlantPatch {
   PlantPatch::new(blocks, 1, LARGE_FERN_ONE_IN, tries, GRASS_GROUND)
 }
 
-/// Dead bush patches on soil (L853).
+/// Dead bush patches on the drying ground (L853, L1683).
 fn dead_bush(count: u32, tries: u32) -> PlantPatch {
   let tries = (tries, tries);
-  PlantPatch::new(DEAD_BUSH, count, 1, tries, SOIL_GROUND)
+  PlantPatch {
+    terracotta: true,
+    ..PlantPatch::new(DEAD_BUSH, count, 1, tries, REED_GROUND)
+  }
 }
 
-/// Dry grass in desert, half short and half tall (L854).
-fn dry_grass() -> PlantPatch {
+/// Dry grass, half short and half tall, on the drying ground (L854).
+fn dry_grass(one_in: u32) -> PlantPatch {
   let tries = (DRY_GRASS_TRIES, DRY_GRASS_TRIES);
-  let blocks = DRY_GRASS;
-  PlantPatch::new(blocks, 1, DRY_GRASS_ONE_IN, tries, SOIL_GROUND)
+  PlantPatch {
+    terracotta: true,
+    ..PlantPatch::new(DRY_GRASS, 1, one_in, tries, REED_GROUND)
+  }
 }
 
-/// Flower patches drawn from a biome's weighted flower list (L857).
-fn flower_patch(flowers: &'static [(BlockKind, u32)]) -> PlantPatch {
-  let tries = (FLOWER_TRIES, FLOWER_TRIES);
+/// A flower patch of `count` patches, one chunk in `one_in`, `tries`.
+fn flower_patch(
+  flowers: &'static [(BlockKind, u32)],
+  count: u32,
+  one_in: u32,
+  tries: u32,
+) -> PlantPatch {
   PlantPatch {
     spread_xz: FLOWER_SPREAD_XZ,
     spread_y: FLOWER_SPREAD_Y,
-    ..PlantPatch::new(flowers, 1, FLOWER_ONE_IN, tries, GRASS_GROUND)
+    ..PlantPatch::new(flowers, count, one_in, (tries, tries), GRASS_GROUND)
   }
+}
+
+/// A flower bed patch: each placed cell takes 1 to 4 petals (L1685).
+fn flower_bed(
+  blocks: &'static [(BlockKind, u32)],
+  one_in: u32,
+  tries: u32,
+) -> PlantPatch {
+  PlantPatch {
+    random_amount: true,
+    ..flower_patch(blocks, 1, one_in, tries)
+  }
+}
+
+/// The warm flowers of jungle and savanna, one chunk in 16 (L857).
+fn warm_flowers() -> PlantPatch {
+  flower_patch(DEFAULT_FLOWERS, 1, WARM_FLOWER_ONE_IN, FLOWER_TRIES)
+}
+
+/// The Forest Flowers, one chunk in 7 (L857).
+///
+/// The tries are APPROX: the spec gives none for this mix.
+fn forest_flowers() -> PlantPatch {
+  flower_patch(FOREST_FLOWERS, 1, FOREST_FLOWER_ONE_IN, FLOWER_TRIES)
+}
+
+/// Wildflowers, a flower bed, at the default flower rate (L857).
+///
+/// The rate and tries are APPROX: L857 names the patches but no rate.
+fn wildflowers() -> PlantPatch {
+  flower_bed(WILDFLOWERS, FLOWER_ONE_IN, FLOWER_TRIES)
+}
+
+/// Pink Petals, a flower bed, at the default flower rate (L857).
+///
+/// The rate and tries are APPROX: L857 names the patches but no rate.
+fn pink_petals() -> PlantPatch {
+  flower_bed(PINK_PETALS, FLOWER_ONE_IN, FLOWER_TRIES)
+}
+
+/// The Sunflower patch of Sunflower Plains, one chunk in 3 (L858).
+fn sunflower() -> PlantPatch {
+  flower_patch(SUNFLOWER, 1, SUNFLOWER_ONE_IN, SUNFLOWER_TRIES)
 }
 
 /// Brown mushroom patches, one chunk in `one_in` (L862).
@@ -712,7 +944,7 @@ fn brown_mushroom_swamp() -> PlantPatch {
   PlantPatch::new(BROWN_MUSHROOM, attempts, 1, tries, GRASS_GROUND)
 }
 
-/// Reed columns beside water, one chunk in `one_in` (L863).
+/// Sugar cane columns beside water, one chunk in `one_in` (L863).
 fn reed(one_in: u32) -> PlantPatch {
   let tries = (REED_TRIES, REED_TRIES);
   PlantPatch {
@@ -721,17 +953,17 @@ fn reed(one_in: u32) -> PlantPatch {
     adjacent_water: true,
     spread_xz: REED_SPREAD,
     spread_y: REED_SPREAD,
-    ..PlantPatch::new(SUGAR_CANE, 1, one_in, tries, SOIL_GROUND)
+    ..PlantPatch::new(SUGAR_CANE, 1, one_in, tries, REED_GROUND)
   }
 }
 
-/// Cactus columns on sand, one chunk in `CACTUS_ONE_IN` (L864).
-fn cactus() -> PlantPatch {
+/// Cactus columns on sand, one chunk in `one_in` (L864).
+fn cactus(one_in: u32) -> PlantPatch {
   let tries = (CACTUS_TRIES, CACTUS_TRIES);
   PlantPatch {
     column: CACTUS_COLUMN,
     cap: Some((BlockKind::CactusFlower, CACTUS_FLOWER_CHANCE)),
-    ..PlantPatch::new(CACTUS, 1, CACTUS_ONE_IN, tries, SAND_GROUND)
+    ..PlantPatch::new(CACTUS, 1, one_in, tries, CACTUS_GROUND)
   }
 }
 
@@ -769,10 +1001,20 @@ mod tests {
   use crate::biome_source::STAGE_A_FOLD;
   use std::collections::HashMap;
 
-  use haiku_content::{BlockKind, BlockStateId, Content};
-  use haiku_core::{BlockPos, Rng};
+  use haiku_content::{
+    Biome, BlockKind, BlockStateId, Content, DyeColor, PropertyKey,
+    RockKind,
+  };
+  use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng};
+  use haiku_world::{Chunk, ChunkRegion, World};
 
-  use super::{cactus, draw, reed, PlantPatch};
+  use super::{
+    cactus, decorate_plants, dead_bush, draw, dry_grass, flower_bed,
+    reed, sunflower, PlantPatch, CACTUS_ONE_IN, DEAD_BUSH,
+    DEFAULT_FLOWERS, FLOWER_ONE_IN, FLOWER_TRIES, JUNGLE_GRASS, LILY_PAD,
+    PINK_PETALS, SUGAR_CANE, SUNFLOWER, SUNFLOWER_ONE_IN, SUNFLOWER_TRIES,
+    WARM_FLOWER_ONE_IN,
+  };
 
   /// Sand at y 0 with air above, over a yard around the origin.
   ///
@@ -796,6 +1038,79 @@ mod tests {
       }
     }
     map
+  }
+
+  /// A yard whose floor at y 0 is `ground(x, z)`, with air above.
+  fn floor_of(
+    c: &Content,
+    ground: impl Fn(i32, i32) -> BlockKind,
+  ) -> HashMap<BlockPos, BlockStateId> {
+    let mut map = HashMap::new();
+    for x in -8..=8 {
+      for z in -8..=8 {
+        for y in 0..=6 {
+          let kind = if y == 0 { ground(x, z) } else { BlockKind::Air };
+          map.insert(BlockPos::new(x, y, z), c.blocks.default_state(kind));
+        }
+      }
+    }
+    map
+  }
+
+  /// The kind of the block at `p` in `map`.
+  fn kind_in(
+    c: &Content,
+    map: &HashMap<BlockPos, BlockStateId>,
+    p: BlockPos,
+  ) -> BlockKind {
+    c.blocks.kind_of(map[&p])
+  }
+
+  /// A region with Stone to Y 59 and `ground` at Y 60, in `biome`.
+  ///
+  /// The air starts at Y 61, so a plant stands on the ground at Y 61. The
+  /// columns for which `water(lx, lz)` holds take water in place of the
+  /// ground, in the centre chunk only.
+  fn region_of(
+    ground: BlockKind,
+    biome: Biome,
+    water: &dyn Fn(u8, u8) -> bool,
+  ) -> ChunkRegion {
+    let content = Content::get();
+    let stone = content
+      .blocks
+      .default_state(BlockKind::Rock(RockKind::Stone));
+    let top = content.blocks.default_state(ground);
+    let wet = content.blocks.default_state(BlockKind::Water);
+    let mut world = World::new(1, Rng::new(1), content);
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        let pos = ChunkPos::new(dx, dz);
+        let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
+        let centre = dx == 0 && dz == 0;
+        for lz in 0..16_u8 {
+          for lx in 0..16_u8 {
+            for y in 56..=59 {
+              chunk.set_raw(lx, y, lz, stone, content);
+            }
+            let pool = centre && water(lx, lz);
+            let here = if pool { wet } else { top };
+            chunk.set_raw(lx, 60, lz, here, content);
+          }
+        }
+        if centre {
+          for cz in 0..4 {
+            for cx in 0..4 {
+              chunk.set_biome(cx, cz, biome);
+            }
+          }
+        }
+        world.insert_chunk(chunk);
+      }
+    }
+    world
+      .take_region(ChunkPos::new(0, 0))
+      .expect("the nine chunks were inserted")
   }
 
   #[test]
@@ -845,7 +1160,7 @@ mod tests {
     let mut rng = Rng::new(6);
     let many = PlantPatch {
       tries: (200, 200),
-      ..cactus()
+      ..cactus(CACTUS_ONE_IN)
     };
     let placed = many.place(&mut map, c, BlockPos::new(0, 1, 0), &mut rng);
     assert!(placed > 0, "a cactus on sand");
@@ -860,6 +1175,205 @@ mod tests {
   }
 
   #[test]
+  fn r371_cacti_appear_only_on_sand() {
+    let c = Content::get();
+    let mut map = floor_of(c, |x, _| {
+      if x < 0 {
+        BlockKind::Sand
+      } else {
+        BlockKind::RedSand
+      }
+    });
+    let mut rng = Rng::new(10);
+    let many = PlantPatch {
+      tries: (2000, 2000),
+      ..cactus(1)
+    };
+    let placed = many.place(&mut map, c, BlockPos::new(0, 1, 0), &mut rng);
+    assert!(placed > 0, "a cactus on the sand half");
+    for (&p, &s) in &map {
+      if c.blocks.kind_of(s) != BlockKind::Cactus {
+        continue;
+      }
+      let below = kind_in(c, &map, p.add(0, -1, 0));
+      let ok = below == BlockKind::Sand || below == BlockKind::Cactus;
+      assert!(ok, "cactus at {p:?} sits on {below:?}");
+    }
+  }
+
+  #[test]
+  fn r371_cacti_do_not_grow_on_red_sand() {
+    let c = Content::get();
+    let mut map = floor_of(c, |_, _| BlockKind::RedSand);
+    let mut rng = Rng::new(12);
+    let many = PlantPatch {
+      tries: (2000, 2000),
+      ..cactus(1)
+    };
+    let placed = many.place(&mut map, c, BlockPos::new(0, 1, 0), &mut rng);
+    assert_eq!(placed, 0, "a cactus grew on red sand");
+  }
+
+  #[test]
+  fn r371_sugar_cane_takes_frosted_ice_as_water() {
+    let c = Content::get();
+    let ice = BlockPos::new(2, 0, 0);
+    let mut map = floor_of(c, |x, z| {
+      if BlockPos::new(x, 0, z) == ice {
+        BlockKind::FrostedIce
+      } else {
+        BlockKind::Sand
+      }
+    });
+    let mut rng = Rng::new(14);
+    let many = PlantPatch {
+      tries: (2000, 2000),
+      ..reed(1)
+    };
+    let placed = many.place(&mut map, c, BlockPos::new(1, 1, 0), &mut rng);
+    assert!(placed > 0, "a cane beside frosted ice");
+  }
+
+  #[test]
+  fn r371_sugar_cane_needs_sand_or_vegetation_ground() {
+    let c = Content::get();
+    let water = BlockPos::new(2, 0, 0);
+    let mut map = floor_of(c, |x, z| {
+      if BlockPos::new(x, 0, z) == water {
+        BlockKind::Water
+      } else {
+        BlockKind::RedSand
+      }
+    });
+    let mut rng = Rng::new(16);
+    let many = PlantPatch {
+      tries: (2000, 2000),
+      ..reed(1)
+    };
+    let placed = many.place(&mut map, c, BlockPos::new(1, 1, 0), &mut rng);
+    assert_eq!(placed, 0, "sugar cane grew on red sand");
+  }
+
+  #[test]
+  fn r371_dead_bush_grows_on_terracotta() {
+    let c = Content::get();
+    let dyed = BlockKind::DyedTerracotta(DyeColor::Red);
+    let mut map = floor_of(c, |_, _| dyed);
+    let mut rng = Rng::new(18);
+    let origin = BlockPos::new(0, 1, 0);
+    let placed = dead_bush(1, 500).place(&mut map, c, origin, &mut rng);
+    assert!(placed > 0, "no dead bush on dyed terracotta");
+    let mut plain = floor_of(c, |_, _| BlockKind::Terracotta);
+    let placed = dry_grass(1).place(&mut plain, c, origin, &mut rng);
+    assert!(placed > 0, "no dry grass on terracotta");
+  }
+
+  #[test]
+  fn r371_flower_beds_hold_one_to_four_petals() {
+    let c = Content::get();
+    let mut map = floor_of(c, |_, _| BlockKind::GrassBlock);
+    let mut rng = Rng::new(20);
+    let many = PlantPatch {
+      tries: (300, 300),
+      ..flower_bed(PINK_PETALS, 1, FLOWER_TRIES)
+    };
+    let placed = many.place(&mut map, c, BlockPos::new(0, 1, 0), &mut rng);
+    assert!(placed > 0, "no pink petals on grass");
+    let mut seen = 0;
+    for &s in map.values() {
+      if c.blocks.kind_of(s) != BlockKind::PinkPetals {
+        continue;
+      }
+      seen += 1;
+      let v = c.blocks.value(s, PropertyKey::FlowerAmount);
+      let v = v.expect("a flower bed has an amount");
+      assert!((1..=4).contains(&v), "petals {v}");
+    }
+    assert!(seen > 0, "no pink petals cell was found");
+  }
+
+  #[test]
+  fn r371_the_same_seed_gives_the_same_decoration() {
+    let c = Content::get();
+    let dry = |_: u8, _: u8| false;
+    let mut first = region_of(BlockKind::GrassBlock, Biome::Plains, &dry);
+    let mut second = region_of(BlockKind::GrassBlock, Biome::Plains, &dry);
+    decorate_plants(&mut first, 0.0, &mut Rng::new(42));
+    decorate_plants(&mut second, 0.0, &mut Rng::new(42));
+    let air = c.blocks.default_state(BlockKind::Air);
+    let mut plants = 0;
+    for y in 60..=70 {
+      for z in 0..16 {
+        for x in 0..16 {
+          let p = BlockPos::new(x, y, z);
+          assert_eq!(first.block(p), second.block(p), "at {p:?}");
+          if y > 60 && first.block(p) != air {
+            plants += 1;
+          }
+        }
+      }
+    }
+    assert!(plants > 0, "the seed placed no decoration");
+  }
+
+  /// Asserts that each sugar cane base of the centre has water beside its
+  /// ground, and returns how many canes it found, stacked ones included.
+  fn check_canes_wet(region: &ChunkRegion) -> u32 {
+    let c = Content::get();
+    let sides = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+    let mut canes = 0;
+    for z in 0..16 {
+      for x in 0..16 {
+        for y in 60..=70 {
+          let p = BlockPos::new(x, y, z);
+          if c.blocks.kind_of(region.block(p)) != BlockKind::SugarCane {
+            continue;
+          }
+          canes += 1;
+          let ground = p.add(0, -1, 0);
+          let below = c.blocks.kind_of(region.block(ground));
+          if below == BlockKind::SugarCane {
+            continue;
+          }
+          let wet = sides.iter().any(|&(dx, dz)| {
+            let n = ground.add(dx, 0, dz);
+            c.blocks.kind_of(region.block(n)) == BlockKind::Water
+          });
+          assert!(wet, "cane at {p:?} has no water beside its base");
+        }
+      }
+    }
+    canes
+  }
+
+  #[test]
+  fn r371_sugar_cane_needs_water_beside_its_base() {
+    let c = Content::get();
+    // Water fills every other column of the centre (x 0, 2, ..., 14), so
+    // each ground column between two water columns has water beside it.
+    // One pool left a single ground column in reach of a reed patch, and
+    // the seed sweep then placed no cane (R371).
+    let alternate = |lx: u8, _: u8| lx.is_multiple_of(2);
+    let mut dense = region_of(BlockKind::Sand, Biome::River, &alternate);
+    let many = PlantPatch {
+      tries: (2000, 2000),
+      ..reed(1)
+    };
+    let mut rng = Rng::new(22);
+    let spot = BlockPos::new(8, 61, 8);
+    let placed = many.place(&mut dense, c, spot, &mut rng);
+    assert!(placed > 0, "no cane was placed beside the water");
+    assert!(check_canes_wet(&dense) > 0, "no cane in the dense pass");
+    let mut canes = 0;
+    for seed in 1..=64_u64 {
+      let mut region = region_of(BlockKind::Sand, Biome::River, &alternate);
+      decorate_plants(&mut region, 0.0, &mut Rng::new(seed));
+      canes += check_canes_wet(&region);
+    }
+    assert!(canes > 0, "no seed of 1 to 64 placed a cane");
+  }
+
+  #[test]
   fn draws_stay_in_their_range() {
     let mut rng = Rng::new(8);
     for _ in 0..50 {
@@ -870,9 +1384,84 @@ mod tests {
   }
 
   #[test]
+  fn r371_badlands_has_its_own_plant_rules() {
+    let c = Content::get();
+    for biome in [Biome::Badlands, Biome::ErodedBadlands] {
+      let rules = patches_for(biome, c, 0.0);
+      let dead = rules.iter().find(|p| p.blocks == DEAD_BUSH);
+      assert_eq!(dead.map(|p| p.attempts), Some(20), "{biome:?}");
+      assert!(!rules.iter().any(|p| p.blocks == LILY_PAD), "{biome:?}");
+      assert!(rules.iter().any(|p| p.blocks == SUGAR_CANE), "{biome:?}");
+    }
+  }
+
+  #[test]
+  fn r371_jungle_grows_no_swamp_plants() {
+    let c = Content::get();
+    let rules = patches_for(Biome::Jungle, c, 0.0);
+    assert!(!rules.iter().any(|p| p.blocks == DEAD_BUSH));
+    assert!(!rules.iter().any(|p| p.blocks == LILY_PAD));
+    let grass = rules.iter().find(|p| p.blocks == JUNGLE_GRASS);
+    assert_eq!(grass.map(|p| p.attempts), Some(25));
+  }
+
+  #[test]
+  fn r371_warm_flowers_come_one_chunk_in_sixteen() {
+    let c = Content::get();
+    for biome in [Biome::Savanna, Biome::Jungle] {
+      let rules = patches_for(biome, c, 0.0);
+      let warm = rules.iter().any(|p| {
+        p.blocks == DEFAULT_FLOWERS && p.one_in == WARM_FLOWER_ONE_IN
+      });
+      assert!(warm, "{biome:?} has no warm flower patch");
+    }
+    let plains = patches_for(Biome::Plains, c, 0.0);
+    let rate = plains.iter().any(|p| {
+      p.one_in == FLOWER_ONE_IN && p.tries == (FLOWER_TRIES, FLOWER_TRIES)
+    });
+    assert!(rate, "plains keeps the default flower rate");
+  }
+
+  #[test]
+  fn r371_sunflower_plains_adds_a_sunflower_patch() {
+    let c = Content::get();
+    let rules = patches_for(Biome::SunflowerPlains, c, 0.0);
+    let found = rules.iter().find(|p| p.blocks == SUNFLOWER);
+    assert_eq!(found.map(|p| p.one_in), Some(SUNFLOWER_ONE_IN));
+    let tries = found.map(|p| p.tries);
+    assert_eq!(tries, Some((SUNFLOWER_TRIES, SUNFLOWER_TRIES)));
+    assert_eq!(sunflower().blocks, SUNFLOWER);
+  }
+
+  #[test]
+  fn r371_river_takes_sugar_cane() {
+    let c = Content::get();
+    let rules = patches_for(Biome::River, c, 0.0);
+    assert!(rules.iter().any(|p| p.blocks == SUGAR_CANE));
+  }
+
+  #[test]
   fn stage_a_variants_plant_like_their_fold() {
+    // R371: these variants have rules of their own, so they no longer
+    // plant like their fold: Sunflower Plains, Meadow, Cherry Grove, the
+    // Flower Forest, the jungle family and the badlands.
+    const OWN_PLANT_RULES: [Biome; 10] = [
+      Biome::SunflowerPlains,
+      Biome::Meadow,
+      Biome::CherryGrove,
+      Biome::FlowerForest,
+      Biome::Jungle,
+      Biome::SparseJungle,
+      Biome::BambooJungle,
+      Biome::Badlands,
+      Biome::ErodedBadlands,
+      Biome::WoodedBadlands,
+    ];
     let c = Content::get();
     for (new, fold) in STAGE_A_FOLD {
+      if OWN_PLANT_RULES.contains(&new) {
+        continue;
+      }
       for noise in [-1.0, 0.0, 1.0] {
         assert_eq!(
           patches_for(new, c, noise),

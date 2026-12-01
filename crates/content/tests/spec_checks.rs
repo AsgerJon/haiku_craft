@@ -17,9 +17,10 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  ArmorMaterial, ArmorPiece, BlockDef, BlockTag, Content, CookingStation,
-  DamageScaling, DamageType, FoodDef, FoodEffect, FoodKind, ItemDef,
-  ItemKind, MobDef, MobKind, StatusEffect, ToolKind, ToolMaterial,
+  ArmorMaterial, ArmorPiece, BlockDef, BlockKind, BlockLoot, BlockTag,
+  Content, CookingStation, DamageScaling, DamageType, FoodDef, FoodEffect,
+  FoodKind, ItemDef, ItemKind, MobDef, MobKind, Rarity, RockKind,
+  StatusEffect, ToolKind, ToolMaterial,
 };
 
 // --------------------------------------------------------------------------
@@ -47,8 +48,11 @@ const ALL_WOODS: [&str; 13] = [
   "Pale Oak", "Mangrove", "Poplar", "Bamboo", "Crimson", "Warped",
 ];
 
-/// The woods with planks that v1 leaves out (R75).
+/// Bamboo, Crimson, and Warped: the woods outside the tree woods (L1644).
 const OTHER_WOODS: [&str; 3] = ["Bamboo", "Crimson", "Warped"];
+
+/// The fungus woods with stems and hyphae (L1644, L1759).
+const FUNGUS_WOODS: [&str; 2] = ["Crimson", "Warped"];
 
 /// The sixteen dye colours of wool and carpets (L2921).
 const COLOURS: [&str; 16] = [
@@ -568,10 +572,10 @@ fn check_fixed(line: &str, want: &[(DamageType, f32)]) {
 // --------------------------------------------------------------------------
 
 // Section 4.4.1, stone and rock (L1570-L1594). v1 holds the overworld
-// rows (R75). Absent: the Nether, End, infested, coral, amethyst,
-// sulfur, cinnabar, and resin rows, Reinforced Deepslate, Heavy Core,
-// and Bone Block (R75); Smooth Quartz, the Basalt family, Crying
-// Obsidian, the Prismarine family, and Pointed Dripstone (R79).
+// rows and the Nether, End, mineral, resin, coral, and Nylium rows.
+// Absent: the infested rows (R29, R75), Heavy Core, Budding Amethyst,
+// Amethyst Cluster (R75). Potent Sulfur, Sulfur Spike, and Pointed
+// Dripstone were absent until R250, which builds them.
 
 #[test]
 fn spec_4_4_1_stone_plain_family() {
@@ -605,16 +609,13 @@ fn spec_4_4_1_cobblestone_and_smooth() {
       row("Smooth Red Sandstone", 2.0, 6.0),
     ],
   );
-  check_absent_blocks(
-    "L1576 (R79)",
-    &[row("Smooth Quartz Block", 2.0, 6.0)],
-  );
+  check_blocks("L1576 (R219)", &[row("Smooth Quartz Block", 2.0, 6.0)]);
 }
 
 #[test]
 fn spec_4_4_1_infested_blocks() {
-  check_absent_blocks(
-    "L1577 (R29, R75)",
+  check_blocks(
+    "L1577 (R220)",
     &[
       row("Infested Stone", 0.75, 0.75),
       row("Infested Cobblestone", 1.0, 0.75),
@@ -650,10 +651,8 @@ fn spec_4_4_1_deepslate_variants() {
 
 #[test]
 fn spec_4_4_1_reinforced_deepslate() {
-  check_absent_blocks(
-    "L1579 (R75)",
-    &[row("Reinforced Deepslate", 55.0, 1200.0)],
-  );
+  // Reinforced Deepslate is in v1 (R206): 55 / 1200 (L1579).
+  check_blocks("L1579", &[row("Reinforced Deepslate", 55.0, 1200.0)]);
 }
 
 #[test]
@@ -674,41 +673,90 @@ fn spec_4_4_1_tuff_calcite_dripstone() {
 
 #[test]
 fn spec_4_4_1_blackstone_family() {
-  check_absent_blocks(
-    "L1581 (R75)",
+  // L1581: Polished Blackstone is hardness 2 (L1581), but its bricks and
+  // chiseled form are 1.5. Not built and not checked: the fortune levels
+  // of the gilded block (see its own test), and the worldgen cracking
+  // (L1127) that makes the cracked bricks.
+  check_blocks(
+    "L1581",
     &[
       row("Blackstone", 1.5, 6.0),
+      row("Polished Blackstone", 2.0, 6.0),
       row("Polished Blackstone Bricks", 1.5, 6.0),
       row("Cracked Polished Blackstone Bricks", 1.5, 6.0),
       row("Chiseled Polished Blackstone", 1.5, 6.0),
       row("Gilded Blackstone", 1.5, 6.0),
-      row("Polished Blackstone", 2.0, 6.0),
     ],
   );
+}
+
+#[test]
+fn spec_4_4_1_gilded_blackstone_drop() {
+  // L1581: 2 to 5 Gold Nuggets with a 10 percent base chance. Fortune
+  // levels 1, 2, and 3 (which raise the chance) are not built, and silk
+  // touch (which gives the block) is not built either.
+  let def = block_named("Gilded Blackstone").expect("Gilded Blackstone");
+  let ok = match def.loot {
+    BlockLoot::ItemChance { item, min, max, chance } => {
+      item == ItemKind::GoldNugget
+        && min == 2
+        && max == 5
+        && close(chance, 0.1)
+    }
+    _ => false,
+  };
+  assert!(ok, "L1581: Gilded Blackstone loot is {:?}", def.loot);
 }
 
 #[test]
 fn spec_4_4_1_basalt_terracotta_nether() {
-  check_blocks("L1582", &[row("Terracotta", 1.25, 4.2)]);
-  check_absent_blocks(
-    "L1582 (R75, R79)",
+  // L1582: Basalt and its polished and smooth forms are 1.25 / 4.2, and
+  // Netherrack is 0.4 / 0.4. Not checked here: the infiniburn of
+  // Netherrack (L90, L2023). Smelting Basalt to Smooth Basalt (L2935) is
+  // checked in the items spec checks.
+  check_blocks(
+    "L1582",
     &[
+      row("Terracotta", 1.25, 4.2),
       row("Basalt", 1.25, 4.2),
       row("Polished Basalt", 1.25, 4.2),
       row("Smooth Basalt", 1.25, 4.2),
       row("Netherrack", 0.4, 0.4),
-      hard("Crimson Nylium", 0.4),
-      hard("Warped Nylium", 0.4),
+    ],
+  );
+  // Nylium: hardness 0.4 (L1582); the resistance 0.4 is APPROX.
+  check_blocks(
+    "L1582",
+    &[
+      row("Crimson Nylium", 0.4, 0.4),
+      row("Warped Nylium", 0.4, 0.4),
     ],
   );
 }
 
 #[test]
+fn spec_4_4_1_nylium_drop() {
+  // L1582: Nylium drops Netherrack. The count of one is APPROX, since
+  // L1582 states no count. Silk touch (which gives the Nylium) and spread
+  // onto Netherrack (a random tick) are not built.
+  let netherrack = ItemKind::Block(BlockKind::Rock(RockKind::Netherrack));
+  for name in ["Crimson Nylium", "Warped Nylium"] {
+    let def = block_named(name).expect(name);
+    let ok = matches!(
+      def.loot,
+      BlockLoot::Item { item, min: 1, max: 1 } if item == netherrack
+    );
+    assert!(ok, "L1582 (count APPROX): {name} loot is {:?}", def.loot);
+  }
+}
+
+#[test]
 fn spec_4_4_1_end_stone_purpur_magma() {
-  check_blocks("L1583", &[row("Magma Block", 0.5, 0.5)]);
-  check_absent_blocks(
-    "L1583 (R75)",
+  // L1583: End Stone and its bricks are 3 / 9; Purpur is 1.5 / 6.
+  check_blocks(
+    "L1583",
     &[
+      row("Magma Block", 0.5, 0.5),
       row("End Stone", 3.0, 9.0),
       row("End Stone Bricks", 3.0, 9.0),
       row("Purpur Block", 1.5, 6.0),
@@ -730,8 +778,10 @@ fn spec_4_4_1_sandstone_and_quartz() {
       row("Cut Red Sandstone", 0.8, 0.8),
     ],
   );
-  check_absent_blocks(
-    "L1584 (R75)",
+  // Quartz Block, its chiseled and pillar forms, and Quartz Bricks are
+  // 0.8 / 0.8 (L1584).
+  check_blocks(
+    "L1584",
     &[
       row("Quartz Block", 0.8, 0.8),
       row("Chiseled Quartz Block", 0.8, 0.8),
@@ -743,13 +793,14 @@ fn spec_4_4_1_sandstone_and_quartz() {
 
 #[test]
 fn spec_4_4_1_prismarine_and_bricks() {
+  // L1585: the bricks, prismarine, Nether brick, and resin brick blocks.
+  // Their recipes are not checked in this test; the smelting of Nether
+  // Bricks (L2935) is checked in the items spec checks.
   check_blocks(
     "L1585",
-    &[row("Bricks", 2.0, 6.0), row("Mud Bricks", 1.5, 3.0)],
-  );
-  check_absent_blocks(
-    "L1585 (R75, R79)",
     &[
+      row("Bricks", 2.0, 6.0),
+      row("Mud Bricks", 1.5, 3.0),
       row("Prismarine", 1.5, 6.0),
       row("Prismarine Bricks", 1.5, 6.0),
       row("Dark Prismarine", 1.5, 6.0),
@@ -765,12 +816,15 @@ fn spec_4_4_1_prismarine_and_bricks() {
 
 #[test]
 fn spec_4_4_1_bone_obsidian_dead_coral() {
-  check_blocks("L1586", &[row("Obsidian", 50.0, 1200.0)]);
-  check_absent_blocks(
-    "L1586 (R75, R79)",
+  // L1586: Crying Obsidian is 50 / 1200 and the dead coral blocks 1.5 / 6.
+  // Not checked here: the Crying Obsidian light (L1730). Piston
+  // immovability (L2265) is built (R309) and tested in haiku_world.
+  check_blocks(
+    "L1586",
     &[
-      row("Bone Block", 2.0, 2.0),
+      row("Obsidian", 50.0, 1200.0),
       row("Crying Obsidian", 50.0, 1200.0),
+      row("Bone Block", 2.0, 2.0),
       row("Dead Tube Coral Block", 1.5, 6.0),
       row("Dead Brain Coral Block", 1.5, 6.0),
       row("Dead Bubble Coral Block", 1.5, 6.0),
@@ -781,11 +835,59 @@ fn spec_4_4_1_bone_obsidian_dead_coral() {
 }
 
 #[test]
+fn spec_4_4_1_live_coral() {
+  // L1753: the five live coral blocks are 1.5 / 6 and need a pickaxe.
+  // Each drops itself (APPROX: L1753 names no drop). Dying without
+  // adjacent water after a delay is R376 (crates/world/src/coral.rs).
+  let live = [
+    "Tube Coral Block",
+    "Brain Coral Block",
+    "Bubble Coral Block",
+    "Fire Coral Block",
+    "Horn Coral Block",
+  ];
+  let rows: Vec<BlockRow> =
+    live.iter().map(|name| row(name, 1.5, 6.0)).collect();
+  check_blocks("L1753", &rows);
+  // Without silk touch, a live coral block drops its dead form (L1593).
+  for name in live {
+    let def = block_named(name).expect(name);
+    let pickaxe = matches!(def.mineable, Some(ToolKind::Pickaxe));
+    assert!(pickaxe, "L1753: {name} is not mined with a pickaxe");
+    let dead = format!("Dead {name}");
+    let dead_def = block_named(&dead).expect(&dead);
+    let drops_dead = matches!(
+      def.loot,
+      BlockLoot::Item { item: ItemKind::Block(kind), .. }
+        if kind == dead_def.kind
+    );
+    assert!(drops_dead, "L1593: {name} loot is {:?}", def.loot);
+  }
+}
+
+#[test]
+fn spec_4_4_14_coral_plants_fans_and_wall_fans() {
+  // R376: the coral plants, fans, and wall fans are v1 now (L1753), so
+  // they are a present check, live and dead. Hardness 0 for both forms
+  // (L1753: "live: 0 hardness; dead: 0"). The names are APPROX (L1753
+  // names only the five types).
+  let mut rows = Vec::new();
+  for c in ["Tube", "Brain", "Bubble", "Fire", "Horn"] {
+    for form in ["Coral", "Coral Fan", "Coral Wall Fan"] {
+      rows.push(row(&format!("{c} {form}"), 0.0, 0.0));
+      rows.push(row(&format!("Dead {c} {form}"), 0.0, 0.0));
+    }
+  }
+  check_blocks("L1753 (R376)", &rows);
+}
+
+#[test]
 fn spec_4_4_1_sulfur_cinnabar_and_spike() {
-  // L1587 lies outside v1 (R75): the mineral blocks, the spike, and the
-  // slab, stair, and wall forms (2 x 3 x 3 = 18 in the spec) are absent.
-  check_absent_blocks(
-    "L1587 (R75)",
+  // L1587: the mineral blocks, their bricks, and the chiseled forms are
+  // 1.5 / 6. Potent Sulfur (1.5 / 6) and Sulfur Spike (1.5 / 3) were absent
+  // (R75) until R250 built them, so they are checked as present here.
+  check_blocks(
+    "L1587",
     &[
       row("Sulfur", 1.5, 6.0),
       row("Polished Sulfur", 1.5, 6.0),
@@ -799,8 +901,10 @@ fn spec_4_4_1_sulfur_cinnabar_and_spike() {
       row("Sulfur Spike", 1.5, 3.0),
     ],
   );
+  // The slab, stair, and wall forms: 2 x 3 x 3 = 18 (L1599 to L1601).
+  // The six slabs copy their base: APPROX, as L1599 lists only overrides.
   let bad = family_problems(
-    0,
+    18,
     |n| {
       let mineral = n.contains("Sulfur") || n.contains("Cinnabar");
       let shape = n.ends_with(" Slab")
@@ -811,40 +915,44 @@ fn spec_4_4_1_sulfur_cinnabar_and_spike() {
     1.5,
     6.0,
   );
-  assert!(bad.is_empty(), "L1587 (R75): {}", bad.join("; "));
+  assert!(bad.is_empty(), "L1587, L1601: {}", bad.join("; "));
 }
 
 #[test]
 fn spec_4_4_1_resin_block() {
-  check_absent_blocks("L1588 (R75)", &[row("Resin Block", 0.0, 0.0)]);
+  // L1588: Resin Block is 0 / 0 and needs no tool. Resin Clump, a separate
+  // placed growth, is not built and not checked.
+  check_blocks("L1588", &[row("Resin Block", 0.0, 0.0)]);
 }
 
 #[test]
 fn spec_4_4_1_pointed_dripstone() {
-  check_absent_blocks("L1589 (R79)", &[row("Pointed Dripstone", 1.5, 3.0)]);
+  // Absent until R250 built it (it was R79), so it is checked as present.
+  check_blocks("L1589 (R250)", &[row("Pointed Dripstone", 1.5, 3.0)]);
 }
 
 #[test]
 fn spec_4_4_1_amethyst() {
-  check_absent_blocks(
-    "L1590 (R75)",
-    &[
-      row("Amethyst Block", 1.5, 1.5),
-      row("Budding Amethyst", 1.5, 1.5),
-      row("Amethyst Cluster", 1.5, 1.5),
-    ],
-  );
+  // The Amethyst Block is in v1 (R205), and Budding Amethyst since R220.
+  // The clusters and buds stay absent: their crystal model is not built.
+  check_blocks("L1590", &[row("Amethyst Block", 1.5, 1.5)]);
+  check_blocks("L1590 (R220)", &[row("Budding Amethyst", 1.5, 1.5)]);
+  check_blocks("L1590 (R224)", &[row("Amethyst Cluster", 1.5, 1.5)]);
 }
 
 #[test]
 fn spec_4_4_1_heavy_core() {
-  check_absent_blocks("L1591 (R75)", &[row("Heavy Core", 10.0, 1200.0)]);
+  check_blocks("L1591 (R220)", &[row("Heavy Core", 10.0, 1200.0)]);
 }
 
-// Section 4.4.5, wood families (L1642-L1671). v1 holds the ten tree
-// woods, each from log to fence gate (R75). Absent: Bamboo, Crimson,
-// and Warped (R75); doors, trapdoors, pressure plates, and buttons
-// (SHOULD, R76); signs (DEFER); shelves and the Shelf Mushroom (R79).
+// Section 4.4.5, wood families (L1642-L1671). v1 holds the thirteen
+// woods, each from log to fence gate (L1650). Bamboo has no Wood or
+// Stripped Wood (inferred from L1644). Absent: shelves (R79). The wooden
+// doors and the Iron Door are in v1 now (R372), and so are the wooden
+// trapdoors and the Iron Trapdoor (R373). The wooden buttons are in v1
+// now (R301), and so are the wooden pressure plates (R302). The signs
+// and hanging signs are in v1 now (R374). The Shelf Mushroom is in v1
+// now (R226), see the 4.4 checks.
 
 #[test]
 fn spec_4_4_5_logs_and_bamboo_block() {
@@ -855,7 +963,15 @@ fn spec_4_4_5_logs_and_bamboo_block() {
   ]
   .concat();
   check_blocks("L1649", &rows);
-  check_absent_blocks("L1649 (R75)", &[row("Block of Bamboo", 2.0, 2.0)]);
+  // Block of Bamboo is 2 / 2 (L1649). Its stripped form is 2 / 2 APPROX,
+  // inferred from L1649, since stripped logs are not named there.
+  check_blocks(
+    "L1649",
+    &[
+      row("Block of Bamboo", 2.0, 2.0),
+      row("Stripped Bamboo Block", 2.0, 2.0),
+    ],
+  );
 }
 
 #[test]
@@ -866,13 +982,21 @@ fn spec_4_4_5_wood_stripped_wood_hyphae() {
   ]
   .concat();
   check_blocks("L1649", &rows);
-  check_absent_blocks(
-    "L1649 (R75)",
-    &[
-      row("Crimson Hyphae", 2.0, 2.0),
-      row("Warped Hyphae", 2.0, 2.0),
-    ],
-  );
+}
+
+#[test]
+fn spec_4_4_5_fungus_stems_and_hyphae() {
+  // Crimson and Warped stems and hyphae are 2 / 2 and not flammable
+  // (L1759). Their stripped forms are 2 / 2 APPROX, inferred from L1759,
+  // since stripped stems and hyphae are not named there.
+  let rows = [
+    per_wood(&FUNGUS_WOODS, |w| format!("{w} Stem"), 2.0, 2.0),
+    per_wood(&FUNGUS_WOODS, |w| format!("{w} Hyphae"), 2.0, 2.0),
+    per_wood(&FUNGUS_WOODS, |w| format!("Stripped {w} Stem"), 2.0, 2.0),
+    per_wood(&FUNGUS_WOODS, |w| format!("Stripped {w} Hyphae"), 2.0, 2.0),
+  ]
+  .concat();
+  check_blocks("L1759", &rows);
 }
 
 #[test]
@@ -888,16 +1012,12 @@ fn spec_4_4_5_mangrove_roots() {
 
 #[test]
 fn spec_4_4_5_planks_and_bamboo_mosaic() {
+  // Planks of all thirteen woods (L1650), then the Bamboo Mosaic.
   check_blocks(
     "L1650",
-    &per_wood(&TREE_WOODS, |w| format!("{w} Planks"), 2.0, 3.0),
+    &per_wood(&ALL_WOODS, |w| format!("{w} Planks"), 2.0, 3.0),
   );
-  let absent = [
-    per_wood(&OTHER_WOODS, |w| format!("{w} Planks"), 2.0, 3.0),
-    vec![row("Bamboo Mosaic", 2.0, 3.0)],
-  ]
-  .concat();
-  check_absent_blocks("L1650 (R75)", &absent);
+  check_blocks("L1650", &[row("Bamboo Mosaic", 2.0, 3.0)]);
 }
 
 #[test]
@@ -912,7 +1032,9 @@ fn spec_4_4_5_slabs_stairs_fences_gates() {
     .concat()
   };
   check_blocks("L1650", &forms(&TREE_WOODS));
-  let absent = [
+  // The mosaic stairs and slab names are APPROX, inferred from the
+  // "slabs, stairs" of L1650. Their 2 / 3 is stated there.
+  let rows = [
     forms(&OTHER_WOODS),
     vec![
       row("Bamboo Mosaic Slab", 2.0, 3.0),
@@ -920,31 +1042,59 @@ fn spec_4_4_5_slabs_stairs_fences_gates() {
     ],
   ]
   .concat();
-  check_absent_blocks("L1650 (R75)", &absent);
+  check_blocks("L1650", &rows);
 }
 
 #[test]
 fn spec_4_4_5_doors_and_trapdoors() {
-  let rows = [
-    per_wood(&ALL_WOODS, |w| format!("{w} Door"), 3.0, 3.0),
-    per_wood(&ALL_WOODS, |w| format!("{w} Trapdoor"), 3.0, 3.0),
-  ]
-  .concat();
-  check_absent_blocks("L1650 (SHOULD, R76)", &rows);
+  // R372: the wooden doors are v1 now, so they moved from the absent list
+  // to this present check (L1650, L1655). Their halves are states of one
+  // kind (L1525).
+  let doors = per_wood(&ALL_WOODS, |w| format!("{w} Door"), 3.0, 3.0);
+  check_blocks("L1650, L1655 (R372)", &doors);
+  // R372: the Iron Door is v1 now (L1716, L1655): 5 and 5, any tool drops.
+  check_blocks("L1716 (R372)", &[row("Iron Door", 5.0, 5.0)]);
+  // R373: the wooden trapdoors are v1 now, so they moved from the absent
+  // list to this present check (L1650, L1657). Their halves are states.
+  let trapdoors =
+    per_wood(&ALL_WOODS, |w| format!("{w} Trapdoor"), 3.0, 3.0);
+  check_blocks("L1650, L1657 (R373)", &trapdoors);
+  // R373: the Iron Trapdoor is v1 now (L1716, L2432): 5 and 5, a pickaxe.
+  check_blocks("L1716 (R373)", &[row("Iron Trapdoor", 5.0, 5.0)]);
 }
 
 #[test]
 fn spec_4_4_5_pressure_plates_and_buttons() {
-  let rows = [
-    per_wood(&ALL_WOODS, |w| format!("{w} Pressure Plate"), 0.5, 0.5),
-    per_wood(&ALL_WOODS, |w| format!("{w} Button"), 0.5, 0.5),
-  ]
-  .concat();
-  check_absent_blocks("L1650, L1663, L1665 (SHOULD, R76)", &rows);
+  // R302: the wooden pressure plates are v1 now, so they moved from the
+  // absent list to this present check (L1650, L1665).
+  let plates = per_wood(
+    &ALL_WOODS,
+    |w| format!("{w} Pressure Plate"),
+    0.5,
+    0.5,
+  );
+  check_blocks("L1650, L1665 (R302)", &plates);
+  // R302: the stone, polished blackstone, and weighted plates are v1 now
+  // (L1665, L2137 to L2140). Hardness 0.5 is stated (L1665); resistance
+  // 0.5 is APPROX, as the spec gives hardness only.
+  let others = [
+    row("Stone Pressure Plate", 0.5, 0.5),
+    row("Polished Blackstone Pressure Plate", 0.5, 0.5),
+    row("Light Weighted Pressure Plate", 0.5, 0.5),
+    row("Heavy Weighted Pressure Plate", 0.5, 0.5),
+  ];
+  check_blocks("L1665, L2137 to L2140 (R302)", &others);
+  // R301: the wooden buttons are v1 now, so they moved from the absent
+  // list to this present check (L1650, L1663).
+  let buttons = per_wood(&ALL_WOODS, |w| format!("{w} Button"), 0.5, 0.5);
+  check_blocks("L1650, L1663 (R301)", &buttons);
 }
 
 #[test]
 fn spec_4_4_5_signs_and_hanging_signs() {
+  // R374: the signs and hanging signs are v1 now, so they moved from the
+  // absent list to this present check (L1650, L1667). Hardness and
+  // resistance 1 and 1 (L1667). Their text is a gap (R374).
   let rows = [
     per_wood(&ALL_WOODS, |w| format!("{w} Sign"), 1.0, 1.0),
     per_wood(&ALL_WOODS, |w| format!("{w} Wall Sign"), 1.0, 1.0),
@@ -952,7 +1102,24 @@ fn spec_4_4_5_signs_and_hanging_signs() {
     per_wood(&ALL_WOODS, |w| format!("{w} Wall Hanging Sign"), 1.0, 1.0),
   ]
   .concat();
-  check_absent_blocks("L1650, L1667 (signs DEFER)", &rows);
+  check_blocks("L1650, L1667 (R374)", &rows);
+}
+
+#[test]
+fn spec_6_10_1_banners() {
+  // R375: the banners are v1 now, so they are a present check (L1710,
+  // L2737). Hardness and resistance 1 and 1 (L1710). Their pattern layers
+  // are a gap (R375), so the check names the blocks only.
+  let rows: Vec<BlockRow> = COLOURS
+    .iter()
+    .flat_map(|c| {
+      [
+        row(&format!("{c} Banner"), 1.0, 1.0),
+        row(&format!("{c} Wall Banner"), 1.0, 1.0),
+      ]
+    })
+    .collect();
+  check_blocks("L1710, L2737 (R375)", &rows);
 }
 
 #[test]
@@ -962,17 +1129,13 @@ fn spec_4_4_5_shelves() {
 }
 
 #[test]
-fn spec_4_4_5_shelf_mushroom() {
-  check_absent_blocks("L1669 (R79)", &[hard("Shelf Mushroom", 0.0)]);
-}
-
-#[test]
 fn spec_4_4_5_wood_tag_counts() {
-  // The spec's 48 logs and 13 planks count Bamboo, Crimson, and Warped.
-  // v1 holds the ten tree woods (R75): four log forms each, which are
-  // the "logs that burn 40" of L1788, and ten planks.
-  let want_logs = 4 * TREE_WOODS.len();
-  let want_planks = TREE_WOODS.len();
+  // The logs tag holds 48 members and planks 13 (L1788). Four log forms
+  // each for the ten tree woods and for Crimson and Warped give 48, so
+  // Bamboo's two log forms are left out (APPROX: with them the count
+  // would be 50). The logs that burn (40) are the tree-wood forms.
+  let want_logs = 4 * (TREE_WOODS.len() + FUNGUS_WOODS.len());
+  let want_planks = ALL_WOODS.len();
   let tags = &Content::get().tags;
   let logs = tags.blocks(BlockTag::Logs).len();
   let planks = tags.blocks(BlockTag::Planks).len();
@@ -983,15 +1146,15 @@ fn spec_4_4_5_wood_tag_counts() {
   if planks != want_planks {
     bad.push(format!("planks tag want {want_planks} got {planks}"));
   }
-  assert!(bad.is_empty(), "L1646, L1788 (R75): {}", bad.join("; "));
+  assert!(bad.is_empty(), "L1646, L1788: {}", bad.join("; "));
 }
 
 #[test]
 fn spec_4_4_5_fence_tag_count() {
-  // The spec's 14 are 13 wooden fences and the Nether Brick Fence; v1
-  // holds the ten tree-wood fences (R75).
+  // The spec's 14 are 13 wooden fences and the Nether Brick Fence (L1661);
+  // v1 holds the 13 wooden fences.
   let fences = Content::get().tags.blocks(BlockTag::Fences).len();
-  assert_eq!(fences, TREE_WOODS.len(), "L1661 (R75): tree-wood fences");
+  assert_eq!(fences, ALL_WOODS.len(), "L1661: wooden fences");
 }
 
 // Section 6.2.1, tool materials (L2398-L2418).
@@ -1319,34 +1482,69 @@ fn spec_6_8_4_food_effects() {
 }
 
 // Section 7.4.2, fuel burn values (L2901-L2926). v1 items are checked
-// for their ticks; items v1 leaves out are checked as absent: Bamboo
-// forms (R75), doors, trapdoors, pressure plates, and buttons (SHOULD,
-// R76), signs (DEFER), and the rest named in R79.
+// for their ticks; items v1 leaves out are checked as absent: the
+// Bamboo stalk (L2046, L2924), boats and rafts (R75), and the rest named
+// in R79. The wooden buttons are v1 now (R301), the wooden pressure
+// plates (R302), the wooden trapdoors (R373), and the signs and hanging
+// signs (R374), so they are checked as present.
 
 #[test]
 fn spec_7_4_2_fuel_lava_coal_blaze() {
+  // Blaze Rod (L2910) was absent under R79 and R197. R257 adds it on the
+  // user's request, so it is checked as present here, at 2400 ticks.
   check_fuel(
     "L2907-L2911",
     &[
       (by_kind(ItemKind::LavaBucket), 20000),
       (by_name("Block of Coal"), 16000),
+      (by_name("Blaze Rod"), 2400),
       (by_kind(ItemKind::Coal), 1600),
       (by_kind(ItemKind::Charcoal), 1600),
     ],
   );
-  check_absent_fuel(
-    "L2909-L2910 (R79)",
-    &[
-      (by_name("Dried Kelp Block"), 4001),
-      (by_name("Blaze Rod"), 2400),
-    ],
+  // Dried Kelp Block (L2909) is a v1 block (L1751), and R400 adds its
+  // burn row of 4001 ticks.
+  check_fuel(
+    "L2909 (R400)",
+    &[(by_kind(ItemKind::Block(BlockKind::DriedKelpBlock)), 4001)],
   );
+}
+
+// Section 6.1.2 and 6.1.3: the rarity and stack size of the six plain
+// items that R257 adds. Stacks are 16 for the eggs (L2366) and the default
+// 64 for the rest (L2364); Dragon Breath and Disc Fragment are Uncommon
+// (L2373), the others have no stated rank and are Common (L2371).
+#[test]
+fn spec_6_1_r257_plain_items_rarity_and_stacks() {
+  let rows = [
+    ("Breeze Rod", Rarity::Common, 64_u8),
+    ("Blue Egg", Rarity::Common, 16_u8),
+    ("Brown Egg", Rarity::Common, 16_u8),
+    ("Dragon Breath", Rarity::Uncommon, 64_u8),
+    ("Disc Fragment", Rarity::Uncommon, 64_u8),
+    ("Blaze Rod", Rarity::Common, 64_u8),
+  ];
+  let mut bad: Vec<String> = Vec::new();
+  for (name, rarity, stack) in rows {
+    match item_of(&by_name(name)) {
+      None => bad.push(format!("{name} missing")),
+      Some(item) => {
+        if item.rarity != rarity || item.max_stack != stack {
+          bad.push(format!(
+            "{name} want {rarity:?} {stack}, got {:?} {}",
+            item.rarity, item.max_stack
+          ));
+        }
+      }
+    }
+  }
+  assert!(bad.is_empty(), "L2364-L2373: {}", bad.join("; "));
 }
 
 #[test]
 fn spec_7_4_2_fuel_boats_and_hanging_signs() {
-  // Boats are SHOULD (8.10.4, R79), the rafts Bamboo (R75), and hanging
-  // signs DEFER, so the whole of both lines lies outside v1.
+  // Boats are SHOULD (8.10.4, R79), and the rafts are Bamboo (R75), so
+  // those lie outside v1.
   let rows = [
     fuel(&TREE_WOODS, |w| format!("{w} Boat"), 1200),
     fuel(&TREE_WOODS, |w| format!("{w} Chest Boat"), 1200),
@@ -1354,10 +1552,15 @@ fn spec_7_4_2_fuel_boats_and_hanging_signs() {
       (by_name("Bamboo Raft"), 1200),
       (by_name("Bamboo Chest Raft"), 1200),
     ],
-    fuel(&FUEL_WOODS, |w| format!("{w} Hanging Sign"), 800),
   ]
   .concat();
-  check_absent_fuel("L2912-L2913 (R75, R79)", &rows);
+  check_absent_fuel("L2912 (R75, R79)", &rows);
+  // R374: the hanging signs are v1 now (L2913), so they are checked as
+  // present at 800 ticks, for every wood (APPROX: as the doors are).
+  check_fuel(
+    "L2913 (R374)",
+    &fuel(&ALL_WOODS, |w| format!("{w} Hanging Sign"), 800),
+  );
 }
 
 #[test]
@@ -1387,12 +1590,19 @@ fn spec_7_4_2_fuel_doors_signs_tools() {
       ),
     ],
   );
-  let absent = [
-    fuel(&FUEL_WOODS, |w| format!("{w} Door"), 200),
-    fuel(&FUEL_WOODS, |w| format!("{w} Sign"), 200),
-    vec![(by_name("Wooden Spear"), 200)],
-  ]
-  .concat();
+  // R372: the wooden doors are v1 now, so they leave the absent list and
+  // are checked as present here. APPROX: all 13 woods, as fuels.rs has.
+  check_fuel(
+    "L2914 (R372)",
+    &fuel(&ALL_WOODS, |w| format!("{w} Door"), 200),
+  );
+  // R374: the signs are v1 now, so they are checked as present here, at
+  // 200 ticks, for every wood (APPROX: as the doors are).
+  check_fuel(
+    "L2914 (R374)",
+    &fuel(&ALL_WOODS, |w| format!("{w} Sign"), 200),
+  );
+  let absent = vec![(by_name("Wooden Spear"), 200)];
   check_absent_fuel("L2914 (R76, R79)", &absent);
 }
 
@@ -1409,57 +1619,89 @@ fn spec_7_4_2_fuel_300_blocks_and_tools() {
     fuel(&TREE_WOODS, |w| format!("{w} Stairs"), 300),
   ]
   .concat();
-  let singles = ["Bookshelf", "Chest", "Crafting Table", "Ladder"];
+  // Composter burns 300 (L2915). It is a v1 block now (R231), so it moves
+  // from the absent list below to this list. The Trapped Chest burns 300
+  // too (L2915, R242): L2915 names the chests.
+  let singles = [
+    "Bookshelf",
+    "Chest",
+    "Trapped Chest",
+    "Barrel",
+    "Crafting Table",
+    "Ladder",
+    "Composter",
+  ];
   for name in singles {
     rows.push((by_name(name), 300));
   }
-  rows.push((by_kind(ItemKind::Bow), 300));
-  rows.push((by_name("Mangrove Roots"), 300));
-  check_fuel("L2915-L2917", &rows);
-  let mut absent = [
-    fuel(&FUEL_WOODS, |w| format!("{w} Trapdoor"), 300),
-    fuel(&FUEL_WOODS, |w| format!("{w} Pressure Plate"), 300),
-    fuel(&FUEL_WOODS, |w| format!("{w} Shelf"), 300),
-  ]
-  .concat();
-  let outside: [&str; 20] = [
+  // Bamboo planks, fence, fence gate, stairs, block, and mosaic (L2915).
+  // The stripped block is APPROX: a stripped log form under the "stripped
+  // logs" of L2915.
+  let bamboo = [
     "Bamboo Planks",
     "Bamboo Fence",
     "Bamboo Fence Gate",
     "Bamboo Stairs",
     "Block of Bamboo",
+    "Stripped Bamboo Block",
     "Bamboo Mosaic",
-    "Jukebox",
-    "Lectern",
-    "Loom",
-    "Barrel",
-    "Composter",
-    "Note Block",
-    "Daylight Detector",
-    "Trapped Chest",
-    "End Crystal",
-    "Cartography Table",
-    "Fletching Table",
-    "Smithing Table",
-    "Fishing Rod",
-    "Crossbow",
   ];
+  for name in bamboo {
+    rows.push((by_name(name), 300));
+  }
+  rows.push((by_kind(ItemKind::Bow), 300));
+  rows.push((by_name("Mangrove Roots"), 300));
+  check_fuel("L2915-L2917", &rows);
+  // R302: the wooden pressure plates burn 300 ticks (L2915), so they left
+  // the absent list and are checked as present here.
+  check_fuel(
+    "L2915 (R302)",
+    &fuel(&FUEL_WOODS, |w| format!("{w} Pressure Plate"), 300),
+  );
+  // R373: the wooden trapdoors burn 300 ticks (L2915), so they left the
+  // absent list and are checked as present here.
+  check_fuel(
+    "L2915 (R373)",
+    &fuel(&FUEL_WOODS, |w| format!("{w} Trapdoor"), 300),
+  );
+  let mut absent = fuel(&FUEL_WOODS, |w| format!("{w} Shelf"), 300);
+  // R306: the Daylight Detector is a v1 block now (L2146, L2202), and L2915
+  // gives it 300 ticks, so it leaves this list and is checked as present
+  // below.
+  let outside: [&str; 3] = ["End Crystal", "Fishing Rod", "Crossbow"];
   for name in outside {
     absent.push((by_name(name), 300));
   }
-  check_absent_fuel("L2915-L2916 (R75, R76, R79)", &absent);
+  check_absent_fuel("L2915-L2916 (R75, R79)", &absent);
+  // R246: the Lectern is a v1 block now (L1747, L2833). L2915 gives it 300
+  // ticks with the wooden blocks, so it is checked as present at 300.
+  check_fuel("L2915 (R246)", &[(by_name("Lectern"), 300)]);
+  // R306: the Daylight Detector burns 300 ticks (L2915), as the plates do.
+  check_fuel("L2915 (R306)", &[(by_name("Daylight Detector"), 300)]);
+  // R233: the Jukebox, Loom, Note Block, Cartography, Fletching, and
+  // Smithing Tables are v1 blocks now (L1747, L2833). L2915 names no fuel
+  // for them, so each is present with 0 fuel ticks.
+  let utility: Vec<(Target, u32)> = [
+    "Jukebox",
+    "Loom",
+    "Note Block",
+    "Cartography Table",
+    "Fletching Table",
+    "Smithing Table",
+  ]
+  .into_iter()
+  .map(|name| (by_name(name), 0))
+  .collect();
+  check_fuel("L2915-L2916 (R233)", &utility);
 }
 
 #[test]
 fn spec_7_4_2_fuel_slabs_150() {
-  check_fuel("L2918", &fuel(&TREE_WOODS, |w| format!("{w} Slab"), 150));
-  check_absent_fuel(
-    "L2918 (R75)",
-    &[
-      (by_name("Bamboo Slab"), 150),
-      (by_name("Bamboo Mosaic Slab"), 150),
-    ],
-  );
+  let mut rows = fuel(&TREE_WOODS, |w| format!("{w} Slab"), 150);
+  // Bamboo Slab and Bamboo Mosaic Slab (L2918).
+  rows.push((by_name("Bamboo Slab"), 150));
+  rows.push((by_name("Bamboo Mosaic Slab"), 150));
+  check_fuel("L2918", &rows);
 }
 
 #[test]
@@ -1475,13 +1717,14 @@ fn spec_7_4_2_fuel_100_group() {
     (by_name("Short Dry Grass"), 100),
     (by_name("Tall Dry Grass"), 100),
     (by_name("Leaf Litter"), 100),
+    (by_name("Azalea"), 100),
+    (by_name("Flowering Azalea"), 100),
   ];
   rows.extend(fuel(&COLOURS, |c| format!("{c} Wool"), 100));
+  // R301: the wooden buttons burn 100 ticks (L2920), so they moved from
+  // the absent list to the present rows.
+  rows.extend(fuel(&FUEL_WOODS, |w| format!("{w} Button"), 100));
   check_fuel("L2919-L2921", &rows);
-  let mut absent =
-    vec![(by_name("Azalea"), 100), (by_name("Flowering Azalea"), 100)];
-  absent.extend(fuel(&FUEL_WOODS, |w| format!("{w} Button"), 100));
-  check_absent_fuel("L2919-L2920 (R75, R76)", &absent);
 }
 
 #[test]
@@ -1490,8 +1733,256 @@ fn spec_7_4_2_fuel_carpets_slabs_50() {
   // Wool slabs burn 50 (L2923); the wool stairs have no stated fuel value
   // and stay unfuelled (APPROX, content README).
   check_fuel("L2923", &fuel(&COLOURS, |c| format!("{c} Wool Slab"), 50));
-  let absent = vec![(by_name("Bamboo"), 50), (by_name("Scaffolding"), 50)];
-  check_absent_fuel("L2924 (R75)", &absent);
+  // Scaffolding is a v1 block now (R230), so it moved from the absent
+  // list to this check. Bamboo is the stalk (L2046), not built, so it
+  // stays absent.
+  check_fuel("L2924 (R230)", &[(by_name("Scaffolding"), 50)]);
+  let absent = vec![(by_name("Bamboo"), 50)];
+  check_absent_fuel("L2924 (L2046, R75)", &absent);
+}
+
+#[test]
+fn spec_4_4_12_composter_hardness_r231() {
+  // Composter 0.6 (L1741). Its resistance is APPROX, so only the hardness
+  // is checked.
+  check_blocks("L1741 (R231)", &[hard("Composter", 0.6)]);
+}
+
+#[test]
+fn spec_4_4_12_bee_nest_and_beehive_hardness_r232() {
+  // Bee Nest 0.3 and Beehive 0.6 (L1741). Their resistance is APPROX, so
+  // only the hardness is checked.
+  let rows = [hard("Bee Nest", 0.3), hard("Beehive", 0.6)];
+  check_blocks("L1741 (R232)", &rows);
+}
+
+#[test]
+fn spec_4_4_12_dispenser_dropper_and_observer_values_r234() {
+  // Dispenser and Dropper 3.5 with the pickaxe (L1716, L1741); their
+  // resistance is APPROX, so only the hardness is checked. Observer 3 / 3
+  // (L1751), with no tool named.
+  let rows = [
+    hard("Dispenser", 3.5),
+    hard("Dropper", 3.5),
+    row("Observer", 3.0, 3.0),
+  ];
+  check_blocks("L1716, L1741, L1751 (R234)", &rows);
+}
+
+#[test]
+fn spec_4_4_12_crafter_and_enchanting_table_values_r244() {
+  // Crafter 1.5 / 3.5 (L1741), in the stone tier (L1457, L2423). Enchanting
+  // Table 5 / 1200 with the pickaxe (L1716).
+  let rows = [
+    row("Crafter", 1.5, 3.5),
+    row("Enchanting Table", 5.0, 1200.0),
+  ];
+  check_blocks("L1716, L1741 (R244)", &rows);
+}
+
+#[test]
+fn spec_4_4_12_hopper_lectern_and_bell_values_r246() {
+  // Hopper 3 / 4.8 (L1716, L1741) with the pickaxe (L2432). Lectern 2.5
+  // (L1741) with the axe (L2433); its resistance is APPROX, so only the
+  // hardness is checked. Bell 5 / 5, any tool (L1716).
+  let rows = [
+    row("Hopper", 3.0, 4.8),
+    hard("Lectern", 2.5),
+    row("Bell", 5.0, 5.0),
+  ];
+  check_blocks("L1716, L1741 (R246)", &rows);
+}
+
+#[test]
+fn spec_4_4_12_cauldron_and_brewing_stand_values_r245() {
+  // Cauldron 2 / 2 with the pickaxe (L1716, L2432). Brewing Stand 0.5
+  // (L1741), with the pickaxe (L2432). The Brewing Stand's resistance is
+  // APPROX, so only its hardness is checked.
+  let rows = [row("Cauldron", 2.0, 2.0), hard("Brewing Stand", 0.5)];
+  check_blocks("L1716, L1741 (R245)", &rows);
+}
+
+#[test]
+fn spec_4_4_10_beacon_and_conduit_values_r258() {
+  // Beacon 3 / 3 and Conduit 3 / 3, both in the iron-family line (L1716).
+  // Their light 15 (L1725) is checked in the metal family's own tests
+  // (R258).
+  let rows = [row("Beacon", 3.0, 3.0), row("Conduit", 3.0, 3.0)];
+  check_blocks("L1716 (R258)", &rows);
+}
+
+#[test]
+fn spec_4_4_12_shulker_box_values_r237() {
+  // Shulker Box 2 / 2 (L1712, L1741), the plain box and the 16 dyed ones
+  // (17 in all). Their resistance is stated, so both values are checked.
+  let mut rows = vec![row("Shulker Box", 2.0, 2.0)];
+  for colour in COLOURS {
+    rows.push(row(&format!("{colour} Shulker Box"), 2.0, 2.0));
+  }
+  check_blocks("L1712, L1741 (R237)", &rows);
+}
+
+#[test]
+fn spec_4_4_12_trapped_and_copper_chest_values_r242() {
+  // Trapped Chest 2.5 / 2.5, "same" as the Chest (L1741). Copper Chest
+  // 3 / 6 in each of the four stages (L1718, L1741); the Oxidized name is
+  // the spec's (L1207), the other stage names are APPROX.
+  let mut rows = vec![row("Trapped Chest", 2.5, 2.5)];
+  for stage in ["Copper", "Exposed Copper", "Weathered Copper"] {
+    rows.push(row(&format!("{stage} Chest"), 3.0, 6.0));
+  }
+  rows.push(row("Oxidized Copper Chest", 3.0, 6.0));
+  check_blocks("L1741, L1718 (R242)", &rows);
+}
+
+#[test]
+fn spec_4_4_14_scaffolding_hardness_r230() {
+  // Scaffolding 0 (L1751). Its resistance is APPROX, so only the
+  // hardness is checked.
+  check_blocks("L1751 (R230)", &[hard("Scaffolding", 0.0)]);
+}
+
+#[test]
+fn spec_4_4_14_sponge_and_dried_kelp_block_values() {
+  // Sponge and Wet Sponge 0.6, Dried Kelp Block 0.5 / 2.5 (L1751). The
+  // sponge resistance is APPROX, so only its hardness is checked.
+  check_blocks(
+    "L1751",
+    &[
+      hard("Sponge", 0.6),
+      hard("Wet Sponge", 0.6),
+      row("Dried Kelp Block", 0.5, 2.5),
+    ],
+  );
+}
+
+#[test]
+fn spec_4_4_plain_blocks_of_r218_values() {
+  // Lodestone 3.5 / 3.5 (L1716). End Rod: hardness and resistance 0 are
+  // APPROX (L1726 gives its light only). The azalea leaves 0.2 / 0.2
+  // (L1675). The azalea plants and the nether plants have hardness 0
+  // (APPROX: L1683 and L1687 give no value).
+  check_blocks("L1716", &[row("Lodestone", 3.5, 3.5)]);
+  check_blocks("L1726 (light only)", &[hard("End Rod", 0.0)]);
+  check_blocks(
+    "L1675 (azalea leaves)",
+    &[
+      row("Azalea Leaves", 0.2, 0.2),
+      row("Flowering Azalea Leaves", 0.2, 0.2),
+    ],
+  );
+  check_blocks(
+    "L1683 (azalea plants)",
+    &[hard("Azalea", 0.0), hard("Flowering Azalea", 0.0)],
+  );
+  check_blocks(
+    "L1687 (nether plants)",
+    &[
+      hard("Crimson Fungus", 0.0),
+      hard("Warped Fungus", 0.0),
+      hard("Crimson Roots", 0.0),
+      hard("Warped Roots", 0.0),
+      hard("Nether Sprouts", 0.0),
+      // Nether Wart is a plant of L1687; its hardness 0 is the general
+      // plant rule (L1683), as the R256 row comment records.
+      hard("Nether Wart", 0.0),
+    ],
+  );
+}
+
+// Moved here from the absent checks (R226): the Shelf Mushroom is a plant
+// of hardness 0 (L1669). The spec gives no resistance, so only hardness is
+// checked.
+#[test]
+fn spec_4_4_plain_blocks_of_r226_values() {
+  check_blocks("L1669 (R226)", &[hard("Shelf Mushroom", 0.0)]);
+}
+
+// The Creaking Heart is 10 / 10 (L1751). It is an axis block (L1541), so
+// its dormant form is the only one built (R227).
+#[test]
+fn spec_4_4_plain_blocks_of_r227_values() {
+  check_blocks("L1751 (R227)", &[row("Creaking Heart", 10.0, 10.0)]);
+}
+
+// The Sculk Catalyst and Sculk Shrieker are 3 / 3 (L1752). The Sculk Sensor
+// and Calibrated Sculk Sensor are 1.5 (L1752), with no resistance given, so
+// only their hardness is checked (R228).
+#[test]
+fn spec_4_4_plain_blocks_of_r228_values() {
+  check_blocks(
+    "L1752 (R228)",
+    &[
+      row("Sculk Catalyst", 3.0, 3.0),
+      row("Sculk Shrieker", 3.0, 3.0),
+      hard("Sculk Sensor", 1.5),
+      hard("Calibrated Sculk Sensor", 1.5),
+    ],
+  );
+}
+
+// Trial Spawner and Vault are 50 / 50 (L1741), and the Spawner is 5 / 5
+// (L1751). The End Portal Frame has no value in the spec, so it is not
+// checked here (R229).
+#[test]
+fn spec_4_4_containers_and_spawners_of_r229_values() {
+  check_blocks(
+    "L1741, L1751 (R229)",
+    &[
+      row("Trial Spawner", 50.0, 50.0),
+      row("Vault", 50.0, 50.0),
+      row("Spawner", 5.0, 5.0),
+    ],
+  );
+}
+
+#[test]
+fn spec_4_4_plain_blocks_of_r205_values() {
+  // Bone Block 2 / 2 (L1586, L1751). Amethyst Block 1.5 / 1.5 (L1590).
+  // Rooted Dirt 0.5 / 0.5 (L1606). Moss Block 0.1 (L1752) and Tinted Glass
+  // 0.3 (L1696, a copy of glass) give one value, so only hardness is
+  // checked for them.
+  check_blocks(
+    "L1586 to L1752",
+    &[
+      row("Bone Block", 2.0, 2.0),
+      row("Amethyst Block", 1.5, 1.5),
+      row("Rooted Dirt", 0.5, 0.5),
+      hard("Moss Block", 0.1),
+      hard("Tinted Glass", 0.3),
+    ],
+  );
+}
+
+#[test]
+fn spec_4_4_plain_blocks_of_r222_values() {
+  // Sculk 0.2 (L1752). Pale Moss Carpet 0.1 (L1493, L2048 flammable),
+  // the Moss Carpet's value (APPROX). Resistance is not given for either,
+  // so only hardness is checked.
+  check_blocks(
+    "L1752 (R222)",
+    &[hard("Sculk", 0.2), hard("Pale Moss Carpet", 0.1)],
+  );
+}
+
+// The Turtle Egg is 0.5 / 0.5 (L1687). The spec gives no value for the Sea
+// Pickle or the Frogspawn, so their rows are not checked here (R238).
+#[test]
+fn spec_4_4_7_turtle_egg_values_r238() {
+  check_blocks("L1687 (R238)", &[row("Turtle Egg", 0.5, 0.5)]);
+}
+
+// Suspicious Sand and Suspicious Gravel are 0.25 (L1609). The spec gives
+// no resistance, so only the hardness is checked (R241).
+#[test]
+fn spec_4_4_3_suspicious_sand_and_gravel_values_r241() {
+  check_blocks(
+    "L1609 (R241)",
+    &[
+      hard("Suspicious Sand", 0.25),
+      hard("Suspicious Gravel", 0.25),
+    ],
+  );
 }
 
 #[test]
@@ -1541,9 +2032,10 @@ fn spec_7_4_2_station_burn_divisor() {
 // Section 8.3, creature roster health (L3468-L3588). Health is in
 // points; the variable rows (horses, donkeys, llamas, slimes, magma
 // cubes) are left out because the spec does not fix them. v1 holds the
-// MUST subset (`MobKind`, section 3.2); the other creatures are checked
-// as absent: Rabbit, Squid, Bat, and Cave Spider are SHOULD, the rest
-// DEFER (coverage, section 8).
+// MUST subset (`MobKind`, section 3.2), the Villager of R430, and the
+// Cat and Wolf of R433 (their horse, a variable row, is left out); the
+// other creatures are checked as absent: Rabbit, Squid, Bat, and Cave
+// Spider are SHOULD, the rest DEFER (coverage, section 8).
 
 #[test]
 fn spec_8_3_1_passive_land_health() {
@@ -1554,6 +2046,9 @@ fn spec_8_3_1_passive_land_health() {
       ("Cow", 10.0),
       ("Sheep", 8.0),
       ("Chicken", 4.0),
+      ("Villager", 20.0),
+      ("Cat", 10.0),
+      ("Wolf", 8.0),
     ],
   );
   check_absent_mobs(
@@ -1566,9 +2061,7 @@ fn spec_8_3_1_passive_land_health() {
       ("Camel", 32.0),
       ("Armadillo", 12.0),
       ("Goat", 10.0),
-      ("Cat", 10.0),
       ("Ocelot", 10.0),
-      ("Wolf", 8.0),
       ("Fox", 10.0),
       ("Panda", 20.0),
       ("Polar Bear", 30.0),
@@ -1584,7 +2077,6 @@ fn spec_8_3_1_passive_land_health() {
       ("Happy Ghast", 20.0),
       ("Nautilus", 15.0),
       ("Zombie Nautilus", 15.0),
-      ("Villager", 20.0),
       ("Wandering Trader", 20.0),
       ("Copper Golem", 12.0),
       ("Iron Golem", 100.0),
@@ -1675,9 +2167,10 @@ fn spec_8_3_4_illager_nether_health() {
 #[test]
 fn spec_10_1_1_damage_type_count() {
   // The game defines 51 (L4566); v1 holds the 23 types of its own
-  // sources (section 3.2, coverage 10.1.1 to 10.1.3, R80).
+  // sources (section 3.2, coverage 10.1.1 to 10.1.3, R80). R367 adds
+  // Thrown (L4625) for the thrown items, so v1 now holds 24.
   let count = DamageType::ALL.len();
-  assert_eq!(count, 23, "L4566 (section 3.2): the v1 set of the 51");
+  assert_eq!(count, 24, "L4566 (section 3.2): the v1 set of the 51");
 }
 
 #[test]

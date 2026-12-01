@@ -33,7 +33,7 @@ pub struct StonecutState {
 impl StonecutState {
   /// The stack in the input slot, if any.
   pub fn input(&self) -> Option<ItemStack> {
-    self.input
+    self.input.clone()
   }
 
   /// The index of the chosen option, if one is chosen.
@@ -44,7 +44,8 @@ impl StonecutState {
   /// Puts `input` in the input slot. A different item clears the
   /// choice; the same item, with any count, keeps it.
   pub(crate) fn set_input(&mut self, input: Option<ItemStack>) {
-    if self.input.map(|s| s.item) != input.map(|s| s.item) {
+    let old = self.input.as_ref().map(|s| s.item);
+    if old != input.as_ref().map(|s| s.item) {
       self.choice = None;
     }
     self.input = input;

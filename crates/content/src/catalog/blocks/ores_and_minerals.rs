@@ -2,9 +2,9 @@
 //!
 //! Kinds: `Ore(k)` and `DeepslateOre(k)` for the 8 `OreKind`s,
 //! `MineralBlock(k)` for the 11 `MineralKind`s (Netherite, 50 / 1200,
-//! diamond tier). Ores use `BlockLoot::Item`
-//! and `xp`; Redstone ores take `PropertySpec::LIT` and light 9 (L1638);
-//! Block of Coal burns 5 / 5 (L1486).
+//! diamond tier), and `NetherQuartzOre` (R255, L1636, wood tier). Ores
+//! use `BlockLoot::Item` and `xp`; Redstone ores take `PropertySpec::LIT`
+//! and light 9 (L1638); Block of Coal burns 5 / 5 (L1486).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -14,8 +14,8 @@
 
 use crate::blocks::block_row::BlockRow;
 use crate::{
-  BlockKind, BlockLoot, Flammability, HarvestTier, ItemKind, MineralKind,
-  OreKind, PropertySpec, ToolKind,
+  BlockKind, BlockLoot, BlockModel, Flammability, HarvestTier, ItemKind,
+  MineralKind, OreKind, PropertySpec, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -152,6 +152,23 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     },
     ..PICKAXE
   },
+  // [L1627] Nether Gold Ore 3 / 3, wood tier; 2 to 6 Gold Nuggets, 0 to 1
+  // xp. NOT IMPLEMENTED: fortune on the nugget count, and smelting to Gold
+  // Ingot (L2932), which is a separate recipe row.
+  BlockRow {
+    kind: BlockKind::NetherGoldOre,
+    name: "nether_gold_ore",
+    display_name: "Nether Gold Ore",
+    hardness: 3.0,
+    resistance: 3.0,
+    loot: BlockLoot::Item {
+      item: ItemKind::GoldNugget,
+      min: 2,
+      max: 6,
+    },
+    xp: Some((0, 1)),
+    ..PICKAXE
+  },
   // [L1628] Lapis Lazuli Ore 3 / 3, stone tier; 4 to 9 Lapis, 2 to 5 xp.
   BlockRow {
     kind: BlockKind::Ore(OreKind::Lapis),
@@ -284,6 +301,42 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     xp: Some((3, 7)),
     ..PICKAXE
   },
+  // [L1636] Nether Quartz Ore 3 / 3, wood tier (the default
+  // HarvestTier::None); Nether Quartz, 2 to 5 xp. R255 lifts the R75 and
+  // R222 deferral. APPROX: the drop count is 1, since L1636 gives none
+  // (fortune is not built, so every drop uses fortune 0); the model is a
+  // cube and light 0, as the light lists (L1725, L1726) do not name it;
+  // the solid, opaque, no-spawn, and no-conduction flags come from the
+  // SOLID template, as the spec names none of them for ores.
+  // NOT IMPLEMENTED: silk touch (which drops the ore itself, L1638),
+  // smelting to Quartz (L2932), blasting (L2940), and the Nether
+  // worldgen placement (L910 names the feature, with no count).
+  BlockRow {
+    kind: BlockKind::NetherQuartzOre,
+    name: "nether_quartz_ore",
+    display_name: "Nether Quartz Ore",
+    hardness: 3.0,
+    resistance: 3.0,
+    loot: BlockLoot::Item {
+      item: ItemKind::NetherQuartz,
+      min: 1,
+      max: 1,
+    },
+    xp: Some((2, 5)),
+    ..PICKAXE
+  },
+  // [L1637][L1459][L1783] Ancient Debris 30 / 1200, diamond tier; drops
+  // itself. APPROX: the model is a cube, as the spec gives no axis state.
+  // NOT IMPLEMENTED: smelting to Netherite Scrap (L2932, L2940).
+  BlockRow {
+    kind: BlockKind::AncientDebris,
+    name: "ancient_debris",
+    display_name: "Ancient Debris",
+    hardness: 30.0,
+    resistance: 1200.0,
+    harvest_tier: HarvestTier::Diamond,
+    ..PICKAXE
+  },
   // [L1640] Block of Gold 3 / 6, iron tier.
   BlockRow {
     kind: BlockKind::MineralBlock(MineralKind::Gold),
@@ -393,6 +446,88 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     harvest_tier: HarvestTier::Diamond,
     ..PICKAXE
   },
+  // [L1590][L1782] Amethyst Block 1.5 / 1.5, pickaxe tag (L1782), drops
+  // itself. APPROX: the pickaxe is required, as for the metal blocks; the
+  // spec names the pickaxe tag but gives no drop rule for the block.
+  BlockRow {
+    kind: BlockKind::AmethystBlock,
+    name: "amethyst_block",
+    display_name: "Amethyst Block",
+    hardness: 1.5,
+    resistance: 1.5,
+    ..PICKAXE
+  },
+  // [L1590] Amethyst Cluster 1.5 / 1.5, light 5, drops 2 Amethyst Shards.
+  // APPROX: the 4 shards of max harvest and fortune are not built, and the
+  // cluster stands on the block below only (R224).
+  BlockRow {
+    kind: BlockKind::AmethystCluster,
+    name: "amethyst_cluster",
+    display_name: "Amethyst Cluster",
+    hardness: 1.5,
+    resistance: 1.5,
+    model: BlockModel::CrystalCluster,
+    light: 5,
+    loot: BlockLoot::Item {
+      item: ItemKind::AmethystShard,
+      min: 2,
+      max: 2,
+    },
+    mineable: Some(ToolKind::Pickaxe),
+    ..BlockRow::PLANT
+  },
+  // [L1590] Large Amethyst Bud, light 4. Drops nothing, as silk touch is not
+  // built. Hardness 1.5 is APPROX: the spec gives the cluster's (R224).
+  BlockRow {
+    kind: BlockKind::LargeAmethystBud,
+    name: "large_amethyst_bud",
+    display_name: "Large Amethyst Bud",
+    hardness: 1.5,
+    resistance: 1.5,
+    model: BlockModel::CrystalLarge,
+    light: 4,
+    loot: BlockLoot::Nothing,
+    mineable: Some(ToolKind::Pickaxe),
+    ..BlockRow::PLANT
+  },
+  // [L1590] Medium Amethyst Bud, light 2. As the Large Bud (R224).
+  BlockRow {
+    kind: BlockKind::MediumAmethystBud,
+    name: "medium_amethyst_bud",
+    display_name: "Medium Amethyst Bud",
+    hardness: 1.5,
+    resistance: 1.5,
+    model: BlockModel::CrystalMedium,
+    light: 2,
+    loot: BlockLoot::Nothing,
+    mineable: Some(ToolKind::Pickaxe),
+    ..BlockRow::PLANT
+  },
+  // [L1590] Small Amethyst Bud, light 1. As the Large Bud (R224).
+  BlockRow {
+    kind: BlockKind::SmallAmethystBud,
+    name: "small_amethyst_bud",
+    display_name: "Small Amethyst Bud",
+    hardness: 1.5,
+    resistance: 1.5,
+    model: BlockModel::CrystalSmall,
+    light: 1,
+    loot: BlockLoot::Nothing,
+    mineable: Some(ToolKind::Pickaxe),
+    ..BlockRow::PLANT
+  },
+  // [L1590] Budding Amethyst 1.5 / 1.5, drops nothing, not even with silk
+  // touch. Same tool as Amethyst Block (APPROX). NOT IMPLEMENTED: the buds
+  // it grows on random ticks, so it never changes (R220).
+  BlockRow {
+    kind: BlockKind::BuddingAmethyst,
+    name: "budding_amethyst",
+    display_name: "Budding Amethyst",
+    hardness: 1.5,
+    resistance: 1.5,
+    loot: BlockLoot::Nothing,
+    ..PICKAXE
+  },
 ];
 
 // --------------------------------------------------------------------------
@@ -406,3 +541,37 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn r255_nether_quartz_ore_is_a_wood_tier_ore_with_two_to_five_xp() {
+    let row = ORES_AND_MINERALS
+      .iter()
+      .find(|r| r.kind == BlockKind::NetherQuartzOre)
+      .expect("the Nether Quartz Ore row exists (L1636)");
+    assert_eq!((row.hardness, row.resistance), (3.0, 3.0));
+    assert_eq!(row.harvest_tier, HarvestTier::None, "wood tier");
+    assert_eq!(row.mineable, Some(ToolKind::Pickaxe));
+    assert!(row.requires_tool, "all ores need a pickaxe (L1616)");
+    assert_eq!(row.xp, Some((2, 5)));
+  }
+
+  #[test]
+  fn r255_nether_quartz_ore_drops_one_nether_quartz() {
+    let row = ORES_AND_MINERALS
+      .iter()
+      .find(|r| r.kind == BlockKind::NetherQuartzOre)
+      .expect("the Nether Quartz Ore row exists (L1636)");
+    assert_eq!(
+      row.loot,
+      BlockLoot::Item {
+        item: ItemKind::NetherQuartz,
+        min: 1,
+        max: 1,
+      }
+    );
+  }
+}

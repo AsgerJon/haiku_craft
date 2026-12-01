@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_player::MainHand;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -39,6 +41,9 @@ const DEFAULT_VIEW_BOBBING: bool = true;
 /// side, a quarter of the pixels (R22, R134).
 const DEFAULT_RENDER_SCALE: u32 = 2;
 
+/// Default main hand, the right hand (R211).
+const DEFAULT_MAIN_HAND: MainHand = MainHand::Right;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -69,6 +74,9 @@ pub struct RenderSettings {
   pub render_scale: u32,
   /// Fade-in time of newly drawn chunks in seconds (L5973).
   pub chunk_fade_seconds: f32,
+  /// The side the first-person arm and held item are drawn on, set by the
+  /// Skin menu (R211).
+  pub main_hand: MainHand,
 }
 
 // --------------------------------------------------------------------------
@@ -89,6 +97,7 @@ impl Default for RenderSettings {
       gamma: DEFAULT_GAMMA,
       render_scale: DEFAULT_RENDER_SCALE,
       chunk_fade_seconds: DEFAULT_CHUNK_FADE_SECONDS,
+      main_hand: DEFAULT_MAIN_HAND,
     }
   }
 }
@@ -126,5 +135,11 @@ mod tests {
     let s = RenderSettings::default();
     assert_eq!(s.fov_effects, 1.0);
     assert_eq!(s.damage_tilt, 1.0);
+  }
+
+  /// Own choice (R211): the default keeps the right hand.
+  #[test]
+  fn default_main_hand_is_the_right_hand() {
+    assert_eq!(RenderSettings::default().main_hand, MainHand::Right);
   }
 }

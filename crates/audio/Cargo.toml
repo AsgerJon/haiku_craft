@@ -1,0 +1,25 @@
+[package]
+name = "haiku_audio"
+description = "Procedural sound bank for Haiku Craft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# build.rs reports the ALSA library directory under this link name, so
+# that haiku_craft can give its binary the same run path (R379).
+links = "haiku_alsa"
+
+[lints]
+workspace = true
+
+[dependencies]
+haiku_core.workspace = true
+# The mob kinds of the voice map (R383); content depends on core only.
+haiku_content.workspace = true
+# rodio 0.23.0 is the newest 0.23 release on the crates.io index
+# (checked 2026-12-01, R379). Only the playback feature is wanted: no
+# decoders, since every sound is generated in code (R378).
+[dependencies.rodio]
+version = "0.23.0"
+default-features = false
+features = ["playback"]

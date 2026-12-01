@@ -235,8 +235,34 @@ fn scaled(coordinate: i32, wavelength: f64) -> f64 {
 #[cfg(test)]
 mod tests {
   use super::LargeVein;
-  use haiku_content::{BlockKind, MineralKind, OreKind, RockKind};
-  use haiku_core::BlockPos;
+  use haiku_content::{BlockKind, Content, MineralKind, OreKind, RockKind};
+  use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng};
+  use haiku_world::{Chunk, ChunkRegion, World};
+
+  /// A region of stone from Y -64 to 100 around the origin chunk.
+  fn stone_region() -> ChunkRegion {
+    let content = Content::get();
+    let rock = BlockKind::Rock(RockKind::Stone);
+    let stone = content.blocks.default_state(rock);
+    let mut world = World::new(1, Rng::new(1), content);
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        let pos = ChunkPos::new(dx, dz);
+        let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
+        for lz in 0..16_u8 {
+          for lx in 0..16_u8 {
+            for y in -64..=100 {
+              chunk.set_raw(lx, y, lz, stone, content);
+            }
+          }
+        }
+        world.insert_chunk(chunk);
+      }
+    }
+    world
+      .take_region(ChunkPos::new(0, 0))
+      .expect("the nine chunks were inserted")
+  }
 
   /// Every position of a 128 by 128 square at height `y`.
   fn square(y: i32) -> impl Iterator<Item = BlockPos> {
@@ -296,5 +322,47 @@ mod tests {
     let vein = LargeVein::new(7);
     let found = square(25).filter(|p| vein.block_at(*p).is_some()).count();
     assert!(found > 0, "no copper vein in a 128 by 128 square");
+  }
+
+  #[test]
+  fn r370_large_veins_stay_in_their_bands() {
+    let mut written = 0_u32;
+    for seed in 1..=4_i64 {
+      let mut region = stone_region();
+      let stone = region
+        .content()
+        .blocks
+        .default_state(BlockKind::Rock(RockKind::Stone));
+      LargeVein::new(seed).apply(&mut region);
+      for y in -64..=100 {
+        for z in 0..16 {
+          for x in 0..16 {
+            let pos = BlockPos::new(x, y, z);
+            if region.block(pos) == stone {
+              continue;
+            }
+            written += 1;
+            assert!((-60..=49).contains(&y), "a vein at {pos:?}");
+          }
+        }
+      }
+    }
+    assert!(written > 0, "no large vein was written");
+  }
+
+  #[test]
+  fn r370_the_same_seed_gives_the_same_large_veins() {
+    let mut first = stone_region();
+    let mut second = stone_region();
+    LargeVein::new(7).apply(&mut first);
+    LargeVein::new(7).apply(&mut second);
+    for y in -64..=100 {
+      for z in 0..16 {
+        for x in 0..16 {
+          let pos = BlockPos::new(x, y, z);
+          assert_eq!(first.block(pos), second.block(pos), "at {pos:?}");
+        }
+      }
+    }
   }
 }

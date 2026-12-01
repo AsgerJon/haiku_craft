@@ -1,10 +1,14 @@
 # haiku_content
 
-The static catalogs of wave W1: 604 blocks, 180 non-block items (763
-items with the block items), 551 crafting, 70 cooking, and 204
-stonecutting recipes, 13 fuel rows, 59 tool conversions, 8 mobs, 14
+The static catalogs of wave W1: 759 blocks (R206 to R208 add 144 since
+the W1 count of 615; the item total with block items is not recounted
+here), 180 non-block items, 558 crafting, 81 cooking (R400 count: 59
+smelting, 13 blasting, 9 smoking rows), and 282 stonecutting
+recipes, 19 fuel rows, 59 tool conversions, 12 mobs (the Villager of
+R430 is the ninth; the Wolf, Cat, and Horse of R433 are the tenth to
+twelfth), 14
 biomes, 23 damage types, 7 status effects, 27 block tags, 12 item tags.
-Tests: 117 unit tests and 75 spec checks (`cargo test -p haiku_content`).
+Tests: 128 unit tests and 76 spec checks (`cargo test -p haiku_content`).
 Contract:
 `docs/architecture.md` section 3.2 (decisions R75 to R81).
 
@@ -58,10 +62,12 @@ One file per family, one `pub(crate) const` table per file:
 
 | Folder | Files (spec) |
 |---|---|
-| `catalog/blocks/` | `technical_and_fluids` (4.4.16, 5.2, 5.5), `stone_and_rock` (4.4.1, the exemplar), `stairs_slabs_walls` (4.4.2), `soil_sand_snow_ice` (4.4.3), `ores_and_minerals` (4.4.4), `wood_families` (4.4.5), `leaves_and_saplings` (4.4.6), `plants_and_crops` (4.4.7), `glass` (4.4.8), `dyed_blocks` (4.4.9), `metal_and_copper` (4.4.10), `lighting` (4.4.11), `containers_and_stations` (4.4.12, 4.4.13), `decorative_and_misc` (4.4.14), `tool_conversions` (6.2.5) |
+| `catalog/blocks/` | `banners` (4.4.5, 6.10.1), `technical_and_fluids` (4.4.16, 5.2, 5.5), `stone_and_rock` (4.4.1, the exemplar), `stairs_slabs_walls` (4.4.2), `soil_sand_snow_ice` (4.4.3), `ores_and_minerals` (4.4.4), `wood_families` (4.4.5), `leaves_and_saplings` (4.4.6), `plants_and_crops` (4.4.7), `glass` (4.4.8), `dyed_blocks` (4.4.9), `metal_and_copper` (4.4.10), `lighting` (4.4.11), `containers_and_stations` (4.4.12, 4.4.13), `decorative_and_misc` (4.4.14), `tool_conversions` (6.2.5) |
 | `catalog/items/` | `tools`, `armor`, `shield_and_bow`, `food`, `materials`, `utility`, `tool_materials`, `armor_materials` |
 | `catalog/recipes/` | `tool_and_armor_recipes`, `building_recipes`, `smelting`, `blasting_and_smoking`, `stonecutting_recipes` (7.3), `fuels` |
 | `catalog/mobs/`, `combat/`, `biomes/`, `tags/` | `roster`; `damage_types`, `status_effects`; `overworld_biomes`; `block_tags`, `item_tags` |
+| `catalog/enchantments.rs` | the 43 enchantments (7.7, 10.8; R330) |
+| `enchantments/` | `effect_values` (10.6.1, 10.7, 10.8.3, 10.8.4; the values the game applies, R335) |
 
 The header of each file gives its spec lines, the kinds it covers, and
 its expected row count. `BlockKind::all()` and
@@ -107,7 +113,8 @@ cites the spec:
 - Property schemas are the `PropertySpec::*` constants (`SLAB`,
   `STAIRS`, `WALL`, `CONNECTED`, `LEAVES`, `AGE_7`, and so on).
 - Defs that are their own rows: `MobDef`, `BiomeDef`, `DamageTypeDef`,
-  `StatusEffectDef`, `ToolMaterialDef`, `ArmorMaterialDef`. Other
+  `StatusEffectDef`, `ToolMaterialDef`, `ArmorMaterialDef`,
+  `EnchantmentDef`. Other
   rows: `BlockRow`, `ItemRow`, `RecipeRow`, `CookingRow`, `FuelRow`,
   `ToolConversionRow`, `BlockTagRow`, `ItemTagRow`.
 
@@ -153,7 +160,8 @@ A row whose model is not `Fluid` may set `fluid: Some(FluidKind::Water)`:
 the block always holds a water source and has no `Waterlogged` key
 (Seagrass, Tall Seagrass, Kelp, Kelp Plant, R80). `BlockLoot::Amount`
 drops one of the block's item per unit of an integer key (Wildflowers,
-Leaf Litter).
+Leaf Litter). `BlockLoot::Potted` drops the flower pot and the plant it
+holds (Potted kinds, R377; the set of 38 pottable plants is APPROX).
 
 Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
 `IngredientRow`) is now used by a table, so none carries
@@ -177,6 +185,27 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
   full cube with no facing (the spec gives neither a model nor a facing;
   L6054 says only that its saw shows in a tinted face, a rendering
   matter); no tint kind yet.
+- Composter (L1741, R231): resistance 0.6 (only the hardness is stated);
+  its four walls are 2 thick and as tall as the block, around an open
+  interior with no floor box (the spec gives no shape); the block below
+  forms the floor. It drops itself (the spec gives no drop). Its recipe
+  is shapeless, takes any wooden slab in each of 7 slots, and yields 1
+  (L2833 gives neither shape nor yield). Its level (0 to 8, L1520) is
+  the fill, and level 8 shows the ready top. Composting, the bone meal
+  output at level 8, and the compost surface are not built.
+- Bee Nest (L1741, R232) and Beehive (L1741, R232): resistance equal to
+  the hardness (0.3 and 0.6; only the hardness is stated); axe; a full
+  opaque cube, facing north by default (the spec gives no facing or
+  opacity); a drop of itself (the spec gives none). Their honey level
+  0 to 5 (L1520) is the state. The honey front shows at level 5
+  (APPROX). The Beehive's recipe is shapeless, 6 planks and 3
+  honeycombs, and yields 1 (L2853 gives neither shape nor yield). Bees,
+  honey extraction, and the honey drop are not built.
+- Suspicious Sand and Suspicious Gravel (L1609, R241): resistance 0.25
+  (only the hardness is stated); no item (the spec names none); the
+  dusted property (0 to 3, L1520) is a gap, so stage 0 is the look for
+  every state (brushing is not built); requires_tool false (no harvest
+  rule is given); a Cube with the default light and opacity.
 - Stonecutter recipes (L2876 to L2888): see `catalog/recipes/
   stonecutting_recipes.rs`, which lists the skipped pairs and the
   reading of two lines. The Copper Block and Cut Copper lines apply to
@@ -189,7 +218,7 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
   name for the unbreakable bottom-layer block.
 - Opacity 0 for blocks that are not opaque cubes: Chest, Ladder,
   Cobweb, Torch, Wall Torch, Lantern, Iron Bars, fences, fence gates,
-  carpets, and beds. Cobweb has no collision; Iron Bars, Ladder,
+  carpets, beds, and Composter. Cobweb has no collision; Iron Bars, Ladder,
   Cobweb, torches, and Lantern use the cutout layer. Carpets keep only
   `WASHABLE`, Iron Bars no flags; wooden stairs, slabs, fences, and
   gates keep the `SOLID` flags. Every wood row can be lit by lava.
@@ -208,7 +237,9 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
   layout; the Melon, Packed Ice, and Blue Ice storage inputs. Potato
   smelts and smokes to Baked Potato with 0.35 experience.
 - Mobs: armour 0 where the spec table is blank; Sheep drop 1 wool and
-  Chickens 1 meat; death messages are ours.
+  Chickens 1 meat; death messages are ours. The Villager (R430) has
+  armour 0, our size, and XP 1 to 3, all APPROX; its job sites are in
+  `mobs/profession.rs` and `mobs/job.rs`.
 - R80 rows: chains and the lightning rod are 4-pixel rods (L1557 gives
   chains 3 by 3, which needs half pixels); the Lily Pad is 1 high (1.5
   in L1561); vine panels are 1 pixel; Cocoa pod sizes; Wildflowers and
@@ -240,10 +271,75 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
   slabs and stairs have no smelting or crafting recipe; the stonecutter
   (L2887, stage 1 of 7.3) is their only source, one row per colour.
   Dye recolouring of wool slabs and stairs (L2835) has no row yet.
+- Shulker Box (L1712, L1741, R237): 2 / 2 as stated, and a drop of
+  itself. The stored items are copied onto the dropped box (L1712), so
+  they ride on the item and a placed box restores them (R247, APPROX
+  for the placement); chests and furnaces still spill when broken.
+  Six facings, default up (APPROX: the spec gives no facing). The model
+  is a base over the lower half with a lid drawn apart from the mesh
+  (APPROX: no shape is given). Opacity 0 and the Cutout layer (APPROX), so
+  the box does not hide the faces it touches while its lid is up. No
+  waterlogged key, no flammability, and no tool requirement (APPROX; the
+  spec names pickaxe speed only, L2432). Stacks to 1 (L2367). The open
+  state defaults to false (APPROX: the spec gives no default open state).
+  Dyeing:
+  16 shapeless rows, a plain box and a dye, yield 1 (L2862 gives no count,
+  APPROX). The spec gives no recipe for the plain box, and no group of
+  dyed boxes is in the catalog, so only the plain box is dyed (R237).
+  The dyed box keeps the contents of the box it was made from (L2862,
+  R247).
+- Honey Block and Slime Block (L1610): the spec gives no hardness or
+  resistance, so both are 0 / 0. Honey Block collision is 15 high
+  (`CollisionRule::Height(15)`, L1560) without the 1 pixel inset of
+  its hitbox. Stickiness (L2268) is not in either row.
+- Honey Block recipe (L2843): 4 honey bottles give 1 block; the yield
+  of 1 is ours (the spec gives none), and there is no reverse recipe.
+- Honeycomb Block (L1751): resistance 0.6 (only the hardness is
+  stated); no tool is named. Its recipe (4 honeycombs for 1 block,
+  yield 1 APPROX) has no reverse, since L2843 names none for it.
+- Sponge and Wet Sponge (L1751, hoe by L1780): resistance 0.6 (only
+  the hardness is stated). Water absorption (L2310) and drying are
+  mechanics that are not implemented. R400 adds the furnace row Wet
+  Sponge gives Sponge (L2935, 0.15) and the furnace burn of Dried Kelp
+  Block (L2909, 4001 ticks), so both are in the smelting and fuel
+  tables.
+- Dried Kelp Block (L1751, hoe by L1780): 0.5 / 2.5 as stated. Recipe
+  (L2843): 9 dried kelp in a 3x3, and 9 back; both are stated.
+- Glowstone (L1725 for light 15): recipe 4 glowstone dust for 1 block,
+  yield 1 APPROX (L2843 names no yield), no reverse.
+- Glowstone, Sea Lantern, Ochre, Verdant, and Pearlescent Froglight
+  (L1725): hardness and resistance 0.3 (no value given), any tool, and
+  each drops itself (no drop rule given). None has a recipe, since the
+  spec names none for them. The pack has no bottom file for the three
+  froglights, so their bottoms draw the procedural tile.
+
+- Respawn Anchor (L1459, L2421): the pickaxe is APPROX (only the diamond
+  tier is named; L2432 lists no anchor). The immovable flag (L1476,
+  L2265) is a gap, as `StateFlags` has no bit for it.
+- Flower Pot: light 0 is APPROX (the light list, L1724 to L1736, does not
+  name it).
+- Copper Bulb (four stages): the lit and powered defaults are false
+  (APPROX: the spec gives no default for either).
+- Copper Chest (four stages, R242): the SOLID and HAS_BLOCK_ENTITY flags
+  are APPROX (the spec states none; it "shares chest behavior", L1718).
+- Nether Portal (R249): hardness -1 and resistance 0, no drop or item,
+  opacity 0, and the default x axis are APPROX (the spec gives light 11,
+  L1729, and the two orientations, L136). Its pane, 6 to 10 across, is
+  the portal model of the certified texture data. The `HorizontalAxis`
+  key shares the name "axis" with `Axis`.
+- Nether biomes (R249): the five rows' temperature 2.0, no rain, and
+  their sky and water colours are APPROX; their fog colours follow
+  L6035's words with values of our own. Only Soul Sand Valley spawns a
+  `MobKind` (Skeleton, L3387).
+- Nether Quartz Ore and Nether Quartz (R255): the drop count 1 and the
+  light 0 are APPROX (L1636 gives no count; L1725 and L1726 do not name
+  the ore). Quartz Block as four Nether Quartz gives 1 and Granite as
+  Diorite plus Nether Quartz gives 1 (APPROX: L2841 and L2842 give no
+  yield). The Nether Quartz picture is `quartz.png` (R255, APPROX).
 
 ## DEFER here
 
-Doors, trapdoors, buttons, and pressure plates (SHOULD, R76).
+Copper doors and copper trapdoors (the copper family; R372, R373).
 Bamboo, Crimson, and Warped woods, the Azalea family, Rooted Dirt,
 Bone Block, the Nether, End, and infested rock, and the other 4.4
 rows outside scope (R75, R76). R79 names the rest the spec checks

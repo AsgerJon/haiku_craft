@@ -17,7 +17,12 @@ None directly; it wires the crates that own them.
 
 ## Command line
 
-- no arguments: windowed game.
+- no arguments: windowed game, with sound on the default output device.
+  The device must open at start, or the run stops with an error that
+  names `--no-audio` (R379).
+- `--no-audio`: windowed game with no sound output. It is the only flag
+  that goes with the window, and it is refused with the other modes
+  (R379).
 - `--help`: prints the usage text and exits 0 (own addition, R130).
 - `--headless --world <dir> [--seed <s>] --ticks <n>`
 - `--screenshot <out.png> [--seed <s>] [--size WxH] [--time <t>]`

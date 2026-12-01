@@ -4,16 +4,22 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Content, CookingStation};
-use haiku_core::{BlockPos, Rng};
+use haiku_content::{BlockKind, Content, CookingStation, ItemKind};
+use haiku_core::{BlockPos, EntityId, Rng};
 
+use crate::hopper::HOPPER_SLOTS;
 use crate::menu_click;
 use crate::player_inventory::armor_slot;
+use crate::anvil_plan::plan_anvil;
+use crate::cart_plan::{plan_cartography, CartPlan};
+use crate::grind_plan::{plan_grindstone, GrindPlan};
 use crate::{
-  BlockEntities, BlockEntity, ClickAction, ClickResult, Container,
-  CraftMatch, CraftingGrid, Furnace, ItemStack, MenuKind, PlayerInventory,
-  SlotRef, StonecutState,
+  AnvilPlan, AnvilState, BlockEntities, BlockEntity, BrewingStand,
+  ClickAction, ClickResult, Container, CraftMatch, CraftingGrid,
+  EnchantState, Furnace, ItemStack, MenuKind, OfferPlan, PairState,
+  PlayerInventory, SlotRef, SmithState, StonecutState, TradeList,
 };
+use haiku_content::PotionForm;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -28,6 +34,10 @@ const ROW_SLOTS: usize = 9;
 /// Chests one menu shows: a large chest is two (L5521).
 const MAX_CHESTS: usize = 2;
 
+/// Slots of a Dispenser, Dropper, or Crafter: a 3 by 3 grid (Spec 5.10,
+/// 5.8.11; R307).
+const GRID_BLOCK_SLOTS: usize = 9;
+
 /// Side of the inventory crafting grid (Spec 7.2.1 (L2805)).
 const INVENTORY_GRID: u8 = 2;
 
@@ -37,13 +47,17 @@ const TABLE_GRID: u8 = 3;
 /// An armor slot holds one piece (L5518, Spec 6.5.1).
 const ARMOR_SLOT_LIMIT: u8 = 1;
 
+/// The enchanting table's item slot holds one item (Spec 7.9.2). APPROX:
+/// the spec does not say how many, so one, a decision of R333.
+const ENCHANT_ITEM_LIMIT: u8 = 1;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
 
 /// An open container screen: its kind, the blocks it shows, the
-/// stack on the cursor, any crafting grid, and any stonecutter state
-/// (Spec 12.4).
+/// stack on the cursor, any crafting grid, any stonecutter state, any
+/// enchanting table state, and any villager's trades (Spec 12.4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
   /// Which screen this is.
@@ -56,6 +70,12 @@ pub struct Menu {
   grid: Option<CraftingGrid>,
   result: Option<CraftMatch>,
   stonecut: Option<StonecutState>,
+  enchant: Option<EnchantState>,
+  anvil: Option<AnvilState>,
+  smith: Option<SmithState>,
+  /// The two inputs of a Grindstone or a Cartography Table (R403).
+  pair: Option<PairState>,
+  trade: Option<(EntityId, TradeList)>,
 }
 
 // --------------------------------------------------------------------------
@@ -63,6 +83,79 @@ pub struct Menu {
 // --------------------------------------------------------------------------
 
 impl Menu {
+  /// The Anvil screen for the anvil at `pos`, with both inputs empty and
+  /// the name box untouched (Spec 7.7, L5526; R401). The anvil at `pos`
+  /// wears on each take (L3059).
+  pub fn anvil(pos: BlockPos) -> Menu {
+    Menu {
+      kind: MenuKind::Anvil,
+      targets: vec![pos],
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: Some(AnvilState::default()),
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// The Smithing Table screen for the table at `pos`, with its three
+  /// inputs empty (Spec 7.5, L5528; R401).
+  pub fn smithing_table(pos: BlockPos) -> Menu {
+    Menu {
+      kind: MenuKind::SmithingTable,
+      targets: vec![pos],
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: Some(SmithState::default()),
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// The Grindstone screen with two empty inputs and no result (Spec 7.8,
+  /// L5527; R403).
+  pub fn grindstone() -> Menu {
+    Menu {
+      kind: MenuKind::Grindstone,
+      targets: Vec::new(),
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: Some(PairState::default()),
+      trade: None,
+    }
+  }
+
+  /// The Cartography Table screen with two empty inputs and no result
+  /// (Spec L5530; R403).
+  pub fn cartography_table() -> Menu {
+    Menu {
+      kind: MenuKind::CartographyTable,
+      targets: Vec::new(),
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: Some(PairState::default()),
+      trade: None,
+    }
+  }
+
   /// The player inventory with its 2 by 2 grid (L5518).
   pub fn inventory() -> Menu {
     Menu::with_grid(MenuKind::Inventory, INVENTORY_GRID)
@@ -83,6 +176,71 @@ impl Menu {
       grid: None,
       result: None,
       stonecut: Some(StonecutState::default()),
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// The Brewing Stand screen of the stand at `pos`, with its slots as the
+  /// stand holds them (Spec 7.6.1, L5520; R402).
+  pub fn brewing_stand(pos: BlockPos) -> Menu {
+    Menu {
+      kind: MenuKind::BrewingStand,
+      targets: vec![pos],
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// The Enchanting Table screen: an empty item and Lapis slot, with
+  /// `shelves` bookshelves counted and the offers drawn from `seed`
+  /// (Spec 7.9, L5525).
+  ///
+  /// # Panics
+  ///
+  /// When `shelves` is above 15 (L3073).
+  pub fn enchanting(shelves: u8, seed: u64) -> Menu {
+    Menu {
+      kind: MenuKind::EnchantingTable,
+      targets: Vec::new(),
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: Some(EnchantState::new(shelves, seed)),
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// The trading screen of the villager `trader`, with its trades
+  /// (Spec 7.11.5, 12.4.1). The game writes the list back to the villager
+  /// when the screen closes (`take_trade`).
+  pub fn trading(trader: EntityId, list: TradeList) -> Menu {
+    Menu {
+      kind: MenuKind::Trading,
+      targets: Vec::new(),
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: Some((trader, list)),
     }
   }
 
@@ -95,6 +253,11 @@ impl Menu {
       grid: None,
       result: None,
       stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
     }
   }
 
@@ -119,12 +282,99 @@ impl Menu {
       grid: None,
       result: None,
       stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// A barrel's screen: one barrel at `pos`, with its 27 slots (R223).
+  pub fn barrel(pos: BlockPos) -> Menu {
+    Menu {
+      kind: MenuKind::Barrel,
+      targets: vec![pos],
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// A shulker box's screen: one shulker box at `pos`, with its 27 slots
+  /// (R237).
+  pub fn shulker_box(pos: BlockPos) -> Menu {
+    Menu {
+      kind: MenuKind::ShulkerBox,
+      targets: vec![pos],
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// The screen of the Dispenser, Dropper, or Crafter of `kind` at `pos`,
+  /// with its 3 by 3 container (Spec 5.10, 5.8.11; R307).
+  ///
+  /// # Panics
+  ///
+  /// When `kind` is none of those three blocks.
+  pub fn block_grid(kind: BlockKind, pos: BlockPos) -> Menu {
+    let menu_kind = match kind {
+      BlockKind::Dispenser => MenuKind::Dispenser,
+      BlockKind::Dropper => MenuKind::Dropper,
+      BlockKind::Crafter => MenuKind::Crafter,
+      other => panic!("{other:?} has no 3 by 3 screen"),
+    };
+    Menu {
+      kind: menu_kind,
+      targets: vec![pos],
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// The screen of the Hopper at `pos`, with its row of five slots
+  /// (Spec 5.11, L5522; R308).
+  pub fn hopper(pos: BlockPos) -> Menu {
+    Menu {
+      kind: MenuKind::Hopper,
+      targets: vec![pos],
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
     }
   }
 
   /// Every slot in screen order: the block's slots (crafting output
   /// first; then armor in the inventory; the stonecutter's input and
-  /// output), the 27 main slots, the 9 hotbar slots, and last the
+  /// output; the enchanting table's item and Lapis), the 27 main
+  /// slots, the 9 hotbar slots, and last the
   /// inventory's off-hand (L5516).
   pub fn slots(&self) -> Vec<SlotRef> {
     let mut out = Vec::new();
@@ -140,12 +390,44 @@ impl Menu {
         SlotRef::StonecutterInput,
         SlotRef::StonecutterOutput,
       ]),
+      MenuKind::EnchantingTable => out.extend([
+        SlotRef::EnchantItem,
+        SlotRef::EnchantLapis,
+      ]),
       MenuKind::Furnace(_) => out.extend([
         SlotRef::FurnaceInput,
         SlotRef::FurnaceFuel,
         SlotRef::FurnaceOutput,
       ]),
-      MenuKind::Chest { .. } => {
+      MenuKind::BrewingStand => out.extend([
+        SlotRef::BrewBottle(0),
+        SlotRef::BrewBottle(1),
+        SlotRef::BrewBottle(2),
+        SlotRef::BrewIngredient,
+        SlotRef::BrewFuel,
+      ]),
+      MenuKind::Grindstone => out.extend([
+        SlotRef::GrindTop,
+        SlotRef::GrindBottom,
+        SlotRef::GrindResult,
+      ]),
+      MenuKind::CartographyTable => out.extend([
+        SlotRef::CartMap,
+        SlotRef::CartOther,
+        SlotRef::CartResult,
+      ]),
+      MenuKind::Anvil => out.extend([
+        SlotRef::AnvilLeft,
+        SlotRef::AnvilRight,
+        SlotRef::AnvilResult,
+      ]),
+      MenuKind::SmithingTable => out.extend([
+        SlotRef::SmithTemplate,
+        SlotRef::SmithBase,
+        SlotRef::SmithAddition,
+        SlotRef::SmithResult,
+      ]),
+      MenuKind::Chest { .. } | MenuKind::Barrel | MenuKind::ShulkerBox => {
         for target in 0..self.targets.len() {
           out.extend(
             (0..CHEST_SLOTS)
@@ -153,6 +435,21 @@ impl Menu {
           );
         }
       }
+      MenuKind::Dispenser | MenuKind::Dropper | MenuKind::Crafter => {
+        out.extend(
+          (0..GRID_BLOCK_SLOTS)
+            .map(|index| SlotRef::Container { target: 0, index }),
+        );
+      }
+      MenuKind::Hopper => {
+        out.extend(
+          (0..HOPPER_SLOTS).map(|index| SlotRef::Container {
+            target: 0,
+            index,
+          }),
+        );
+      }
+      MenuKind::Trading => {}
     }
     out.extend(PlayerInventory::MAIN.map(SlotRef::Player));
     out.extend(PlayerInventory::HOTBAR.map(SlotRef::Player));
@@ -205,9 +502,9 @@ impl Menu {
     menu_click::click(self, a, inv, e, c, rng)
   }
 
-  /// Closes the menu: the cursor stack, the grid contents, and the
-  /// stonecutter input go back into the inventory; returns what did
-  /// not fit, for dropping.
+  /// Closes the menu: the cursor stack, the grid contents, the
+  /// stonecutter input, and the enchanting table's item and Lapis go
+  /// back into the inventory; returns what did not fit, for dropping.
   ///
   /// # Panics
   ///
@@ -223,6 +520,19 @@ impl Menu {
     }
     if let Some(stonecut) = &mut self.stonecut {
       back.extend(stonecut.take_input());
+    }
+    if let Some(enchant) = &mut self.enchant {
+      back.extend(enchant.take_item());
+      back.extend(enchant.take_lapis());
+    }
+    if let Some(anvil) = &mut self.anvil {
+      back.extend(anvil.take_inputs());
+    }
+    if let Some(smith) = &mut self.smith {
+      back.extend(smith.take_inputs());
+    }
+    if let Some(pair) = &mut self.pair {
+      back.extend(pair.take_all());
     }
     self.result = None;
     back
@@ -240,6 +550,11 @@ impl Menu {
       grid: Some(CraftingGrid::new(width)),
       result: None,
       stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
     }
   }
 
@@ -248,6 +563,22 @@ impl Menu {
     match &self.grid {
       None => 0,
       Some(g) => usize::from(g.width) * usize::from(g.width),
+    }
+  }
+
+  /// The slots of each container target: 27 for a chest, barrel, or
+  /// shulker box, 9 for a Dispenser, Dropper, or Crafter, 5 for a Hopper
+  /// (R308), and none for any other screen (R307).
+  fn container_slots(&self) -> usize {
+    match self.kind {
+      MenuKind::Chest { .. } | MenuKind::Barrel | MenuKind::ShulkerBox => {
+        CHEST_SLOTS
+      }
+      MenuKind::Dispenser | MenuKind::Dropper | MenuKind::Crafter => {
+        GRID_BLOCK_SLOTS
+      }
+      MenuKind::Hopper => HOPPER_SLOTS,
+      _ => 0,
     }
   }
 
@@ -262,16 +593,37 @@ impl Menu {
       SlotRef::Grid(i) => i < self.grid_cells(),
       SlotRef::GridResult => self.grid.is_some(),
       SlotRef::Container { target, index } => {
-        matches!(self.kind, MenuKind::Chest { .. })
-          && target < self.targets.len()
-          && index < CHEST_SLOTS
+        target < self.targets.len() && index < self.container_slots()
       }
       SlotRef::StonecutterInput | SlotRef::StonecutterOutput => {
         self.kind == MenuKind::Stonecutter
       }
+      SlotRef::EnchantItem | SlotRef::EnchantLapis => {
+        self.kind == MenuKind::EnchantingTable
+      }
       SlotRef::FurnaceInput
       | SlotRef::FurnaceFuel
       | SlotRef::FurnaceOutput => matches!(self.kind, MenuKind::Furnace(_)),
+      SlotRef::BrewBottle(i) => {
+        self.kind == MenuKind::BrewingStand
+          && i < crate::brewing_stand::BOTTLE_SLOTS
+      }
+      SlotRef::BrewIngredient | SlotRef::BrewFuel => {
+        self.kind == MenuKind::BrewingStand
+      }
+      SlotRef::AnvilLeft | SlotRef::AnvilRight | SlotRef::AnvilResult => {
+        self.kind == MenuKind::Anvil
+      }
+      SlotRef::SmithTemplate
+      | SlotRef::SmithBase
+      | SlotRef::SmithAddition
+      | SlotRef::SmithResult => self.kind == MenuKind::SmithingTable,
+      SlotRef::GrindTop | SlotRef::GrindBottom | SlotRef::GrindResult => {
+        self.kind == MenuKind::Grindstone
+      }
+      SlotRef::CartMap | SlotRef::CartOther | SlotRef::CartResult => {
+        self.kind == MenuKind::CartographyTable
+      }
     };
     assert!(ok, "{s:?} is not a slot of the {:?} menu", self.kind);
   }
@@ -285,17 +637,37 @@ impl Menu {
     c: &Content,
   ) -> Option<ItemStack> {
     match s {
-      SlotRef::Player(i) => inv.slot(i).copied(),
-      SlotRef::Grid(i) => self.grid().cell(i).copied(),
-      SlotRef::GridResult => self.result.map(|m| m.result),
+      SlotRef::Player(i) => inv.slot(i).cloned(),
+      SlotRef::Grid(i) => self.grid().cell(i).cloned(),
+      SlotRef::GridResult => self.result.as_ref().map(|m| m.result.clone()),
       SlotRef::StonecutterInput => self.stonecut().input(),
       SlotRef::StonecutterOutput => self.stonecut_result(c),
+      SlotRef::EnchantItem => self.enchant().item(),
+      SlotRef::EnchantLapis => self.enchant().lapis(),
+      SlotRef::GrindTop => self.pair().first().cloned(),
+      SlotRef::GrindBottom => self.pair().second().cloned(),
+      SlotRef::GrindResult => self.grind_result(c),
+      SlotRef::CartMap => self.pair().first().cloned(),
+      SlotRef::CartOther => self.pair().second().cloned(),
+      SlotRef::CartResult => self.cart_result(c),
       SlotRef::Container { target, index } => {
-        self.chest_ref(e, target).slot(index).copied()
+        self.container_ref(e, target).slot(index).cloned()
       }
-      SlotRef::FurnaceInput => self.furnace_ref(e).input,
-      SlotRef::FurnaceFuel => self.furnace_ref(e).fuel,
-      SlotRef::FurnaceOutput => self.furnace_ref(e).output,
+      SlotRef::FurnaceInput => self.furnace_ref(e).input.clone(),
+      SlotRef::FurnaceFuel => self.furnace_ref(e).fuel.clone(),
+      SlotRef::FurnaceOutput => self.furnace_ref(e).output.clone(),
+      SlotRef::BrewBottle(i) => self.brewing_ref(e).bottles[i].clone(),
+      SlotRef::BrewIngredient => self.brewing_ref(e).ingredient.clone(),
+      SlotRef::BrewFuel => self.brewing_ref(e).fuel.clone(),
+      SlotRef::AnvilLeft => self.anvil_ref().left().cloned(),
+      SlotRef::AnvilRight => self.anvil_ref().right().cloned(),
+      SlotRef::AnvilResult => self.anvil_result(c),
+      SlotRef::SmithTemplate
+      | SlotRef::SmithBase
+      | SlotRef::SmithAddition => {
+        self.smith().slot(s).cloned()
+      }
+      SlotRef::SmithResult => self.smith().result(c),
     }
   }
 
@@ -323,12 +695,39 @@ impl Menu {
       SlotRef::StonecutterOutput => {
         panic!("the stonecutter output is changed only by taking it")
       }
+      SlotRef::EnchantItem => self.enchant_mut().set_item(v),
+      SlotRef::EnchantLapis => self.enchant_mut().set_lapis(v),
+      SlotRef::GrindTop | SlotRef::CartMap => {
+        *self.pair_mut().first_mut() = v;
+      }
+      SlotRef::GrindBottom | SlotRef::CartOther => {
+        *self.pair_mut().second_mut() = v;
+      }
+      SlotRef::GrindResult | SlotRef::CartResult => {
+        panic!("the result is changed only by taking it")
+      }
       SlotRef::Container { target, index } => {
-        *self.chest_mut(e, target).slot_mut(index) = v;
+        *self.container_mut(e, target).slot_mut(index) = v;
       }
       SlotRef::FurnaceInput => self.furnace_mut(e).input = v,
       SlotRef::FurnaceFuel => self.furnace_mut(e).fuel = v,
       SlotRef::FurnaceOutput => self.furnace_mut(e).output = v,
+      SlotRef::BrewBottle(i) => self.brewing_mut(e).bottles[i] = v,
+      SlotRef::BrewIngredient => self.brewing_mut(e).ingredient = v,
+      SlotRef::BrewFuel => self.brewing_mut(e).fuel = v,
+      SlotRef::AnvilLeft => *self.anvil_mut().left_mut() = v,
+      SlotRef::AnvilRight => *self.anvil_mut().right_mut() = v,
+      SlotRef::AnvilResult => {
+        panic!("the anvil result is changed only by taking it")
+      }
+      SlotRef::SmithTemplate
+      | SlotRef::SmithBase
+      | SlotRef::SmithAddition => {
+        *self.smith_mut().slot_mut(s) = v;
+      }
+      SlotRef::SmithResult => {
+        panic!("the smithing result is changed only by taking it")
+      }
     }
   }
 
@@ -347,10 +746,28 @@ impl Menu {
       SlotRef::StonecutterInput => {
         !c.stonecutting_options(stack.item).is_empty()
       }
+      SlotRef::EnchantItem => stack.takes_enchants(c),
+      SlotRef::EnchantLapis => stack.def(c).kind == ItemKind::LapisLazuli,
       SlotRef::GridResult
       | SlotRef::FurnaceOutput
-      | SlotRef::StonecutterOutput => false,
+      | SlotRef::StonecutterOutput
+      | SlotRef::AnvilResult
+      | SlotRef::SmithResult
+      | SlotRef::GrindResult
+      | SlotRef::CartResult => false,
+      SlotRef::CartMap => stack.def(c).kind == ItemKind::FilledMap,
       SlotRef::FurnaceFuel => stack.def(c).fuel_ticks > 0,
+      SlotRef::BrewBottle(_) => {
+        PotionForm::of_item(stack.def(c).kind).is_some()
+      }
+      SlotRef::BrewIngredient => c.brewing.is_reagent(stack.def(c).kind),
+      SlotRef::BrewFuel => stack.def(c).kind == ItemKind::BlazePowder,
+      SlotRef::SmithTemplate => {
+        stack.def(c).kind == ItemKind::NetheriteUpgradeSmithingTemplate
+      }
+      SlotRef::SmithAddition => {
+        stack.def(c).kind == ItemKind::NetheriteIngot
+      }
       _ => true,
     }
   }
@@ -367,6 +784,7 @@ impl Menu {
       SlotRef::Player(i) if PlayerInventory::ARMOR.contains(&i) => {
         max.min(ARMOR_SLOT_LIMIT)
       }
+      SlotRef::EnchantItem => max.min(ENCHANT_ITEM_LIMIT),
       _ => max,
     }
   }
@@ -378,6 +796,10 @@ impl Menu {
       SlotRef::GridResult
         | SlotRef::FurnaceOutput
         | SlotRef::StonecutterOutput
+        | SlotRef::AnvilResult
+        | SlotRef::SmithResult
+        | SlotRef::GrindResult
+        | SlotRef::CartResult
     )
   }
 
@@ -431,14 +853,210 @@ impl Menu {
     }
   }
 
+  /// The offer `slot` (1 to 3) of the enchanting table, or `None` when
+  /// it is blank, out of range, or the menu is not the table (Spec 7.9.2).
+  pub fn enchant_offer(&self, slot: u8) -> Option<OfferPlan> {
+    self.enchant.as_ref().and_then(|state| state.offer(slot))
+  }
+
+  /// The enchantment seed of the table, or `None` on another menu. A
+  /// purchase moves it (Spec 7.9.2).
+  pub fn enchant_seed(&self) -> Option<u64> {
+    self.enchant.as_ref().map(EnchantState::seed)
+  }
+
+  /// The villager's trades shown by the trading screen, or `None` on
+  /// another menu (Spec 7.11.5).
+  pub fn trade_list(&self) -> Option<&TradeList> {
+    self.trade.as_ref().map(|(_, list)| list)
+  }
+
+  /// The trades of the trading screen, for writing.
+  pub(crate) fn trade_mut(&mut self) -> Option<&mut TradeList> {
+    self.trade.as_mut().map(|(_, list)| list)
+  }
+
+  /// Takes the villager and its trades out of the menu, so the game can
+  /// write them back when the screen closes. `None` on another menu.
+  pub fn take_trade(&mut self) -> Option<(EntityId, TradeList)> {
+    self.trade.take()
+  }
+
+  /// The enchanting table state, read only.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not the Enchanting Table.
+  fn enchant(&self) -> &EnchantState {
+    match &self.enchant {
+      Some(state) => state,
+      None => panic!("a {:?} menu has no enchanting state", self.kind),
+    }
+  }
+
+  /// The enchanting table state, for writing.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not the Enchanting Table.
+  pub(crate) fn enchant_mut(&mut self) -> &mut EnchantState {
+    let kind = self.kind;
+    match &mut self.enchant {
+      Some(state) => state,
+      None => panic!("a {kind:?} menu has no enchanting state"),
+    }
+  }
+
+  /// The anvil's result for this menu: the plan's result stack, or `None`
+  /// when nothing is offered or the menu is not an Anvil (Spec 7.7; R401).
+  pub fn anvil_result(&self, c: &Content) -> Option<ItemStack> {
+    self.anvil_plan(c).and_then(|plan| plan.result().cloned())
+  }
+
+  /// The anvil operation this menu offers: its cost and result (Spec
+  /// 7.7.2, 7.7.3), or `None` when nothing is in the left slot or the
+  /// menu is not an Anvil (R401). The game shows the cost (L5526) and
+  /// pays it on the take (`ClickResult::levels`).
+  pub fn anvil_plan(&self, c: &Content) -> Option<AnvilPlan> {
+    let state = self.anvil.as_ref()?;
+    let left = state.left()?;
+    let name = state.name_for(left);
+    plan_anvil(left, state.right(), &name, c)
+  }
+
+  /// The Grindstone's result for its two inputs, or `None` (Spec 7.8;
+  /// R403).
+  ///
+  /// # Panics
+  ///
+  /// When the menu is neither a Grindstone nor a Cartography Table.
+  pub(crate) fn grind_plan(&self, c: &Content) -> Option<GrindPlan> {
+    let pair = self.pair();
+    plan_grindstone(pair.first(), pair.second(), c)
+  }
+
+  /// The Grindstone's result item, or `None` (Spec 7.8; R403).
+  fn grind_result(&self, c: &Content) -> Option<ItemStack> {
+    self.grind_plan(c).map(|plan| plan.result().clone())
+  }
+
+  /// The copy a Cartography Table offers for its two inputs, or `None`
+  /// (Spec L2867; R403).
+  pub(crate) fn cart_plan(&self, c: &Content) -> Option<CartPlan> {
+    let pair = self.pair();
+    plan_cartography(pair.first(), pair.second(), c)
+  }
+
+  /// The Cartography Table's result item, or `None` (Spec L2867; R403).
+  fn cart_result(&self, c: &Content) -> Option<ItemStack> {
+    self.cart_plan(c).map(|plan| plan.result().clone())
+  }
+
+  /// The two inputs of a Grindstone or a Cartography Table, read only
+  /// (R403).
+  ///
+  /// # Panics
+  ///
+  /// When the menu is neither a Grindstone nor a Cartography Table.
+  fn pair(&self) -> &PairState {
+    match &self.pair {
+      Some(pair) => pair,
+      None => panic!("a {:?} menu has no two inputs", self.kind),
+    }
+  }
+
+  /// The two inputs of a Grindstone or a Cartography Table, for writing
+  /// (R403).
+  ///
+  /// # Panics
+  ///
+  /// When the menu is neither a Grindstone nor a Cartography Table.
+  pub(crate) fn pair_mut(&mut self) -> &mut PairState {
+    let kind = self.kind;
+    match &mut self.pair {
+      Some(pair) => pair,
+      None => panic!("a {kind:?} menu has no two inputs"),
+    }
+  }
+
+  /// Types `name` into the anvil's name box (Spec 7.7.1; R401). The box
+  /// reads the item's own name until this is called.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not an Anvil, or `name` is longer than 50
+  /// characters (L5526).
+  pub fn set_anvil_name(&mut self, name: &str) {
+    self.anvil_mut().set_name(name);
+  }
+
+  /// The anvil state, read only.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not an Anvil.
+  fn anvil_ref(&self) -> &AnvilState {
+    match &self.anvil {
+      Some(state) => state,
+      None => panic!("a {:?} menu has no anvil state", self.kind),
+    }
+  }
+
+  /// The anvil state, for writing.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not an Anvil.
+  pub(crate) fn anvil_mut(&mut self) -> &mut AnvilState {
+    let kind = self.kind;
+    match &mut self.anvil {
+      Some(state) => state,
+      None => panic!("a {kind:?} menu has no anvil state"),
+    }
+  }
+
+  /// The smithing table state, read only.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not a Smithing Table.
+  fn smith(&self) -> &SmithState {
+    match &self.smith {
+      Some(state) => state,
+      None => panic!("a {:?} menu has no smithing state", self.kind),
+    }
+  }
+
+  /// The smithing table state, for writing.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not a Smithing Table.
+  pub(crate) fn smith_mut(&mut self) -> &mut SmithState {
+    let kind = self.kind;
+    match &mut self.smith {
+      Some(state) => state,
+      None => panic!("a {kind:?} menu has no smithing state"),
+    }
+  }
+
+  /// The upgrade a Smithing Table menu offers, or `None` on another menu
+  /// (Spec 7.5; R401).
+  pub(crate) fn smith_result(&self, c: &Content) -> Option<ItemStack> {
+    self.smith.as_ref().and_then(|state| state.result(c))
+  }
+
   /// The current crafting match.
   pub(crate) fn result(&self) -> Option<CraftMatch> {
-    self.result
+    self.result.clone()
   }
 
   /// Recomputes the crafting output from the grid.
   pub(crate) fn refresh(&mut self, c: &Content) {
     self.result = self.grid.as_ref().and_then(|g| g.find_match(c));
+    if let Some(enchant) = &mut self.enchant {
+      enchant.refresh(c);
+    }
   }
 
   /// The crafting grid.
@@ -458,9 +1076,50 @@ impl Menu {
   pub(crate) fn output_count(&self, e: &BlockEntities) -> u8 {
     match self.kind {
       MenuKind::Furnace(_) => {
-        self.furnace_ref(e).output.map_or(0, |o| o.count)
+        self.furnace_ref(e).output.as_ref().map_or(0, |o| o.count)
       }
       _ => 0,
+    }
+  }
+
+  /// The brewing stand this menu shows, for writing (R402).
+  ///
+  /// # Panics
+  ///
+  /// When this is not a brewing stand menu or its block holds no stand.
+  pub(crate) fn brewing_mut<'e>(
+    &self,
+    e: &'e mut BlockEntities,
+  ) -> &'e mut BrewingStand {
+    let pos = self.brewing_target();
+    match e.get_mut(pos) {
+      Some(BlockEntity::BrewingStand(stand)) => stand,
+      _ => panic!("no brewing stand block entity at {pos:?}"),
+    }
+  }
+
+  /// The brewing stand this menu shows, read only (R402).
+  ///
+  /// # Panics
+  ///
+  /// When this is not a brewing stand menu or its block holds no stand.
+  fn brewing_ref<'e>(&self, e: &'e BlockEntities) -> &'e BrewingStand {
+    let pos = self.brewing_target();
+    match e.get(pos) {
+      Some(BlockEntity::BrewingStand(stand)) => stand,
+      _ => panic!("no brewing stand block entity at {pos:?}"),
+    }
+  }
+
+  /// The position of the brewing stand this menu shows (R402).
+  ///
+  /// # Panics
+  ///
+  /// When this is not a brewing stand menu.
+  fn brewing_target(&self) -> BlockPos {
+    match self.kind {
+      MenuKind::BrewingStand => self.targets[0],
+      kind => panic!("a {kind:?} menu shows no brewing stand"),
     }
   }
 
@@ -506,29 +1165,30 @@ impl Menu {
     }
   }
 
-  /// Chest `target` of this menu.
-  fn chest_ref<'e>(
+  /// The container of target `target` of this menu: a chest's, or a
+  /// Dispenser's, Dropper's, or Crafter's grid (R307).
+  fn container_ref<'e>(
     &self,
     e: &'e BlockEntities,
     target: usize,
   ) -> &'e Container {
     let pos = self.targets[target];
-    match e.get(pos) {
-      Some(BlockEntity::Chest(chest)) => chest,
-      _ => panic!("no chest block entity at {pos:?}"),
+    match e.get(pos).and_then(BlockEntity::container) {
+      Some(container) => container,
+      None => panic!("no container block entity at {pos:?}"),
     }
   }
 
-  /// Chest `target` of this menu, for writing.
-  fn chest_mut<'e>(
+  /// The container of target `target` of this menu, for writing (R307).
+  fn container_mut<'e>(
     &self,
     e: &'e mut BlockEntities,
     target: usize,
   ) -> &'e mut Container {
     let pos = self.targets[target];
-    match e.get_mut(pos) {
-      Some(BlockEntity::Chest(chest)) => chest,
-      _ => panic!("no chest block entity at {pos:?}"),
+    match e.get_mut(pos).and_then(BlockEntity::container_mut) {
+      Some(container) => container,
+      None => panic!("no container block entity at {pos:?}"),
     }
   }
 }
@@ -540,7 +1200,11 @@ impl Menu {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::{ArmorMaterial, ArmorPiece, ItemKind};
+  use haiku_content::Profession;
+  use haiku_core::EntityId;
+  use haiku_content::{
+    ArmorMaterial, ArmorPiece, Enchantment, ItemKind, ToolKind, ToolMaterial,
+  };
 
   fn content() -> &'static Content {
     Content::get()
@@ -587,6 +1251,18 @@ mod tests {
   }
 
   #[test]
+  fn r237_a_shulker_box_screen_has_27_slots_and_three_rows() {
+    let p = BlockPos::new(0, 64, 0);
+    let menu = Menu::shulker_box(p);
+    assert_eq!(menu.kind, MenuKind::ShulkerBox);
+    assert_eq!(menu.targets, vec![p]);
+    let slots = menu.slots();
+    assert_eq!(slots.len(), 27 + 36);
+    assert_eq!(slots[0], SlotRef::Container { target: 0, index: 0 });
+    assert_eq!(slots[26], SlotRef::Container { target: 0, index: 26 });
+  }
+
+  #[test]
   fn spec_12_4_chest_27_and_large_chest_54_slots() {
     let a = BlockPos::new(0, 64, 0);
     let b = BlockPos::new(1, 64, 0);
@@ -626,7 +1302,7 @@ mod tests {
   }
 
   #[test]
-  #[should_panic(expected = "no chest block entity")]
+  #[should_panic(expected = "no container block entity")]
   fn a_missing_chest_is_a_broken_invariant() {
     let m = Menu::chest(vec![BlockPos::new(0, 0, 0)]);
     let slot = SlotRef::Container {
@@ -688,5 +1364,213 @@ mod tests {
     m.cursor = Some(ItemStack::of(ItemKind::Stick, 5, c));
     let dropped = m.close(&mut inv, c);
     assert_eq!(dropped, vec![ItemStack::of(ItemKind::Stick, 5, c)]);
+  }
+
+  #[test]
+  fn r402_the_brewing_stand_has_five_slots_and_its_own_accept_rules() {
+    use haiku_content::{PotionBase, PotionTier, PotionType};
+    let c = content();
+    let mut e = BlockEntities::new();
+    let pos = BlockPos::new(3, 64, 3);
+    e.insert(pos, BlockEntity::BrewingStand(Box::default()));
+    let m = Menu::brewing_stand(pos);
+    let slots = m.slots();
+    assert_eq!(slots.len(), 5 + 36, "three bottles, reagent, fuel");
+    assert_eq!(slots[0], SlotRef::BrewBottle(0));
+    assert_eq!(slots[3], SlotRef::BrewIngredient);
+    assert_eq!(slots[4], SlotRef::BrewFuel);
+    let water = PotionType::new(PotionBase::Water, PotionTier::Normal);
+    let potion = ItemStack::of(ItemKind::Potion, 1, c).with_potion(water, c);
+    assert!(m.accepts(SlotRef::BrewBottle(1), &potion, c));
+    let stick = ItemStack::of(ItemKind::Stick, 1, c);
+    assert!(!m.accepts(SlotRef::BrewBottle(1), &stick, c), "no potion");
+    let sugar = ItemStack::of(ItemKind::Sugar, 4, c);
+    assert!(m.accepts(SlotRef::BrewIngredient, &sugar, c));
+    assert!(!m.accepts(SlotRef::BrewIngredient, &stick, c), "no reagent");
+    let powder = ItemStack::of(ItemKind::BlazePowder, 1, c);
+    assert!(m.accepts(SlotRef::BrewFuel, &powder, c));
+    assert!(!m.accepts(SlotRef::BrewFuel, &sugar, c), "fuel is powder");
+  }
+
+  #[test]
+  fn r333_the_table_slots_are_the_item_and_the_lapis() {
+    // [L5525] the table has an item slot and a Lapis Lazuli slot.
+    let slots = Menu::enchanting(0, 1).slots();
+    assert_eq!(slots.len(), 2 + 36);
+    assert_eq!(slots[0], SlotRef::EnchantItem);
+    assert_eq!(slots[1], SlotRef::EnchantLapis);
+    assert!(!slots.contains(&SlotRef::StonecutterInput));
+  }
+
+  #[test]
+  fn r333_the_item_slot_takes_one_enchantable_item() {
+    // [L2378][L3080] an item with an enchantability rating, one of them.
+    let c = content();
+    let m = Menu::enchanting(15, 1);
+    let sword = ItemStack::of(
+      ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron),
+      1,
+      c,
+    );
+    assert!(m.accepts(SlotRef::EnchantItem, &sword, c));
+    let pair = ItemStack { count: 2, ..sword.clone() };
+    assert!(!m.accepts(SlotRef::EnchantItem, &pair, c), "a stack of two");
+    let stick = ItemStack::of(ItemKind::Stick, 1, c);
+    assert!(!m.accepts(SlotRef::EnchantItem, &stick, c), "no rating");
+    // [L2378] the shield has no enchantability value (its own note).
+    let shield = ItemStack::of(ItemKind::Shield, 1, c);
+    assert!(!m.accepts(SlotRef::EnchantItem, &shield, c), "no rating");
+    let enchanted =
+      sword.clone().with_enchants(vec![(Enchantment::Sharpness, 1)], c);
+    assert!(!m.accepts(SlotRef::EnchantItem, &enchanted, c));
+    assert_eq!(m.limit(SlotRef::EnchantItem, &sword, c), 1);
+  }
+
+  #[test]
+  fn r333_the_lapis_slot_takes_lapis_only() {
+    // [L3086] the lapis slot takes Lapis Lazuli and nothing else.
+    let c = content();
+    let m = Menu::enchanting(0, 1);
+    let lapis = ItemStack::of(ItemKind::LapisLazuli, 3, c);
+    assert!(m.accepts(SlotRef::EnchantLapis, &lapis, c));
+    let stick = ItemStack::of(ItemKind::Stick, 1, c);
+    assert!(!m.accepts(SlotRef::EnchantLapis, &stick, c));
+    let sword = ItemStack::of(
+      ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron),
+      1,
+      c,
+    );
+    assert!(!m.accepts(SlotRef::EnchantLapis, &sword, c));
+  }
+
+  #[test]
+  fn r333_the_table_is_not_an_output() {
+    let m = Menu::enchanting(0, 1);
+    assert!(!m.is_output(SlotRef::EnchantItem));
+    assert!(!m.is_output(SlotRef::EnchantLapis));
+  }
+
+  #[test]
+  fn r333_closing_returns_the_item_and_the_lapis() {
+    let c = content();
+    let mut inv = PlayerInventory::new();
+    let mut m = Menu::enchanting(0, 1);
+    m.write(
+      SlotRef::EnchantItem,
+      &mut inv,
+      &mut BlockEntities::new(),
+      Some(ItemStack::of(ItemKind::Book, 1, c)),
+    );
+    m.write(
+      SlotRef::EnchantLapis,
+      &mut inv,
+      &mut BlockEntities::new(),
+      Some(ItemStack::of(ItemKind::LapisLazuli, 2, c)),
+    );
+    assert!(m.close(&mut inv, c).is_empty());
+    assert_eq!(inv.count(c.items.id(ItemKind::Book)), 1);
+    assert_eq!(inv.count(c.items.id(ItemKind::LapisLazuli)), 2);
+  }
+
+  #[test]
+  fn r333_a_menu_without_a_table_has_no_offers() {
+    assert_eq!(Menu::crafting_table().enchant_offer(1), None);
+    assert_eq!(Menu::crafting_table().enchant_seed(), None);
+    assert_eq!(Menu::enchanting(0, 1).enchant_seed(), Some(1));
+  }
+
+  #[test]
+  fn r307_a_dispenser_dropper_and_crafter_screen_has_a_nine_slot_grid() {
+    let p = BlockPos::new(0, 64, 0);
+    for (block, kind) in [
+      (BlockKind::Dispenser, MenuKind::Dispenser),
+      (BlockKind::Dropper, MenuKind::Dropper),
+      (BlockKind::Crafter, MenuKind::Crafter),
+    ] {
+      let m = Menu::block_grid(block, p);
+      assert_eq!(m.kind, kind, "{block:?}");
+      let slots = m.slots();
+      let grid = SlotRef::Container { target: 0, index: 8 };
+      assert!(slots.contains(&grid), "{block:?} has a ninth slot");
+      let beyond = SlotRef::Container { target: 0, index: 9 };
+      assert!(!slots.contains(&beyond), "{block:?} has nine slots only");
+      // Nine grid slots, then the 27 main and 9 hotbar player slots.
+      assert_eq!(slots.len(), 9 + 27 + 9, "{block:?}");
+    }
+  }
+
+  #[test]
+  fn r307_a_crafter_screen_reads_and_writes_its_grid() {
+    let c = content();
+    let p = BlockPos::new(2, 64, 2);
+    let mut e = BlockEntities::new();
+    e.insert(p, BlockEntity::empty_for(BlockKind::Crafter).expect("grid"));
+    let mut m = Menu::block_grid(BlockKind::Crafter, p);
+    let mut inv = PlayerInventory::new();
+    let slot = SlotRef::Container { target: 0, index: 4 };
+    let three = ItemStack::of(ItemKind::Stick, 3, c);
+    m.write(slot, &mut inv, &mut e, Some(three));
+    assert_eq!(m.read(slot, &inv, &e, c).map(|s| s.count), Some(3));
+    let Some(BlockEntity::Crafter(grid)) = e.get(p) else {
+      panic!("the crafter's grid");
+    };
+    assert_eq!(grid.slot(4).map(|s| s.count), Some(3));
+  }
+
+  #[test]
+  #[should_panic(expected = "has no 3 by 3 screen")]
+  fn r307_a_chest_has_no_block_grid_screen() {
+    Menu::block_grid(BlockKind::Chest, BlockPos::new(0, 0, 0));
+  }
+
+  #[test]
+  fn r308_a_hopper_screen_has_one_row_of_five_slots() {
+    let m = Menu::hopper(BlockPos::new(1, 64, 1));
+    assert_eq!(m.kind, MenuKind::Hopper);
+    assert_eq!(m.targets, vec![BlockPos::new(1, 64, 1)]);
+    let slots = m.slots();
+    assert!(slots.contains(&SlotRef::Container { target: 0, index: 4 }));
+    let beyond = SlotRef::Container { target: 0, index: 5 };
+    assert!(!slots.contains(&beyond), "a hopper has five slots only");
+    // Five hopper slots, then the 27 main and 9 hotbar player slots.
+    assert_eq!(slots.len(), 5 + 27 + 9);
+  }
+
+  #[test]
+  fn r308_a_hopper_screen_reads_and_writes_its_store() {
+    let c = content();
+    let p = BlockPos::new(3, 64, 3);
+    let mut e = BlockEntities::new();
+    e.insert(p, BlockEntity::empty_for(BlockKind::Hopper).expect("store"));
+    let m = Menu::hopper(p);
+    let inv = PlayerInventory::new();
+    let slot = SlotRef::Container { target: 0, index: 2 };
+    let stick = ItemStack::of(haiku_content::ItemKind::Stick, 4, c);
+    assert_eq!(m.stack(slot, &inv, &e, c), None);
+    let Some(BlockEntity::Hopper(hopper)) = e.get_mut(p) else {
+      panic!("the hopper keeps its store");
+    };
+    *hopper.store_mut().slot_mut(2) = Some(stick.clone());
+    assert_eq!(m.stack(slot, &inv, &e, c), Some(stick));
+  }
+
+  #[test]
+  fn r431_the_trading_menu_shows_only_the_player_slots() {
+    // [L5539] The offers are not slots, so only the player's slots show.
+    let list = TradeList::new(Profession::Armorer, &mut Rng::new(1));
+    let menu = Menu::trading(EntityId(3), list);
+    assert_eq!(menu.kind, MenuKind::Trading);
+    assert!(menu.slots().iter().all(|s| matches!(s, SlotRef::Player(_))));
+    assert_eq!(menu.trade_list().map(TradeList::level), Some(1));
+  }
+
+  #[test]
+  fn r431_taking_the_trades_gives_back_the_villager() {
+    // The game writes the trades back when the screen closes (R431).
+    let list = TradeList::new(Profession::Armorer, &mut Rng::new(1));
+    let mut menu = Menu::trading(EntityId(3), list.clone());
+    assert_eq!(menu.take_trade(), Some((EntityId(3), list)));
+    assert!(menu.trade_list().is_none());
+    assert_eq!(menu.take_trade(), None);
   }
 }

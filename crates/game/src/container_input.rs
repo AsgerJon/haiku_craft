@@ -7,7 +7,14 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_items::{ClickAction, ClickResult, SlotRef};
+use haiku_content::{BlockKind, Content, PropertyKey};
+use haiku_core::{BlockPos, Rng};
+use haiku_items::{
+  can_buy, BlockEntities, ClickAction, ClickResult, Menu, MenuKind,
+  PlayerInventory, SlotRef,
+};
+use haiku_player::Experience;
+use haiku_world::{SetBlockFlags, World};
 
 use crate::container_drag::ContainerDrag;
 use crate::game::Game;
@@ -164,11 +171,13 @@ impl Game {
     self.apply_action(ClickAction::DropCursor { whole })
   }
 
-  /// The Stonecutter choice under the cursor, if a recipe button is.
+  /// The click of the choice button under the cursor, if one is: a
+  /// Stonecutter recipe or an Enchanting Table offer (R334).
   fn choice_under_cursor(&self) -> Option<ClickAction> {
+    let menu = self.session.as_ref()?.player.menu.as_ref()?;
     let (canvas_w, canvas_h) = self.canvas();
     let frame = self.ui_frame(canvas_w, canvas_h);
-    choose_click(&frame, self.cursor)
+    choose_click(menu, &frame, self.cursor)
   }
 
   /// The index of the menu slot under the cursor, if the cursor is over one.
@@ -198,19 +207,59 @@ impl Game {
   }
 
   /// Applies `action` to the open menu, and drops what it spilled into the
-  /// world, with the experience it released.
+  /// world, with the experience it released. An enchanting purchase is paid
+  /// here (`buy_enchant`), and the table's seed moves to the session when
+  /// the purchase happens (Spec 7.9.3).
   fn apply_action(&mut self, action: ClickAction) -> Result<(), GameError> {
     let session = self.session.as_mut().ok_or(GameError::NoSession)?;
     let Some(menu) = session.player.menu.as_mut() else {
       return Ok(());
     };
-    let ClickResult { dropped, xp, .. } = menu.click(
+    if let ClickAction::Enchant { offer } = action {
+      let bought = buy_enchant(
+        menu,
+        &mut session.player.experience,
+        &mut session.player.inventory,
+        &mut session.block_entities,
+        self.content,
+        &mut session.rng,
+        offer,
+      );
+      if bought {
+        session.enchant_seed = menu
+          .enchant_seed()
+          .expect("a bought offer is on the enchanting table");
+      }
+      return Ok(());
+    }
+    if takes_anvil_result(&action) {
+      let cost = menu.anvil_plan(self.content).map_or(0, |p| p.cost());
+      if session.player.experience.level < cost {
+        return Ok(());
+      }
+    }
+    let anvil_at: Option<BlockPos> = menu.targets.first().copied();
+    let ClickResult {
+      dropped,
+      xp,
+      levels,
+      anvil_wear,
+      ..
+    } = menu.click(
       action,
       &mut session.player.inventory,
       &mut session.block_entities,
       self.content,
       &mut session.rng,
     );
+    if levels > 0 {
+      let spent = i32::try_from(levels).expect("a cost fits an i32");
+      session.player.experience.add_levels(-spent);
+    }
+    if anvil_wear {
+      let pos = anvil_at.expect("an anvil take has its anvil");
+      wear_anvil(&mut session.world, self.content, pos);
+    }
     let at = session.player.body.pos;
     session.entities.drop_stacks(at, dropped, &mut session.rng);
     session.entities.drop_xp(at, xp);
@@ -248,17 +297,102 @@ impl Game {
   }
 }
 
-/// The click a press at `cursor` sends to a recipe button of `frame`: a
-/// Stonecutter choice of the option under the cursor. `None` when no
-/// button lies under the cursor (L5531).
+/// The click a press at `cursor` sends to a choice button of `frame`,
+/// for the open `menu`. A Stonecutter button chooses its option
+/// (`Choose`, L5531). An Enchanting Table button buys its offer, numbered
+/// from the top (`Enchant`, L5525). `None` when no button lies under the
+/// cursor.
+///
+/// # Panics
+///
+/// When a button lies under the cursor on a menu with no choice buttons,
+/// which the layout does not draw.
 pub(crate) fn choose_click(
+  menu: &Menu,
   frame: &UiFrame,
   cursor: (i32, i32),
 ) -> Option<ClickAction> {
   let (x, y) = cursor;
-  frame
-    .button_at(x, y)
-    .map(|index| ClickAction::Choose { index })
+  let index = frame.button_at(x, y)?;
+  match menu.kind {
+    MenuKind::Stonecutter => Some(ClickAction::Choose { index }),
+    MenuKind::EnchantingTable => {
+      let offer = u8::try_from(index + 1).expect("an offer fits a u8");
+      Some(ClickAction::Enchant { offer })
+    }
+    MenuKind::Trading => Some(ClickAction::Trade { index }),
+    kind => panic!("a {kind:?} window has no choice buttons"),
+  }
+}
+
+/// Buys offer `offer` of the open menu, when it is the Enchanting Table
+/// (Spec 7.9.3). The player must reach the offer's level requirement and
+/// have `offer` levels, and the table must hold `offer` Lapis Lazuli;
+/// `can_buy` checks all three (L3086). Then `offer` levels are spent, and
+/// the click spends the Lapis and enchants the item. Returns whether the
+/// purchase happened. Otherwise nothing changes.
+pub(crate) fn buy_enchant(
+  menu: &mut Menu,
+  experience: &mut Experience,
+  inv: &mut PlayerInventory,
+  e: &mut BlockEntities,
+  c: &Content,
+  rng: &mut Rng,
+  offer: u8,
+) -> bool {
+  if menu.kind != MenuKind::EnchantingTable {
+    return false;
+  }
+  let plan = menu.enchant_offer(offer);
+  let lapis = menu
+    .stack(SlotRef::EnchantLapis, inv, e, c)
+    .map_or(0, |stack| stack.count);
+  if !can_buy(plan.as_ref(), experience.level, lapis) {
+    return false;
+  }
+  menu.click(ClickAction::Enchant { offer }, inv, e, c, rng);
+  experience.add_levels(-i32::from(offer));
+  true
+}
+
+/// Whether `action` takes the anvil's result, which costs levels (Spec
+/// 7.7.3; R401). A click that takes it is refused below the cost.
+fn takes_anvil_result(action: &ClickAction) -> bool {
+  matches!(
+    action,
+    ClickAction::Primary(SlotRef::AnvilResult)
+      | ClickAction::QuickMove(SlotRef::AnvilResult)
+  )
+}
+
+/// Wears the anvil at `pos` after a take (Spec 7.7.3, L3059; R401): an
+/// Anvil becomes a Chipped Anvil, a Chipped Anvil a Damaged Anvil, and a
+/// Damaged Anvil is destroyed. The worn anvil keeps its facing (APPROX:
+/// the spec names no facing rule for the worn forms).
+///
+/// # Panics
+///
+/// When the block at `pos` is not an anvil that wears, or the world
+/// refuses the write (the anvil's chunk is loaded while its menu is open).
+fn wear_anvil(world: &mut World, c: &Content, pos: BlockPos) {
+  let state = world.block(pos).expect("an anvil take has its anvil loaded");
+  let next = match c.blocks.kind_of(state) {
+    BlockKind::Anvil => BlockKind::ChippedAnvil,
+    BlockKind::ChippedAnvil => BlockKind::DamagedAnvil,
+    BlockKind::DamagedAnvil => BlockKind::Air,
+    other => panic!("{other:?} is not an anvil that wears"),
+  };
+  let base = c.blocks.default_state(next);
+  let facing = c.blocks.value(state, PropertyKey::HorizontalFacing);
+  let next_state = match (next, facing) {
+    (BlockKind::Air, _) | (_, None) => base,
+    (_, Some(value)) => {
+      c.blocks.with_value(base, PropertyKey::HorizontalFacing, value)
+    }
+  };
+  world
+    .set_block(pos, next_state, SetBlockFlags::DEFAULT)
+    .expect("the anvil's chunk is loaded");
 }
 
 /// Marks the slots a drag has passed over as hovered, so that the window
@@ -283,9 +417,13 @@ pub(crate) fn mark_dragged(frame: &mut UiFrame, slots: &[usize]) {
 mod tests {
   use super::*;
   use crate::screen_layout::ScreenLayout;
-  use haiku_content::{BlockKind, Content, ItemKind, RockKind};
+  use haiku_content::{
+    BlockKind, Content, ItemKind, RockKind, ToolKind, ToolMaterial,
+  };
   use haiku_core::Rng;
-  use haiku_items::{BlockEntities, ItemStack, Menu, PlayerInventory};
+  use haiku_items::{
+    plan_offer, BlockEntities, ItemStack, Menu, PlayerInventory,
+  };
 
   /// A Stonecutter menu whose input holds one stone, placed from the
   /// player's first hotbar slot by two clicks.
@@ -327,7 +465,8 @@ mod tests {
     let c = Content::get();
     let (mut menu, mut inv, mut e) = stonecutter_with_stone();
     let frame = stonecutter_frame(&menu, &inv);
-    let action = choose_click(&frame, first_button_centre(&frame));
+    let spot = first_button_centre(&frame);
+    let action = choose_click(&menu, &frame, spot);
     assert_eq!(action, Some(ClickAction::Choose { index: 0 }));
     let mut rng = Rng::new(0);
     let chosen = action.expect("the click on button zero chooses");
@@ -347,7 +486,7 @@ mod tests {
     let frame = stonecutter_frame(&menu, &inv);
     // Where the first recipe button would be, were there an input.
     let spot = (72 + 52 + 4, 18 + 18 + 4);
-    assert_eq!(choose_click(&frame, spot), None);
+    assert_eq!(choose_click(&menu, &frame, spot), None);
   }
 
   #[test]
@@ -356,6 +495,265 @@ mod tests {
     let frame = stonecutter_frame(&menu, &inv);
     // The output slot sits at (143, 33) in its window at (72, 18).
     let spot = (72 + 143 + 8, 18 + 33 + 8);
-    assert_eq!(choose_click(&frame, spot), None);
+    assert_eq!(choose_click(&menu, &frame, spot), None);
+  }
+
+  /// A table of 15 shelves with an iron sword in its item slot and `lapis`
+  /// Lapis Lazuli in its Lapis slot. The seed shows offer `slot`.
+  fn enchanting_table(
+    slot: u8,
+    lapis: u8,
+  ) -> (Menu, PlayerInventory, BlockEntities) {
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let seed = (0..10_000_u64)
+      .find(|&s| plan_offer(s, slot, sword, 15).is_some())
+      .expect("some seed shows the offer");
+    table_with_seed(seed, lapis)
+  }
+
+  /// A table of 15 shelves drawn from `seed`, with an iron sword in its
+  /// item slot and `lapis` Lapis Lazuli in its Lapis slot (R334).
+  fn table_with_seed(
+    seed: u64,
+    lapis: u8,
+  ) -> (Menu, PlayerInventory, BlockEntities) {
+    let c = Content::get();
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let mut inv = PlayerInventory::new();
+    *inv.slot_mut(0) = Some(ItemStack::of(sword, 1, c));
+    *inv.slot_mut(1) = Some(ItemStack::of(ItemKind::LapisLazuli, lapis, c));
+    let mut e = BlockEntities::new();
+    let mut menu = Menu::enchanting(15, seed);
+    let mut rng = Rng::new(0);
+    let placements = [(0, SlotRef::EnchantItem), (1, SlotRef::EnchantLapis)];
+    for (from, to) in placements {
+      let pick = ClickAction::Primary(SlotRef::Player(from));
+      menu.click(pick, &mut inv, &mut e, c, &mut rng);
+      menu.click(ClickAction::Primary(to), &mut inv, &mut e, c, &mut rng);
+    }
+    (menu, inv, e)
+  }
+
+  #[test]
+  fn r333_buying_offer_two_with_too_few_levels_changes_nothing() {
+    // [L3086] the player must have 2 levels and the offered level.
+    let c = Content::get();
+    let (mut menu, mut inv, mut e) = enchanting_table(2, 2);
+    let before = menu.clone();
+    let mut experience = Experience {
+      level: 1,
+      progress: 0.0,
+      total: 0,
+    };
+    let mut rng = Rng::new(0);
+    let bought = buy_enchant(
+      &mut menu,
+      &mut experience,
+      &mut inv,
+      &mut e,
+      c,
+      &mut rng,
+      2,
+    );
+    assert!(!bought, "one level is short of the requirement");
+    assert_eq!(menu, before, "the table is unchanged");
+    assert_eq!(experience.level, 1, "no level is spent");
+    let lapis = menu.stack(SlotRef::EnchantLapis, &inv, &e, c);
+    assert_eq!(lapis.map(|s| s.count), Some(2), "no lapis is spent");
+  }
+
+  #[test]
+  fn r333_buying_with_enough_levels_spends_n_levels_and_lapis() {
+    // [L3086] N levels and N lapis are spent; [L3091] the item takes the
+    // offer's enchantments.
+    let c = Content::get();
+    let (mut menu, mut inv, mut e) = enchanting_table(2, 2);
+    let plan = menu.enchant_offer(2).expect("offer 2 is shown");
+    let mut experience = Experience {
+      level: 30,
+      progress: 0.0,
+      total: 0,
+    };
+    let mut rng = Rng::new(0);
+    let bought = buy_enchant(
+      &mut menu,
+      &mut experience,
+      &mut inv,
+      &mut e,
+      c,
+      &mut rng,
+      2,
+    );
+    assert!(bought);
+    assert_eq!(experience.level, 28, "2 levels are spent");
+    let lapis = menu.stack(SlotRef::EnchantLapis, &inv, &e, c);
+    assert_eq!(lapis, None, "2 lapis are spent");
+    let held = menu.stack(SlotRef::EnchantItem, &inv, &e, c);
+    let held = held.expect("the item stays in its slot");
+    assert_eq!(held.enchants, plan.enchantments().to_vec());
+  }
+
+  #[test]
+  fn r333_buying_at_exactly_the_offered_level_is_allowed() {
+    // [L3086] the offered level is the requirement, and it is met at once.
+    let c = Content::get();
+    let (mut menu, mut inv, mut e) = enchanting_table(2, 2);
+    let plan = menu.enchant_offer(2).expect("offer 2 is shown");
+    let needed = plan.offered_level();
+    let mut experience = Experience {
+      level: needed,
+      progress: 0.0,
+      total: 0,
+    };
+    let mut rng = Rng::new(0);
+    let bought = buy_enchant(
+      &mut menu,
+      &mut experience,
+      &mut inv,
+      &mut e,
+      c,
+      &mut rng,
+      2,
+    );
+    assert!(bought, "the offered level {needed} meets the requirement");
+    assert_eq!(experience.level, needed - 2);
+  }
+
+  #[test]
+  fn r333_buying_without_enough_lapis_changes_nothing() {
+    // [L3086] offer 2 needs 2 lapis; the player has the levels.
+    let (mut menu, mut inv, mut e) = enchanting_table(2, 1);
+    let mut experience = Experience {
+      level: 30,
+      progress: 0.0,
+      total: 0,
+    };
+    let mut rng = Rng::new(0);
+    let c = Content::get();
+    let bought = buy_enchant(
+      &mut menu,
+      &mut experience,
+      &mut inv,
+      &mut e,
+      c,
+      &mut rng,
+      2,
+    );
+    assert!(!bought, "1 lapis is short of 2");
+    assert_eq!(experience.level, 30, "no level is spent");
+  }
+
+  #[test]
+  fn r333_buying_on_another_menu_is_refused() {
+    let c = Content::get();
+    let mut menu = Menu::stonecutter();
+    let mut inv = PlayerInventory::new();
+    let mut e = BlockEntities::new();
+    let mut experience = Experience {
+      level: 30,
+      progress: 0.0,
+      total: 0,
+    };
+    let mut rng = Rng::new(0);
+    let bought = buy_enchant(
+      &mut menu,
+      &mut experience,
+      &mut inv,
+      &mut e,
+      c,
+      &mut rng,
+      1,
+    );
+    assert!(!bought);
+    assert_eq!(experience.level, 30);
+  }
+
+  /// A frame of an Enchanting Table on a 320 by 240 canvas, out of a
+  /// world (R334).
+  fn table_frame(
+    menu: &Menu,
+    inv: &PlayerInventory,
+    e: &BlockEntities,
+  ) -> UiFrame {
+    let c = Content::get();
+    let layout = ScreenLayout::new((320, 240), (0, 0), true, 0.0);
+    layout.container(menu, inv, e, c)
+  }
+
+  /// The centre of the button at draw position `index` of `frame`.
+  fn button_centre(frame: &UiFrame, index: usize) -> (i32, i32) {
+    let found = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Button { rect, .. } => Some(*rect),
+        _ => None,
+      })
+      .nth(index);
+    let rect = found.expect("the frame has a button at that index");
+    (rect.x + rect.w / 2, rect.y + rect.h / 2)
+  }
+
+  #[test]
+  fn r334_a_click_on_an_offer_button_buys_that_offer() {
+    // [L5525] the three buttons are offers 1 to 3, from the top.
+    let (menu, inv, e) = enchanting_table(2, 2);
+    let frame = table_frame(&menu, &inv, &e);
+    for index in 0..3 {
+      let spot = button_centre(&frame, index);
+      let offer = u8::try_from(index + 1).expect("an offer fits a u8");
+      let action = choose_click(&menu, &frame, spot);
+      assert_eq!(action, Some(ClickAction::Enchant { offer }));
+    }
+  }
+
+  #[test]
+  fn r334_a_disabled_offer_button_is_no_choice() {
+    // With no item in the table every offer is blank, so its button is
+    // drawn disabled and a click on it chooses nothing (L3078).
+    let menu = Menu::enchanting(15, 1);
+    let inv = PlayerInventory::new();
+    let e = BlockEntities::new();
+    let frame = table_frame(&menu, &inv, &e);
+    let spot = button_centre(&frame, 0);
+    assert_eq!(choose_click(&menu, &frame, spot), None);
+  }
+
+  #[test]
+  fn r334_the_same_seed_gives_the_same_offers_before_a_purchase() {
+    // [L3079] the offers stay the same until the player enchants.
+    let (first, _, _) = table_with_seed(41, 3);
+    let (second, _, _) = table_with_seed(41, 3);
+    for slot in 1..=3_u8 {
+      let offer = first.enchant_offer(slot);
+      assert!(offer.is_some(), "offer {slot} shows");
+      assert_eq!(offer, second.enchant_offer(slot));
+    }
+    assert_eq!(first.enchant_seed(), second.enchant_seed());
+  }
+
+  #[test]
+  fn r334_a_purchase_moves_the_seed_the_next_offers_come_from() {
+    // [L3079] the seed changes when the player enchants.
+    let c = Content::get();
+    let (mut menu, mut inv, mut e) = enchanting_table(2, 2);
+    let before = menu.enchant_seed();
+    let mut experience = Experience {
+      level: 100,
+      progress: 0.0,
+      total: 0,
+    };
+    let mut rng = Rng::new(0);
+    let bought = buy_enchant(
+      &mut menu,
+      &mut experience,
+      &mut inv,
+      &mut e,
+      c,
+      &mut rng,
+      2,
+    );
+    assert!(bought, "offer 2 is bought with 2 Lapis and 2 levels");
+    assert_ne!(menu.enchant_seed(), before, "the purchase moves the seed");
   }
 }

@@ -106,6 +106,7 @@ fn step(p: &mut Player, w: &mut World) {
     target: None,
     entity_boxes: &[],
     rng: &mut rng,
+    enchant_seed: 0,
   };
   p.tick(&PlayerInput::default(), &mut ctx);
 }
@@ -722,7 +723,12 @@ fn spec_9_10_spectator_cannot_be_hurt() {
   // Spec 9.10: spectators cannot be hurt.
   let mut w = make_world();
   let mut p = spawn_at(FLOOR_TOP, GameMode::Spectator);
-  let out = p.hurt(&DamageSource::new(DamageType::Generic), 5.0, &mut w);
+  let out = p.hurt(
+    &DamageSource::new(DamageType::Generic),
+    5.0,
+    &mut w,
+    &mut haiku_core::Rng::new(0),
+  );
   assert_near(out.dealt as f64, 0.0);
   assert_near(p.health as f64, 20.0);
 }
@@ -801,7 +807,12 @@ fn spec_10_2_2_creative_takes_no_generic_damage() {
   // types.
   let mut w = make_world();
   let mut p = spawn_at(FLOOR_TOP, GameMode::Creative);
-  let out = p.hurt(&DamageSource::new(DamageType::Generic), 5.0, &mut w);
+  let out = p.hurt(
+    &DamageSource::new(DamageType::Generic),
+    5.0,
+    &mut w,
+    &mut haiku_core::Rng::new(0),
+  );
   assert_near(out.dealt as f64, 0.0);
   assert_near(p.health as f64, 20.0);
 }
@@ -813,7 +824,7 @@ fn spec_10_2_2_creative_takes_generic_kill() {
   let mut w = make_world();
   let mut p = spawn_at(FLOOR_TOP, GameMode::Creative);
   let src = DamageSource::new(DamageType::GenericKill);
-  let out = p.hurt(&src, 5.0, &mut w);
+  let out = p.hurt(&src, 5.0, &mut w, &mut haiku_core::Rng::new(0));
   assert!(out.dealt > 0.0, "GenericKill dealt {}", out.dealt);
 }
 
@@ -950,6 +961,7 @@ fn spec_4_1_1_holding_attack_breaks_the_block_in_view() {
       target: None,
       entity_boxes: &[],
       rng: &mut rng,
+      enchant_seed: 0,
     };
     p.tick(&held, &mut ctx);
   }

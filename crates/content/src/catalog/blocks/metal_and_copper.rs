@@ -1,11 +1,19 @@
-//! Spec 4.4.10 (L1714-L1720): expected rows 38.
+//! Spec 4.4.10 (L1714-L1720): expected rows 40.
 //!
 //! Kinds: IronBars (`Pane`, `PropertySpec::CONNECTED`), IronChain (`Chain`,
 //! `PropertySpec::CHAIN`), and for the 4 `CopperStage`s: `CopperBlock`,
 //! `CutCopper`, `CutCopperStairs`, `CutCopperSlab`, `ChiseledCopper`,
 //! `CopperGrate`, and `LightningRod` (3 / 6, stone tier (L1457)(L1718)),
-//! `CopperBars` and `CopperChain` (5 / 6, no tool marked). Waxed forms are
-//! DEFER (R36).
+//! `CopperBars` and `CopperChain` (5 / 6, no tool marked). R240 adds the
+//! `CopperBulb` for the 4 `CopperStage`s (3 / 6, stone tier, lit light 15,
+//! 12, 8, 4 by stage). Waxed forms are the `Waxed` flag (R421; the default
+//! 0 is APPROX, as the spec gives none). R243 adds the Anvil,
+//! the Chipped Anvil, and the Damaged Anvil (5 / 1200, pickaxe, falling,
+//! `BlockModel::Anvil` with a horizontal facing). R246 adds the Bell (5 / 5
+//! with any tool, an APPROX box, no facing, and no recipe). R258 adds the
+//! Beacon and the Conduit (3 / 3, light 15, APPROX pickaxe, full cube, and
+//! translucent with opacity 0). R373 adds the Iron Trapdoor (5 / 5, pickaxe,
+//! opened by power only, no recipe).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -72,6 +80,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720] Exposed Block of Copper 3 / 6, stone tier.
@@ -83,6 +92,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720] Weathered Block of Copper 3 / 6, stone tier.
@@ -94,6 +104,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720] Oxidized Block of Copper 3 / 6, stone tier.
@@ -105,6 +116,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720] Cut Copper 3 / 6, stone tier, drops itself.
@@ -115,6 +127,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720] Exposed Cut Copper 3 / 6, stone tier.
@@ -126,6 +139,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720] Weathered Cut Copper 3 / 6, stone tier.
@@ -137,6 +151,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720] Oxidized Cut Copper 3 / 6, stone tier.
@@ -148,6 +163,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1597][L1720] Cut Copper Stairs 3 / 6, stone tier.
@@ -158,7 +174,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     model: BlockModel::Stairs,
-    properties: PropertySpec::STAIRS,
+    properties: PropertySpec::COPPER_STAIRS,
     harvest_tier: HarvestTier::Stone,
     ..PICKAXE
   },
@@ -171,7 +187,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     model: BlockModel::Stairs,
-    properties: PropertySpec::STAIRS,
+    properties: PropertySpec::COPPER_STAIRS,
     harvest_tier: HarvestTier::Stone,
     ..PICKAXE
   },
@@ -184,7 +200,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     model: BlockModel::Stairs,
-    properties: PropertySpec::STAIRS,
+    properties: PropertySpec::COPPER_STAIRS,
     harvest_tier: HarvestTier::Stone,
     ..PICKAXE
   },
@@ -197,7 +213,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     model: BlockModel::Stairs,
-    properties: PropertySpec::STAIRS,
+    properties: PropertySpec::COPPER_STAIRS,
     harvest_tier: HarvestTier::Stone,
     ..PICKAXE
   },
@@ -209,7 +225,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     model: BlockModel::Slab,
-    properties: PropertySpec::SLAB,
+    properties: PropertySpec::COPPER_SLAB,
     loot: BlockLoot::Slab,
     harvest_tier: HarvestTier::Stone,
     ..PICKAXE
@@ -223,7 +239,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     model: BlockModel::Slab,
-    properties: PropertySpec::SLAB,
+    properties: PropertySpec::COPPER_SLAB,
     loot: BlockLoot::Slab,
     harvest_tier: HarvestTier::Stone,
     ..PICKAXE
@@ -237,7 +253,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     model: BlockModel::Slab,
-    properties: PropertySpec::SLAB,
+    properties: PropertySpec::COPPER_SLAB,
     loot: BlockLoot::Slab,
     harvest_tier: HarvestTier::Stone,
     ..PICKAXE
@@ -251,7 +267,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     model: BlockModel::Slab,
-    properties: PropertySpec::SLAB,
+    properties: PropertySpec::COPPER_SLAB,
     loot: BlockLoot::Slab,
     harvest_tier: HarvestTier::Stone,
     ..PICKAXE
@@ -264,6 +280,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720][L1457] Exposed Chiseled Copper 3 / 6, stone tier.
@@ -275,6 +292,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720][L1457] Weathered Chiseled Copper 3 / 6, stone tier.
@@ -286,6 +304,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1720][L1457] Oxidized Chiseled Copper 3 / 6, stone tier.
@@ -297,6 +316,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1457] Copper Grate 3 / 6, stone tier; see-through.
@@ -310,6 +330,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1457] Exposed Copper Grate 3 / 6, stone tier; see-through.
@@ -324,6 +345,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1457] Weathered Copper Grate 3 / 6, stone tier; see-through.
@@ -338,6 +360,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1457] Oxidized Copper Grate 3 / 6, stone tier; see-through.
@@ -352,6 +375,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    properties: PropertySpec::COPPER_WAXED,
     ..PICKAXE
   },
   // [L1718][L1557] Copper Bars 5 / 6; drops with any tool.
@@ -363,7 +387,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     requires_tool: false,
     model: BlockModel::Pane,
-    properties: PropertySpec::CONNECTED,
+    properties: PropertySpec::COPPER_CONNECTED,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -379,7 +403,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     requires_tool: false,
     model: BlockModel::Pane,
-    properties: PropertySpec::CONNECTED,
+    properties: PropertySpec::COPPER_CONNECTED,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -395,7 +419,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     requires_tool: false,
     model: BlockModel::Pane,
-    properties: PropertySpec::CONNECTED,
+    properties: PropertySpec::COPPER_CONNECTED,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -411,7 +435,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     requires_tool: false,
     model: BlockModel::Pane,
-    properties: PropertySpec::CONNECTED,
+    properties: PropertySpec::COPPER_CONNECTED,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -426,7 +450,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     requires_tool: false,
     model: BlockModel::Chain,
-    properties: PropertySpec::CHAIN,
+    properties: PropertySpec::COPPER_CHAIN,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -442,7 +466,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     requires_tool: false,
     model: BlockModel::Chain,
-    properties: PropertySpec::CHAIN,
+    properties: PropertySpec::COPPER_CHAIN,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -458,7 +482,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     requires_tool: false,
     model: BlockModel::Chain,
-    properties: PropertySpec::CHAIN,
+    properties: PropertySpec::COPPER_CHAIN,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -474,7 +498,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     requires_tool: false,
     model: BlockModel::Chain,
-    properties: PropertySpec::CHAIN,
+    properties: PropertySpec::COPPER_CHAIN,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -489,7 +513,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
     model: BlockModel::Rod,
-    properties: PropertySpec::ROD,
+    properties: PropertySpec::COPPER_ROD,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -505,7 +529,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
     model: BlockModel::Rod,
-    properties: PropertySpec::ROD,
+    properties: PropertySpec::COPPER_ROD,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -521,7 +545,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
     model: BlockModel::Rod,
-    properties: PropertySpec::ROD,
+    properties: PropertySpec::COPPER_ROD,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
@@ -537,10 +561,236 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 6.0,
     harvest_tier: HarvestTier::Stone,
     model: BlockModel::Rod,
-    properties: PropertySpec::ROD,
+    properties: PropertySpec::COPPER_ROD,
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    ..PICKAXE
+  },
+  // [L1718][L1457][L1725] Copper Bulb 3 / 6, stone tier (L1457). Lit light
+  // 15 while unweathered (L1725). Its lit and powered states are
+  // `PropertySpec::COPPER_BULB` (L1725, L2169), both defaulting to false
+  // (APPROX: the spec gives no default for either). Lit toggling on a
+  // rising signal (R305, `consumers.rs`) and the powered state are built;
+  // its lit picture is drawn, and its powered picture is not (a gap). The
+  // comparator reads 15 from it when lit (R305). Weathering is built
+  // (random_ticks). APPROX: a plain opaque cube with no
+  // drop rule, so it drops itself. Waxing is the Waxed flag (R421). The
+  // recipe is one row per stage (R422, building_recipes.rs).
+  BlockRow {
+    kind: BlockKind::CopperBulb(CopperStage::Unaffected),
+    name: "copper_bulb",
+    display_name: "Copper Bulb",
+    hardness: 3.0,
+    resistance: 6.0,
+    harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_BULB,
+    light: 15,
+    ..PICKAXE
+  },
+  // [L1718][L1457][L1728] Exposed Copper Bulb 3 / 6, stone tier. Lit light
+  // 12 (L1728). APPROX name (stage word added). Other APPROX values as the
+  // Copper Bulb (R240). The lit and powered defaults are false (APPROX).
+  BlockRow {
+    kind: BlockKind::CopperBulb(CopperStage::Exposed),
+    name: "exposed_copper_bulb",
+    display_name: "Exposed Copper Bulb",
+    hardness: 3.0,
+    resistance: 6.0,
+    harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_BULB,
+    light: 12,
+    ..PICKAXE
+  },
+  // [L1718][L1457][L1732] Weathered Copper Bulb 3 / 6, stone tier. Lit light
+  // 8 (L1732). APPROX name (stage word added). Other APPROX values as the
+  // Copper Bulb (R240). The lit and powered defaults are false (APPROX).
+  BlockRow {
+    kind: BlockKind::CopperBulb(CopperStage::Weathered),
+    name: "weathered_copper_bulb",
+    display_name: "Weathered Copper Bulb",
+    hardness: 3.0,
+    resistance: 6.0,
+    harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_BULB,
+    light: 8,
+    ..PICKAXE
+  },
+  // [L1718][L1457][L1735] Oxidized Copper Bulb 3 / 6, stone tier. Lit light
+  // 4 (L1735). APPROX name (stage word added). Other APPROX values as the
+  // Copper Bulb (R240). The lit and powered defaults are false (APPROX).
+  BlockRow {
+    kind: BlockKind::CopperBulb(CopperStage::Oxidized),
+    name: "oxidized_copper_bulb",
+    display_name: "Oxidized Copper Bulb",
+    hardness: 3.0,
+    resistance: 6.0,
+    harvest_tier: HarvestTier::Stone,
+    properties: PropertySpec::COPPER_BULB,
+    light: 4,
+    ..PICKAXE
+  },
+  // [L1716][L1504][L2432] Anvil 5 / 1200, pickaxe (L2432, L1782). Falls
+  // when unsupported (L1504, L1982) through the FALLS flag. APPROX:
+  // requires_tool true, as L1716 marks no tool but L2432 and L1782 list
+  // anvils under the pickaxe. No tier (L2424). APPROX: one drop (the plain
+  // drop rule, L1465, gives the block itself). APPROX: the SOLID flags, so
+  // spawnable and redstone conducting, as the spec names neither. APPROX:
+  // opacity 0 and light 0 (no light is listed, L1725), no flammability
+  // (none named, L2050), no waterlogged state (L1512 lists no anvil).
+  // APPROX: the shape is a base, a column, and a top, turned by the
+  // horizontal facing (`BlockModel::Anvil`, R243; L1564 gives only a slim
+  // shape). The facing is north by default (APPROX; L1524 names the
+  // horizontal form only). GAP: the immovable flag (L1476, L2265) has no
+  // StateFlags bit. GAP: the use damage (L3059) and the anvil menu (L2987),
+  // so an anvil never degrades. GAP: the landing damage and the landing
+  // degrade (L1997, L1999), since the falling entity is spawned with no
+  // hurt. GAP: the anvil sound (L6295). R243.
+  BlockRow {
+    kind: BlockKind::Anvil,
+    name: "anvil",
+    display_name: "Anvil",
+    hardness: 5.0,
+    resistance: 1200.0,
+    model: BlockModel::Anvil,
+    properties: PropertySpec::HORIZONTAL_FACING,
+    opacity: 0,
+    flags: StateFlags::SOLID.union(StateFlags::FALLS),
+    ..PICKAXE
+  },
+  // [L1716][L1504][L1982] Chipped Anvil 5 / 1200, as the Anvil (the spec
+  // gives one line for the three). APPROX: the Anvil's values and shape,
+  // and its own top file (R243). GAP: its damage progression (L3059,
+  // L1999) and its menu are not built. It has no recipe (L2853 names the
+  // Anvil only).
+  BlockRow {
+    kind: BlockKind::ChippedAnvil,
+    name: "chipped_anvil",
+    display_name: "Chipped Anvil",
+    hardness: 5.0,
+    resistance: 1200.0,
+    model: BlockModel::Anvil,
+    properties: PropertySpec::HORIZONTAL_FACING,
+    opacity: 0,
+    flags: StateFlags::SOLID.union(StateFlags::FALLS),
+    ..PICKAXE
+  },
+  // [L1716][L1504][L1982] Damaged Anvil 5 / 1200, as the Anvil (the spec
+  // gives one line for the three). APPROX: the Anvil's values and shape,
+  // and its own top file (R243). GAP: breaking it on a further damage
+  // (L3059, L1999) and the menu are not built. It has no recipe (L2853).
+  BlockRow {
+    kind: BlockKind::DamagedAnvil,
+    name: "damaged_anvil",
+    display_name: "Damaged Anvil",
+    hardness: 5.0,
+    resistance: 1200.0,
+    model: BlockModel::Anvil,
+    properties: PropertySpec::HORIZONTAL_FACING,
+    opacity: 0,
+    flags: StateFlags::SOLID.union(StateFlags::FALLS),
+    ..PICKAXE
+  },
+  // [L1716][L1814] Bell 5 / 5, any tool (L1716). Both values and the any
+  // tool mark are stated, and L1814 reads the bell as having no tool gate,
+  // so requires_tool is false. APPROX: the box shape (`BlockModel::Bell`,
+  // R246), as the spec gives no bell shape. APPROX: opacity 0, as a non-full
+  // model. APPROX: light 0 (none listed, L1725 to L1737), no flammability
+  // (L2050), and the SOLID flags, as the spec names neither. APPROX: no
+  // harvest tier, as L1457 to L1461 name no tier for it. APPROX: no facing,
+  // as the spec names none, and the stack size is the default. APPROX: a
+  // drop of itself by the plain rule (L1465). Its three textures are the
+  // pack's bell files (R246). It has no recipe: L2853 names no bell. GAP
+  // (R246): the attachment (floor, ceiling, single wall, double wall;
+  // L1536), so it is one centred box; the ringing when powered or hit
+  // (L2173, L4961); the push reaction (L2266); the bell body picture and its
+  // special model (L6110, L6177); and the sounds (L6276, L6295).
+  BlockRow {
+    kind: BlockKind::Bell,
+    name: "bell",
+    display_name: "Bell",
+    hardness: 5.0,
+    resistance: 5.0,
+    model: BlockModel::Bell,
+    opacity: 0,
+    ..BlockRow::SOLID
+  },
+  // [L1716][L1725] Beacon 3 / 3 (L1716), light 15 (L1725). APPROX: the
+  // pickaxe, any tier, since L1716 marks no tool and no tier, and the
+  // shared rule (L1572) says a pickaxe. APPROX: a full cube
+  // (`BlockModel::Cube`), as the spec gives no shape. APPROX: translucent
+  // (`Translucent`) with opacity 0, so its light is not blocked; L6045
+  // names the translucent layer for stained glass and ice, not the beacon.
+  // APPROX: the SOLID flags (solid, spawnable, and redstone conducting),
+  // as the spec names neither. APPROX: no flammability (L2050), and a
+  // plain drop of itself (L1572). The stack is 64 by the default rule
+  // (L2364). Its recipe is in building_recipes.rs (R258). GAP: the
+  // pyramid check and base (L1797), the beam (L6177), the menu and power
+  // choice (L1767, L5532), the status effects (L4957), and the sounds
+  // (L6345).
+  BlockRow {
+    kind: BlockKind::Beacon,
+    name: "beacon",
+    display_name: "Beacon",
+    hardness: 3.0,
+    resistance: 3.0,
+    model: BlockModel::Cube,
+    opacity: 0,
+    light: 15,
+    render_layer: RenderLayer::Translucent,
+    ..PICKAXE
+  },
+  // [L1716][L1725] Conduit 3 / 3 (L1716), light 15 (L1725). The same
+  // APPROX values and rules as the Beacon: the pickaxe, a full cube, and
+  // translucent with opacity 0, the SOLID flags, no flammability, and a
+  // plain drop of itself. Its recipe is in building_recipes.rs (R258).
+  // GAP: the frame check and activation (L1725 gives only the light), the
+  // Conduit Power effect (L4958), the attack on a target (L6279), the eye
+  // and wind pictures (L6177, so the pack's conduit.png is on every face,
+  // as the pack has no other conduit file), and the sounds (L6345).
+  BlockRow {
+    kind: BlockKind::Conduit,
+    name: "conduit",
+    display_name: "Conduit",
+    hardness: 3.0,
+    resistance: 3.0,
+    model: BlockModel::Cube,
+    opacity: 0,
+    light: 15,
+    render_layer: RenderLayer::Translucent,
+    ..PICKAXE
+  },
+  // [L1716][L1655][L1782] Iron Door 5 / 5. Pickaxe mineable (L2432), and
+  // any tool drops it (L1716 marks no tool). Opened only by power, never by
+  // a use (L1655; R372). APPROX: opacity 0, as a door panel is not an
+  // opaque cube. Its picture is built in (R372 gap). No recipe: L2834 names
+  // no iron door (gap, R372).
+  BlockRow {
+    kind: BlockKind::IronDoor,
+    name: "iron_door",
+    display_name: "Iron Door",
+    hardness: 5.0,
+    resistance: 5.0,
+    requires_tool: false,
+    model: BlockModel::Door,
+    properties: PropertySpec::DOOR,
+    opacity: 0,
+    ..PICKAXE
+  },
+  // [L1716][L1657][L2432] Iron Trapdoor 5 / 5. A pickaxe is needed (L1716),
+  // and it is mineable by pickaxe (L2432). Opened only by power, never by a
+  // use (L1657; R373). APPROX: opacity 0, as a trapdoor panel is not an
+  // opaque cube. Its picture is the pack's `iron_trapdoor.png`, bound by
+  // name. No recipe: L2834 names no iron trapdoor (gap, R373).
+  BlockRow {
+    kind: BlockKind::IronTrapdoor,
+    name: "iron_trapdoor",
+    display_name: "Iron Trapdoor",
+    hardness: 5.0,
+    resistance: 5.0,
+    model: BlockModel::Trapdoor,
+    properties: PropertySpec::TRAPDOOR,
+    opacity: 0,
     ..PICKAXE
   },
 ];
@@ -556,3 +806,148 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use crate::{
+    BlockKind, Content, CopperStage, HarvestTier, PropertyKey, RenderLayer,
+    StateFlags, ToolKind,
+  };
+
+  #[test]
+  fn r240_copper_bulb_gives_its_stage_light_only_while_lit() {
+    let content = Content::get();
+    let cases = [
+      (CopperStage::Unaffected, 15),
+      (CopperStage::Exposed, 12),
+      (CopperStage::Weathered, 8),
+      (CopperStage::Oxidized, 4),
+    ];
+    for (stage, light) in cases {
+      let kind = BlockKind::CopperBulb(stage);
+      let off = content.blocks.default_state(kind);
+      assert_eq!(content.blocks.value(off, PropertyKey::Lit), Some(0));
+      assert_eq!(content.blocks.info(off).emission, 0, "{stage:?} unlit");
+      let on = content.blocks.with_value(off, PropertyKey::Lit, 1);
+      assert_eq!(content.blocks.info(on).emission, light, "{stage:?} lit");
+    }
+  }
+
+  #[test]
+  fn r240_copper_bulb_is_a_stone_tier_pickaxe_cube_with_a_powered_flag() {
+    let content = Content::get();
+    let kind = BlockKind::CopperBulb(CopperStage::Exposed);
+    let id = content.blocks.id(kind);
+    let def = content.blocks.def(id);
+    assert_eq!((def.hardness, def.resistance), (3.0, 6.0));
+    assert_eq!(def.harvest_tier, HarvestTier::Stone);
+    assert!(def.requires_tool, "a pickaxe is needed (L1457)");
+    let off = content.blocks.default_state(kind);
+    assert_eq!(content.blocks.value(off, PropertyKey::Powered), Some(0));
+    let on = content.blocks.with_value(off, PropertyKey::Powered, 1);
+    assert_eq!(content.blocks.info(on).emission, 0, "powered is not lit");
+  }
+
+  #[test]
+  fn r421_every_copper_kind_carries_an_unset_wax_flag() {
+    let content = Content::get();
+    for stage in CopperStage::ALL {
+      let kinds = [
+        BlockKind::CopperBlock(stage),
+        BlockKind::CutCopper(stage),
+        BlockKind::CutCopperStairs(stage),
+        BlockKind::CutCopperSlab(stage),
+        BlockKind::ChiseledCopper(stage),
+        BlockKind::CopperGrate(stage),
+        BlockKind::CopperBars(stage),
+        BlockKind::CopperChain(stage),
+        BlockKind::LightningRod(stage),
+        BlockKind::CopperBulb(stage),
+        BlockKind::CopperLantern(stage),
+        BlockKind::CopperChest(stage),
+      ];
+      for kind in kinds {
+        let off = content.blocks.default_state(kind);
+        let flag = PropertyKey::Waxed;
+        assert_eq!(content.blocks.value(off, flag), Some(0), "{kind:?}");
+        let on = content.blocks.with_value(off, flag, 1);
+        assert_eq!(content.blocks.value(on, flag), Some(1), "{kind:?}");
+        assert_eq!(content.blocks.kind_of(on), kind, "waxing keeps it");
+      }
+    }
+  }
+
+  #[test]
+  fn r243_the_anvils_are_5_to_1200_pickaxe_blocks_that_fall() {
+    let content = Content::get();
+    let kinds = [
+      BlockKind::Anvil,
+      BlockKind::ChippedAnvil,
+      BlockKind::DamagedAnvil,
+    ];
+    for kind in kinds {
+      let def = content.blocks.def(content.blocks.id(kind));
+      assert_eq!((def.hardness, def.resistance), (5.0, 1200.0), "{kind:?}");
+      assert_eq!(def.mineable, Some(ToolKind::Pickaxe), "{kind:?}");
+      assert!(def.requires_tool, "{kind:?}: APPROX, a pickaxe is needed");
+      assert_eq!(def.harvest_tier, HarvestTier::None, "{kind:?} (L2424)");
+      let state = content.blocks.default_state(kind);
+      let info = content.blocks.info(state);
+      assert!(info.flags.contains(StateFlags::FALLS), "{kind:?} (L1504)");
+      assert_eq!(info.emission, 0, "{kind:?}: APPROX, no light listed");
+    }
+  }
+
+  #[test]
+  fn r243_an_anvil_faces_horizontally_and_is_not_a_full_cube() {
+    let content = Content::get();
+    let state = content.blocks.default_state(BlockKind::Anvil);
+    let facing = PropertyKey::HorizontalFacing;
+    assert_eq!(content.blocks.value(state, facing), Some(0), "north");
+    let info = content.blocks.info(state);
+    assert!(!info.flags.contains(StateFlags::FULL_CUBE), "a slim shape");
+    assert_eq!(info.opacity, 0, "APPROX: a non-full model");
+  }
+
+  #[test]
+  fn r246_a_bell_is_5_and_5_with_any_tool_and_no_facing() {
+    let content = Content::get();
+    let def = content.blocks.def(content.blocks.id(BlockKind::Bell));
+    assert_eq!((def.hardness, def.resistance), (5.0, 5.0), "L1716");
+    assert_eq!(def.mineable, None, "any tool (L1716)");
+    assert!(!def.requires_tool, "L1814 reads no tool gate");
+    let state = content.blocks.default_state(BlockKind::Bell);
+    assert_eq!(
+      content.blocks.value(state, PropertyKey::HorizontalFacing),
+      None
+    );
+    assert_eq!(content.blocks.value(state, PropertyKey::HopperFacing), None);
+  }
+
+  #[test]
+  fn r258_a_beacon_and_a_conduit_are_3_and_3_pickaxe_blocks_at_light_15() {
+    let content = Content::get();
+    for kind in [BlockKind::Beacon, BlockKind::Conduit] {
+      let def = content.blocks.def(content.blocks.id(kind));
+      let values = (def.hardness, def.resistance);
+      assert_eq!(values, (3.0, 3.0), "{kind:?} L1716");
+      assert_eq!(def.mineable, Some(ToolKind::Pickaxe), "{kind:?}: APPROX");
+      assert!(def.requires_tool, "{kind:?}: APPROX, a pickaxe is needed");
+      assert_eq!(def.harvest_tier, HarvestTier::None, "{kind:?}: APPROX");
+      let state = content.blocks.default_state(kind);
+      assert_eq!(content.blocks.info(state).emission, 15, "{kind:?} L1725");
+    }
+  }
+
+  #[test]
+  fn r258_a_beacon_and_a_conduit_are_translucent_full_cubes() {
+    let content = Content::get();
+    for kind in [BlockKind::Beacon, BlockKind::Conduit] {
+      let state = content.blocks.default_state(kind);
+      let info = content.blocks.info(state);
+      assert_eq!(info.render_layer, RenderLayer::Translucent, "{kind:?}");
+      assert!(info.flags.contains(StateFlags::FULL_CUBE), "{kind:?}");
+      assert_eq!(info.opacity, 0, "{kind:?}: APPROX, light passes");
+    }
+  }
+}

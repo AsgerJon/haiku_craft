@@ -7,10 +7,11 @@
 use haiku_content::{Content, CookingStation};
 use haiku_core::{text_width, Rgb};
 use haiku_items::{
-  BlockEntities, BlockEntity, Furnace, ItemStack, Menu, MenuKind,
-  PlayerInventory, SlotRef,
+  level_name, BlockEntities, BlockEntity, BrewingStand, Furnace, ItemStack,
+  Menu, MenuKind, PlayerInventory, SlotRef, TradeList, BREW_TICKS,
+  FUEL_USES_PER_POWDER,
 };
-use haiku_player::GameMode;
+use haiku_player::{GameMode, MainHand};
 use haiku_world::Difficulty;
 
 use crate::action::Action;
@@ -203,6 +204,19 @@ const WINDOW_BOTTOM: i32 = 25;
 /// The rows of one chest (L5521).
 const CHEST_ROWS: u8 = 3;
 
+/// Side of the 3 by 3 grid of a Dispenser, Dropper, or Crafter (L5522,
+/// L5523; R307).
+const GRID_BLOCK_SIDE: usize = 3;
+
+/// The left edge of that grid in its window, centred as the vanilla screen
+/// has it (APPROX, R307: the spec gives no position for it).
+const BLOCK_GRID_X: i32 = 62;
+
+/// The left edge of a Hopper's row of five slots in its window, centred
+/// as the vanilla screen has it (APPROX, R308: the spec gives no position
+/// for it, only the row of five, L5522).
+const HOPPER_X: i32 = 44;
+
 /// The slots in one row of a container, nine across (L5516).
 const ROW_SLOTS: usize = 9;
 
@@ -230,6 +244,122 @@ const STONECUT_ROWS: usize = 5;
 
 /// The gap from the recipe grid to the main inventory (R113).
 const STONECUT_GAP: i32 = 12;
+
+/// The enchant offer buttons of the Enchanting Table, one per offer
+/// (L5525, 7.9.2).
+const ENCHANT_OFFERS: usize = 3;
+
+/// The width of an enchant offer button: the window less a side gutter
+/// on each side (APPROX: the spec gives no size; own layout, R334).
+const ENCHANT_BUTTON_W: i32 = WINDOW_W - 2 * LEFT;
+
+/// The height of an enchant offer button, for three text lines (APPROX:
+/// own layout, R334).
+const ENCHANT_BUTTON_H: i32 = 30;
+
+/// The distance from the top of one enchant offer button to the next
+/// (APPROX: own layout, R334).
+const ENCHANT_BUTTON_PITCH: i32 = 32;
+
+/// The distance from the top of an offer button to its first text line
+/// (APPROX: own layout, R334).
+const ENCHANT_TEXT_TOP: i32 = 3;
+
+/// The distance between the text lines of an offer button (APPROX: own
+/// layout, R334).
+const ENCHANT_TEXT_PITCH: i32 = 9;
+
+/// The inset of the text from the left edge of an offer button (APPROX:
+/// own layout, R334).
+const ENCHANT_INSET: i32 = 4;
+
+/// The gap between the Enchanting Table's buttons, slots, and inventory
+/// (APPROX: own layout, R334).
+const ENCHANT_GAP: i32 = 6;
+
+/// Columns of the offer buttons of a Trading window. APPROX: the spec's
+/// list of seven rows with a scroll bar (L5539) is not built, so the
+/// offers form a grid of two columns, which shows all ten a villager can
+/// hold (R431).
+const TRADE_COLUMNS: usize = 2;
+
+/// Rows of the offer grid: five rows of two make the ten offers of a
+/// villager (L3127).
+const TRADE_ROWS: usize = 5;
+
+/// Gap between the two columns of offer buttons.
+const TRADE_GAP: i32 = 4;
+
+/// Width of one offer button: two across the window's inner width.
+const TRADE_BUTTON_W: i32 = (WINDOW_W - 2 * LEFT - TRADE_GAP) / 2;
+
+/// Height of one offer button, a slot tall.
+const TRADE_BUTTON_H: i32 = SLOT_PITCH;
+
+/// Distance from the top of one offer button to the next row's.
+const TRADE_PITCH: i32 = 19;
+
+/// Distance between two payment icons of one offer.
+const TRADE_PAY_STEP: i32 = 18;
+
+/// The top of the player's rows in a Trading window, under the offer grid.
+const TRADE_MAIN_TOP: i32 =
+  GRID_TOP + TRADE_PITCH * TRADE_ROWS as i32 + CHEST_GAP;
+
+/// The place of the Enchanting Table's item slot in its window, under the
+/// offer buttons (APPROX: own layout, R334). The Lapis slot sits one slot
+/// pitch to its right.
+const ENCHANT_SLOT_Y: i32 =
+  GRID_TOP + 2 * ENCHANT_BUTTON_PITCH + ENCHANT_BUTTON_H + ENCHANT_GAP;
+
+/// The top of the main inventory rows in the Enchanting Table window,
+/// under its slots (APPROX: own layout, R334).
+const ENCHANT_MAIN_TOP: i32 = ENCHANT_SLOT_Y + SLOT_PITCH + ENCHANT_GAP;
+
+/// The row of the Anvil's slots: the left and right inputs, then the
+/// result (APPROX: own layout, the spec gives no slot positions; R401).
+const ANVIL_SLOT_Y: i32 = 33;
+
+/// The Anvil's left input (APPROX, R401).
+const ANVIL_LEFT_X: i32 = 26;
+
+/// The Anvil's right input, two slots past the left (APPROX, R401).
+const ANVIL_RIGHT_X: i32 = ANVIL_LEFT_X + 2 * SLOT_PITCH;
+
+/// The Anvil's result, past its inputs (APPROX, R401).
+const ANVIL_RESULT_X: i32 = 124;
+
+/// The row of the Smithing Table's slots (APPROX: own layout, the spec
+/// gives no slot positions; R401).
+const SMITH_SLOT_Y: i32 = 48;
+
+/// The Smithing Table's template slot (APPROX, R401).
+const SMITH_TEMPLATE_X: i32 = LEFT;
+
+/// The Smithing Table's base slot (APPROX, R401).
+const SMITH_BASE_X: i32 = LEFT + SLOT_PITCH;
+
+/// The Smithing Table's addition slot (APPROX, R401).
+const SMITH_ADDITION_X: i32 = LEFT + 2 * SLOT_PITCH;
+
+/// The Smithing Table's result slot (APPROX, R401).
+const SMITH_RESULT_X: i32 = 98;
+
+/// The Grindstone's top and bottom inputs, and its result (APPROX: own
+/// layout, the spec gives no slot positions; R403).
+const GRIND_INPUT_X: i32 = 49;
+const GRIND_TOP_Y: i32 = 19;
+const GRIND_BOTTOM_Y: i32 = 40;
+const GRIND_RESULT_X: i32 = 129;
+const GRIND_RESULT_Y: i32 = 34;
+
+/// The Cartography Table's map and other inputs, and its result (APPROX:
+/// own layout, the spec gives no slot positions; R403).
+const CART_MAP_X: i32 = 15;
+const CART_MAP_Y: i32 = 15;
+const CART_OTHER_Y: i32 = 52;
+const CART_RESULT_X: i32 = 145;
+const CART_RESULT_Y: i32 = 33;
 
 /// The top of the armor column in the inventory (R113).
 const ARMOR_TOP: i32 = 8;
@@ -271,6 +401,29 @@ const FLAME_X: i32 = 56;
 
 /// The furnace flame place in its window (R113).
 const FLAME_Y: i32 = 36;
+
+/// The brewing stand's slot places in its window, the three bottles in
+/// slot order (R402). APPROX: the spec names the slots and gives no places.
+const BREW_BOTTLE_OFFSETS: [(i32, i32); 3] = [(56, 51), (79, 58), (102, 51)];
+
+/// The brewing stand's ingredient slot place in its window (R402). APPROX.
+const BREW_INGREDIENT_OFFSET: (i32, i32) = (79, 17);
+
+/// The brewing stand's fuel slot place in its window (R402). APPROX.
+const BREW_FUEL_OFFSET: (i32, i32) = (17, 17);
+
+/// The brewing progress bar's place in its window (R402). APPROX: a bar
+/// stands in for the spec's bubble animation, which is a gap.
+const BREW_BAR_X: i32 = 97;
+
+/// The brewing progress bar's top in its window (R402). APPROX.
+const BREW_BAR_Y: i32 = 18;
+
+/// The brewing fuel gauge's place in its window (R402). APPROX.
+const BREW_FUEL_X: i32 = 17;
+
+/// The brewing fuel gauge's top in its window (R402). APPROX.
+const BREW_FUEL_Y: i32 = 36;
 
 // --------------------------------------------------------------------------
 // Types
@@ -623,6 +776,25 @@ impl ScreenLayout {
     row += 1;
     let controls = self.column_rect(OPTIONS_TOP, row);
     self.button(&mut frame, controls, "Controls...", true);
+    row += 1;
+    let skin = self.column_rect(OPTIONS_TOP, row);
+    self.button(&mut frame, skin, "Skin...", true);
+    let done = self.button_row(self.canvas_h - FOOTER_Y, BUTTON_W, 1);
+    self.button(&mut frame, done[0], "Done", true);
+    frame
+  }
+
+  /// The Skin menu: the main hand button and the Done footer (R211).
+  ///
+  /// The button names the side the arm and held item are drawn on. The
+  /// layout is our own, R211, and reuses the Options column and footer.
+  pub fn skin(&self, settings: &Settings) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "Skin", TEXT, 1);
+    let hand = format!("Main Hand: {}", hand_label(settings.main_hand));
+    let hand_rect = self.column_rect(OPTIONS_TOP, 0);
+    self.button(&mut frame, hand_rect, &hand, true);
     let done = self.button_row(self.canvas_h - FOOTER_Y, BUTTON_W, 1);
     self.button(&mut frame, done[0], "Done", true);
     frame
@@ -818,6 +990,11 @@ impl ScreenLayout {
     if let Some(title) = container_title(kind) {
       self.label(&mut frame, x0 + LEFT, y0 + 6, title, TEXT, 1);
     }
+    if let Some(list) = menu.trade_list() {
+      let title = trade_title(list);
+      self.label(&mut frame, x0 + LEFT, y0 + 6, &title, TEXT, 1);
+      self.trade_buttons(&mut frame, (x0, y0), list, c);
+    }
     let mut hovered_name: Option<&str> = None;
     for slot in menu.slots() {
       let (dx, dy) = slot_offset(kind, slot);
@@ -825,7 +1002,7 @@ impl ScreenLayout {
       let stack = menu.stack(slot, inv, e, c);
       let item_rect = UiRect::new(x, y, ITEM_SIZE, ITEM_SIZE);
       let hovered = item_rect.contains(self.cursor_x, self.cursor_y);
-      if let Some(item) = stack.filter(|_| hovered) {
+      if let Some(item) = stack.as_ref().filter(|_| hovered) {
         hovered_name = Some(item.def(c).display_name);
       }
       frame.push(UiPrim::Slot {
@@ -849,6 +1026,22 @@ impl ScreenLayout {
         fraction: ratio(furnace.burn_left, furnace.burn_total),
       });
     }
+    if kind == MenuKind::BrewingStand {
+      let stand = brewing_of(menu, e);
+      frame.push(UiPrim::BrewProgress {
+        x: x0 + BREW_BAR_X,
+        y: y0 + BREW_BAR_Y,
+        fraction: ratio(stand.progress_ticks(), BREW_TICKS),
+      });
+      frame.push(UiPrim::BrewFuel {
+        x: x0 + BREW_FUEL_X,
+        y: y0 + BREW_FUEL_Y,
+        fraction: ratio(
+          u32::from(stand.fuel_uses),
+          u32::from(FUEL_USES_PER_POWDER),
+        ),
+      });
+    }
     if kind == MenuKind::Stonecutter {
       let input = menu.stack(SlotRef::StonecutterInput, inv, e, c);
       let chosen = menu.stonecut_choice();
@@ -859,6 +1052,9 @@ impl ScreenLayout {
         chosen,
         c,
       );
+    }
+    if kind == MenuKind::EnchantingTable {
+      self.enchant_buttons(&mut frame, (x0, y0), menu);
     }
     if kind == MenuKind::Inventory {
       let rect =
@@ -871,7 +1067,7 @@ impl ScreenLayout {
         look_y: (self.cursor_y - centre_y) as f32,
       });
     }
-    if let Some(held) = menu.cursor {
+    if let Some(held) = menu.cursor.clone() {
       let x = self.cursor_x - ITEM_SIZE / 2;
       let y = self.cursor_y - ITEM_SIZE / 2;
       frame.push(UiPrim::Item { x, y, stack: held });
@@ -921,6 +1117,97 @@ impl ScreenLayout {
       }
       let stack = ItemStack::new(option.result, option.count, c);
       frame.push(UiPrim::Item { x, y, stack });
+    }
+  }
+
+  /// The offer buttons of a Trading window at `origin`: one per offer, in
+  /// the order the villager lists them, two to a row (APPROX, see
+  /// `TRADE_COLUMNS`). Each shows the payment, an arrow, and the result
+  /// (L5539). A sold-out offer draws a disabled button and a red cross.
+  ///
+  /// # Panics
+  ///
+  /// When the villager holds more offers than the grid has cells.
+  fn trade_buttons(
+    &self,
+    frame: &mut UiFrame,
+    origin: (i32, i32),
+    list: &TradeList,
+    c: &Content,
+  ) {
+    let offers = list.offers();
+    assert!(
+      offers.len() <= TRADE_COLUMNS * TRADE_ROWS,
+      "{} offers have no room in the grid",
+      offers.len()
+    );
+    let (x0, y0) = origin;
+    for (index, offer) in offers.iter().enumerate() {
+      let column = (index % TRADE_COLUMNS) as i32;
+      let row = (index / TRADE_COLUMNS) as i32;
+      let left = x0 + LEFT + column * (TRADE_BUTTON_W + TRADE_GAP);
+      let top = y0 + GRID_TOP + row * TRADE_PITCH;
+      let rect = UiRect::new(left, top, TRADE_BUTTON_W, TRADE_BUTTON_H);
+      let sold_out = offer.sold_out();
+      self.button(frame, rect, "", !sold_out);
+      let y = rect.y + 1;
+      let mut x = rect.x + 1;
+      for (kind, count) in offer.payment(c) {
+        let stack = ItemStack::of(kind, count, c);
+        frame.push(UiPrim::Item { x, y, stack });
+        x += TRADE_PAY_STEP;
+      }
+      let (arrow, colour) = if sold_out {
+        ("X", CONFLICT)
+      } else {
+        ("->", TEXT)
+      };
+      self.label(frame, x + 2, rect.y + 5, arrow, colour, 1);
+      let (kind, count) = offer.trade().gives;
+      let stack = ItemStack::of(kind, count, c);
+      let result_x = rect.x + TRADE_BUTTON_W - ITEM_SIZE - 1;
+      frame.push(UiPrim::Item {
+        x: result_x,
+        y,
+        stack,
+      });
+    }
+  }
+
+  /// The offer buttons of an Enchanting Table window at `origin`: one per
+  /// offer, from the top (L5525). Each shows its clue, its level
+  /// requirement, and its cost (L3086, L3091). A blank offer draws a
+  /// disabled button with no text (L3078). The clue is plain text, since
+  /// the clue font is not built (L6181, R334).
+  fn enchant_buttons(
+    &self,
+    frame: &mut UiFrame,
+    origin: (i32, i32),
+    menu: &Menu,
+  ) {
+    let (x0, y0) = origin;
+    for index in 0..ENCHANT_OFFERS {
+      let top = y0 + GRID_TOP + index as i32 * ENCHANT_BUTTON_PITCH;
+      let rect =
+        UiRect::new(x0 + LEFT, top, ENCHANT_BUTTON_W, ENCHANT_BUTTON_H);
+      let slot = u8::try_from(index + 1).expect("an offer slot fits a u8");
+      let offer = menu.enchant_offer(slot);
+      self.button(frame, rect, "", offer.is_some());
+      let Some(plan) = offer else {
+        continue;
+      };
+      let (name, level) = plan.clue();
+      let lines = [
+        format!("{} {}", name.display_name(), level_text(level)),
+        format!("Level Requirement {}", plan.offered_level()),
+        cost_text(plan.slot()),
+      ];
+      for (line, text) in lines.iter().enumerate() {
+        let y =
+          rect.y + ENCHANT_TEXT_TOP + line as i32 * ENCHANT_TEXT_PITCH;
+        let color = if line == 0 { TEXT } else { MUTED };
+        self.label(frame, rect.x + ENCHANT_INSET, y, text, color, 1);
+      }
     }
   }
 
@@ -1147,9 +1434,18 @@ fn main_top(kind: MenuKind) -> i32 {
     MenuKind::Chest { rows } => {
       GRID_TOP + SLOT_PITCH * i32::from(rows) + CHEST_GAP
     }
+    MenuKind::Barrel | MenuKind::ShulkerBox => {
+      GRID_TOP + SLOT_PITCH * i32::from(CHEST_ROWS) + CHEST_GAP
+    }
+    MenuKind::Dispenser | MenuKind::Dropper | MenuKind::Crafter => {
+      GRID_TOP + SLOT_PITCH * GRID_BLOCK_SIDE as i32 + CHEST_GAP
+    }
+    MenuKind::Hopper => GRID_TOP + SLOT_PITCH + CHEST_GAP,
     MenuKind::Stonecutter => {
       GRID_TOP + SLOT_PITCH * STONECUT_ROWS as i32 + STONECUT_GAP
     }
+    MenuKind::EnchantingTable => ENCHANT_MAIN_TOP,
+    MenuKind::Trading => TRADE_MAIN_TOP,
     _ => MAIN_TOP,
   }
 }
@@ -1179,12 +1475,14 @@ fn hotbar_top(kind: MenuKind) -> i32 {
   main_top(kind) + HOTBAR_GAP
 }
 
-/// The title above a window of `kind`, or none for the inventory and
-/// for the Stonecutter, which L5531 gives no title.
+/// The title above a window of `kind`, or none for the inventory, for the
+/// Stonecutter, which L5531 gives no title, and for the Trading window,
+/// whose title comes from its villager (`trade_title`).
 fn container_title(kind: MenuKind) -> Option<&'static str> {
   match kind {
-    MenuKind::Inventory | MenuKind::Stonecutter => None,
+    MenuKind::Inventory | MenuKind::Stonecutter | MenuKind::Trading => None,
     MenuKind::Crafting => Some("Crafting"),
+    MenuKind::BrewingStand => Some("Brewing Stand"),
     MenuKind::Furnace(station) => Some(match station {
       CookingStation::Furnace => "Furnace",
       CookingStation::BlastFurnace => "Blast Furnace",
@@ -1195,7 +1493,44 @@ fn container_title(kind: MenuKind) -> Option<&'static str> {
     } else {
       "Chest"
     }),
+    MenuKind::Barrel => Some("Barrel"),
+    MenuKind::ShulkerBox => Some("Shulker Box"),
+    MenuKind::EnchantingTable => Some("Enchant"),
+    MenuKind::Dispenser => Some("Dispenser"),
+    MenuKind::Dropper => Some("Dropper"),
+    MenuKind::Crafter => Some("Crafter"),
+    MenuKind::Hopper => Some("Item Hopper"),
+    MenuKind::Anvil => Some("Repair & Name"),
+    MenuKind::SmithingTable => Some("Upgrade Gear"),
+    MenuKind::Grindstone => Some("Repair & Disenchant"),
+    MenuKind::CartographyTable => Some("Cartography Table"),
   }
+}
+
+/// The title of a Trading window: the profession, a dash, and the level
+/// name, as "Armorer - Novice" (L5539). The profession's name is its
+/// spec name, which the Debug form gives.
+fn trade_title(list: &TradeList) -> String {
+  format!("{:?} - {}", list.profession(), level_name(list.level()))
+}
+
+/// The level of a clue as a Roman numeral from I to X, and as digits
+/// above that (APPROX: the spec gives no numeral form; own text, R334).
+fn level_text(level: u8) -> String {
+  const NUMERALS: [&str; 10] =
+    ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+  match usize::from(level) {
+    1..=10 => NUMERALS[usize::from(level) - 1].to_string(),
+    _ => level.to_string(),
+  }
+}
+
+/// The cost of an offer in levels and in Lapis Lazuli, both `slot`
+/// (L3086). The singular is "1 level and 1 Lapis" (APPROX: the spec
+/// names "1 Enchantment Level" (L5525); the wording is own, R334).
+fn cost_text(slot: u8) -> String {
+  let plural = if slot == 1 { "" } else { "s" };
+  format!("{slot} level{plural} and {slot} Lapis")
 }
 
 /// The top left corner of the crafting grid in a window of `kind`, and
@@ -1255,6 +1590,22 @@ fn slot_offset(kind: MenuKind, slot: SlotRef) -> (i32, i32) {
       MenuKind::Crafting => (124, 35),
       _ => panic!("a menu of this kind has no crafting result"),
     },
+    SlotRef::Container { index, .. }
+      if matches!(
+        kind,
+        MenuKind::Dispenser | MenuKind::Dropper | MenuKind::Crafter
+      ) =>
+    {
+      let column = (index % GRID_BLOCK_SIDE) as i32;
+      let row = (index / GRID_BLOCK_SIDE) as i32;
+      (
+        BLOCK_GRID_X + column * SLOT_PITCH,
+        GRID_TOP + row * SLOT_PITCH,
+      )
+    }
+    SlotRef::Container { index, .. } if kind == MenuKind::Hopper => {
+      (HOPPER_X + index as i32 * SLOT_PITCH, GRID_TOP)
+    }
     SlotRef::Container { target, index } => {
       let rows = target * usize::from(CHEST_ROWS) + index / ROW_SLOTS;
       let column = (index % ROW_SLOTS) as i32;
@@ -1266,8 +1617,43 @@ fn slot_offset(kind: MenuKind, slot: SlotRef) -> (i32, i32) {
     SlotRef::FurnaceInput => (56, 17),
     SlotRef::FurnaceFuel => (56, 53),
     SlotRef::FurnaceOutput => (116, 35),
+    SlotRef::BrewBottle(index) => BREW_BOTTLE_OFFSETS[index],
+    SlotRef::BrewIngredient => BREW_INGREDIENT_OFFSET,
+    SlotRef::BrewFuel => BREW_FUEL_OFFSET,
     SlotRef::StonecutterInput => (STONECUT_INPUT_X, STONECUT_INPUT_Y),
     SlotRef::StonecutterOutput => (STONECUT_OUTPUT_X, STONECUT_OUTPUT_Y),
+    SlotRef::EnchantItem => (LEFT, ENCHANT_SLOT_Y),
+    SlotRef::EnchantLapis => (LEFT + SLOT_PITCH, ENCHANT_SLOT_Y),
+    SlotRef::AnvilLeft => (ANVIL_LEFT_X, ANVIL_SLOT_Y),
+    SlotRef::AnvilRight => (ANVIL_RIGHT_X, ANVIL_SLOT_Y),
+    SlotRef::AnvilResult => (ANVIL_RESULT_X, ANVIL_SLOT_Y),
+    SlotRef::SmithTemplate => (SMITH_TEMPLATE_X, SMITH_SLOT_Y),
+    SlotRef::SmithBase => (SMITH_BASE_X, SMITH_SLOT_Y),
+    SlotRef::SmithAddition => (SMITH_ADDITION_X, SMITH_SLOT_Y),
+    SlotRef::SmithResult => (SMITH_RESULT_X, SMITH_SLOT_Y),
+    SlotRef::GrindTop => (GRIND_INPUT_X, GRIND_TOP_Y),
+    SlotRef::GrindBottom => (GRIND_INPUT_X, GRIND_BOTTOM_Y),
+    SlotRef::GrindResult => (GRIND_RESULT_X, GRIND_RESULT_Y),
+    SlotRef::CartMap => (CART_MAP_X, CART_MAP_Y),
+    SlotRef::CartOther => (CART_MAP_X, CART_OTHER_Y),
+    SlotRef::CartResult => (CART_RESULT_X, CART_RESULT_Y),
+  }
+}
+
+/// The brewing stand block entity behind a brewing stand menu (R402).
+///
+/// # Panics
+///
+/// When the menu has no block or its block holds no brewing stand.
+fn brewing_of<'e>(menu: &Menu, e: &'e BlockEntities) -> &'e BrewingStand {
+  let pos = menu
+    .targets
+    .first()
+    .copied()
+    .expect("a brewing stand menu names its block");
+  match e.get(pos) {
+    Some(BlockEntity::BrewingStand(stand)) => stand,
+    _ => panic!("a brewing stand menu needs its brewing stand entity"),
   }
 }
 
@@ -1318,6 +1704,14 @@ fn mode_label(mode: GameMode) -> &'static str {
   }
 }
 
+/// The name of a main hand as the Skin menu shows it (R211).
+fn hand_label(hand: MainHand) -> &'static str {
+  match hand {
+    MainHand::Right => "Right",
+    MainHand::Left => "Left",
+  }
+}
+
 /// The name of a difficulty as the screens show it.
 fn difficulty_label(difficulty: Difficulty) -> &'static str {
   match difficulty {
@@ -1344,7 +1738,9 @@ fn on_off(flag: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::{BlockKind, ItemKind, RockKind};
+  use haiku_content::Profession;
+  use haiku_core::EntityId;
+  use haiku_content::{BlockKind, ItemKind, RockKind, ToolKind, ToolMaterial};
   use haiku_core::{BlockPos, Rng};
   use haiku_items::{ClickAction, Container};
 
@@ -1572,7 +1968,7 @@ mod tests {
     let pos = BlockPos::new(0, 0, 0);
     let mut e = BlockEntities::new();
     let furnace = Furnace::new(CookingStation::Furnace);
-    e.insert(pos, BlockEntity::Furnace(furnace));
+    e.insert(pos, BlockEntity::Furnace(Box::new(furnace)));
     let menu = Menu::furnace(CookingStation::Furnace, pos);
     let inv = PlayerInventory::new();
     let frame = layout().container(&menu, &inv, &e, content);
@@ -1672,7 +2068,7 @@ mod tests {
       .prims
       .iter()
       .filter_map(|prim| match prim {
-        UiPrim::Item { stack, .. } => Some(*stack),
+        UiPrim::Item { stack, .. } => Some(stack.clone()),
         _ => None,
       })
       .collect();
@@ -1752,5 +2148,284 @@ mod tests {
     let (x0, y0) = stonecutter_origin();
     let inner = (x0 + STONECUT_GRID_X + SLOT_PITCH + 1, y0 + GRID_TOP + 1);
     assert_eq!((highlights[0].x, highlights[0].y), inner);
+  }
+
+  /// An Enchanting Table with an iron sword in its item slot, moved there
+  /// from the player's first hotbar slot, and 15 shelves counted.
+  fn enchanting_with_sword() -> (Menu, PlayerInventory, BlockEntities) {
+    let c = Content::get();
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let mut inv = PlayerInventory::new();
+    *inv.slot_mut(0) = Some(ItemStack::of(sword, 1, c));
+    let mut e = BlockEntities::new();
+    let mut menu = Menu::enchanting(15, 1);
+    let mut rng = Rng::new(0);
+    let pick = ClickAction::Primary(SlotRef::Player(0));
+    menu.click(pick, &mut inv, &mut e, c, &mut rng);
+    let place = ClickAction::Primary(SlotRef::EnchantItem);
+    menu.click(place, &mut inv, &mut e, c, &mut rng);
+    (menu, inv, e)
+  }
+
+  /// The top left corner of an Enchanting Table window on a 320 by 240
+  /// canvas.
+  fn enchant_origin() -> (i32, i32) {
+    let x0 = (320 - WINDOW_W) / 2;
+    let y0 = (240 - window_height(MenuKind::EnchantingTable)) / 2;
+    (x0, y0)
+  }
+
+  /// The text of every label of `frame`, in draw order.
+  fn label_texts(frame: &UiFrame) -> Vec<String> {
+    frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Label { text, .. } => Some(text.clone()),
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn r334_the_three_enchant_buttons_lie_inside_the_window() {
+    let c = Content::get();
+    let (menu, inv, e) = enchanting_with_sword();
+    let frame = layout().container(&menu, &inv, &e, c);
+    let rects = button_rects(&frame);
+    assert_eq!(rects.len(), ENCHANT_OFFERS);
+    let (x0, y0) = enchant_origin();
+    let height = window_height(MenuKind::EnchantingTable);
+    for rect in rects {
+      assert!(
+        rect.x >= x0 && rect.x + rect.w <= x0 + WINDOW_W,
+        "a button lies across the window's edge"
+      );
+      assert!(
+        rect.y >= y0 && rect.y + rect.h <= y0 + height,
+        "a button lies past the window's top or bottom"
+      );
+    }
+  }
+
+  #[test]
+  fn r334_enchant_buttons_stack_from_the_top_of_the_window() {
+    let c = Content::get();
+    let (menu, inv, e) = enchanting_with_sword();
+    let frame = layout().container(&menu, &inv, &e, c);
+    let rects = button_rects(&frame);
+    let (x0, y0) = enchant_origin();
+    let first = (x0 + LEFT, y0 + GRID_TOP);
+    assert_eq!((rects[0].x, rects[0].y), first);
+    let second = (first.0, first.1 + ENCHANT_BUTTON_PITCH);
+    assert_eq!((rects[1].x, rects[1].y), second);
+    let third = (first.0, first.1 + 2 * ENCHANT_BUTTON_PITCH);
+    assert_eq!((rects[2].x, rects[2].y), third);
+  }
+
+  #[test]
+  fn r334_the_item_and_lapis_slots_sit_under_the_buttons() {
+    let c = Content::get();
+    let (menu, inv, e) = enchanting_with_sword();
+    let frame = layout().container(&menu, &inv, &e, c);
+    let slots: Vec<(i32, i32)> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Slot { x, y, .. } => Some((*x, *y)),
+        _ => None,
+      })
+      .collect();
+    let (x0, y0) = enchant_origin();
+    let item = (x0 + LEFT, y0 + ENCHANT_SLOT_Y);
+    assert_eq!(slots[0], item, "the item slot is first");
+    let lapis = (x0 + LEFT + SLOT_PITCH, y0 + ENCHANT_SLOT_Y);
+    assert_eq!(slots[1], lapis, "the Lapis slot is second");
+  }
+
+  #[test]
+  fn r334_the_enchanting_table_window_fits_the_smallest_canvas() {
+    assert!(window_height(MenuKind::EnchantingTable) <= MIN_CANVAS_H);
+  }
+
+  #[test]
+  fn r334_a_blank_table_draws_three_disabled_buttons_and_no_offer_text() {
+    let c = Content::get();
+    let menu = Menu::enchanting(15, 1);
+    let inv = PlayerInventory::new();
+    let e = BlockEntities::new();
+    let frame = layout().container(&menu, &inv, &e, c);
+    let drawn = buttons(&frame);
+    assert_eq!(drawn.len(), ENCHANT_OFFERS);
+    assert!(
+      drawn.iter().all(|(_, enabled)| !enabled),
+      "a blank offer is disabled"
+    );
+    let titles = vec!["Enchant".to_string()];
+    assert_eq!(label_texts(&frame), titles, "only the title is drawn");
+  }
+
+  #[test]
+  fn r334_each_offer_shows_its_clue_its_requirement_and_its_cost() {
+    let c = Content::get();
+    let (menu, inv, e) = enchanting_with_sword();
+    let frame = layout().container(&menu, &inv, &e, c);
+    let drawn = buttons(&frame);
+    assert!(drawn.iter().all(|(_, enabled)| *enabled), "all are shown");
+    let texts = label_texts(&frame);
+    for slot in 1..=3_u8 {
+      let plan = menu.enchant_offer(slot).expect("an offer is shown");
+      let (name, level) = plan.clue();
+      let clue = format!("{} {}", name.display_name(), level_text(level));
+      assert!(texts.contains(&clue), "offer {slot} shows its clue");
+      let level_line = format!("Level Requirement {}", plan.offered_level());
+      assert!(texts.contains(&level_line), "offer {slot} shows its level");
+      let cost = cost_text(slot);
+      assert!(texts.contains(&cost), "offer {slot} shows its cost");
+    }
+  }
+
+  #[test]
+  fn r334_levels_read_as_numerals_and_the_cost_names_both_stacks() {
+    assert_eq!(level_text(1), "I");
+    assert_eq!(level_text(4), "IV");
+    assert_eq!(level_text(10), "X");
+    assert_eq!(level_text(11), "11");
+    assert_eq!(cost_text(1), "1 level and 1 Lapis");
+    assert_eq!(cost_text(3), "3 levels and 3 Lapis");
+  }
+
+  /// The Options screen opens the Skin menu, which names the default
+  /// main hand (R211, own test).
+  #[test]
+  fn r211_options_has_skin_and_skin_names_the_right_hand() {
+    let settings = Settings::defaults();
+    let options = layout().options(&settings, None, 4);
+    assert!(enabled(&options, "Skin..."));
+    let skin = layout().skin(&settings);
+    assert!(enabled(&skin, "Main Hand: Right"));
+  }
+
+  #[test]
+  fn r308_a_hopper_window_puts_its_five_slots_in_one_row() {
+    let row: Vec<(i32, i32)> = (0..5)
+      .map(|index| {
+        let slot = SlotRef::Container { target: 0, index };
+        slot_offset(MenuKind::Hopper, slot)
+      })
+      .collect();
+    let ys: Vec<i32> = row.iter().map(|&(_, y)| y).collect();
+    assert!(ys.iter().all(|&y| y == ys[0]), "one row");
+    for pair in row.windows(2) {
+      assert_eq!(pair[1].0 - pair[0].0, SLOT_PITCH, "18 apart");
+    }
+    assert_eq!(row[0].0, HOPPER_X);
+    let title = container_title(MenuKind::Hopper);
+    assert_eq!(title, Some("Item Hopper"), "L5522");
+    assert!(main_top(MenuKind::Hopper) < main_top(MenuKind::Crafter));
+  }
+
+  #[test]
+  fn r402_the_brewing_stand_screen_is_titled_and_has_two_gauges() {
+    // [L5516] The title is the block name; [L5520] lists the screen.
+    let content = Content::get();
+    let title = container_title(MenuKind::BrewingStand);
+    assert_eq!(title, Some("Brewing Stand"));
+    let pos = BlockPos::new(0, 0, 0);
+    let mut e = BlockEntities::new();
+    let mut stand = BrewingStand::new();
+    stand.fuel_uses = FUEL_USES_PER_POWDER / 2;
+    e.insert(pos, BlockEntity::BrewingStand(Box::new(stand)));
+    let menu = Menu::brewing_stand(pos);
+    let inv = PlayerInventory::new();
+    let frame = layout().container(&menu, &inv, &e, content);
+    let fuel = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::BrewFuel { fraction, .. } => Some(*fraction),
+      _ => None,
+    });
+    assert_eq!(fuel, Some(0.5), "half the fuel uses are left");
+    let bar = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::BrewProgress { fraction, .. } => Some(*fraction),
+      _ => None,
+    });
+    assert_eq!(bar, Some(0.0), "no brew runs");
+    let drawn = label_texts(&frame).iter().any(|t| t == "Brewing Stand");
+    assert!(drawn, "the screen draws its title");
+    let slots = frame
+      .prims
+      .iter()
+      .filter(|p| matches!(p, UiPrim::Slot { .. }))
+      .count();
+    assert_eq!(slots, 5 + 36, "three bottles, reagent, fuel, and 36");
+  }
+
+  #[test]
+  fn r400_each_furnace_screen_is_titled_with_its_block_name() {
+    // [L5516] Titles come from the block name; [L5520] lists the three.
+    let content = Content::get();
+    let stations = [
+      (CookingStation::Furnace, "Furnace"),
+      (CookingStation::BlastFurnace, "Blast Furnace"),
+      (CookingStation::Smoker, "Smoker"),
+    ];
+    for (station, name) in stations {
+      let title = container_title(MenuKind::Furnace(station));
+      assert_eq!(title, Some(name), "{station:?} title");
+      let pos = BlockPos::new(0, 0, 0);
+      let mut e = BlockEntities::new();
+      let furnace = Furnace::new(station);
+      e.insert(pos, BlockEntity::Furnace(Box::new(furnace)));
+      let menu = Menu::furnace(station, pos);
+      let inv = PlayerInventory::new();
+      let frame = layout().container(&menu, &inv, &e, content);
+      let drawn = label_texts(&frame).iter().any(|t| t.as_str() == name);
+      assert!(drawn, "{station:?} draws its title");
+    }
+  }
+
+  /// A Trading window of a villager of `profession`, with its offers drawn.
+  fn trading(
+    profession: Profession,
+  ) -> (Menu, PlayerInventory, BlockEntities) {
+    let list = TradeList::new(profession, &mut Rng::new(5));
+    let menu = Menu::trading(EntityId(1), list);
+    (menu, PlayerInventory::new(), BlockEntities::new())
+  }
+
+  #[test]
+  fn r431_the_trading_window_fits_the_canvas() {
+    // [L5539] The offer grid and the player rows fit the 240 canvas.
+    assert!(window_height(MenuKind::Trading) <= MIN_CANVAS_H);
+    assert!(main_top(MenuKind::Trading) > GRID_TOP, "rows under the grid");
+  }
+
+  #[test]
+  fn r431_the_trading_title_names_the_profession_and_level() {
+    // [L5539] "(profession) - (level name)".
+    let list = TradeList::new(Profession::Armorer, &mut Rng::new(5));
+    assert_eq!(trade_title(&list), "Armorer - Novice");
+  }
+
+  #[test]
+  fn r431_each_offer_has_one_button_in_the_villager_order() {
+    // [L5539] One button per offer, so a click's index is the offer's.
+    let (menu, inv, e) = trading(Profession::Armorer);
+    let frame = layout().container(&menu, &inv, &e, Content::get());
+    let offers = menu.trade_list().expect("a trading menu").offers();
+    assert_eq!(buttons(&frame).len(), offers.len());
+  }
+
+  #[test]
+  fn r431_a_trade_button_click_is_the_offers_index() {
+    // [L5539] The first button of the grid is offer 0, and the one to its
+    // right is offer 1, so a click there buys offer 1.
+    let (menu, inv, e) = trading(Profession::Armorer);
+    let frame = layout().container(&menu, &inv, &e, Content::get());
+    let x0 = (320 - WINDOW_W) / 2;
+    let y0 = (240 - window_height(MenuKind::Trading)) / 2;
+    let top = y0 + GRID_TOP + 2;
+    assert_eq!(frame.button_at(x0 + LEFT + 2, top), Some(0));
+    let right = x0 + LEFT + TRADE_BUTTON_W + TRADE_GAP + 2;
+    assert_eq!(frame.button_at(right, top), Some(1));
   }
 }

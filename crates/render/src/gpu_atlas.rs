@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::texture_atlas::TextureAtlas;
+use crate::texture_atlas::{TextureAtlas, TILE_SIDE};
 use crate::texture_id::TextureId;
 
 // --------------------------------------------------------------------------
@@ -23,6 +23,8 @@ const TILE_WORDS: usize = 4;
 /// the tile sits and whether its biome tint applies.
 #[derive(Debug)]
 pub(crate) struct GpuAtlas {
+  /// The sheet itself, kept so that animated tiles can be written (R254).
+  texture: wgpu::Texture,
   /// The view the terrain shader binds.
   view: wgpu::TextureView,
   /// The tile records, `TILE_WORDS` words each, read as `array<vec4<u32>>`.
@@ -105,7 +107,63 @@ impl GpuAtlas {
     if !record_bytes.is_empty() {
       queue.write_buffer(&tiles, 0, &record_bytes);
     }
-    GpuAtlas { view, tiles }
+    GpuAtlas {
+      texture,
+      view,
+      tiles,
+    }
+  }
+
+  /// Rewrites the tiles `tiles` of the sheet from `atlas`, for the tiles
+  /// that change over time, such as the Nether Portal (R254).
+  pub(crate) fn write_tiles(
+    &self,
+    queue: &wgpu::Queue,
+    atlas: &TextureAtlas,
+    tiles: &[TextureId],
+  ) {
+    let width = atlas.width() as usize;
+    let pixels = atlas.pixels();
+    for &id in tiles {
+      let (ox, oy) = atlas.tile_origin(id);
+      let texels = (TILE_SIDE * TILE_SIDE) as usize;
+      let mut bytes = Vec::with_capacity(texels * 4);
+      for y in 0..TILE_SIDE {
+        for x in 0..TILE_SIDE {
+          let at = (oy + y) as usize * width + (ox + x) as usize;
+          let argb = pixels[at];
+          bytes.extend_from_slice(&[
+            (argb >> 16) as u8,
+            (argb >> 8) as u8,
+            argb as u8,
+            (argb >> 24) as u8,
+          ]);
+        }
+      }
+      queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+          texture: &self.texture,
+          mip_level: 0,
+          origin: wgpu::Origin3d {
+            x: ox,
+            y: oy,
+            z: 0,
+          },
+          aspect: wgpu::TextureAspect::All,
+        },
+        &bytes,
+        wgpu::TexelCopyBufferLayout {
+          offset: 0,
+          bytes_per_row: Some(TILE_SIDE * 4),
+          rows_per_image: Some(TILE_SIDE),
+        },
+        wgpu::Extent3d {
+          width: TILE_SIDE,
+          height: TILE_SIDE,
+          depth_or_array_layers: 1,
+        },
+      );
+    }
   }
 
   /// The texture view the terrain shader reads.

@@ -1,13 +1,15 @@
 //! Spec 4.4.3, 5.13.2, 5.13.3, 5.13.5 (L1603-L1612)(L2314-L2331): expected
-//! rows 22.
+//! rows 28.
 //!
-//! Kinds: GrassBlock, Mycelium, Podzol, Dirt, CoarseDirt, DirtPath,
-//! Farmland, Mud, PackedMud, MuddyMangroveRoots, Sand, RedSand, Gravel,
-//! Clay, SoulSand, SnowLayer, SnowBlock, PowderSnow, Ice, PackedIce,
-//! BlueIce, FrostedIce. DirtPath, Farmland, FrostedIce, and PowderSnow have
-//! no item (`item_stack: None`; the Powder Snow Bucket places it). Soul Sand
-//! and Mud use `CollisionRule::Height(14)`, Powder Snow
-//! `CollisionRule::Empty` (L1560).
+//! Kinds: GrassBlock, Mycelium, Podzol, Dirt, CoarseDirt, RootedDirt,
+//! DirtPath, Farmland, Mud, PackedMud, MuddyMangroveRoots, Sand, RedSand,
+//! Gravel, SuspiciousSand, SuspiciousGravel, Clay, SoulSand, SoulSoil,
+//! SnowLayer, SnowBlock, PowderSnow, Ice, PackedIce, BlueIce, FrostedIce,
+//! HoneyBlock, SlimeBlock. DirtPath, Farmland,
+//! FrostedIce, and PowderSnow have no item (`item_stack: None`; the Powder
+//! Snow Bucket places it). Soul Sand and Mud use
+//! `CollisionRule::Height(14)`, Honey Block `CollisionRule::Height(15)`,
+//! Powder Snow `CollisionRule::Empty` (L1560).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -89,6 +91,18 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     kind: BlockKind::CoarseDirt,
     name: "coarse_dirt",
     display_name: "Coarse Dirt",
+    hardness: 0.5,
+    resistance: 0.5,
+    mineable: Some(ToolKind::Shovel),
+    ..BlockRow::SOLID
+  },
+  // [L1606][L1781] Rooted Dirt 0.5 / 0.5, shovel tag (L1781), drops
+  // itself. NOT IMPLEMENTED: the Hanging Roots drop of its tool
+  // conversion (L1794).
+  BlockRow {
+    kind: BlockKind::RootedDirt,
+    name: "rooted_dirt",
+    display_name: "Rooted Dirt",
     hardness: 0.5,
     resistance: 0.5,
     mineable: Some(ToolKind::Shovel),
@@ -201,6 +215,48 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     flags: StateFlags::SOLID.union(StateFlags::FALLS),
     ..BlockRow::SOLID
   },
+  // [L1609][L1781][L1504][L1982] Suspicious Sand 0.25: shovel (L1781),
+  // falls, no loot (L1609). Gap: the dusted property (0 to 3, L1520,
+  // L1609) is not built, so stage 0 is used for all states, and its
+  // file is the look (APPROX, R241). Brushing (L2453) is not built.
+  // APPROX resistance 0.25: only the hardness is stated.
+  // APPROX requires_tool false: the spec gives no harvest rule, and the
+  // block drops nothing, so no tool is gated. APPROX item_stack None: the
+  // spec names no item, and the block comes from worldgen (L878, L1322)
+  // and brushing. APPROX model Cube, light 0, opacity 15, and flags SOLID
+  // (solid, spawnable, redstone conducting): the spec states no shape,
+  // light, or flags. Gaps: brushing and its loot, the dusted stages, the
+  // sounds (L6295), and the sand tag (L1788, "sand 3") names no members.
+  BlockRow {
+    kind: BlockKind::SuspiciousSand,
+    name: "suspicious_sand",
+    display_name: "Suspicious Sand",
+    hardness: 0.25,
+    resistance: 0.25,
+    mineable: Some(ToolKind::Shovel),
+    loot: BlockLoot::Nothing,
+    item_stack: None,
+    flags: StateFlags::SOLID.union(StateFlags::FALLS),
+    ..BlockRow::SOLID
+  },
+  // [L1609][L1781][L1504][L1982] Suspicious Gravel 0.25: as Suspicious
+  // Sand (R241). Gap: the dusted property (0 to 3, L1520, L1609) is not
+  // built, so stage 0 is used for all states, and its file is the look
+  // (APPROX). The same APPROX values apply: resistance 0.25, requires_tool
+  // false, no item, a Cube with light 0, opacity 15, and SOLID flags.
+  // Gaps as for Suspicious Sand.
+  BlockRow {
+    kind: BlockKind::SuspiciousGravel,
+    name: "suspicious_gravel",
+    display_name: "Suspicious Gravel",
+    hardness: 0.25,
+    resistance: 0.25,
+    mineable: Some(ToolKind::Shovel),
+    loot: BlockLoot::Nothing,
+    item_stack: None,
+    flags: StateFlags::SOLID.union(StateFlags::FALLS),
+    ..BlockRow::SOLID
+  },
   // [L1609][L1781] Clay 0.6, drops 4 Clay Balls.
   // APPROX: resistance taken as 0.6 (spec gives hardness only).
   BlockRow {
@@ -228,6 +284,18 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     mineable: Some(ToolKind::Shovel),
     speed_factor: 0.4,
     collision: CollisionRule::Height(14),
+    ..BlockRow::SOLID
+  },
+  // [L1610][L1781] Soul Soil 0.5, shovel (L1781), a soul speed block
+  // (L1610) with no slow factor. APPROX: resistance 0.5 (only the
+  // hardness is stated). Soul Fire (L2012) is not built.
+  BlockRow {
+    kind: BlockKind::SoulSoil,
+    name: "soul_soil",
+    display_name: "Soul Soil",
+    hardness: 0.5,
+    resistance: 0.5,
+    mineable: Some(ToolKind::Shovel),
     ..BlockRow::SOLID
   },
   // [L1611][L1781][L1792] Snow 0.1 / 0.1, shovel, 1 to 8 layers.
@@ -341,6 +409,36 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     loot: BlockLoot::Nothing,
     item_stack: None,
     render_layer: RenderLayer::Translucent,
+    ..BlockRow::SOLID
+  },
+  // [L1610][L1936][L1940] Honey Block: speed 0.4, jump 0.5, landing fall
+  // damage 0.2. Collision 15 high (L1560). Stickiness (L2268) is not in
+  // the row. APPROX: hardness and resistance 0 (the spec gives neither),
+  // and the 1 pixel inset of its hitbox is not modelled.
+  BlockRow {
+    kind: BlockKind::HoneyBlock,
+    name: "honey_block",
+    display_name: "Honey Block",
+    hardness: 0.0,
+    resistance: 0.0,
+    speed_factor: 0.4,
+    jump_factor: 0.5,
+    fall_damage_factor: 0.2,
+    collision: CollisionRule::Height(15),
+    ..BlockRow::SOLID
+  },
+  // [L1610][L1935][L1940] Slime Block: friction 0.8, bounce 1, no fall
+  // damage. Stickiness (L2268) is not in the row. APPROX: hardness and
+  // resistance 0 (the spec gives neither).
+  BlockRow {
+    kind: BlockKind::SlimeBlock,
+    name: "slime_block",
+    display_name: "Slime Block",
+    hardness: 0.0,
+    resistance: 0.0,
+    friction: 0.8,
+    bounce: 1.0,
+    fall_damage_factor: 0.0,
     ..BlockRow::SOLID
   },
 ];

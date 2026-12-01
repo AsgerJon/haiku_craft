@@ -14,7 +14,7 @@
 
 /// A weathering stage of the copper family (L1718).
 ///
-/// Waxed forms are DEFER (R36).
+/// Waxed forms are the `Waxed` flag of each kind, not stages (R421).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CopperStage {
   /// Plain copper, the first stage (L1718).

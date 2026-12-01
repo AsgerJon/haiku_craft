@@ -5,7 +5,8 @@
 // --------------------------------------------------------------------------
 
 use haiku_core::{
-  BinReader, BinWriter, BlockPos, Codec, CodecError, VersionInfo,
+  BinReader, BinWriter, BlockPos, Codec, CodecError, DimensionId,
+  VersionInfo,
 };
 use haiku_player::GameMode;
 use haiku_world::{Clock, Difficulty, GameRules, Weather};
@@ -55,6 +56,13 @@ pub struct LevelData {
   pub last_played_ms: u64,
   /// Every version that has opened this world, oldest first.
   pub version_history: Vec<VersionEntry>,
+  /// The dimension the player is in (R249). A level written before
+  /// R249 has none and reads as the Overworld.
+  pub dimension: DimensionId,
+  /// The Nether Portals travel knows, by dimension and the corner of
+  /// their opening: the game's registered portal markers (Spec 1.3.5
+  /// (L157), R249). A level written before R249 reads as none.
+  pub portals: Vec<(DimensionId, BlockPos)>,
 }
 
 // --------------------------------------------------------------------------
@@ -100,6 +108,13 @@ impl Codec for LevelData {
     for entry in &self.version_history {
       encode_version(entry, w);
     }
+    // R249 fields, last so that an older level reads without them.
+    Codec::encode(&self.dimension, w);
+    w.u32(portal_count(self.portals.len()));
+    for (dimension, corner) in &self.portals {
+      Codec::encode(dimension, w);
+      Codec::encode(corner, w);
+    }
   }
 
   fn decode(r: &mut BinReader<'_>) -> Result<LevelData, CodecError> {
@@ -125,6 +140,15 @@ impl Codec for LevelData {
     for _ in 0..r.u32()? {
       version_history.push(decode_version(r)?);
     }
+    let mut dimension = DimensionId::Overworld;
+    let mut portals = Vec::new();
+    if r.remaining() > 0 {
+      dimension = <DimensionId as Codec>::decode(r)?;
+      for _ in 0..r.u32()? {
+        let at = <DimensionId as Codec>::decode(r)?;
+        portals.push((at, <BlockPos as Codec>::decode(r)?));
+      }
+    }
     Ok(LevelData {
       world_name,
       seed,
@@ -140,6 +164,8 @@ impl Codec for LevelData {
       rules,
       last_played_ms,
       version_history,
+      dimension,
+      portals,
     })
   }
 }
@@ -164,6 +190,15 @@ fn decode_version(
     stable: r.bool()?,
     data_version: r.u32()?,
   })
+}
+
+/// A count of portals as the `u32` the record stores.
+///
+/// # Panics
+///
+/// When `n` does not fit in a `u32`.
+fn portal_count(n: usize) -> u32 {
+  u32::try_from(n).expect("a level knows fewer than 2^32 portals")
 }
 
 /// A count of history entries as the `u32` the record stores.
@@ -207,7 +242,29 @@ mod tests {
         stable: true,
         data_version: 5_023,
       }],
+      dimension: DimensionId::Nether,
+      portals: vec![
+        (DimensionId::Overworld, BlockPos::new(1, 70, 2)),
+        (DimensionId::Nether, BlockPos::new(0, 40, 0)),
+      ],
     }
+  }
+
+  #[test]
+  fn r249_a_level_without_the_dimension_fields_reads_as_the_overworld() {
+    let mut level = sample();
+    level.dimension = DimensionId::Overworld;
+    level.portals.clear();
+    let mut w = BinWriter::new();
+    Codec::encode(&level, &mut w);
+    let mut bytes = w.into_bytes();
+    // An older level ends before the R249 fields: a dimension byte and a
+    // zero portal count.
+    bytes.truncate(bytes.len() - 5);
+    let mut r = BinReader::new(&bytes);
+    let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    assert_eq!(back, level);
   }
 
   #[test]

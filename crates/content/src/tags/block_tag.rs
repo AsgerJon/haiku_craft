@@ -73,6 +73,10 @@ pub enum BlockTag {
   WoolCarpets,
   /// Beds (L1788).
   Beds,
+  /// Candles, the plain one and the 16 dyed (L1788, L1709). R235.
+  Candles,
+  /// Shulker boxes, the plain one and the 16 dyed (L1788, L1712). R237.
+  ShulkerBoxes,
   /// Fences (L1788).
   Fences,
   /// Fence gates (L1788).
@@ -99,7 +103,7 @@ pub enum BlockTag {
 
 impl BlockTag {
   /// Every member in declaration order.
-  pub const ALL: [BlockTag; 36] = [
+  pub const ALL: [BlockTag; 38] = [
     BlockTag::MineablePickaxe,
     BlockTag::MineableAxe,
     BlockTag::MineableShovel,
@@ -127,6 +131,8 @@ impl BlockTag {
     BlockTag::Wool,
     BlockTag::WoolCarpets,
     BlockTag::Beds,
+    BlockTag::Candles,
+    BlockTag::ShulkerBoxes,
     BlockTag::Fences,
     BlockTag::FenceGates,
     BlockTag::Walls,

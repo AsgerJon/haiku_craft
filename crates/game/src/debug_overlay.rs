@@ -91,6 +91,7 @@ impl DebugOverlay {
     left.push(format!("Speed {speed:.2} blocks/s"));
     let biome = world.biome(block).map(|b| b.name());
     left.push(format!("Biome {}", describe(biome)));
+    left.push(format!("Dimension {}", session.dimension().display_name()));
     left.push(format!(
       "Light block {} sky {}",
       describe(world.block_light(block)),
