@@ -264,8 +264,9 @@ pub(crate) const TECHNICAL_AND_FLUIDS: &[BlockRow] = &[
   },
   // [L2146][L2202][L1779][L2433][L1751] Daylight Detector (R306): a full
   // cube, as no shape is given (APPROX), mined with an axe (L1779, L2433)
-  // and no tool required, as the Chest. APPROX: hardness and resistance
-  // 0.5, the Target's values (L1751 gives no value for it). APPROX: light
+  // and no tool required, as the Chest. APPROX: resistance 0.5, the
+  // Target's value (L1751 gives no value for it). APPROX: light
+  // CSV (textures/minecraft_mining_data.csv): hardness 0.2.
   // 0 and opacity opaque (the spec gives neither), and a drop of itself
   // (no drop rule is given). Not flammable (L2036 names no detector). Its
   // output is read by redstone.rs and daylight.rs (R306), and its pictures
@@ -274,7 +275,8 @@ pub(crate) const TECHNICAL_AND_FLUIDS: &[BlockRow] = &[
     kind: BlockKind::DaylightDetector,
     name: "daylight_detector",
     display_name: "Daylight Detector",
-    hardness: 0.5,
+    // CSV (textures/minecraft_mining_data.csv): hardness 0.2.
+    hardness: 0.2,
     resistance: 0.5,
     mineable: Some(ToolKind::Axe),
     properties: PropertySpec::DAYLIGHT_DETECTOR,
@@ -340,6 +342,8 @@ pub(crate) const TECHNICAL_AND_FLUIDS: &[BlockRow] = &[
     loot: BlockLoot::Nothing,
     flags: StateFlags::NONE,
     item_stack: None,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L2216][L2217][L1751][L1565] Tripwire (R311): a thin string with no

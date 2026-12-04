@@ -94,6 +94,31 @@ pub(crate) fn create_pipeline(
   })
 }
 
+/// Parses and validates the WGSL `source`, as a device does when it
+/// builds the shader module, and returns the module. It needs no GPU, so
+/// the tests of every shader run it on any machine.
+///
+/// # Panics
+///
+/// When `source` does not parse or is not valid, with the error text
+/// under the name `label`.
+#[cfg(test)]
+pub(crate) fn validated_wgsl(
+  label: &str,
+  source: &str,
+) -> wgpu::naga::Module {
+  use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+  let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(
+    |err| panic!("{label} does not parse: {}", err.emit_to_string(source)),
+  );
+  let mut validator =
+    Validator::new(ValidationFlags::all(), Capabilities::empty());
+  if let Err(err) = validator.validate(&module) {
+    panic!("{label} is not valid: {err:?}");
+  }
+  module
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------

@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use haiku_content::{
-  BlockKind, BlockModel, Content, CopperStage, ItemId, PropertyKey, RockKind,
-  WoodType,
+  BlockKind, BlockModel, Content, CopperStage, CropKind, ItemId, MobKind,
+  PropertyKey, RockKind, WoodType,
 };
 
 use crate::pack_image::PackImage;
@@ -42,6 +42,40 @@ const CHEST_FOLDER: &str = "assets/minecraft/textures/entity/chest";
 /// The pack folder of the decorated pot's pictures (R253). They are entity
 /// pictures, not block files, so the loader reads them from here.
 const POT_FOLDER: &str = "assets/minecraft/textures/entity/decorated_pot";
+
+/// The pack folder of the mob pictures (R436). Each mob's file is a path
+/// under it, as `MOB_SKINS` gives.
+const MOB_FOLDER: &str = "assets/minecraft/textures/entity";
+
+/// The picture each roster mob takes from `MOB_FOLDER`, as `(mob, path)`
+/// pairs (R436, APPROX). The spec gives one picture per variant (13.4.1)
+/// but names no file, so each choice is ours: the adult temperate picture
+/// of the pig, cow, and chicken, the brown horse, the brown rabbit (R440),
+/// the tabby cat, the red fox (R441), the armadillo (R442), the brown
+/// llama (R444), and the plain picture of the rest. A mob whose file the
+/// pack lacks keeps its solid colour. The camel folder is in the pack too,
+/// so the camel takes its adult picture (R445, APPROX). The wither skeleton
+/// takes its own picture from the skeleton folder (four-creatures spec
+/// 8.1; R511: until then it took the skeleton's).
+const MOB_SKINS: [(MobKind, &str); 17] = [
+  (MobKind::Pig, "pig/pig_temperate.png"),
+  (MobKind::Cow, "cow/cow_temperate.png"),
+  (MobKind::Sheep, "sheep/sheep.png"),
+  (MobKind::Chicken, "chicken/chicken_temperate.png"),
+  (MobKind::Zombie, "zombie/zombie.png"),
+  (MobKind::Skeleton, "skeleton/skeleton.png"),
+  (MobKind::Creeper, "creeper/creeper.png"),
+  (MobKind::WitherSkeleton, "skeleton/wither_skeleton.png"),
+  (MobKind::Villager, "villager/villager.png"),
+  (MobKind::Wolf, "wolf/wolf.png"),
+  (MobKind::Cat, "cat/cat_tabby.png"),
+  (MobKind::Horse, "horse/horse_brown.png"),
+  (MobKind::Rabbit, "rabbit/rabbit_brown.png"),
+  (MobKind::Fox, "fox/fox.png"),
+  (MobKind::Armadillo, "armadillo/armadillo.png"),
+  (MobKind::Llama, "llama/llama_brown.png"),
+  (MobKind::Camel, "camel/camel.png"),
+];
 
 /// The chest sheet each chest kind cuts its tiles from, as `(kind, file
 /// name in CHEST_FOLDER)`. Each sheet is the 64 by 64 UV picture of the
@@ -435,8 +469,13 @@ pub struct TexturePack {
   item_unmatched: Vec<String>,
   /// The 256 texels of each destroy stage, from 0 to 9 (R155).
   destroy: TexelTable,
+  /// The stage pictures of each crop, by `CropKind::ALL` index, with one
+  /// slot per stage from 0 to the crop's `max_age` (R468).
+  crops: Vec<TexelTable>,
   /// The interface pictures the stack gives, by `UiSprite` index (R195).
   ui: Vec<Option<PackImage>>,
+  /// The skin picture of each roster mob, by `MobKind` index (R436).
+  mobs: Vec<Option<PackImage>>,
 }
 
 // --------------------------------------------------------------------------
@@ -444,9 +483,9 @@ pub struct TexturePack {
 // --------------------------------------------------------------------------
 
 impl TexturePack {
-  /// Reads the resource pack stack `stack` for the blocks, items, and
-  /// interface pictures of `content`. Each file comes from the first pack
-  /// of the stack that has it (R195).
+  /// Reads the resource pack stack `stack` for the blocks, items,
+  /// interface pictures, and mob skins of `content`. Each file comes from
+  /// the first pack of the stack that has it (R195, R436).
   ///
   /// # Errors
   ///
@@ -459,6 +498,7 @@ impl TexturePack {
     let (blocks, items) = read_pack_files(stack)?;
     let mut pack = TexturePack::from_files(content, blocks, items)?;
     pack.ui = read_ui(stack)?;
+    pack.mobs = read_mobs(stack)?;
     pack.bake_chest(content, stack)?;
     pack.bake_decorated_pot(content, stack)?;
     Ok(pack)
@@ -534,7 +574,7 @@ impl TexturePack {
     };
     let sheet = decode_image(&file, &bytes)?;
     let side = sheet.width();
-    if sheet.height() != side || side % CHEST_SHEET_SIDE != 0 {
+    if sheet.height() != side || !side.is_multiple_of(CHEST_SHEET_SIDE) {
       return Err(TexturePackError::Shape {
         file,
         width: sheet.width(),
@@ -575,10 +615,12 @@ impl TexturePack {
     items: PackFiles,
   ) -> Result<TexturePack, TexturePackError> {
     let destroy = destroy_stages(&blocks)?;
+    let (crops, crop_names) = crop_stages(&blocks)?;
     let (tiles, unmatched) = block_tiles(content, blocks)?;
     let unmatched = unmatched
       .into_iter()
       .filter(|name| destroy_stage_index(name).is_none())
+      .filter(|name| !crop_names.contains(name))
       .collect();
     let (sprites, item_unmatched) = item_sprites(content, items)?;
     Ok(TexturePack {
@@ -587,7 +629,9 @@ impl TexturePack {
       sprites,
       item_unmatched,
       destroy,
+      crops,
       ui: vec![None; UiSprite::ALL.len()],
+      mobs: vec![None; MobKind::ALL.len()],
     })
   }
 
@@ -600,6 +644,17 @@ impl TexturePack {
   /// The interface pictures by `UiSprite` index, for the atlas.
   pub(crate) fn ui_images(&self) -> &[Option<PackImage>] {
     &self.ui
+  }
+
+  /// The skin picture of `kind`, at its own size, or None when the pack
+  /// has no picture for it (R436).
+  pub fn mob_skin(&self, kind: MobKind) -> Option<&PackImage> {
+    self.mobs[mob_index(kind)].as_ref()
+  }
+
+  /// The number of roster mobs the pack gives a skin picture (R436).
+  pub fn mob_skins_applied(&self) -> usize {
+    self.mobs.iter().flatten().count()
   }
 
   /// The number of interface pictures the stack gives.
@@ -618,6 +673,27 @@ impl TexturePack {
     self.destroy.iter().flatten().count()
   }
 
+  /// The 256 texels of the picture of `kind` at `stage`, as 0xAARRGGBB,
+  /// or None when the pack has no picture for that stage (R468).
+  ///
+  /// # Panics
+  ///
+  /// When `stage` is past the last stage of `kind`.
+  pub(crate) fn crop_stage(
+    &self,
+    kind: CropKind,
+    stage: u8,
+  ) -> Option<&[u32]> {
+    let index = CropKind::ALL
+      .iter()
+      .position(|other| *other == kind)
+      .expect("every crop is in CropKind::ALL");
+    let table = &self.crops[index];
+    let stage = usize::from(stage);
+    assert!(stage < table.len(), "{kind:?} has no stage {stage}");
+    table[stage].as_deref()
+  }
+
   /// The 256 texels that replace tile `index`, as 0xAARRGGBB, or None
   /// when the pack has no texture for that tile.
   pub fn tile(&self, index: usize) -> Option<&[u32]> {
@@ -630,9 +706,16 @@ impl TexturePack {
     self.sprites.get(item.0 as usize).and_then(Option::as_deref)
   }
 
-  /// The number of tiles the pack replaces.
+  /// The number of tiles the pack replaces, the crop pictures included
+  /// (R468).
   pub fn applied(&self) -> usize {
-    self.tiles.iter().filter(|tile| tile.is_some()).count()
+    let blocks = self.tiles.iter().filter(|tile| tile.is_some()).count();
+    let crops: usize = self
+      .crops
+      .iter()
+      .map(|table| table.iter().flatten().count())
+      .sum();
+    blocks + crops
   }
 
   /// The number of items the pack gives a sprite.
@@ -675,6 +758,40 @@ fn read_ui(
     images.push(image);
   }
   Ok(images)
+}
+
+/// The skin pictures of the roster mobs in the stack `stack`, by `MobKind`
+/// index, each the file that `MOB_SKINS` names under `MOB_FOLDER`, from the
+/// first pack of the stack that has it (R436).
+///
+/// # Errors
+///
+/// `Io` when a read fails, and the decode errors of a picture the loader
+/// cannot read.
+fn read_mobs(
+  stack: &ResourcePackStack,
+) -> Result<Vec<Option<PackImage>>, TexturePackError> {
+  let mut images = vec![None; MobKind::ALL.len()];
+  for (kind, path) in MOB_SKINS {
+    let file = format!("{MOB_FOLDER}/{path}");
+    images[mob_index(kind)] = match layer_file(stack, &file)? {
+      Some(bytes) => Some(decode_image(&file, &bytes)?),
+      None => None,
+    };
+  }
+  Ok(images)
+}
+
+/// The position of `kind` in `MobKind::ALL`, which indexes the mob skins.
+///
+/// # Panics
+///
+/// When `kind` is missing from `MobKind::ALL`, which holds every kind.
+fn mob_index(kind: MobKind) -> usize {
+  MobKind::ALL
+    .iter()
+    .position(|&mob| mob == kind)
+    .expect("every mob kind is in MobKind::ALL")
 }
 
 /// The file stem of the block `name`: its own name, or the stem that
@@ -1170,9 +1287,12 @@ fn quartz_ends_are_top(kind: BlockKind) -> bool {
 /// wall is made of its rock (R187). A Chipped or Damaged Anvil takes the
 /// Anvil's side file, as the pack has none of its own (APPROX, R243). A
 /// Candle Cake takes the Cake's side and bottom files, as its top is the
-/// candle's (APPROX, R260).
+/// candle's (APPROX, R260). A waxed copper door or trapdoor takes its
+/// unwaxed kind's files, as the pack has no waxed picture (APPROX, R423).
 fn texture_base(kind: BlockKind) -> Option<BlockKind> {
   match kind {
+    BlockKind::WaxedCopperDoor(s) => Some(BlockKind::CopperDoor(s)),
+    BlockKind::WaxedCopperTrapdoor(s) => Some(BlockKind::CopperTrapdoor(s)),
     BlockKind::RockStairs(r)
     | BlockKind::RockSlab(r)
     | BlockKind::RockWall(r) => Some(BlockKind::Rock(r)),
@@ -1256,6 +1376,56 @@ fn destroy_stages(
     }
   }
   Ok(stages)
+}
+
+/// The pack file name of stage `stage` of `kind`, such as
+/// `wheat_stage3.png` (R468).
+fn crop_stage_file(kind: CropKind, stage: usize) -> String {
+  format!("{}_stage{stage}.png", kind.name())
+}
+
+/// The stage pictures of each crop, by `CropKind::ALL` index, and the
+/// names of the files they read (R468).
+///
+/// A crop's files are `<name>_stage<n>.png` for n from 0 up to the first
+/// missing number. A crop with `files` pictures and `stages` stages (L1689,
+/// L1687) shows picture `s * files / stages` at stage `s`, so the pictures
+/// go over the stages in order (APPROX: the spec names no picture files,
+/// and the Faithful pack has fewer pictures than stages for Carrots,
+/// Potatoes, and Nether Wart). A crop with no picture has no stage.
+///
+/// # Errors
+///
+/// `Png`, `Colour`, or `Shape` for a stage file the loader cannot read.
+fn crop_stages(
+  files: &PackFiles,
+) -> Result<(Vec<TexelTable>, BTreeSet<String>), TexturePackError> {
+  let bytes_of: BTreeMap<&str, &[u8]> = files
+    .iter()
+    .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+    .collect();
+  let mut tables = Vec::with_capacity(CropKind::ALL.len());
+  let mut named = BTreeSet::new();
+  for kind in CropKind::ALL {
+    let mut pictures: Vec<Vec<u32>> = Vec::new();
+    loop {
+      let name = crop_stage_file(kind, pictures.len());
+      let Some(bytes) = bytes_of.get(name.as_str()) else {
+        break;
+      };
+      pictures.push(decode_tile(&name, bytes)?);
+      named.insert(name);
+    }
+    let stages = usize::from(kind.max_age()) + 1;
+    let table: TexelTable = (0..stages)
+      .map(|stage| {
+        (!pictures.is_empty())
+          .then(|| pictures[stage * pictures.len() / stages].clone())
+      })
+      .collect();
+    tables.push(table);
+  }
+  Ok((tables, named))
 }
 
 /// The pack file name of the item `name`: its own name, or the stem that
@@ -2143,6 +2313,208 @@ mod tests {
     assert!(all_texels(pack.tile(tile + ROLE_BOTTOM), RED), "the bottom");
   }
 
+  /// A pack folder `name` in the temp directory, with a 4 by 2 picture of
+  /// each `(path, colour)` pair under `MOB_FOLDER`.
+  fn mob_pack(name: &str, pictures: &[(&str, u32)]) -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_mob_pack_{}_{name}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    for (relative, colour) in pictures {
+      let file = dir.join(MOB_FOLDER).join(relative);
+      fs::create_dir_all(file.parent().expect("a folder"))
+        .expect("make the mob folder");
+      let png = encode_png(4, 2, png::ColorType::Rgba, &rgba(*colour, 8));
+      fs::write(&file, png).expect("write the picture");
+    }
+    dir
+  }
+
+  #[test]
+  fn r436_every_roster_mob_names_one_skin_file() {
+    // Every roster mob names exactly one file.
+    assert_eq!(MOB_SKINS.len(), MobKind::ALL.len());
+    for kind in MobKind::ALL {
+      let named = MOB_SKINS.iter().filter(|(mob, _)| *mob == kind).count();
+      assert_eq!(named, 1, "{kind:?} names its skin file");
+    }
+  }
+
+  #[test]
+  fn r436_the_loader_finds_the_skin_of_each_listed_mob() {
+    const YELLOW: u32 = 0xFFFF_FF00;
+    const CYAN: u32 = 0xFF00_FFFF;
+    const MAGENTA: u32 = 0xFFFF_00FF;
+    const GREY: u32 = 0xFF80_8080;
+    const ORANGE: u32 = 0xFFFF_8000;
+    let listed = [
+      (MobKind::Pig, "pig/pig_temperate.png", RED),
+      (MobKind::Cow, "cow/cow_temperate.png", GREEN),
+      (MobKind::Sheep, "sheep/sheep.png", BLUE),
+      (MobKind::Chicken, "chicken/chicken_temperate.png", YELLOW),
+      (MobKind::Zombie, "zombie/zombie.png", CYAN),
+      (MobKind::Skeleton, "skeleton/skeleton.png", MAGENTA),
+      (MobKind::Creeper, "creeper/creeper.png", GREY),
+      (
+        MobKind::WitherSkeleton,
+        "skeleton/wither_skeleton.png",
+        ORANGE,
+      ),
+    ];
+    let files: Vec<(&str, u32)> = listed
+      .iter()
+      .map(|&(_, relative, colour)| (relative, colour))
+      .collect();
+    let dir = mob_pack("listed", &files);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    for (kind, _, colour) in listed {
+      let skin = pack
+        .mob_skin(kind)
+        .unwrap_or_else(|| panic!("{kind:?} has no skin"));
+      assert_eq!((skin.width(), skin.height()), (4, 2), "{kind:?} size");
+      assert_eq!(skin.texel(0, 0), colour, "{kind:?} takes its own file");
+    }
+    // The wither skeleton takes its own picture, not the skeleton's
+    // (R511), so the eight files give eight skins.
+    assert_eq!(pack.mob_skins_applied(), 8);
+  }
+
+  #[test]
+  fn r511_a_pack_without_the_wither_picture_leaves_it_plain() {
+    // A mob whose file the pack lacks keeps its solid colour (R436). The
+    // skeleton's picture does not stand in for the wither skeleton's.
+    let files = [("skeleton/skeleton.png", 0xFFFF_00FF_u32)];
+    let dir = mob_pack("no_wither", &files);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    assert!(pack.mob_skin(MobKind::Skeleton).is_some());
+    assert!(pack.mob_skin(MobKind::WitherSkeleton).is_none());
+    assert_eq!(pack.mob_skins_applied(), 1);
+  }
+
+  #[test]
+  fn r436_villager_wolf_cat_and_horse_take_their_pictures() {
+    let dir = mob_pack(
+      "rest",
+      &[
+        ("villager/villager.png", RED),
+        ("wolf/wolf.png", GREEN),
+        ("cat/cat_tabby.png", BLUE),
+        ("horse/horse_brown.png", WHITE),
+      ],
+    );
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    for kind in [MobKind::Villager, MobKind::Wolf, MobKind::Cat] {
+      assert!(pack.mob_skin(kind).is_some(), "{kind:?} has a skin");
+    }
+    assert!(pack.mob_skin(MobKind::Horse).is_some(), "the horse");
+    assert_eq!(pack.mob_skins_applied(), 4);
+  }
+
+  #[test]
+  fn r440_the_rabbit_takes_the_brown_picture() {
+    let dir = mob_pack("rabbit", &[("rabbit/rabbit_brown.png", GREEN)]);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let skin = pack.mob_skin(MobKind::Rabbit);
+    let skin = skin.expect("the rabbit has a skin");
+    assert_eq!(skin.texel(0, 0), GREEN, "the rabbit takes its own file");
+  }
+
+  #[test]
+  fn r441_the_fox_takes_the_red_picture() {
+    let dir = mob_pack("fox", &[("fox/fox.png", BLUE)]);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let skin = pack.mob_skin(MobKind::Fox);
+    let skin = skin.expect("the fox has a skin");
+    assert_eq!(skin.texel(0, 0), BLUE, "the fox takes its own file");
+  }
+
+  #[test]
+  fn r442_the_armadillo_takes_its_own_picture() {
+    let dir = mob_pack("armadillo", &[("armadillo/armadillo.png", GREEN)]);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let skin = pack.mob_skin(MobKind::Armadillo);
+    let skin = skin.expect("the armadillo has a skin");
+    assert_eq!(skin.texel(0, 0), GREEN, "the armadillo takes its own file");
+  }
+
+  #[test]
+  fn r436_a_mob_with_no_picture_has_no_skin() {
+    let dir = mob_pack("fallback", &[("pig/pig_temperate.png", RED)]);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    assert!(pack.mob_skin(MobKind::Pig).is_some(), "the pig has a skin");
+    for kind in [MobKind::Cow, MobKind::Creeper, MobKind::Horse] {
+      assert!(pack.mob_skin(kind).is_none(), "{kind:?} keeps its colour");
+    }
+    assert_eq!(pack.mob_skins_applied(), 1);
+  }
+
+  #[test]
+  fn r444_a_llama_takes_its_brown_picture() {
+    let dir = mob_pack("llama", &[("llama/llama_brown.png", WHITE)]);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let skin = pack.mob_skin(MobKind::Llama).expect("the llama skin");
+    assert_eq!(skin.texel(0, 0), WHITE, "the llama takes its file");
+    assert_eq!(pack.mob_skins_applied(), 1);
+  }
+
+  #[test]
+  fn r445_a_camel_takes_its_adult_picture() {
+    let dir = mob_pack("camel", &[("camel/camel.png", WHITE)]);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let skin = pack.mob_skin(MobKind::Camel).expect("the camel skin");
+    assert_eq!(skin.texel(0, 0), WHITE, "the camel takes its file");
+    assert_eq!(pack.mob_skins_applied(), 1);
+  }
+
+  #[test]
+  fn r436_a_bad_mob_picture_stops_the_load_and_names_its_file() {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_mob_bad_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let pig_dir = dir.join(MOB_FOLDER).join("pig");
+    fs::create_dir_all(&pig_dir).expect("make the pig folder");
+    fs::write(pig_dir.join("pig_temperate.png"), b"junk").expect("write");
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    match loaded {
+      Err(TexturePackError::Png { file, .. }) => {
+        assert_eq!(file, format!("{MOB_FOLDER}/pig/pig_temperate.png"));
+      }
+      other => panic!("expected a Png error, got {other:?}"),
+    }
+  }
+
   #[test]
   fn r240_an_exposed_copper_bulb_lit_role_takes_its_lit_file() {
     let content = Content::get();
@@ -2288,6 +2660,152 @@ mod tests {
     let block = content.blocks.id(carpet).index();
     let tile = pack.tile(block * ROLES_PER_BLOCK + ROLE_TOP);
     assert!(all_texels(tile, GREEN), "carpet top");
+  }
+
+  /// A distinct opaque colour for picture `n` of a crop (R468).
+  fn picture(n: u32) -> u32 {
+    0xFF00_0000 | ((n + 1) * 0x0001_0101)
+  }
+
+  /// The stage files of `kind`: `count` pictures, picture `n` being
+  /// `picture(n)` (R468).
+  fn crop_pack(kind: CropKind, count: u32) -> Vec<(String, Vec<u8>)> {
+    (0..count)
+      .map(|n| (format!("{}_stage{n}.png", kind.name()), solid(picture(n))))
+      .collect()
+  }
+
+  /// Whether stage `stage` of `kind` shows picture `n` in `pack` (R468).
+  fn shows_picture(
+    pack: &TexturePack,
+    kind: CropKind,
+    stage: u8,
+    n: u32,
+  ) -> bool {
+    all_texels(pack.crop_stage(kind, stage), picture(n))
+  }
+
+  #[test]
+  fn issue_crop_textures_wheat_stage_n_takes_wheat_stage_n_file() {
+    let content = Content::get();
+    let files = crop_pack(CropKind::Wheat, 8);
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    // Wheat has 8 stages (L1689) and the pack 8 pictures, one each (R468).
+    for stage in 0_u8..=7 {
+      let n = u32::from(stage);
+      let shown = shows_picture(&pack, CropKind::Wheat, stage, n);
+      assert!(shown, "wheat stage {stage}");
+    }
+  }
+
+  #[test]
+  fn issue_crop_textures_carrots_spread_four_pictures_over_eight_stages() {
+    let content = Content::get();
+    let files = crop_pack(CropKind::Carrots, 4);
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    // Carrots have 8 stages (L1689), so stage s shows picture s * 4 / 8
+    // (APPROX, R468): two stages share each of the four pictures.
+    let want: [(u8, u32); 8] = [
+      (0, 0),
+      (1, 0),
+      (2, 1),
+      (3, 1),
+      (4, 2),
+      (5, 2),
+      (6, 3),
+      (7, 3),
+    ];
+    for (stage, n) in want {
+      assert!(shows_picture(&pack, CropKind::Carrots, stage, n), "{stage}");
+    }
+  }
+
+  #[test]
+  fn issue_crop_textures_beetroots_take_their_four_pictures_in_order() {
+    let content = Content::get();
+    let files = crop_pack(CropKind::Beetroots, 4);
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    // Beetroots have 4 stages (L1689), one picture each.
+    for stage in 0_u8..=3 {
+      let n = u32::from(stage);
+      let shown = shows_picture(&pack, CropKind::Beetroots, stage, n);
+      assert!(shown, "beetroot stage {stage}");
+    }
+  }
+
+  #[test]
+  fn issue_crop_textures_nether_wart_spreads_three_pictures() {
+    let content = Content::get();
+    let files = crop_pack(CropKind::NetherWart, 3);
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    // Nether Wart has 4 stages (L1687, R256) and three pictures, so stage s
+    // shows picture s * 3 / 4 (APPROX, R468).
+    let want: [(u8, u32); 4] = [(0, 0), (1, 0), (2, 1), (3, 2)];
+    for (stage, n) in want {
+      let shown = shows_picture(&pack, CropKind::NetherWart, stage, n);
+      assert!(shown, "nether wart stage {stage}");
+    }
+  }
+
+  #[test]
+  fn issue_crop_textures_stage_files_are_not_listed_as_unmatched() {
+    let content = Content::get();
+    let mut files = crop_pack(CropKind::Wheat, 8);
+    files.push(("not_a_block.png".to_string(), solid(BLUE)));
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    assert_eq!(pack.unmatched(), ["not_a_block.png".to_string()]);
+  }
+
+  #[test]
+  fn issue_crop_textures_a_crop_with_no_picture_keeps_its_built_in_tile() {
+    let content = Content::get();
+    let files = crop_pack(CropKind::Wheat, 1);
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    // Beetroots has no file, so none of its stages has a picture (R468).
+    for stage in 0..=3 {
+      assert!(pack.crop_stage(CropKind::Beetroots, stage).is_none());
+    }
+    // One wheat picture is shown at every wheat stage.
+    for stage in 0..=7 {
+      assert!(shows_picture(&pack, CropKind::Wheat, stage, 0), "{stage}");
+    }
+  }
+
+  #[test]
+  fn issue_crop_textures_a_gap_in_the_stage_files_ends_the_pictures() {
+    let content = Content::get();
+    let mut files = crop_pack(CropKind::Wheat, 3);
+    files.remove(1);
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    // The files are read up to the gap, so only wheat_stage0.png is used.
+    for stage in 0..=7 {
+      assert!(shows_picture(&pack, CropKind::Wheat, stage, 0), "{stage}");
+    }
+    // wheat_stage2.png lies past the gap, so it names no picture (R468).
+    assert_eq!(pack.unmatched(), ["wheat_stage2.png".to_string()]);
+  }
+
+  #[test]
+  fn issue_crop_textures_the_sheet_paints_each_stage_with_its_picture() {
+    use crate::texture_atlas::TextureAtlas;
+    let content = Content::get();
+    let files = crop_pack(CropKind::Wheat, 8);
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    for stage in 0_u8..=7 {
+      let id = atlas.crop_stage_tile(CropKind::Wheat, stage);
+      let want = picture(u32::from(stage));
+      assert_eq!(atlas.texel(id, 0, 0), want, "wheat stage {stage}");
+      assert_eq!(atlas.texel(id, 15, 15), want, "wheat stage {stage}");
+    }
   }
 
   #[test]

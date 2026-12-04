@@ -193,9 +193,9 @@ mod tests {
   }
 
   #[test]
-  fn spec_11_1_header_stamps_data_version_5023() {
+  fn spec_11_1_header_stamps_data_version_5024() {
     let h = FileHeader::current(MAGIC_LEVEL);
-    assert_eq!(h.data_version, 5023);
+    assert_eq!(h.data_version, 5024);
     assert_eq!(h.magic, *b"HCLV");
   }
 

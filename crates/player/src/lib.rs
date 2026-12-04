@@ -27,6 +27,7 @@ mod item_use_state;
 mod main_hand;
 mod melee_hit;
 mod mining_state;
+mod mining_tool;
 mod perspective;
 mod player;
 mod player_codec;
@@ -39,6 +40,7 @@ mod respawn_point;
 mod sleep_refusal;
 mod sleep_state;
 mod travel_outcome;
+mod withering;
 
 pub use abilities::Abilities;
 pub use active_effects::ActiveEffects;

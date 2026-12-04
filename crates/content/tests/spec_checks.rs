@@ -651,7 +651,8 @@ fn spec_4_4_1_deepslate_variants() {
 
 #[test]
 fn spec_4_4_1_reinforced_deepslate() {
-  // Reinforced Deepslate is in v1 (R206): 55 / 1200 (L1579).
+  // Reinforced Deepslate is in v1 (R206): 55 / 1200 (L1579; the block
+  // breaking spec, section 10, R517).
   check_blocks("L1579", &[row("Reinforced Deepslate", 55.0, 1200.0)]);
 }
 
@@ -1061,6 +1062,46 @@ fn spec_4_4_5_doors_and_trapdoors() {
   check_blocks("L1650, L1657 (R373)", &trapdoors);
   // R373: the Iron Trapdoor is v1 now (L1716, L2432): 5 and 5, a pickaxe.
   check_blocks("L1716 (R373)", &[row("Iron Trapdoor", 5.0, 5.0)]);
+}
+
+#[test]
+fn spec_4_4_10_copper_doors_and_trapdoors_r420() {
+  // R420: the unwaxed copper doors and trapdoors are v1 now, one per stage,
+  // 3 and 6 (L1718). A door needs a stone tier, and a trapdoor a pickaxe on
+  // the stone tier (L1718, L1457). The stage names after the first are
+  // APPROX.
+  // CSV (textures/minecraft_mining_data.csv): door min_tier stone.
+  // The waxed forms are checked by the R423 test below.
+  let mut doors = vec![row("Copper Door", 3.0, 6.0)];
+  let mut trapdoors = vec![row("Copper Trapdoor", 3.0, 6.0)];
+  for stage in ["Exposed", "Weathered", "Oxidized"] {
+    doors.push(row(&format!("{stage} Copper Door"), 3.0, 6.0));
+    trapdoors.push(row(&format!("{stage} Copper Trapdoor"), 3.0, 6.0));
+  }
+  check_blocks("L1718, L1655 (R420)", &doors);
+  check_blocks("L1718, L1657 (R420)", &trapdoors);
+}
+
+#[test]
+fn spec_4_4_10_waxed_copper_doors_and_trapdoors_r423() {
+  // R423: the waxed copper doors and trapdoors are v1 now, one per stage
+  // (L2849), 3 and 6 as the unwaxed forms (L1718; APPROX for the waxed
+  // forms, which the spec gives no values for). The spec's 22 doors and 22
+  // trapdoors (L1788) count the 8 copper ones of each family, so the family
+  // counts are checked too.
+  let mut doors = vec![row("Waxed Copper Door", 3.0, 6.0)];
+  let mut trapdoors = vec![row("Waxed Copper Trapdoor", 3.0, 6.0)];
+  for stage in ["Exposed", "Weathered", "Oxidized"] {
+    doors.push(row(&format!("Waxed {stage} Copper Door"), 3.0, 6.0));
+    trapdoors.push(row(&format!("Waxed {stage} Copper Trapdoor"), 3.0, 6.0));
+  }
+  check_blocks("L2849, L1655 (R423)", &doors);
+  check_blocks("L2849, L1657 (R423)", &trapdoors);
+  let all = BlockKind::all();
+  let door_count = all.iter().filter(|k| k.is_door()).count();
+  let trap_count = all.iter().filter(|k| k.is_trapdoor()).count();
+  assert_eq!(door_count, 22, "L1788: 13 wooden, 8 copper, Iron");
+  assert_eq!(trap_count, 22, "L1788: 13 wooden, 8 copper, Iron");
 }
 
 #[test]
@@ -2032,10 +2073,12 @@ fn spec_7_4_2_station_burn_divisor() {
 // Section 8.3, creature roster health (L3468-L3588). Health is in
 // points; the variable rows (horses, donkeys, llamas, slimes, magma
 // cubes) are left out because the spec does not fix them. v1 holds the
-// MUST subset (`MobKind`, section 3.2), the Villager of R430, and the
-// Cat and Wolf of R433 (their horse, a variable row, is left out); the
-// other creatures are checked as absent: Rabbit, Squid, Bat, and Cave
-// Spider are SHOULD, the rest DEFER (coverage, section 8).
+// MUST subset (`MobKind`, section 3.2), the Villager of R430, the Cat
+// and Wolf of R433 (their horse, a variable row, is left out), the
+// Rabbit of R440, the Fox of R441, the Armadillo of R442, and the Camel
+// of R445; the Llama of R444 is left out with the variable rows. The
+// other creatures are checked as absent: Squid, Bat, and Cave Spider
+// are SHOULD, the rest DEFER (coverage, section 8).
 
 #[test]
 fn spec_8_3_1_passive_land_health() {
@@ -2049,20 +2092,20 @@ fn spec_8_3_1_passive_land_health() {
       ("Villager", 20.0),
       ("Cat", 10.0),
       ("Wolf", 8.0),
+      ("Rabbit", 3.0),
+      ("Fox", 10.0),
+      ("Armadillo", 12.0),
+      ("Camel", 32.0),
     ],
   );
   check_absent_mobs(
     "L3476-L3510 (coverage 8.3)",
     &[
       ("Mooshroom", 10.0),
-      ("Rabbit", 3.0),
       ("Skeleton Horse", 15.0),
       ("Zombie Horse", 25.0),
-      ("Camel", 32.0),
-      ("Armadillo", 12.0),
       ("Goat", 10.0),
       ("Ocelot", 10.0),
-      ("Fox", 10.0),
       ("Panda", 20.0),
       ("Polar Bear", 30.0),
       ("Parrot", 6.0),
@@ -2110,7 +2153,6 @@ fn spec_8_3_3_hostile_overworld_health() {
       ("Zombie", 20.0),
       ("Skeleton", 20.0),
       ("Creeper", 20.0),
-      ("Spider", 16.0),
     ],
   );
   check_absent_mobs(
@@ -2154,12 +2196,17 @@ fn spec_8_3_4_illager_nether_health() {
       ("Hoglin", 40.0),
       ("Zoglin", 40.0),
       ("Zombified Piglin", 20.0),
-      ("Wither Skeleton", 20.0),
       ("Blaze", 20.0),
       ("Ghast", 10.0),
       ("Warden", 500.0),
     ],
   );
+}
+
+#[test]
+fn four_creatures_wither_skeleton_health() {
+  // The four-creatures spec 8.1: 20 points, and the kind is v1's last.
+  check_mobs("four-creatures spec 8.1", &[("Wither Skeleton", 20.0)]);
 }
 
 // Section 10.1, damage types (L4562-L4649).

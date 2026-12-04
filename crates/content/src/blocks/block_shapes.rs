@@ -1597,6 +1597,27 @@ mod tests {
   }
 
   #[test]
+  fn issue_torch_wall_box_touches_the_attached_face() {
+    // The wall is opposite the facing, as in the other wall tests:
+    // facing north puts it on the south side (L1564, APPROX).
+    for facing in 0u8..4 {
+      let (_, outline) = model_shapes(
+        BlockModel::WallTorch,
+        PropertySpec::HORIZONTAL_FACING,
+        &[facing],
+      );
+      let b = outline[0];
+      let touches = match opposite(facing) {
+        0 => b[2] == 0,
+        1 => b[3] == FULL,
+        2 => b[5] == FULL,
+        _ => b[0] == 0,
+      };
+      assert!(touches, "facing {facing}: box {b:?} is off its wall");
+    }
+  }
+
+  #[test]
   fn r304_a_diode_is_a_2_high_slab_with_no_collision() {
     let (collision, outline) =
       model_shapes(BlockModel::Diode, PropertySpec::REPEATER, &[0, 0, 1]);

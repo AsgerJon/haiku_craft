@@ -474,6 +474,8 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       max: 2,
     },
     mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::PLANT
   },
   // [L1590] Large Amethyst Bud, light 4. Drops nothing, as silk touch is not
@@ -488,6 +490,8 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     light: 4,
     loot: BlockLoot::Nothing,
     mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::PLANT
   },
   // [L1590] Medium Amethyst Bud, light 2. As the Large Bud (R224).
@@ -501,6 +505,8 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     light: 2,
     loot: BlockLoot::Nothing,
     mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::PLANT
   },
   // [L1590] Small Amethyst Bud, light 1. As the Large Bud (R224).
@@ -514,6 +520,8 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     light: 1,
     loot: BlockLoot::Nothing,
     mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::PLANT
   },
   // [L1590] Budding Amethyst 1.5 / 1.5, drops nothing, not even with silk

@@ -104,6 +104,7 @@ pub use items::item_registry::ItemRegistry;
 pub use items::item_use::ItemUse;
 pub use items::mining_speed::MiningSpeed;
 pub use items::potion_base::PotionBase;
+pub use items::potion_effect::PotionEffect;
 pub use items::potion_form::PotionForm;
 pub use items::potion_tier::PotionTier;
 pub use items::potion_type::PotionType;

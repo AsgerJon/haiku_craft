@@ -38,6 +38,17 @@ pub const MAX_RENDER_DISTANCE: u32 = 32;
 /// The render distance at the default, in chunks (L5774).
 const DEFAULT_RENDER_DISTANCE: u32 = 12;
 
+/// The smallest simulation distance, in chunks. APPROX: the spec gives no
+/// range for the simulation distance (issue simulation_distance).
+pub const MIN_SIMULATION_DISTANCE: u32 = 2;
+
+/// The largest simulation distance, in chunks. APPROX: the spec gives no
+/// range for the simulation distance (issue simulation_distance).
+pub const MAX_SIMULATION_DISTANCE: u32 = 32;
+
+/// The simulation distance at the default, in chunks (L5969).
+const DEFAULT_SIMULATION_DISTANCE: u32 = 12;
+
 /// The GUI scale at the default, where 0 means Auto (L5772).
 const DEFAULT_GUI_SCALE: u32 = 0;
 
@@ -55,6 +66,17 @@ const MAX_FRACTION: f32 = 1.0;
 
 /// The brightness fraction at the default, 50 percent (L5976).
 const DEFAULT_GAMMA: f32 = 0.5;
+
+/// The decades the FOV effects slider spans, from 1 percent to 100
+/// percent, on a logarithmic scale (issue fov_effects).
+///
+/// APPROX: the spec gives the FOV effects scale as 0 to 1, default 1
+/// (L5975) and no slider. The left end of the slider is off (0).
+const FOV_EFFECTS_DECADES: f32 = 2.0;
+
+/// The smallest slider fraction above off, so that 1 percent sits just
+/// right of the off end (APPROX, issue fov_effects).
+const FOV_EFFECTS_FIRST: f32 = 0.001;
 
 /// The resource packs of the default stack, highest priority first: the
 /// Faithful pack, then chill-pack for the files Faithful lacks (R195).
@@ -101,8 +123,12 @@ const UNBOUND: &str = "unbound";
 pub struct Settings {
   /// Field of view in degrees, from `MIN_FOV` to `MAX_FOV` (L5917).
   pub fov_degrees: f32,
-  /// Render distance in chunks (L5774).
+  /// Render distance in chunks (L5774). It only decides what is drawn.
   pub render_distance: u32,
+  /// Simulation distance in chunks (L5969). The chunks within it are live,
+  /// and their blocks and entities tick. It is not capped by the render
+  /// distance (issue simulation_distance).
+  pub simulation_distance: u32,
   /// GUI scale, where 0 is Auto and larger values are whole numbers
   /// (L5772, 12.1.1). The game clamps it to the window's maximum.
   pub gui_scale: u32,
@@ -161,6 +187,7 @@ impl Settings {
     Settings {
       fov_degrees: DEFAULT_FOV,
       render_distance: DEFAULT_RENDER_DISTANCE,
+      simulation_distance: DEFAULT_SIMULATION_DISTANCE,
       gui_scale: DEFAULT_GUI_SCALE,
       sensitivity: DEFAULT_SENSITIVITY,
       invert_x: false,
@@ -242,6 +269,7 @@ impl Settings {
     let mut lines = vec![
       format!("fov={}", self.fov_degrees),
       format!("render_distance={}", self.render_distance),
+      format!("simulation_distance={}", self.simulation_distance),
       format!("gui_scale={}", self.gui_scale),
       format!("sensitivity={}", self.sensitivity),
       format!("invert_x={}", self.invert_x),
@@ -333,6 +361,13 @@ fn apply(
     "render_distance" => {
       settings.render_distance =
         parse_u32_in(value, MIN_RENDER_DISTANCE, MAX_RENDER_DISTANCE)?;
+    }
+    "simulation_distance" => {
+      settings.simulation_distance = parse_u32_in(
+        value,
+        MIN_SIMULATION_DISTANCE,
+        MAX_SIMULATION_DISTANCE,
+      )?;
     }
     "gui_scale" => {
       settings.gui_scale = parse_u32_in(value, 0, u32::MAX)?;
@@ -443,6 +478,28 @@ fn settings_error(line: usize, reason: &str) -> GameError {
     line,
     reason: reason.to_string(),
   }
+}
+
+/// The slider fraction that shows the FOV effects value `value`, from 0
+/// (off) to 1 (100 percent). Values from 1 percent up sit on a
+/// logarithm, so 10 percent sits halfway (issue fov_effects).
+pub fn fov_effects_fraction(value: f32) -> f32 {
+  if value <= 0.0 {
+    return 0.0;
+  }
+  let log = value.log10() / FOV_EFFECTS_DECADES;
+  (1.0 + log).clamp(FOV_EFFECTS_FIRST, MAX_FRACTION)
+}
+
+/// The FOV effects value at slider fraction `fraction`: 0 at the off end,
+/// otherwise 1 percent at the first step rising logarithmically to 100
+/// percent at the right end (issue fov_effects).
+pub fn fov_effects_from_fraction(fraction: f32) -> f32 {
+  if fraction <= 0.0 {
+    return 0.0;
+  }
+  let exponent = FOV_EFFECTS_DECADES * (fraction.min(MAX_FRACTION) - 1.0);
+  10.0_f32.powf(exponent)
 }
 
 // --------------------------------------------------------------------------
@@ -646,5 +703,85 @@ mod tests {
   fn main_hand_unknown_value_is_an_error() {
     assert_eq!(rejected_line("main_hand=middle\n"), 1);
     assert_eq!(rejected_line("fov=70\nmain_hand=Left\n"), 2);
+  }
+
+  #[test]
+  fn issue_fov_effects_full_is_the_right_end_and_off_the_left() {
+    assert_eq!(fov_effects_fraction(1.0), 1.0, "100 percent at the end");
+    assert_eq!(fov_effects_from_fraction(1.0), 1.0);
+    assert_eq!(fov_effects_fraction(0.0), 0.0, "off at the left end");
+    assert_eq!(fov_effects_from_fraction(0.0), 0.0);
+  }
+
+  #[test]
+  fn issue_fov_effects_slider_is_logarithmic() {
+    // 10 percent is halfway between 1 and 100 percent on a log scale.
+    assert!((fov_effects_fraction(0.1) - 0.5).abs() < 1e-6);
+    assert!((fov_effects_from_fraction(0.5) - 0.1).abs() < 1e-6);
+    // 1 percent sits just right of off, not on it.
+    assert!(fov_effects_fraction(0.01) > 0.0);
+    assert!(fov_effects_from_fraction(0.0005) > 0.0099);
+  }
+
+  #[test]
+  fn issue_fov_effects_round_trips_through_the_slider() {
+    for value in [0.01_f32, 0.25, 0.5, 0.9, 1.0] {
+      let back = fov_effects_from_fraction(fov_effects_fraction(value));
+      let ratio = back / value;
+      assert!((ratio - 1.0).abs() < 0.01, "{value} came back as {back}");
+    }
+  }
+
+  #[test]
+  fn issue_simulation_distance_defaults_to_12() {
+    assert_eq!(Settings::defaults().simulation_distance, 12);
+  }
+
+  #[test]
+  fn issue_simulation_distance_round_trips_as_text() {
+    let mut s = Settings::defaults();
+    s.simulation_distance = 20;
+    let text = s.render(&KeyBindings::new());
+    assert!(text.lines().any(|line| line == "simulation_distance=20"));
+    let (back, _) = match parse(&text) {
+      Ok(pair) => pair,
+      Err(_) => panic!("saved text must load"),
+    };
+    assert_eq!(back.simulation_distance, 20);
+    assert_eq!(back, s);
+  }
+
+  #[test]
+  fn issue_simulation_distance_is_not_capped_by_render_distance() {
+    let text = "render_distance=4\nsimulation_distance=12\n";
+    let (s, _) = match parse(text) {
+      Ok(pair) => pair,
+      Err(_) => panic!("both distances load"),
+    };
+    assert_eq!(s.render_distance, 4);
+    assert_eq!(s.simulation_distance, 12);
+  }
+
+  #[test]
+  fn issue_simulation_distance_missing_key_keeps_the_default() {
+    let (s, _) = match parse("fov=80\n") {
+      Ok(pair) => pair,
+      Err(_) => panic!("a partial file must load"),
+    };
+    assert_eq!(s.simulation_distance, DEFAULT_SIMULATION_DISTANCE);
+  }
+
+  #[test]
+  fn issue_simulation_distance_range_is_enforced() {
+    assert_eq!(rejected_line("simulation_distance=1\n"), 1);
+    assert_eq!(rejected_line("fov=70\nsimulation_distance=33\n"), 2);
+    for value in [MIN_SIMULATION_DISTANCE, MAX_SIMULATION_DISTANCE] {
+      let text = format!("simulation_distance={value}\n");
+      let (s, _) = match parse(&text) {
+        Ok(pair) => pair,
+        Err(_) => panic!("{value} is in range"),
+      };
+      assert_eq!(s.simulation_distance, value);
+    }
   }
 }

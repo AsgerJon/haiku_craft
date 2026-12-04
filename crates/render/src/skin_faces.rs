@@ -1,5 +1,6 @@
-//! SkinFaces: a box of the player model drawn one flat quad per texel of
-//! its skin region, so that the skin shows as it is laid out (R173).
+//! SkinFaces: a box of a model recorded as six skin faces, each with its
+//! rectangle of the skin, so that the skin shows as it is laid out (R173,
+//! lag stage 16).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -8,7 +9,8 @@
 use haiku_core::{Rgb, Vec3};
 
 use crate::flat_batch::FlatBatch;
-use crate::skin::Skin;
+use crate::skin_face::{SkinFace, FACE_TRIANGLES};
+use crate::skin_key::SkinKey;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -18,67 +20,65 @@ use crate::skin::Skin;
 // Types
 // --------------------------------------------------------------------------
 
-/// One face of a box: its corners top left, top right, bottom right, and
-/// bottom left as seen from outside, and its texel rectangle (`u`, `v`,
-/// width, height) in the skin.
-type Face = ([Vec3; 4], (u32, u32, u32, u32));
+/// One face of a box: the indices of its corners in `box_corners`, top
+/// left, top right, bottom right, and bottom left as seen from outside,
+/// and its texel rectangle (`u`, `v`, width, height) in the skin.
+type Face = ([usize; 4], (u32, u32, u32, u32));
 
 // --------------------------------------------------------------------------
 // Implementation
 // --------------------------------------------------------------------------
 
-/// The six faces of the box from `min` to `max`, grown by `grow` on every
-/// side. The faces take their texels from the region at `origin` with
-/// `size` (width, height, depth in texels), laid out as the skin lays them
-/// out (R162).
-fn box_faces(
-  min: Vec3,
-  max: Vec3,
-  grow: f64,
-  origin: (u32, u32),
-  size: [u32; 3],
-) -> [Face; 6] {
-  let (x0, y0, z0) = (min.x - grow, min.y - grow, min.z - grow);
-  let (x1, y1, z1) = (max.x + grow, max.y + grow, max.z + grow);
-  let c = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+/// The eight corners of the box from `min` to `max`, grown by `grow` on
+/// every side. Corner `i` takes its x from bit 0 of `i`, its y from bit
+/// 1, and its z from bit 2: the bit is 0 for the low side and 1 for the
+/// high side.
+fn box_corners(min: Vec3, max: Vec3, grow: f64) -> [Vec3; 8] {
+  let low = Vec3::new(min.x - grow, min.y - grow, min.z - grow);
+  let high = Vec3::new(max.x + grow, max.y + grow, max.z + grow);
+  let mut corners = [Vec3::ZERO; 8];
+  for (i, corner) in corners.iter_mut().enumerate() {
+    let pick = |bit: usize, lo: f64, hi: f64| {
+      if i & bit == 0 { lo } else { hi }
+    };
+    *corner = Vec3::new(
+      pick(1, low.x, high.x),
+      pick(2, low.y, high.y),
+      pick(4, low.z, high.z),
+    );
+  }
+  corners
+}
+
+/// The six faces of a box, by the corners of `box_corners`. The faces
+/// take their texels from the region at `origin` with `size` (width,
+/// height, depth in texels), laid out as the skin lays them out (R162):
+/// front (high z), back, the low x side, the high x side, top, bottom.
+fn box_faces(origin: (u32, u32), size: [u32; 3]) -> [Face; 6] {
   let [w, h, d] = size;
   let (u, v) = origin;
   [
-    (
-      [c(x0, y1, z1), c(x1, y1, z1), c(x1, y0, z1), c(x0, y0, z1)],
-      (u + d, v + d, w, h),
-    ),
-    (
-      [c(x1, y1, z0), c(x0, y1, z0), c(x0, y0, z0), c(x1, y0, z0)],
-      (u + 2 * d + w, v + d, w, h),
-    ),
-    (
-      [c(x0, y1, z0), c(x0, y1, z1), c(x0, y0, z1), c(x0, y0, z0)],
-      (u, v + d, d, h),
-    ),
-    (
-      [c(x1, y1, z1), c(x1, y1, z0), c(x1, y0, z0), c(x1, y0, z1)],
-      (u + d + w, v + d, d, h),
-    ),
-    (
-      [c(x0, y1, z0), c(x1, y1, z0), c(x1, y1, z1), c(x0, y1, z1)],
-      (u + d, v, w, d),
-    ),
-    (
-      [c(x0, y0, z1), c(x1, y0, z1), c(x1, y0, z0), c(x0, y0, z0)],
-      (u + d + w, v, w, d),
-    ),
+    ([6, 7, 5, 4], (u + d, v + d, w, h)),
+    ([3, 2, 0, 1], (u + 2 * d + w, v + d, w, h)),
+    ([2, 6, 4, 0], (u, v + d, d, h)),
+    ([7, 3, 1, 5], (u + d + w, v + d, d, h)),
+    ([2, 3, 7, 6], (u + d, v, w, d)),
+    ([4, 5, 1, 0], (u + d + w, v, w, d)),
   ]
 }
 
-/// Records every solid texel of the box from `min` to `max`, grown by
-/// `grow`, as a flat quad of the texel's colour (R173). `to_world` maps a
-/// point of the model into the world, and `light` maps the unit normal of
-/// a face to its brightness, as the flat boxes are lit. Texels with a hole
-/// alpha are not recorded. Returns the number of triangles recorded.
-pub(crate) fn push_texels(
+/// Records the six faces of the box from `min` to `max`, grown by `grow`,
+/// each with its texel rectangle of the picture `skin.0` (R173, lag stage
+/// 16). `skin.1` is the overlay blended over every texel, or None.
+/// `to_world` maps a point of the model into the world and must be
+/// affine, so that a face stays flat. It is called once for each corner
+/// of the box and once for its centre. `light` maps the unit normal of a
+/// face to its brightness, as the flat boxes are lit. A face with no
+/// texels is not recorded. Returns the number of triangles the faces are
+/// on the GPU, two per face.
+pub(crate) fn push_faces(
   batch: &mut FlatBatch,
-  skin: &Skin,
+  skin: (SkinKey, Option<(Rgb, f32)>),
   bounds: (Vec3, Vec3),
   grow: f64,
   texels: ((u32, u32), [u32; 3]),
@@ -86,55 +86,39 @@ pub(crate) fn push_texels(
   light: impl Fn(Vec3) -> f32,
 ) -> u32 {
   let ((min, max), (origin, size)) = (bounds, texels);
-  let centre = (min + max) * 0.5;
+  let (key, overlay) = skin;
+  let world = box_corners(min, max, grow).map(&to_world);
+  let centre = to_world((min + max) * 0.5);
   let mut count = 0;
-  for (corners, (tu, tv, tw, th)) in box_faces(min, max, grow, origin, size)
-  {
-    let [tl, tr, _, bl] = corners;
-    let across = tr - tl;
-    let down = bl - tl;
+  for (ids, rect) in box_faces(origin, size) {
+    let (_, _, tw, th) = rect;
+    if tw == 0 || th == 0 {
+      continue;
+    }
+    let corners = ids.map(|id| world[id]);
     // The face is lit by its normal in the world, so the light turns with
     // the model: the normal is taken after the placement (R176).
-    let (wtl, wtr, wbl) = (to_world(tl), to_world(tr), to_world(bl));
+    let [wtl, wtr, wbr, wbl] = corners;
     let mut normal = (wtr - wtl).cross(wbl - wtl);
     let len = normal.length();
     if len < 1e-12 {
       continue;
     }
     normal = normal * (1.0 / len);
-    let face_centre = to_world((corners[0] + corners[2]) * 0.5);
-    if normal.dot(face_centre - to_world(centre)) < 0.0 {
+    // The placement is affine, so the middle of the face in the world
+    // is the middle of two opposite corners.
+    let face_centre = (wtl + wbr) * 0.5;
+    if normal.dot(face_centre - centre) < 0.0 {
       normal = -normal;
     }
-    let face_light = light(normal);
-    for j in 0..th {
-      for i in 0..tw {
-        let texel = skin.texel(tu + i, tv + j);
-        if !Skin::is_solid(texel) {
-          continue;
-        }
-        let colour = Rgb::from_hex(texel & 0xFF_FF_FF).scale(face_light);
-        let (s0, s1) = (
-          f64::from(i) / f64::from(tw),
-          f64::from(i + 1) / f64::from(tw),
-        );
-        let (t0, t1) = (
-          f64::from(j) / f64::from(th),
-          f64::from(j + 1) / f64::from(th),
-        );
-        let point = |s: f64, t: f64| tl + across * s + down * t;
-        let q = [
-          to_world(point(s0, t0)),
-          to_world(point(s1, t0)),
-          to_world(point(s1, t1)),
-          to_world(point(s0, t1)),
-        ];
-        for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
-          batch.push_triangle(tri, colour);
-          count += 1;
-        }
-      }
-    }
+    batch.push_face(SkinFace {
+      corners,
+      rect,
+      key,
+      light: light(normal),
+      overlay,
+    });
+    count += FACE_TRIANGLES;
   }
   count
 }
@@ -145,39 +129,90 @@ pub(crate) fn push_texels(
 
 #[cfg(test)]
 mod tests {
-  use super::*;
-  use crate::texture_pack_image::encode_png;
+  use haiku_content::Content;
 
-  /// A skin whose texels are all `argb`.
-  fn solid(argb: [u8; 4]) -> Skin {
-    let side = crate::skin::SKIN_SIDE;
-    let data: Vec<u8> = (0..side * side)
-      .flat_map(|_| [argb[1], argb[2], argb[3], argb[0]])
-      .collect();
-    let png = encode_png(side, side, png::ColorType::Rgba, &data);
-    Skin::from_png(&png).expect("a solid skin")
+  use super::*;
+  use crate::camera::Camera;
+  use crate::entity_model::EntityModel;
+  use crate::framebuffer::Framebuffer;
+  use crate::skin::{Skin, SKIN_SIDE};
+
+  /// The models with a player skin whose texels are all `argb`.
+  fn models(argb: u32) -> EntityModel {
+    let mut model = EntityModel::new(Content::get());
+    let count = (SKIN_SIDE * SKIN_SIDE) as usize;
+    model.set_skin(Some(Skin::from_texels(vec![argb; count])));
+    model
   }
 
-  #[test]
-  fn a_box_is_one_quad_per_texel_of_its_faces() {
+  /// A box half a block wide and deep and half a block tall, two blocks
+  /// ahead of the camera of `camera`.
+  fn bounds() -> (Vec3, Vec3) {
+    (Vec3::new(-0.25, -0.25, 1.75), Vec3::new(0.25, 0.25, 2.25))
+  }
+
+  /// A camera at the origin looking along +Z.
+  fn camera() -> Camera {
+    Camera {
+      eye: Vec3::ZERO,
+      yaw: 0.0,
+      pitch: 0.0,
+      roll: 0.0,
+      fov_y_degrees: 70.0,
+      near: 0.05,
+      far: 256.0,
+    }
+  }
+
+  /// The faces of the box of `bounds` with a 4 by 8 by 4 texel region.
+  fn boxed() -> FlatBatch {
     let mut batch = FlatBatch::new();
-    let skin = solid([0xFF, 0x20, 0x90, 0xF0]);
-    let (min, max) =
-      (Vec3::new(-0.25, 0.0, -0.25), Vec3::new(0.25, 0.5, 0.25));
-    let drawn = push_texels(
+    let drawn = push_faces(
       &mut batch,
-      &skin,
-      (min, max),
+      (SkinKey::Player, None),
+      bounds(),
       0.0,
       ((0, 0), [4, 8, 4]),
       |p| p,
       |_| 1.0,
     );
-    // The front, back, and two sides are 4 by 8 texels; the top and bottom
-    // are 4 by 4. Each texel is two triangles.
+    assert_eq!(drawn, 6 * FACE_TRIANGLES);
+    batch
+  }
+
+  #[test]
+  fn a_box_is_six_faces_with_the_texels_of_its_sides() {
+    let batch = boxed();
+    assert!(batch.triangles().is_empty());
+    let rects: Vec<(u32, u32, u32, u32)> =
+      batch.faces().iter().map(|f| f.rect).collect();
+    // Front, back, right, left, top, bottom, as the skin lays a box out.
+    assert_eq!(
+      rects,
+      vec![
+        (4, 4, 4, 8),
+        (12, 4, 4, 8),
+        (0, 4, 4, 8),
+        (8, 4, 4, 8),
+        (4, 0, 4, 4),
+        (8, 0, 4, 4),
+      ]
+    );
+  }
+
+  #[test]
+  fn the_cpu_fills_one_quad_per_solid_texel_in_view() {
+    // Only the face toward the camera is filled nearer than the others,
+    // but every texel of every face is offered to the depth test: the
+    // front, back, and two sides are 4 by 8 texels, the top and bottom 4
+    // by 4, and each texel is two triangles.
+    let batch = boxed();
+    let mut fb = Framebuffer::new(64, 64);
+    let filled = batch.fill(&mut fb, &camera(), &models(0xFF_20_90_F0));
     let texels = 4 * (4 * 8) + 2 * (4 * 4);
-    assert_eq!(drawn, 2 * texels as u32);
-    assert_eq!(batch.triangles().len(), 2 * texels);
+    assert_eq!(filled, 2 * texels);
+    let centre = fb.color[32 * 64 + 32];
+    assert_eq!(centre, Rgb::from_hex(0x20_90_F0).to_u32());
   }
 
   #[test]
@@ -188,12 +223,13 @@ mod tests {
     let (min, max) =
       (Vec3::new(-0.25, 0.0, -0.25), Vec3::new(0.25, 0.5, 0.25));
     let centre = (min + max) * 0.5;
-    let mirrored: Vec<usize> = box_faces(min, max, 0.0, (0, 0), [4, 8, 4])
+    let at = box_corners(min, max, 0.0);
+    let mirrored: Vec<usize> = box_faces((0, 0), [4, 8, 4])
       .iter()
       .enumerate()
-      .filter(|(_, (corners, _))| {
-        let [tl, tr, _, bl] = *corners;
-        let outward = (corners[0] + corners[2]) * 0.5 - centre;
+      .filter(|(_, (ids, _))| {
+        let [tl, tr, br, bl] = ids.map(|id| at[id]);
+        let outward = (tl + br) * 0.5 - centre;
         (tr - tl).cross(bl - tl).dot(outward) >= 0.0
       })
       .map(|(index, _)| index)
@@ -206,43 +242,117 @@ mod tests {
   }
 
   #[test]
-  fn a_hole_texel_records_nothing() {
-    let mut batch = FlatBatch::new();
-    let skin = solid([0x00, 0x20, 0x90, 0xF0]);
-    let (min, max) =
-      (Vec3::new(-0.25, 0.0, -0.25), Vec3::new(0.25, 0.5, 0.25));
-    let drawn = push_texels(
-      &mut batch,
-      &skin,
-      (min, max),
-      0.0,
-      ((0, 0), [4, 8, 4]),
-      |p| p,
-      |_| 1.0,
-    );
-    assert_eq!(drawn, 0);
+  fn a_hole_texel_fills_nothing() {
+    let batch = boxed();
+    let mut fb = Framebuffer::new(64, 64);
+    let filled = batch.fill(&mut fb, &camera(), &models(0x00_20_90_F0));
+    assert_eq!(filled, 0);
+    assert!(fb.color.iter().all(|&c| c == 0));
   }
 
   #[test]
-  fn the_front_face_takes_the_texels_of_the_front_region() {
+  fn a_box_side_without_texels_records_no_face() {
     let mut batch = FlatBatch::new();
-    let skin = solid([0xFF, 0x20, 0x90, 0xF0]);
-    let (min, max) =
-      (Vec3::new(-0.25, 0.0, -0.25), Vec3::new(0.25, 0.5, 0.25));
-    push_texels(
+    let drawn = push_faces(
       &mut batch,
-      &skin,
-      (min, max),
+      (SkinKey::Player, None),
+      bounds(),
       0.0,
-      ((0, 0), [4, 4, 4]),
+      ((0, 0), [4, 8, 0]),
       |p| p,
       |_| 1.0,
     );
-    let front = batch
-      .triangles()
-      .iter()
-      .find(|t| t.corners.iter().all(|p| p.z > 0.2))
-      .expect("a triangle on the +z face");
-    assert_eq!(front.colour, Rgb::from_hex(0x20_90_F0).scale(1.0));
+    // A box with no depth in texels keeps its front and its back.
+    assert_eq!(drawn, 2 * FACE_TRIANGLES);
+    assert_eq!(batch.faces().len(), 2);
+  }
+
+  #[test]
+  fn the_faces_carry_the_light_and_the_overlay() {
+    let mut batch = FlatBatch::new();
+    let red = Rgb::from_hex(0xFF_00_00);
+    push_faces(
+      &mut batch,
+      (SkinKey::Player, Some((red, 0.25))),
+      bounds(),
+      0.0,
+      ((0, 0), [4, 4, 4]),
+      |p| p,
+      |normal| if normal.y > 0.5 { 1.0 } else { 0.5 },
+    );
+    for face in batch.faces() {
+      assert_eq!(face.overlay, Some((red, 0.25)));
+      assert_eq!(face.key, SkinKey::Player);
+    }
+    // The top face is the fifth, and it alone looks up.
+    let lights: Vec<f32> = batch.faces().iter().map(|f| f.light).collect();
+    assert_eq!(lights, vec![0.5, 0.5, 0.5, 0.5, 1.0, 0.5]);
+  }
+
+  #[test]
+  fn the_faces_follow_the_placement() {
+    let mut batch = FlatBatch::new();
+    let shift = Vec3::new(10.0, 0.0, 0.0);
+    push_faces(
+      &mut batch,
+      (SkinKey::Player, None),
+      bounds(),
+      0.0,
+      ((0, 0), [4, 4, 4]),
+      |p| p + shift,
+      |_| 1.0,
+    );
+    for face in batch.faces() {
+      for corner in face.corners {
+        assert!(corner.x > 9.0, "a corner stayed at {corner:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn the_corners_of_a_box_follow_their_bits() {
+    let (min, max) = (Vec3::new(0.0, 1.0, 2.0), Vec3::new(3.0, 4.0, 5.0));
+    let at = box_corners(min, max, 0.5);
+    assert_eq!(at[0], Vec3::new(-0.5, 0.5, 1.5));
+    assert_eq!(at[1], Vec3::new(3.5, 0.5, 1.5));
+    assert_eq!(at[2], Vec3::new(-0.5, 4.5, 1.5));
+    assert_eq!(at[4], Vec3::new(-0.5, 0.5, 5.5));
+    assert_eq!(at[7], Vec3::new(3.5, 4.5, 5.5));
+  }
+
+  #[test]
+  fn every_face_lies_in_one_side_of_its_box() {
+    // The four corners of a face share the coordinate of its side: z for
+    // the front and the back, x for the two sides, y for top and bottom.
+    let at = box_corners(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), 0.0);
+    let axis_of = [2, 2, 0, 0, 1, 1];
+    let side_of = [3.0, 0.0, 0.0, 1.0, 2.0, 0.0];
+    let faces = box_faces((0, 0), [4, 8, 4]);
+    for (face, (ids, _)) in faces.iter().enumerate() {
+      for id in ids {
+        let p = at[*id];
+        let value = [p.x, p.y, p.z][axis_of[face]];
+        assert_eq!(value, side_of[face], "face {face}, corner {id}");
+      }
+    }
+  }
+
+  #[test]
+  fn the_placement_runs_once_per_corner_and_once_for_the_centre() {
+    let calls = std::cell::Cell::new(0);
+    let mut batch = FlatBatch::new();
+    push_faces(
+      &mut batch,
+      (SkinKey::Player, None),
+      bounds(),
+      0.0,
+      ((0, 0), [4, 8, 4]),
+      |p| {
+        calls.set(calls.get() + 1);
+        p
+      },
+      |_| 1.0,
+    );
+    assert_eq!(calls.get(), 9);
   }
 }

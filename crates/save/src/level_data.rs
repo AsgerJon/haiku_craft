@@ -325,6 +325,6 @@ mod tests {
     level.record_build();
     assert_eq!(level.version_history.len(), 1);
     assert_eq!(level.version_history[0].id, VersionInfo::CURRENT.id);
-    assert_eq!(level.version_history[0].data_version, 5_023);
+    assert_eq!(level.version_history[0].data_version, 5_024);
   }
 }

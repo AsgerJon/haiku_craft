@@ -9,40 +9,57 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use haiku_content::{
-  Biome, BiomeDef, Content, ItemKind, RenderLayer, StatusEffect,
+  Biome, BiomeDef, Content, ItemKind, ItemUse, MobKind, RenderLayer,
+  StatusEffect,
 };
 use haiku_core::{
   Aabb, BlockPos, ChunkPos, Rgb, SectionPos, Vec3, CHUNK_WIDTH, SECTION_SIZE,
 };
 use haiku_items::{Hand, ItemStack};
 use haiku_mobs::EntityKind;
-use haiku_player::{MainHand, Perspective, SleepState};
+use haiku_player::{MainHand, Perspective};
 use haiku_world::{ChunkStatus, World};
 
 use crate::adapter_report::AdapterReport;
 use crate::camera::Camera;
+use crate::eat_motion::eat_shift;
 use crate::entity_model::{draw_wire_box, EntityModel};
+use crate::entity_range::draw_list;
 use crate::flat_batch::FlatBatch;
 use crate::fog::Fog;
 use crate::framebuffer::Framebuffer;
 use crate::gpu_device::GpuDevice;
 use crate::gpu_error::GpuError;
 use crate::gpu_frame::FrameUniform;
+use crate::gpu_surface::GpuSurface;
 use crate::gpu_world::GpuWorld;
 use crate::gpu_world_frame::WorldFrame;
 use crate::gui_painter::GuiPainter;
 use crate::hud::draw as draw_hud_overlay;
 use crate::hud_state::HudState;
-use crate::light_map::{LightMap, NETHER_AMBIENT};
+use crate::light_map::{
+  night_vision_floor, LightMap, NETHER_AMBIENT, OVERWORLD_AMBIENT,
+};
 use crate::lod::{chunk_reach, Lod};
 use crate::lod_cache::LodCache;
+use crate::mesh_need::MeshNeed;
 use crate::mesh_workers::MeshWorkers;
+use crate::overlay::Overlay;
+use crate::overlay_stage::OverlayStage;
+use crate::pack_image::PackImage;
+use crate::range_section::RangeSection;
 use crate::rasterizer::Rasterizer;
+use crate::render_counts::RenderCounts;
+use crate::render_parts::RenderParts;
 use crate::render_settings::RenderSettings;
 use crate::render_stats::RenderStats;
+use crate::render_timing::RenderTiming;
 use crate::scene::Scene;
+use crate::screen_effects::ScreenEffects;
 use crate::section_mesh::SectionMesh;
 use crate::section_snapshot::SectionSnapshot;
+use crate::shown::Shown;
+use crate::sign_face::push_sign_text;
 use crate::skin::Skin;
 use crate::sky_input::SkyInput;
 use crate::sky_renderer::{fog_colour, SkyRenderer, END_FOG_COLOUR};
@@ -65,56 +82,6 @@ use crate::vertex::Vertex;
 /// The black of cleared frames and sleep darkening (L6016 step 6).
 const BLACK: Rgb = Rgb::from_hex(0x00_00_00);
 
-/// The sleep darkening at its darkest, 0.8 (R62, own tunable).
-const SLEEP_DARKEST: f32 = 0.8;
-
-/// The ticks in bed before the darkening is at its darkest (R62, own
-/// tunable).
-const SLEEP_FULL_TICKS: f32 = 40.0;
-
-/// The ticks over which the darkening fades after waking (R62, own
-/// tunable).
-const WAKE_FADE_TICKS: f32 = 20.0;
-
-/// The powder snow freezing tint colour, a pale icy blue (R62, own
-/// palette, R21).
-const FREEZE_RGB: Rgb = Rgb::from_hex(0xA0_C8_FF);
-
-/// The frozen ticks at which the freezing tint is at its strongest
-/// (R62, own tunable).
-const FREEZE_FULL_TICKS: f32 = 140.0;
-
-/// The strongest freezing tint, 0.6 (R62, own tunable).
-const FREEZE_MAX_ALPHA: f32 = 0.6;
-
-/// The nausea wobble amplitude in pixels at amplifier 0 (R62, own
-/// tunable).
-const NAUSEA_AMPLITUDE_PX: f64 = 6.0;
-
-/// The nausea wobble spatial frequency per row (R62, own tunable).
-const NAUSEA_FREQUENCY: f64 = 0.05;
-
-/// The nausea wobble speed in radians per second (R62, own tunable).
-const NAUSEA_SPEED: f64 = 2.0;
-
-/// The violet of the Nether Portal overlay, 0x00RRGGBB (APPROX, R254).
-const PORTAL_RGB: Rgb = Rgb::from_hex(0x8E_3C_FF);
-
-/// The overlay's alpha at full portal time (APPROX, R254). The spec's
-/// swirl overlay has alpha at least 0.2 (Spec 12.5.13 (L5625)); this one
-/// grows from 0, so that it builds up as the trip nears.
-const PORTAL_TINT_MAX: f32 = 0.4;
-
-/// The portal warp in pixels at full portal time (APPROX, R254).
-const PORTAL_WARP_PX: f64 = 10.0;
-
-/// The portal ripple's spatial frequency, in radians per pixel (APPROX,
-/// R254).
-const RIPPLE_FREQUENCY: f64 = 0.045;
-
-/// The portal ripple's speed in radians per second (APPROX, R254).
-const RIPPLE_SPEED: f64 = 3.0;
-
 /// The ticks a hand swing takes to finish (own art, R21).
 const HAND_SWING_TICKS: f64 = 6.0;
 
@@ -132,9 +99,14 @@ const SUBMIT_BUDGET: usize = 32;
 /// The lowest alpha a cutout texel keeps (architecture section 8).
 pub(crate) const CUTOUT_ALPHA: f32 = 0.5;
 
-/// The most pixels the internal frame may have (R160). A frame is read
-/// back to the CPU every frame, and at 4K that readback alone took about
-/// 50 ms, so a bigger window renders at a higher scale. 1920 by 1080 fits.
+/// The most pixels the internal frame may have (R160). The limit dates
+/// from the time the composed picture was read back to the CPU every
+/// frame: at 4K that readback alone took about 50 ms, so a bigger window
+/// renders at a higher scale. It stays now that the window shows the
+/// frame without a readback, since the HUD and the screens are still
+/// painted on the CPU at frame size, and a frame that is read back (a
+/// screenshot, the old way of presenting) still pays for its size.
+/// 1920 by 1080 fits.
 const MAX_FRAME_PIXELS: u64 = 2_100_000;
 
 /// The largest render scale the budget may raise a window to (R160).
@@ -180,9 +152,25 @@ pub(crate) type Axes = (Vec3, Vec3, Vec3);
 /// Renders frames into a software framebuffer (architecture section 3.9).
 ///
 /// `draw_world` fills the sky, the chunk meshes, the entities, the fog,
-/// the first-person hand, and the screen effects; `draw_hud` and `gui`
-/// paint over them. Chunk meshes are built on worker threads and kept
-/// until their chunk is forgotten.
+/// the first-person hand, and the screen effects. `draw_hud` and `gui`
+/// paint the HUD and the screens into the overlay, a layer of their own,
+/// and `compose` lays it over the frame (lag stage 27). A frame is
+/// `draw_world` or `clear_gui_background`, then the painting, then
+/// `compose`, and only then is it read with `framebuffer` or `present`.
+/// Chunk meshes are built on worker threads and kept until their chunk
+/// is forgotten.
+///
+/// On the GPU path the world stays on the GPU after `draw_world`. The
+/// screen effects and the overlay are laid over it there by `compose`,
+/// which reads the finished picture back into the framebuffer, so the
+/// framebuffer holds nothing of the frame before `compose`.
+///
+/// In a window (`use_window`) the frame ends with `show` in place of
+/// `compose`: the same composite pass draws the finished picture into
+/// the window's own surface, at the size of the window, and nothing is
+/// read back (lag stage 27, the present to the window). A frame that is
+/// wanted on the CPU as well, as for a screenshot, calls `compose`
+/// before `show`.
 #[derive(Debug)]
 pub struct Renderer {
   /// The catalog, for biomes, mobs, items, and blocks.
@@ -191,6 +179,25 @@ pub struct Renderer {
   settings: RenderSettings,
   /// The colour and depth buffers at window size over `render_scale`.
   frame: Framebuffer,
+  /// The HUD and the screens of the frame, at the size of `frame`, which
+  /// `compose` lays over it (lag stage 27).
+  overlay: Overlay,
+  /// Where the overlay stands between the start of the frame and its
+  /// reading.
+  overlay_stage: OverlayStage,
+  /// Whether a painter was handed out since the overlay was last
+  /// emptied, so that its texels may hold paint: that of this frame, or
+  /// that of an earlier frame when this one has not painted. `compose`
+  /// empties such old paint before it shows the overlay.
+  overlay_holds_paint: bool,
+  /// The screen effects of the frame. The CPU path applies them to the
+  /// frame in `draw_world`. The GPU path keeps them here until `compose`
+  /// sends them to the composite pass. A frame with no world has none.
+  effects: ScreenEffects,
+  /// The framebuffer the sky of the title panorama is drawn into before
+  /// the painter copies it into the overlay. It is empty until a
+  /// panorama is painted, and the painter gives it the size of `frame`.
+  sky_frame: Framebuffer,
   /// The sky, sun, moon, stars, and clouds.
   sky: SkyRenderer,
   /// The box models of entities and the player.
@@ -282,6 +289,11 @@ impl Renderer {
       sky: SkyRenderer::new(s.fancy_clouds),
       settings: s,
       frame: Framebuffer::new(fw, fh),
+      overlay: Overlay::new(fw, fh),
+      overlay_stage: OverlayStage::Fresh,
+      overlay_holds_paint: false,
+      effects: ScreenEffects::none((fw, fh)),
+      sky_frame: Framebuffer::new(0, 0),
       window: (width, height),
       models: EntityModel::new(c),
       world_batch: FlatBatch::new(),
@@ -310,14 +322,33 @@ impl Renderer {
 
   /// Resizes the window to `width` by `height` pixels.
   ///
+  /// The surface of the window, when there is one (`use_window`), is
+  /// only marked stale here. It is configured once, by the next `show`,
+  /// so a window that is dragged to a new size does not wait for the GPU
+  /// on every size on the way.
+  ///
   /// # Panics
   ///
   /// When `width` or `height` is 0.
   pub fn resize(&mut self, width: u32, height: u32) {
     assert!(width > 0 && height > 0, "the window must not be empty");
     self.window = (width, height);
+    if let Some(gpu) = self.gpu.as_mut() {
+      gpu.resize_window(self.window);
+    }
     let (fw, fh) = frame_size(self.window, self.settings.render_scale);
-    self.frame = Framebuffer::new(fw, fh);
+    self.size_frame(fw, fh);
+  }
+
+  /// Makes the frame and its overlay `width` by `height` pixels, both
+  /// empty, as at the start of a frame. The screen effects are sized for
+  /// a frame, so those of the old size are dropped with it.
+  fn size_frame(&mut self, width: u32, height: u32) {
+    self.frame = Framebuffer::new(width, height);
+    self.overlay = Overlay::new(width, height);
+    self.overlay_stage = OverlayStage::Fresh;
+    self.overlay_holds_paint = false;
+    self.effects = ScreenEffects::none((width, height));
   }
 
   /// Sets the skin the inventory draws the player with, or None for the
@@ -326,9 +357,22 @@ impl Renderer {
     self.models.set_skin(skin);
   }
 
+  /// Sets the picture a mob of `kind` is drawn with, or None for its
+  /// colours (R437).
+  pub fn set_mob_skin(&mut self, kind: MobKind, skin: Option<PackImage>) {
+    self.models.set_mob_skin(kind, skin);
+  }
+
+  /// The picture a mob of `kind` is drawn with, or None for its colours
+  /// (R437, R438).
+  pub fn mob_skin(&self, kind: MobKind) -> Option<&PackImage> {
+    self.models.mob_skin(kind)
+  }
+
   /// Replaces the render settings used from the next frame on.
   ///
-  /// A new `render_scale` resizes the framebuffer at once.
+  /// A new `render_scale` resizes the framebuffer and its overlay at
+  /// once.
   pub fn set_settings(&mut self, s: RenderSettings) {
     self.sky.set_fancy_clouds(s.fancy_clouds);
     if let Some(gpu) = self.gpu.as_mut() {
@@ -336,7 +380,7 @@ impl Renderer {
     }
     let (fw, fh) = frame_size(self.window, s.render_scale);
     if (fw, fh) != (self.frame.width, self.frame.height) {
-      self.frame = Framebuffer::new(fw, fh);
+      self.size_frame(fw, fh);
     }
     self.settings = s;
   }
@@ -348,19 +392,35 @@ impl Renderer {
   /// front), entities, fog, the first-person hand, the hitbox, chunk
   /// border, and block outline overlays, then the screen effects of
   /// nausea, freezing, and sleep. The GPU path draws the same passes on
-  /// the GPU when `use_gpu` was called, and reads the colour back.
+  /// the GPU when `use_gpu` was called. It leaves the picture there, and
+  /// keeps the screen effects for the composite pass of `compose`, which
+  /// applies them on the GPU and reads the colour back (lag stage 27).
+  /// Nothing waits for the GPU here. A caller that draws frame after
+  /// frame ends each with a call that waits or paces: `compose`, whose
+  /// readback waits, `show`, which waits for the surface's next texture,
+  /// or `show_offscreen`, which waits for the GPU. Without one it submits
+  /// frames faster than the GPU draws them.
+  ///
+  /// A new frame starts here, so the overlay counts as empty: what was
+  /// painted into it before is not shown again.
+  ///
+  /// Returns the wall time of its parts (stage 10b). The steps of the
+  /// composite are not among them: `compose` returns those.
   ///
   /// # Panics
   ///
-  /// When the eye's chunk is not loaded, the camera settings are out of
-  /// range (see `Camera::of`), or the GPU frame cannot be read back.
-  pub fn draw_world(&mut self, scene: &Scene<'_>) {
+  /// When the eye's chunk is not loaded, or the camera settings are out
+  /// of range (see `Camera::of`).
+  pub fn draw_world(&mut self, scene: &Scene<'_>) -> RenderTiming {
     let started = Instant::now();
+    self.begin_overlay();
     // The Nether Portal's swirl moves with time, so its tiles are repainted
     // every frame and sent to the GPU (R254).
     self.atlas.animate_portal(scene.seconds);
     if let Some(gpu) = self.gpu.as_mut() {
       gpu.write_tiles(&self.atlas, &self.atlas.portal_tiles());
+      // The skin sheet follows the pictures of the models (lag stage 16).
+      gpu.sync_skins(&self.models);
     }
     let cam = Camera::of(scene, &self.settings);
     let biome = eye_biome(scene.world, cam.eye, self.content);
@@ -376,14 +436,21 @@ impl Renderer {
     // its fog is the End fog whatever the clock says (Spec 1.8.3 [L324],
     // R394).
     let end_sky = scene.world.dimension.end_sky;
+    // Night Vision raises the ambient floor of every cell (Spec 13.1.3
+    // step 2, 10.9.2).
+    let night =
+      scene.player.effects.get(StatusEffect::NightVision).is_some();
     let light = if plain {
       let gamma = self.settings.gamma;
-      LightMap::build_in(0.0, light_colour, gamma, NETHER_AMBIENT)
+      let ambient = night_vision_floor(NETHER_AMBIENT, night);
+      LightMap::build_in(0.0, light_colour, gamma, ambient)
     } else {
-      LightMap::build(
+      let ambient = night_vision_floor(OVERWORLD_AMBIENT, night);
+      LightMap::build_in(
         tint_factor * weather_factor(rain, thunder),
         light_colour,
         self.settings.gamma,
+        ambient,
       )
     };
     let factor = scene.world.clock.sky_color_factor();
@@ -405,16 +472,28 @@ impl Renderer {
       eye_chunk,
       self.settings.render_distance,
     );
-    self.refresh_meshes(scene, cam.eye, &sections);
-    let order = self.visible_sections(&cam, scene.seconds, &sections);
+    let mesh_started = Instant::now();
+    let meshes_built = self.refresh_meshes(scene, cam.eye, &sections);
+    let mesh_build = mesh_started.elapsed();
+    let (order, culled) =
+      self.visible_sections(&cam, scene.seconds, &sections);
+    let held = u32::try_from(self.meshes.held())
+      .expect("a mesh count fits in a u32");
     self.world_batch.clear();
     self.hand_batch.clear();
     self.overlay_batch.clear();
     self.textured.clear();
     self.hand_textured.clear();
     let mut triangles = 0;
+    // The draw calls of the section layers and the batches (stage 13).
+    let mut draws: u32 = 0;
+    // The steps of the GPU frame, which stay zero on the CPU path.
+    let mut parts = RenderParts::default();
     let mut entities_drawn = 0;
-    for id in scene.entities.ids() {
+    let distance = self.settings.render_distance;
+    let entities_started = Instant::now();
+    let view = half_tangents(&cam, self.frame.width, self.frame.height);
+    for id in draw_list(scene.entities, &cam, distance, view) {
       let Some(entity) = scene.entities.get(id) else {
         continue;
       };
@@ -441,8 +520,10 @@ impl Renderer {
       }
       triangles += drawn;
     }
+    let mut entities_time = entities_started.elapsed();
     // The lids of the chests and shulker boxes in the visible sections,
-    // drawn apart from their bodies (R223, R237).
+    // drawn apart from their bodies (R223, R237), and the text on the
+    // front faces of their signs (R439).
     for (pos, _) in &order {
       let Some((mesh, _)) = self.meshes.shown(*pos) else {
         continue;
@@ -451,9 +532,17 @@ impl Renderer {
         push_chest_lid(&mut self.textured, scene, chest, partial);
         push_shulker_lid(&mut self.textured, scene, chest, partial);
       }
+      for &sign in mesh.signs() {
+        push_sign_text(&mut self.world_batch, scene, sign);
+      }
     }
     let first_person = scene.player.perspective == Perspective::FirstPerson;
-    if !first_person {
+    // APPROX: an invisible player's model, with its armor and held
+    // items, is not drawn in the third person (Spec 10.9.2). The shadow
+    // is not checked for this.
+    let invisible =
+      scene.player.effects.get(StatusEffect::Invisibility).is_some();
+    if !first_person && !invisible {
       let time = scene.world.game_time as f64 + f64::from(partial);
       triangles += self.models.draw_player(
         &mut self.world_batch,
@@ -475,8 +564,12 @@ impl Renderer {
       );
     }
     if let Some(mining) = scene.player.mining {
-      if scene.world.block(mining.pos).is_some() {
-        let stage = mining.crack_stage();
+      // No crack shows before a tenth of the progress (the block
+      // breaking spec, section 7 rule 5).
+      let stage = mining
+        .crack_stage()
+        .filter(|_| scene.world.block(mining.pos).is_some());
+      if let Some(stage) = stage {
         push_crack(
           &mut self.textured,
           mining.pos,
@@ -487,7 +580,9 @@ impl Renderer {
       }
     }
     if scene.show_hitboxes {
-      self.draw_hitboxes(scene);
+      let hitboxes_started = Instant::now();
+      self.draw_hitboxes(scene, &cam);
+      entities_time += hitboxes_started.elapsed();
     }
     if scene.show_chunk_borders {
       draw_chunk_borders(&mut self.overlay_batch, scene.world);
@@ -525,8 +620,7 @@ impl Renderer {
         overworld,
         render_blocks,
       );
-      // The hand is drawn after the frame is read back, with its own depth.
-      let no_hand = FlatBatch::new();
+      // The hand is drawn on the GPU, in a pass with its own depth.
       let world = WorldFrame {
         frame,
         eye: cam.eye,
@@ -534,13 +628,14 @@ impl Renderer {
         light: &light,
         sections: &order,
         world: &self.world_batch,
-        hand: &no_hand,
+        hand: &self.hand_batch,
         lines: &self.overlay_batch,
         textured: &self.textured,
+        hand_textured: &self.hand_textured,
       };
-      gpu
-        .draw(&world, &sky, &mut self.frame)
-        .expect("the GPU frame could not be read back");
+      let (calls, gpu_parts) = gpu.draw(&world, &sky);
+      draws += calls;
+      parts = gpu_parts;
     } else {
       if plain {
         self.frame.clear(biome.fog_color);
@@ -559,8 +654,11 @@ impl Renderer {
           );
         }
       }
-      let (_, section_tris) =
+      let (section_draws, section_tris) =
         self.draw_sections(&cam, &light, overworld, &order);
+      // The section layers, then the textured, world, and line batches,
+      // which are one call each (stage 13).
+      draws += section_draws + 3;
       triangles += section_tris;
       triangles += draw_textured(
         &mut self.frame,
@@ -570,15 +668,27 @@ impl Renderer {
         overworld,
         &self.textured,
       );
-      self.world_batch.fill(&mut self.frame, &cam);
+      self.world_batch.fill(&mut self.frame, &cam, &self.models);
       fog.apply(&mut self.frame, &cam, render_blocks);
       self.overlay_batch.draw_lines(&mut self.frame, &cam);
     }
-    if hand_shown {
+    let hand_started = Instant::now();
+    // The GPU path has drawn the hand in its own pass. The CPU path
+    // draws it over the finished frame here.
+    if hand_shown && self.gpu.is_none() {
       self.draw_hand_overlay(&cam, &light, overworld);
     }
-    self.screen_effects(scene);
-    let frame_ms = started.elapsed().as_secs_f32() * 1000.0;
+    let hand_time = hand_started.elapsed();
+    let effects_started = Instant::now();
+    let size = (self.frame.width, self.frame.height);
+    self.effects = ScreenEffects::of(scene, size);
+    // The GPU path applies the effects in its composite pass (`compose`).
+    if self.gpu.is_none() {
+      self.effects.apply(&mut self.frame);
+    }
+    let parts = parts.with_overlays(hand_time, effects_started.elapsed());
+    let frame_time = started.elapsed();
+    let frame_ms = frame_time.as_secs_f32() * 1000.0;
     self.stats = RenderStats {
       sections_drawn,
       sections_meshing: self.workers.in_flight() as u32,
@@ -586,13 +696,23 @@ impl Renderer {
       entities_drawn,
       frame_ms,
     };
+    let counts = RenderCounts::new(draws, sections_drawn, culled, held);
+    RenderTiming::new(frame_time, entities_time, mesh_build, meshes_built)
+      .with_counts(counts)
+      .with_parts(parts)
   }
 
   /// Draws the world on the GPU from the next frame on (architecture
-  /// section 8, R135). The HUD and the screens stay on the CPU.
+  /// section 8, R135). The HUD and the screens are still painted on the
+  /// CPU, into the overlay, and the GPU lays the overlay over the world
+  /// (lag stage 27).
   ///
   /// Meshes already built are uploaded now, and later ones as they
   /// arrive.
+  ///
+  /// Every picture is read back from here on: `compose` brings it to
+  /// the framebuffer, for the modes with no window and for a window that
+  /// presents the old way. `show` needs `use_window` instead.
   ///
   /// # Errors
   ///
@@ -600,13 +720,54 @@ impl Renderer {
   /// whether that ends the program; there is no silent fallback.
   pub fn use_gpu(&mut self) -> Result<(), GpuError> {
     let device = GpuDevice::new()?;
-    let mut gpu =
-      GpuWorld::new(device, &self.atlas, self.settings.fancy_clouds);
+    self.start_gpu(device, None);
+    Ok(())
+  }
+
+  /// Draws the world on the GPU from the next frame on, as `use_gpu`
+  /// does, and shows the frames in `window` (lag stage 27, the present
+  /// to the window). `show` then draws the finished picture straight
+  /// into the window's surface, at the size the renderer was last told
+  /// (`with_atlas`, `resize`), with no readback and no scaling on the
+  /// CPU. `compose` still reads a frame back when it is asked to.
+  ///
+  /// `display` is the connection to the window system that `window`
+  /// belongs to, as the event loop hands it out. The window is kept for
+  /// as long as the renderer lives, since its surface is made from it,
+  /// and made again from it after a loss.
+  ///
+  /// # Errors
+  ///
+  /// When the surface of the window cannot be made, no GPU adapter can
+  /// draw to it, no device is available, or the surface offers no 8-bit
+  /// format without a gamma step (`GpuError::SurfaceFormat`, which lists
+  /// what it offers). The caller decides whether that ends the program;
+  /// there is no silent fallback, neither to another format nor to
+  /// `use_gpu`.
+  pub fn use_window<W>(
+    &mut self,
+    display: Box<dyn wgpu::wgt::WgpuHasDisplayHandle>,
+    window: W,
+  ) -> Result<(), GpuError>
+  where
+    W: wgpu::WindowHandle + 'static,
+  {
+    let window: Arc<dyn wgpu::WindowHandle> = Arc::new(window);
+    let (device, surface) =
+      GpuDevice::for_window(display, window, self.window)?;
+    self.start_gpu(device, Some(surface));
+    Ok(())
+  }
+
+  /// Builds the GPU world on `device`, which shows its frames in
+  /// `surface` when there is one, and uploads the meshes already built.
+  fn start_gpu(&mut self, device: GpuDevice, surface: Option<GpuSurface>) {
+    let fancy = self.settings.fancy_clouds;
+    let mut gpu = GpuWorld::new(device, surface, &self.atlas, fancy);
     for mesh in self.meshes.shown_meshes() {
       gpu.upload_section(mesh);
     }
     self.gpu = Some(gpu);
-    Ok(())
   }
 
   /// The GPU adapter in use, or None when the world is drawn on the CPU.
@@ -615,15 +776,32 @@ impl Renderer {
   }
 
   /// Fills the whole framebuffer with `rgb`, for screens with no world.
+  ///
+  /// A new frame starts here, so the overlay counts as empty. The frame
+  /// under it is the plain colour, so no world of an earlier frame shows
+  /// where a screen leaves the overlay empty or translucent. Such a
+  /// frame has no screen effects.
+  ///
+  /// On the GPU path the world target is cleared to the colour, and the
+  /// framebuffer takes it when `compose` reads the picture back.
   pub fn clear_gui_background(&mut self, rgb: Rgb) {
-    self.frame.clear(rgb);
+    let size = (self.frame.width, self.frame.height);
+    self.effects = ScreenEffects::none(size);
+    match self.gpu.as_mut() {
+      Some(gpu) => gpu.clear_world(size, rgb),
+      None => self.frame.clear(rgb),
+    }
+    self.begin_overlay();
   }
 
-  /// Draws the HUD over the frame, unless it is hidden (12.5).
-  ///
-  /// # Panics
-  ///
-  /// When `gui_scale` is 0.
+  /// Starts the overlay of a new frame. Its texels are not emptied here
+  /// but when the first painter of the frame is handed out (`gui`), so a
+  /// frame that paints nothing does not pay for it, and the time of the
+  /// emptying falls to the painting.
+  fn begin_overlay(&mut self) {
+    self.overlay_stage = OverlayStage::Fresh;
+  }
+
   /// Draws the first-person hand over the finished frame. The hand has its
   /// own depth, cleared first, so no block between the eye and the hand
   /// hides it (R171).
@@ -633,7 +811,9 @@ impl Renderer {
       self.hand_frame = Framebuffer::new(w, h);
     }
     self.hand_frame.clear(Rgb::from_hex(0));
-    self.hand_batch.fill(&mut self.hand_frame, cam);
+    self
+      .hand_batch
+      .fill(&mut self.hand_frame, cam, &self.models);
     draw_textured(
       &mut self.hand_frame,
       cam,
@@ -651,7 +831,14 @@ impl Renderer {
     }
   }
 
-  /// Draws the HUD over the frame (R171 leaves it on top of the hand).
+  /// Paints the HUD into the overlay, unless it is hidden (12.5). The
+  /// overlay is laid over the hand and the screen effects, so the HUD
+  /// stays on top of both (R171).
+  ///
+  /// # Panics
+  ///
+  /// When `gui_scale` is 0, or the overlay of this frame was already laid
+  /// over it (see `gui`).
   pub fn draw_hud(
     &mut self,
     scene: &Scene<'_>,
@@ -661,25 +848,35 @@ impl Renderer {
     if hud.hidden {
       return;
     }
-    let mut gui = GuiPainter::new(
-      &mut self.frame,
-      gui_scale,
-      self.content,
-      &self.sky,
-      &self.models,
-      &self.atlas,
-    );
-    draw_hud_overlay(&mut gui, scene, hud, self.settings.main_hand);
+    let main_hand = self.settings.main_hand;
+    let mut gui = self.gui(gui_scale);
+    draw_hud_overlay(&mut gui, scene, hud, main_hand);
   }
 
-  /// A painter over the framebuffer for the game's screens.
+  /// A painter into the overlay of the frame, for the game's screens.
+  /// The first painter of a frame empties the overlay first. What is
+  /// painted shows in the frame once `compose` has laid it over.
   ///
   /// # Panics
   ///
-  /// When `gui_scale` is 0.
+  /// When `gui_scale` is 0, or the overlay of this frame was already laid
+  /// over it or shown: a frame is painted in full before `compose` and
+  /// `show`, and the next painting starts with `draw_world` or
+  /// `clear_gui_background`.
   pub fn gui(&mut self, gui_scale: u32) -> GuiPainter<'_> {
+    match self.overlay_stage {
+      OverlayStage::Fresh => self.overlay.clear(),
+      OverlayStage::Painted => {}
+      OverlayStage::Composed | OverlayStage::Shown => panic!(
+        "the overlay was laid over the frame: start the next frame \
+         before painting again"
+      ),
+    }
+    self.overlay_stage = OverlayStage::Painted;
+    self.overlay_holds_paint = true;
     GuiPainter::new(
-      &mut self.frame,
+      &mut self.overlay,
+      &mut self.sky_frame,
       gui_scale,
       self.content,
       &self.sky,
@@ -688,9 +885,198 @@ impl Renderer {
     )
   }
 
+  /// Lays the overlay over the frame, which finishes the picture of the
+  /// frame: the world, the hand and the screen effects under the HUD and
+  /// the screens. Call it after the painting and before the frame is
+  /// read, written to a file, or presented. A second call in a frame
+  /// does nothing.
+  ///
+  /// On the CPU path a frame in which nothing was painted is left as it
+  /// is. On the GPU path the composite pass applies the screen effects
+  /// and lays the overlay over the world, and the finished picture is
+  /// read back into the framebuffer (lag stage 27), so there every frame
+  /// needs this call before it is read.
+  ///
+  /// A frame in which no painter was handed out shows no HUD: paint that
+  /// an earlier frame left in the overlay is emptied first, once.
+  ///
+  /// In a window the frame is shown with `show`, which reads nothing
+  /// back. This call is then only for a frame that is wanted on the CPU,
+  /// as for a screenshot: it runs the composite pass once more, into a
+  /// target of frame size, and reads that back. It may come before
+  /// `show` or after it.
+  ///
+  /// Returns the times of the composite's steps on the GPU: the overlay
+  /// upload, the composite pass, and the readback. They are zero on the
+  /// CPU path and for a second call.
+  ///
+  /// # Panics
+  ///
+  /// On the GPU path, when no frame was started with `draw_world` or
+  /// `clear_gui_background` since the frame size last changed, or when
+  /// the composed picture cannot be read back.
+  pub fn compose(&mut self) -> RenderParts {
+    if self.overlay_stage == OverlayStage::Composed {
+      return RenderParts::default();
+    }
+    self.drop_old_paint();
+    let parts = match self.gpu.as_mut() {
+      Some(gpu) => gpu
+        .compose_to(&self.overlay, &self.effects, &mut self.frame)
+        .expect("the composed frame could not be read back"),
+      None => {
+        if self.overlay_stage == OverlayStage::Painted {
+          self.overlay.lay_over(&mut self.frame);
+        }
+        RenderParts::default()
+      }
+    };
+    self.overlay_stage = OverlayStage::Composed;
+    parts
+  }
+
+  /// Shows the frame in the window: the composite pass lays the overlay
+  /// over the world under the screen effects, as `compose` does, but
+  /// into the window's own surface and at the size of the window, and
+  /// the surface presents it (lag stage 27, the present to the window).
+  /// Nothing is read back and nothing is scaled on the CPU. Call it
+  /// after the painting, once a frame.
+  ///
+  /// The surface is configured here when the window was resized since
+  /// the last call, once, whatever the number of resizes. The picture is
+  /// that of `present` of the composed frame, texel for texel: the pass
+  /// takes the frame texel of each window pixel with the same whole
+  /// number map.
+  ///
+  /// The outcome says what became of the frame. `Shown::Presented` is
+  /// the normal case, with the time of the overlay upload inside the
+  /// call. `Shown::Skipped` means the surface gave no texture in time or
+  /// the window is hidden, and nothing is wrong. `Shown::Outdated` means
+  /// the surface no longer fits the window: the caller reads the size of
+  /// the window again and gives it to `resize`. A suboptimal surface
+  /// still presents, and is configured again before the next frame. A
+  /// lost surface is made again once.
+  ///
+  /// The framebuffer does not hold the frame after this call. A frame
+  /// that is read as well calls `compose` too.
+  ///
+  /// # Errors
+  ///
+  /// When the surface refuses its configuration, is lost again right
+  /// after it was made again, or reports a request that is not valid,
+  /// and when the device is lost. Each of them ends the showing of
+  /// frames: nothing falls back to another way of presenting.
+  ///
+  /// # Panics
+  ///
+  /// When the renderer was not started with `use_window`, or no frame
+  /// was started with `draw_world` or `clear_gui_background` since the
+  /// frame size last changed.
+  pub fn show(&mut self) -> Result<Shown, GpuError> {
+    assert!(
+      self.gpu.is_some(),
+      "show() draws into the surface of the window: start the renderer \
+       with use_window() first"
+    );
+    self.end_painting();
+    let gpu = self.gpu.as_mut().expect("the GPU world was checked above");
+    gpu.show(&self.overlay, &self.effects)
+  }
+
+  /// Composes the frame as `show` does, at the size of the window, into
+  /// an offscreen target that stands in for the window's surface, and
+  /// waits for the GPU to finish it. Nothing is read back. The frame
+  /// bench times this where no window can be opened, so its frames run
+  /// the steps of a shown frame.
+  ///
+  /// Returns the times of the overlay upload, the composite pass, and
+  /// the wait for the GPU, which covers the world's passes as well.
+  ///
+  /// The framebuffer does not hold the frame after this call. A frame
+  /// that is read as well calls `compose` too.
+  ///
+  /// # Errors
+  ///
+  /// When the device cannot be polled.
+  ///
+  /// # Panics
+  ///
+  /// When the world is drawn on the CPU (neither `use_gpu` nor
+  /// `use_window` was called), or no frame was started with `draw_world`
+  /// or `clear_gui_background` since the frame size last changed.
+  pub fn show_offscreen(&mut self) -> Result<RenderParts, GpuError> {
+    assert!(
+      self.gpu.is_some(),
+      "show_offscreen() composes on the GPU: start the renderer with \
+       use_gpu() first"
+    );
+    self.end_painting();
+    let gpu = self.gpu.as_mut().expect("the GPU world was checked above");
+    gpu.compose_offscreen(&self.overlay, &self.effects, self.window)
+  }
+
+  /// Empties the paint that an earlier frame left in the overlay, when
+  /// this frame has handed out no painter, so that no composite shows
+  /// it. It does so once: an emptied overlay holds no paint.
+  fn drop_old_paint(&mut self) {
+    if self.overlay_stage == OverlayStage::Fresh && self.overlay_holds_paint
+    {
+      self.overlay.clear();
+      self.overlay_holds_paint = false;
+    }
+  }
+
+  /// Ends the painting of a frame whose picture is not read back: old
+  /// paint is emptied, and the overlay counts as shown, unless `compose`
+  /// has already laid it over the frame, which stays readable. Only the
+  /// GPU path ends a frame this way, since the CPU path has no picture
+  /// but the framebuffer.
+  fn end_painting(&mut self) {
+    self.drop_old_paint();
+    if self.overlay_stage != OverlayStage::Composed {
+      self.overlay_stage = OverlayStage::Shown;
+    }
+  }
+
+  /// The size of the framebuffer in pixels, width then height. Unlike
+  /// `framebuffer`, it may be asked at any point of a frame.
+  pub fn frame_size(&self) -> (u32, u32) {
+    (self.frame.width, self.frame.height)
+  }
+
   /// The framebuffer of the last frame.
+  ///
+  /// # Panics
+  ///
+  /// When the HUD or a screen was painted and `compose` was not called,
+  /// since the frame would be read without them. On the GPU path, also
+  /// when nothing was painted and `compose` was not called, since the
+  /// picture of the frame is still on the GPU then: `show` and
+  /// `show_offscreen` do not bring it to the framebuffer.
   pub fn framebuffer(&self) -> &Framebuffer {
+    self.assert_composed();
     &self.frame
+  }
+
+  /// Refuses to read a frame whose overlay was painted and not laid over
+  /// it yet, and on the GPU path a frame whose picture was not read back
+  /// yet.
+  ///
+  /// # Panics
+  ///
+  /// When the overlay is in the `Painted` stage, or the world is drawn
+  /// on the GPU and the overlay is not in the `Composed` stage.
+  fn assert_composed(&self) {
+    assert!(
+      self.overlay_stage != OverlayStage::Painted,
+      "the overlay was painted and not laid over the frame: call \
+       compose() before the frame is read"
+    );
+    assert!(
+      self.gpu.is_none() || self.overlay_stage == OverlayStage::Composed,
+      "the picture of the frame is still on the GPU: call compose() \
+       before the frame is read"
+    );
   }
 
   /// Copies the framebuffer into `out` by nearest-neighbour upscaling.
@@ -700,8 +1086,10 @@ impl Renderer {
   ///
   /// # Panics
   ///
-  /// When `out` does not hold exactly `width` times `height` pixels.
+  /// When `out` does not hold exactly `width` times `height` pixels, or
+  /// the frame may not be read yet (see `framebuffer`).
   pub fn present(&self, out: &mut [u32], width: u32, height: u32) {
+    self.assert_composed();
     let (w, h) = (width as usize, height as usize);
     assert!(
       out.len() == w * h,
@@ -711,9 +1099,10 @@ impl Renderer {
     let (fw, fh) = (self.frame.width as usize, self.frame.height as usize);
     // The source column of each output column is worked out once, so the
     // per-pixel loop only indexes (the division per pixel was the cost).
-    let columns: Vec<usize> = (0..w).map(|x| x * fw / w).collect();
+    let columns: Vec<usize> =
+      (0..w).map(|x| nearest_source(x, w, fw)).collect();
     for y in 0..h {
-      let source_row = (y * fh / h) * fw;
+      let source_row = nearest_source(y, h, fh) * fw;
       let line = &mut out[y * w..(y + 1) * w];
       for (pixel, &sx) in line.iter_mut().zip(&columns) {
         *pixel = self.frame.color[source_row + sx];
@@ -776,15 +1165,27 @@ impl Renderer {
   /// drawing the level it has. At most `SUBMIT_BUDGET` meshes are
   /// submitted per frame. A section whose chunk border is not loaded yet
   /// is retried on a later frame.
+  ///
+  /// `sections` holds the sections of `Full` chunks only, so a chunk is
+  /// not meshed before it is lit (lag stage 25). A stale section follows
+  /// `MeshNeed`: an all-air section stores an empty mesh at once, and a
+  /// section far from the eye has one job in flight at a time, whose
+  /// result is shown when it arrives.
+  ///
+  /// Returns the number of meshes the workers finished, the stale ones
+  /// included (stage 10b).
   fn refresh_meshes(
     &mut self,
     scene: &Scene<'_>,
     eye: Vec3,
-    sections: &[SectionPos],
-  ) {
+    sections: &[RangeSection],
+  ) -> u64 {
     let eye_chunk = BlockPos::containing(eye).chunk();
     let radius = self.settings.render_distance;
-    for mesh in self.workers.take_finished() {
+    let finished = self.workers.take_finished();
+    let built = u64::try_from(finished.len())
+      .expect("a mesh count fits in a u64");
+    for mesh in finished {
       let key = (mesh.pos(), mesh.lod());
       // A mesh whose revision is no longer pending was superseded or
       // forgotten, so it is dropped here.
@@ -792,20 +1193,12 @@ impl Renderer {
         continue;
       }
       self.pending.remove(&key);
-      // A replaced mesh that is drawn is uploaded again (R365).
-      if self.meshes.shows(key.0, key.1) {
-        if let Some(gpu) = self.gpu.as_mut() {
-          gpu.upload_section(&mesh);
-        }
-      }
-      self.meshes.store(mesh);
+      self.store_mesh(mesh);
     }
     let mut wanted = Vec::new();
     let mut done = 0;
-    for &pos in sections {
-      let Some(revision) = scene.world.section_revision(pos) else {
-        continue;
-      };
+    for section in sections {
+      let (pos, revision) = (section.pos, section.revision);
       let distance = chunk_reach(pos.chunk(), eye_chunk);
       let lod = Lod::for_distance(distance, radius);
       if self.meshes.is_current(pos, lod, revision) {
@@ -813,10 +1206,29 @@ impl Renderer {
         self.show_level(pos, lod, scene.seconds);
         continue;
       }
-      if self.pending.get(&(pos, lod)) == Some(&revision) {
-        continue;
+      let in_flight = self.pending.get(&(pos, lod)).copied();
+      match MeshNeed::of(section.empty, in_flight, revision, distance) {
+        MeshNeed::StoreEmpty => {
+          // A job in flight for an older state is dropped when it comes.
+          self.pending.remove(&(pos, lod));
+          self.store_mesh(SectionMesh::new(
+            pos,
+            revision,
+            lod,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+          ));
+          done += 1;
+          self.show_level(pos, lod, scene.seconds);
+        }
+        MeshNeed::Wait => {}
+        MeshNeed::Submit => {
+          let gap = (section_centre(pos) - eye).length_sq();
+          wanted.push((gap, pos, lod));
+        }
       }
-      wanted.push(((section_centre(pos) - eye).length_sq(), pos, lod));
     }
     self.terrain_done = done;
     self.terrain_expected = expected_sections(scene.world, radius);
@@ -832,6 +1244,19 @@ impl Renderer {
     let chunks_ready = chunks_full_within(scene.world, eye, radius);
     self.terrain_idle =
       chunks_ready && backlog == 0 && self.pending.is_empty();
+    built
+  }
+
+  /// Caches `mesh` as the mesh of its section and level. When the section
+  /// draws that level, the GPU gets the new mesh in place of the old one
+  /// (R365).
+  fn store_mesh(&mut self, mesh: SectionMesh) {
+    if self.meshes.shows(mesh.pos(), mesh.lod()) {
+      if let Some(gpu) = self.gpu.as_mut() {
+        gpu.upload_section(&mesh);
+      }
+    }
+    self.meshes.store(mesh);
   }
 
   /// Makes `lod` the level section `pos` draws, uploading its mesh to the
@@ -847,13 +1272,8 @@ impl Renderer {
     }
   }
 
-  /// Draws the section meshes in view and returns the section and
-  /// triangle counts.
-  ///
-  /// Opaque and cutout layers go front to back. Translucent layers go
-  /// back to front after them. Each section fades in from the fog
-  /// colour over `chunk_fade_seconds`.
-  /// The meshed sections in view, nearest first, each with its fade.
+  /// The meshed sections in view, nearest first, each with its fade, and
+  /// the number of meshed sections the frustum culled (stage 13).
   ///
   /// A section is in view when its box reaches the frustum (R22). The
   /// fade runs from the second the section first drew (L5973).
@@ -861,13 +1281,20 @@ impl Renderer {
     &self,
     cam: &Camera,
     now: f64,
-    sections: &[SectionPos],
-  ) -> Vec<(SectionPos, f32)> {
+    sections: &[RangeSection],
+  ) -> (Vec<(SectionPos, f32)>, u32) {
     let rast = Rasterizer::new(cam, self.frame.width, self.frame.height);
     let tangents = half_tangents(cam, self.frame.width, self.frame.height);
     let fade_seconds = self.settings.chunk_fade_seconds;
     let mut order: Vec<(f64, SectionPos, f32)> = Vec::new();
-    for &pos in sections {
+    let mut culled: u32 = 0;
+    for section in sections {
+      // An all-air section shows an empty mesh once `refresh_meshes` has
+      // run, so it is passed over without a lookup (lag stage 25).
+      if section.empty {
+        continue;
+      }
+      let pos = section.pos;
       let Some((mesh, first)) = self.meshes.shown(pos) else {
         continue;
       };
@@ -876,6 +1303,7 @@ impl Renderer {
       }
       let corners = section_corners(&rast, section_origin(pos));
       if !in_frustum(&corners, cam, tangents) {
+        culled += 1;
         continue;
       }
       let amount = fade_amount(now, first, fade_seconds);
@@ -883,14 +1311,20 @@ impl Renderer {
       order.push((distance, pos, amount));
     }
     order.sort_by(|a, b| a.0.total_cmp(&b.0));
-    order
+    let visible: Vec<(SectionPos, f32)> = order
       .into_iter()
       .map(|(_, pos, amount)| (pos, amount))
-      .collect()
+      .collect();
+    (visible, culled)
   }
 
   /// Draws the visible sections on the CPU, in the order `visible_sections`
-  /// gives. Returns the section and triangle counts.
+  /// gives.
+  ///
+  /// Opaque and cutout layers go front to back. Translucent layers go
+  /// back to front after them. Each section fades in from the fog
+  /// colour over `chunk_fade_seconds`. Returns the number of layer draw
+  /// calls and the triangle count (stage 13).
   fn draw_sections(
     &mut self,
     cam: &Camera,
@@ -904,10 +1338,12 @@ impl Renderer {
     let frame = &mut self.frame;
     let meshes = &self.meshes;
     let mut triangles = 0;
+    let mut calls: u32 = 0;
     for &(pos, amount) in order {
       let (mesh, _) = meshes.shown(pos).expect("a visible section is shown");
       let origin = section_origin(pos);
       let fade = (fog, amount);
+      calls += 1;
       triangles += draw_layer(
         frame,
         &rast,
@@ -917,6 +1353,7 @@ impl Renderer {
         false,
         |v: &Vertex| Some(texel_colour(atlas, light, fade, v)),
       );
+      calls += 1;
       triangles += draw_layer(
         frame,
         &rast,
@@ -934,6 +1371,7 @@ impl Renderer {
       let (mesh, _) = meshes.shown(pos).expect("a visible section is shown");
       let origin = section_origin(pos);
       let fade = (fog, amount);
+      calls += 1;
       triangles += draw_layer(
         frame,
         &rast,
@@ -944,14 +1382,15 @@ impl Renderer {
         |v: &Vertex| Some(texel_colour(atlas, light, fade, v)),
       );
     }
-    let drawn =
-      u32::try_from(order.len()).expect("the section count fits in a u32");
-    (drawn, triangles)
+    (calls, triangles)
   }
 
-  /// Records the hitboxes of every entity and the player (12.10.2).
-  fn draw_hitboxes(&mut self, scene: &Scene<'_>) {
-    for id in scene.entities.ids() {
+  /// Records the hitboxes of every entity in view and the player
+  /// (12.10.2).
+  fn draw_hitboxes(&mut self, scene: &Scene<'_>, cam: &Camera) {
+    let distance = self.settings.render_distance;
+    let view = half_tangents(cam, self.frame.width, self.frame.height);
+    for id in draw_list(scene.entities, cam, distance, view) {
       if let Some(entity) = scene.entities.get(id) {
         let aabb = entity.body.aabb();
         self.models.draw_hitbox(&mut self.overlay_batch, aabb);
@@ -959,47 +1398,6 @@ impl Renderer {
     }
     let aabb = scene.player.body.aabb();
     self.models.draw_hitbox(&mut self.overlay_batch, aabb);
-  }
-
-  /// The full-screen effects: powder snow freezing, sleep darkening,
-  /// and the nausea wobble (12.5.13, R62).
-  fn screen_effects(&mut self, scene: &Scene<'_>) {
-    let body = &scene.player.body;
-    let frozen = body.frozen_ticks.max(0) as f32;
-    if frozen > 0.0 {
-      let ratio = (frozen / FREEZE_FULL_TICKS).clamp(0.0, 1.0);
-      let amount = ratio * FREEZE_MAX_ALPHA;
-      tint_frame(&mut self.frame, FREEZE_RGB, amount);
-    }
-    let darkness = match scene.player.sleep {
-      SleepState::Asleep { ticks, .. } => {
-        (ticks as f32 / SLEEP_FULL_TICKS).clamp(0.0, 1.0) * SLEEP_DARKEST
-      }
-      SleepState::Waking { ticks } => {
-        let left = 1.0 - ticks as f32 / WAKE_FADE_TICKS;
-        left.clamp(0.0, 1.0) * SLEEP_DARKEST
-      }
-      SleepState::Awake => 0.0,
-    };
-    if darkness > 0.0 {
-      tint_frame(&mut self.frame, BLACK, darkness);
-    }
-    if let Some(effect) = scene.player.effects.get(StatusEffect::Nausea) {
-      let strength = f64::from(effect.amplifier) + 1.0;
-      wobble(
-        &mut self.frame,
-        scene.seconds,
-        NAUSEA_AMPLITUDE_PX * strength,
-      );
-    }
-    // Standing in a portal: the frame ripples and turns violet as the
-    // portal time fills, so the trip reads as coming (R254).
-    if scene.portal > 0.0 {
-      let progress = scene.portal.clamp(0.0, 1.0);
-      let amplitude = f64::from(progress) * PORTAL_WARP_PX;
-      ripple(&mut self.frame, scene.seconds, amplitude);
-      tint_frame(&mut self.frame, PORTAL_RGB, PORTAL_TINT_MAX * progress);
-    }
   }
 }
 
@@ -1030,6 +1428,27 @@ fn effective_scale(window: (u32, u32), requested: u32) -> u32 {
   }
 }
 
+/// The source pixel that window pixel `out` reads along one axis: `out`
+/// times `src_len` over `out_len`, rounded down.
+///
+/// This is the nearest-neighbour map of `present`. A GPU blit that
+/// samples at pixel centres would pick other source pixels, so the
+/// composite pass of the GPU path computes this integer map itself
+/// (present.wgsl), and its tests hold it against this function.
+///
+/// # Panics
+///
+/// When `out_len` is 0 or `out` is not below `out_len`.
+pub(crate) fn nearest_source(
+  out: usize,
+  out_len: usize,
+  src_len: usize,
+) -> usize {
+  assert!(out_len > 0, "an axis needs at least one pixel");
+  assert!(out < out_len, "pixel {out} is past the axis of {out_len}");
+  out * src_len / out_len
+}
+
 /// The biome of the eye, read from the world and the catalog.
 ///
 /// # Panics
@@ -1054,7 +1473,14 @@ fn weather_factor(rain: f32, thunder: f32) -> f32 {
   ((MAX_LIGHT - lost) / MAX_LIGHT).clamp(0.0, 1.0)
 }
 
-/// The sections of the loaded chunks within `radius` chunks of `eye`.
+/// The sections of the `Full` chunks within `radius` chunks of `eye`,
+/// each with its revision and whether it holds only air.
+///
+/// A chunk that is not `Full` yet has no light, and it is lit again when
+/// it is finished. Its sections are left out, so that it is meshed once,
+/// lit, instead of once dark and once more after its light (lag stage
+/// 25). A `Full` chunk stays `Full`, so a section that was meshed is
+/// never dropped from the list while its chunk is loaded.
 ///
 /// # Panics
 ///
@@ -1063,7 +1489,7 @@ fn in_range_sections(
   world: &World,
   eye: ChunkPos,
   radius: u32,
-) -> Vec<SectionPos> {
+) -> Vec<RangeSection> {
   let reach = i64::from(radius);
   let base = world.dimension.heights.min_section();
   let mut out = Vec::new();
@@ -1076,12 +1502,20 @@ fn in_range_sections(
     let chunk = world
       .chunk(chunk_pos)
       .expect("chunk_positions lists only loaded chunks");
+    if chunk.status != ChunkStatus::Full {
+      continue;
+    }
+    out.reserve(chunk.section_count());
     for i in 0..chunk.section_count() {
-      let y = base + i as i32;
-      out.push(SectionPos {
-        x: chunk_pos.x,
-        y,
-        z: chunk_pos.z,
+      let section = chunk.section(i);
+      out.push(RangeSection {
+        pos: SectionPos {
+          x: chunk_pos.x,
+          y: base + i as i32,
+          z: chunk_pos.z,
+        },
+        revision: section.revision(),
+        empty: section.is_empty(),
       });
     }
   }
@@ -1335,8 +1769,9 @@ pub(crate) fn project(
 /// Records the first-person hands (R216): the main hand's item, or its arm
 /// when it is empty, and the off hand's item on the other side when it
 /// holds one. An empty off hand is not drawn. Only the hand that made the
-/// player's last first-person swing swings. `side` is the main hand's side
-/// (R211). Returns the number of flat triangles recorded.
+/// player's last first-person swing swings. The item that is being eaten
+/// or drunk moves to the mouth and bobs there (R504). `side` is the main
+/// hand's side (R211). Returns the number of flat triangles recorded.
 fn draw_hand(
   batch: &mut FlatBatch,
   textured: &mut TexturedBatch,
@@ -1358,6 +1793,16 @@ fn draw_hand(
       0.0
     }
   };
+  // The offset of the item of `hand` while it is eaten or drunk (R504).
+  let shift_of = |hand: Hand| match player.using {
+    Some(using)
+      if using.hand == hand
+        && matches!(using.kind, ItemUse::Eat | ItemUse::DrinkPotion) =>
+    {
+      eat_shift(f64::from(using.ticks) + f64::from(scene.partial_tick))
+    }
+    _ => Vec3::ZERO,
+  };
   let main_swing = swing_of(Hand::Main);
   let mut triangles = match player.inventory.hand(Hand::Main) {
     Some(stack) => draw_held(
@@ -1367,21 +1812,28 @@ fn draw_hand(
       atlas,
       cam,
       scene,
-      (stack, side, main_swing),
+      (stack, side, main_swing, shift_of(Hand::Main)),
     ),
     None => models.draw_hand(batch, cam, side, None, main_swing),
   };
   if let Some(stack) = player.inventory.hand(Hand::Off) {
-    let held = (stack, side.opposite(), swing_of(Hand::Off));
+    let held = (
+      stack,
+      side.opposite(),
+      swing_of(Hand::Off),
+      shift_of(Hand::Off),
+    );
     triangles += draw_held(batch, textured, models, atlas, cam, scene, held);
   }
   triangles
 }
 
 /// Records one held item in first person, on `side`, at the swing `swing`
-/// (R216): a block with box geometry as its textured boxes, an item with a
-/// sprite as its extruded model, and anything else as a plain box. Returns
-/// the number of flat triangles recorded.
+/// (R216), moved by `shift` in the hand frame (R504): a block with box
+/// geometry as its textured boxes, an item with a sprite as its extruded
+/// model, and anything else as a plain box. The light is the light at the
+/// eye, whatever the shift. Returns the number of flat triangles
+/// recorded.
 fn draw_held(
   batch: &mut FlatBatch,
   textured: &mut TexturedBatch,
@@ -1389,10 +1841,14 @@ fn draw_held(
   atlas: &TextureAtlas,
   cam: &Camera,
   scene: &Scene<'_>,
-  (stack, side, swing): (&ItemStack, MainHand, f64),
+  (stack, side, swing, shift): (&ItemStack, MainHand, f64, Vec3),
 ) -> u32 {
   let content = scene.world.content();
   let light = light_at(scene.world, BlockPos::containing(cam.eye));
+  // The item is placed from the eye, so the shift moves the eye it is
+  // placed from. The frame is still drawn from `cam`.
+  let moved = models.held_camera(cam, side, shift);
+  let cam = &moved;
   let kind = stack.def(content).kind;
   if let ItemKind::Block(block_kind) = kind {
     let block = content.blocks.id(block_kind);
@@ -1454,59 +1910,6 @@ fn draw_chunk_corners(
   }
 }
 
-/// Blends every pixel of the frame toward `colour` by `amount` (0 to 1).
-fn tint_frame(frame: &mut Framebuffer, colour: Rgb, amount: f32) {
-  for c in frame.color.iter_mut() {
-    let current = Rgb::from_hex(*c & 0x00FF_FFFF);
-    *c = current.lerp(colour, amount).to_u32();
-  }
-}
-
-/// Moves the frame by a ripple (R254): each row shifts sideways by a sine
-/// of its row and the time, and each column shifts up or down by a cosine
-/// of its column and the time. Both shifts are at most `amplitude` pixels,
-/// so an amplitude of 0 leaves the frame as it is.
-fn ripple(frame: &mut Framebuffer, seconds: f64, amplitude: f64) {
-  let width = frame.width as usize;
-  let height = frame.height as usize;
-  let source = frame.color.clone();
-  let across: Vec<i64> = (0..height)
-    .map(|y| {
-      let phase = y as f64 * RIPPLE_FREQUENCY + seconds * RIPPLE_SPEED;
-      (amplitude * phase.sin()).round() as i64
-    })
-    .collect();
-  let down: Vec<i64> = (0..width)
-    .map(|x| {
-      let phase =
-        x as f64 * RIPPLE_FREQUENCY * 1.3 - seconds * RIPPLE_SPEED * 0.7;
-      (amplitude * phase.cos()).round() as i64
-    })
-    .collect();
-  for y in 0..height {
-    for x in 0..width {
-      let sx = (x as i64 + across[y]).clamp(0, width as i64 - 1) as usize;
-      let sy = (y as i64 + down[x]).clamp(0, height as i64 - 1) as usize;
-      frame.color[y * width + x] = source[sy * width + sx];
-    }
-  }
-}
-
-/// Shifts each row of the frame sideways by a sine of its row and time.
-fn wobble(frame: &mut Framebuffer, seconds: f64, amplitude: f64) {
-  let width = frame.width as usize;
-  let height = frame.height as usize;
-  let source = frame.color.clone();
-  for y in 0..height {
-    let phase = y as f64 * NAUSEA_FREQUENCY + seconds * NAUSEA_SPEED;
-    let shift = (amplitude * phase.sin()).round() as i64;
-    for x in 0..width {
-      let sx = (x as i64 + shift).clamp(0, width as i64 - 1) as usize;
-      frame.color[y * width + x] = source[y * width + sx];
-    }
-  }
-}
-
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -1561,6 +1964,68 @@ mod tests {
     assert!(project(&cam, basis, tangents, (64, 64), behind).is_none());
   }
 
+  /// A world with the chunks of `chunks` loaded, each with its status,
+  /// all air except one stone block in the lowest section of each.
+  fn world_of(chunks: &[(ChunkPos, ChunkStatus)]) -> World {
+    use haiku_content::{BlockKind, RockKind};
+    use haiku_core::{DimensionHeights, Rng};
+    use haiku_world::Chunk;
+    let content = Content::get();
+    let rock = BlockKind::Rock(RockKind::Stone);
+    let stone = content.blocks.default_state(rock);
+    let mut world = World::new(1, Rng::new(1), content);
+    for &(pos, status) in chunks {
+      let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
+      chunk.set_raw(0, DimensionHeights::OVERWORLD.min_y, 0, stone, content);
+      chunk.status = status;
+      world.insert_chunk(chunk);
+    }
+    world
+  }
+
+  #[test]
+  fn lag25_only_full_chunks_give_sections_to_mesh() {
+    let full = ChunkPos::new(0, 0);
+    let world = world_of(&[
+      (full, ChunkStatus::Full),
+      (ChunkPos::new(1, 0), ChunkStatus::Decorated),
+      (ChunkPos::new(0, 1), ChunkStatus::Terrain),
+    ]);
+    let sections = in_range_sections(&world, full, 4);
+    let per_chunk = world.dimension.heights.section_count();
+    assert_eq!(sections.len(), per_chunk, "one chunk of sections");
+    assert!(sections.iter().all(|s| s.pos.chunk() == full));
+  }
+
+  #[test]
+  fn lag25_a_section_reports_its_revision_and_whether_it_is_air() {
+    let at = ChunkPos::new(0, 0);
+    let world = world_of(&[(at, ChunkStatus::Full)]);
+    let sections = in_range_sections(&world, at, 0);
+    let lowest = world.dimension.heights.min_section();
+    for section in &sections {
+      let expected = world
+        .section_revision(section.pos)
+        .expect("a listed section is loaded");
+      assert_eq!(section.revision, expected);
+      // Only the lowest section holds the stone block.
+      assert_eq!(section.empty, section.pos.y != lowest, "{section:?}");
+    }
+    assert!(sections.iter().any(|s| !s.empty), "no section holds stone");
+  }
+
+  #[test]
+  fn lag25_a_full_chunk_past_the_render_distance_is_left_out() {
+    let world = world_of(&[
+      (ChunkPos::new(0, 0), ChunkStatus::Full),
+      (ChunkPos::new(3, 0), ChunkStatus::Full),
+    ]);
+    let near = in_range_sections(&world, ChunkPos::new(0, 0), 2);
+    assert!(near.iter().all(|s| s.pos.chunk() == ChunkPos::new(0, 0)));
+    let both = in_range_sections(&world, ChunkPos::new(0, 0), 3);
+    assert_eq!(both.len(), 2 * near.len());
+  }
+
   #[test]
   fn frustum_keeps_a_section_ahead_and_culls_one_behind() {
     let cam = camera(0.0, 0.0);
@@ -1587,27 +2052,6 @@ mod tests {
   }
 
   #[test]
-  fn r254_the_portal_ripple_grows_with_its_amplitude() {
-    let moved = |amplitude: f64| {
-      let mut frame = Framebuffer::new(64, 48);
-      for (i, c) in frame.color.iter_mut().enumerate() {
-        *c = i as u32;
-      }
-      let before = frame.color.clone();
-      ripple(&mut frame, 1.5, amplitude);
-      frame
-        .color
-        .iter()
-        .zip(&before)
-        .filter(|(after, before)| after != before)
-        .count()
-    };
-    assert_eq!(moved(0.0), 0, "no portal, no warp");
-    assert!(moved(2.0) > 0, "a small warp moves some pixels");
-    assert!(moved(8.0) > moved(2.0), "more progress moves more pixels");
-  }
-
-  #[test]
   fn frame_is_the_window_over_the_render_scale() {
     assert_eq!(frame_size((640, 480), 2), (320, 240));
     assert_eq!(frame_size((3, 1), 2), (1, 1));
@@ -1630,5 +2074,532 @@ mod tests {
     assert_eq!(out[3], 2);
     assert_eq!(out[12], 3);
     assert_eq!(out[15], 4);
+  }
+
+  #[test]
+  fn nearest_source_maps_a_720p_frame_into_a_1080p_window() {
+    assert_eq!(nearest_source(0, 1920, 1280), 0);
+    assert_eq!(nearest_source(1, 1920, 1280), 0);
+    assert_eq!(nearest_source(2, 1920, 1280), 1);
+    assert_eq!(nearest_source(3, 1920, 1280), 2);
+    assert_eq!(nearest_source(1919, 1920, 1280), 1279);
+    assert_eq!(nearest_source(1, 1080, 720), 0);
+    assert_eq!(nearest_source(2, 1080, 720), 1);
+    assert_eq!(nearest_source(1079, 1080, 720), 719);
+  }
+
+  #[test]
+  fn nearest_source_is_the_identity_for_equal_sizes() {
+    for x in 0..64 {
+      assert_eq!(nearest_source(x, 64, 64), x);
+    }
+  }
+
+  #[test]
+  fn nearest_source_stays_inside_the_frame() {
+    for out in 0..1920 {
+      assert!(nearest_source(out, 1920, 1280) < 1280);
+    }
+  }
+
+  #[test]
+  #[should_panic(expected = "past the axis")]
+  fn nearest_source_rejects_a_pixel_past_the_axis() {
+    nearest_source(8, 8, 4);
+  }
+
+  /// A renderer on the CPU path whose frame is `width` by `height`
+  /// pixels: a window of that size at render scale 1.
+  fn cpu_renderer(width: u32, height: u32) -> Renderer {
+    let settings = RenderSettings {
+      render_scale: 1,
+      ..RenderSettings::default()
+    };
+    Renderer::new(Content::get(), settings, width, height)
+  }
+
+  /// Gives every pixel of the frame of `r` a colour of its own, in place
+  /// of a drawn world, and returns the colours.
+  fn number_frame(r: &mut Renderer) -> Vec<u32> {
+    for (i, c) in r.frame.color.iter_mut().enumerate() {
+      *c = (i as u32).wrapping_mul(2_654_435_761) & 0x00FF_FFFF;
+    }
+    r.frame.color.clone()
+  }
+
+  /// The largest difference between the same channel of two colours.
+  fn apart(a: u32, b: u32) -> u32 {
+    [16, 8, 0]
+      .into_iter()
+      .map(|shift| ((a >> shift) & 0xFF).abs_diff((b >> shift) & 0xFF))
+      .fold(0, u32::max)
+  }
+
+  #[test]
+  #[should_panic(expected = "call compose()")]
+  fn lag27_reading_a_painted_frame_before_compose_panics() {
+    let mut r = cpu_renderer(4, 4);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_FF_FF);
+    r.framebuffer();
+  }
+
+  #[test]
+  #[should_panic(expected = "call compose()")]
+  fn lag27_presenting_a_painted_frame_before_compose_panics() {
+    let mut r = cpu_renderer(4, 4);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_FF_FF);
+    let mut out = vec![0_u32; 16];
+    r.present(&mut out, 4, 4);
+  }
+
+  #[test]
+  fn lag27_after_compose_the_frame_shows_the_painting() {
+    let mut r = cpu_renderer(4, 2);
+    let world = number_frame(&mut r);
+    r.gui(1).fill((1, 0, 2, 1), 0xFF_12_34_56);
+    assert_eq!(r.frame_size(), (4, 2), "the size is read at any point");
+    r.compose();
+    let mut expected = world;
+    expected[1] = 0x12_34_56;
+    expected[2] = 0x12_34_56;
+    assert_eq!(r.framebuffer().color, expected);
+    let mut out = vec![0_u32; 8];
+    r.present(&mut out, 4, 2);
+    assert_eq!(out, expected);
+  }
+
+  #[test]
+  fn lag27_a_frame_with_no_painting_is_read_as_it_is() {
+    let mut r = cpu_renderer(3, 2);
+    let world = number_frame(&mut r);
+    assert_eq!(r.framebuffer().color, world, "no compose is owed");
+    r.compose();
+    assert_eq!(r.framebuffer().color, world, "compose changes nothing");
+  }
+
+  #[test]
+  #[should_panic(expected = "start the next frame")]
+  fn lag27_painting_after_compose_panics() {
+    let mut r = cpu_renderer(4, 4);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_FF_FF);
+    r.compose();
+    r.gui(1).fill((1, 0, 1, 1), 0xFF_FF_FF_FF);
+  }
+
+  #[test]
+  fn lag27_a_second_compose_changes_nothing() {
+    // A translucent texel laid twice would darken the frame twice.
+    let mut r = cpu_renderer(1, 1);
+    r.frame.color[0] = 0x80_C0_FF;
+    r.gui(1).fill((0, 0, 1, 1), 0xA0_10_10_10);
+    r.compose();
+    let once = r.framebuffer().color.clone();
+    assert_ne!(once, vec![0x80_C0_FF_u32], "the fill is laid over it");
+    r.compose();
+    assert_eq!(r.framebuffer().color, once);
+  }
+
+  #[test]
+  fn lag27_a_new_frame_starts_with_an_empty_overlay() {
+    let background = Rgb::from_hex(0x10_20_30);
+    let mut r = cpu_renderer(2, 1);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_00_00);
+    r.compose();
+    assert_eq!(r.framebuffer().color, vec![0xFF_00_00_u32, 0]);
+    // A frame that paints nothing shows the background alone.
+    r.clear_gui_background(background);
+    r.compose();
+    assert_eq!(r.framebuffer().color, vec![0x10_20_30, 0x10_20_30]);
+    // The next painter does not find the red of two frames ago.
+    r.clear_gui_background(background);
+    r.gui(1).fill((1, 0, 1, 1), 0xFF_00_00_FF);
+    r.compose();
+    assert_eq!(r.framebuffer().color, vec![0x10_20_30, 0x00_00_FF]);
+    // A painting that was never laid over its frame is dropped with it.
+    r.clear_gui_background(background);
+    r.gui(1).fill((0, 0, 2, 1), 0xFF_FF_FF_FF);
+    r.clear_gui_background(background);
+    assert_eq!(r.framebuffer().color, vec![0x10_20_30, 0x10_20_30]);
+  }
+
+  #[test]
+  fn lag27_a_frame_that_paints_nothing_shows_no_paint_of_the_last() {
+    use crate::gpu_present::composed_model;
+    let background = Rgb::from_hex(0x10_20_30);
+    let mut r = cpu_renderer(4, 2);
+    r.clear_gui_background(background);
+    r.gui(1).fill((0, 0, 2, 1), 0xFF_FF_00_00);
+    r.gui(1).fill((2, 1, 2, 1), 0x80_00_FF_00);
+    r.compose();
+    assert!(r.overlay_holds_paint);
+    assert!(
+      r.overlay.bytes().iter().any(|&b| b != 0),
+      "a HUD is painted"
+    );
+    // The second frame hands out no painter, so nothing has emptied the
+    // overlay: it still holds the HUD of the first frame.
+    r.clear_gui_background(background);
+    assert!(r.overlay.bytes().iter().any(|&b| b != 0), "the old HUD");
+    let stale = r.overlay.clone();
+    r.compose();
+    assert!(r.overlay.bytes().iter().all(|&b| b == 0), "it is emptied");
+    assert!(!r.overlay_holds_paint);
+    // The picture the GPU composite makes of what it is sent: the model
+    // of its shader, over the world layer and over the background.
+    let plain = vec![background.to_u32(); 8];
+    let effects = &r.effects;
+    // Sent as they were, the old texels would show the old HUD.
+    let wrong = composed_model(&plain, &stale, effects, (4, 2), None);
+    assert_ne!(wrong, plain, "the old paint would show");
+    let shown = composed_model(&plain, &r.overlay, effects, (4, 2), None);
+    assert_eq!(shown, plain, "the composed picture has no HUD");
+    let scaled =
+      composed_model(&plain, &r.overlay, effects, (8, 4), Some(background));
+    assert_eq!(scaled, vec![background.to_u32(); 32]);
+    assert_eq!(r.framebuffer().color, plain, "nor has the CPU frame");
+  }
+
+  #[test]
+  fn lag27_old_paint_is_emptied_once_and_new_paint_is_kept() {
+    let background = Rgb::from_hex(0x10_20_30);
+    let mut r = cpu_renderer(2, 1);
+    assert!(!r.overlay_holds_paint, "a new overlay is empty");
+    // A frame that paints: the composite keeps its paint.
+    r.clear_gui_background(background);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_00_00);
+    r.compose();
+    assert_eq!(r.overlay.texel(0), 0xFF_FF_00_00, "its own paint stays");
+    assert!(r.overlay_holds_paint);
+    // Two frames that paint nothing: the first empties the overlay, and
+    // the second finds nothing left to empty.
+    for _ in 0..2 {
+      r.clear_gui_background(background);
+      r.compose();
+      assert_eq!(r.overlay.texel(0), 0);
+      assert!(!r.overlay_holds_paint);
+    }
+    // A frame of a new size starts with a new, empty overlay.
+    r.clear_gui_background(background);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_00_00);
+    assert!(r.overlay_holds_paint);
+    r.resize(3, 1);
+    assert!(!r.overlay_holds_paint);
+    assert!(r.overlay.bytes().iter().all(|&b| b == 0));
+  }
+
+  #[test]
+  fn lag27_compose_on_the_cpu_path_reports_no_gpu_step() {
+    let mut r = cpu_renderer(2, 1);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_FF_FF);
+    assert_eq!(r.compose(), RenderParts::default());
+    assert_eq!(r.compose(), RenderParts::default(), "a second call");
+    assert_eq!(r.framebuffer().color, vec![0x00FF_FFFF_u32, 0]);
+  }
+
+  #[test]
+  #[ignore = "needs a GPU; run with --ignored"]
+  fn lag27_the_gpu_frame_of_a_screen_is_the_cpu_frame(
+  ) -> Result<(), GpuError> {
+    // A frame with no world, through the whole GPU path of the renderer:
+    // the cleared world target, the overlay upload, the composite pass,
+    // and the readback.
+    let background = Rgb::from_hex(0x10_20_30);
+    let paint = |r: &mut Renderer| {
+      r.clear_gui_background(background);
+      r.gui(1).fill((1, 1, 20, 10), 0xFF_12_34_56);
+      r.gui(1).fill((8, 4, 30, 20), 0xA0_10_10_10);
+      r.compose();
+    };
+    let mut cpu = cpu_renderer(64, 48);
+    let mut gpu = cpu_renderer(64, 48);
+    gpu.use_gpu()?;
+    paint(&mut cpu);
+    paint(&mut gpu);
+    assert_eq!(gpu.framebuffer().color, cpu.framebuffer().color);
+    // A second frame that paints nothing shows the background alone.
+    for r in [&mut cpu, &mut gpu] {
+      r.clear_gui_background(background);
+      r.compose();
+    }
+    let plain = vec![background.to_u32(); 64 * 48];
+    assert_eq!(cpu.framebuffer().color, plain);
+    assert_eq!(gpu.framebuffer().color, plain);
+    Ok(())
+  }
+
+  #[test]
+  #[should_panic(expected = "use_window() first")]
+  fn stage21_showing_needs_the_surface_of_a_window() {
+    let mut r = cpu_renderer(4, 4);
+    r.clear_gui_background(Rgb::from_hex(0x10_20_30));
+    r.show().expect("show() refuses before it returns");
+  }
+
+  #[test]
+  #[should_panic(expected = "use_gpu() first")]
+  fn stage21_the_offscreen_composite_needs_the_gpu() {
+    let mut r = cpu_renderer(4, 4);
+    r.clear_gui_background(Rgb::from_hex(0x10_20_30));
+    r.show_offscreen()
+      .expect("show_offscreen() refuses before it returns");
+  }
+
+  #[test]
+  fn stage21_a_refused_show_leaves_the_frame_as_it_was() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    // The refusal comes before the overlay is touched, so the painting
+    // is still laid over the frame by the composite of the CPU path.
+    let mut r = cpu_renderer(2, 1);
+    r.clear_gui_background(Rgb::from_hex(0x10_20_30));
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_00_00);
+    let refused = catch_unwind(AssertUnwindSafe(|| r.show().is_ok()));
+    assert!(refused.is_err(), "show() did not refuse");
+    assert_eq!(r.overlay_stage, OverlayStage::Painted);
+    r.compose();
+    assert_eq!(r.framebuffer().color, vec![0xFF_00_00_u32, 0x10_20_30]);
+  }
+
+  #[test]
+  fn stage21_a_shown_frame_keeps_its_paint_and_counts_as_shown() {
+    let mut r = cpu_renderer(2, 1);
+    r.clear_gui_background(Rgb::from_hex(0x10_20_30));
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_00_00);
+    r.end_painting();
+    assert_eq!(r.overlay_stage, OverlayStage::Shown);
+    assert_eq!(r.overlay.texel(0), 0xFF_FF_00_00, "its own paint stays");
+    assert!(r.overlay_holds_paint);
+    // A second end of the same frame changes nothing.
+    r.end_painting();
+    assert_eq!(r.overlay_stage, OverlayStage::Shown);
+    assert_eq!(r.overlay.texel(0), 0xFF_FF_00_00);
+  }
+
+  #[test]
+  fn stage21_a_shown_frame_that_paints_nothing_shows_no_old_paint() {
+    let background = Rgb::from_hex(0x10_20_30);
+    let mut r = cpu_renderer(2, 1);
+    r.clear_gui_background(background);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_00_00);
+    r.end_painting();
+    // The next frame hands out no painter: the overlay still holds the
+    // paint of the frame before, and showing must not send it.
+    r.clear_gui_background(background);
+    assert_eq!(r.overlay.texel(0), 0xFF_FF_00_00, "the old paint");
+    r.end_painting();
+    assert!(r.overlay.bytes().iter().all(|&b| b == 0), "it is emptied");
+    assert!(!r.overlay_holds_paint);
+    assert_eq!(r.overlay_stage, OverlayStage::Shown);
+  }
+
+  #[test]
+  #[should_panic(expected = "start the next frame")]
+  fn stage21_painting_after_the_frame_was_shown_panics() {
+    let mut r = cpu_renderer(4, 4);
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_FF_FF);
+    r.end_painting();
+    r.gui(1).fill((1, 0, 1, 1), 0xFF_FF_FF_FF);
+  }
+
+  #[test]
+  fn stage21_a_composed_frame_stays_readable_when_it_is_shown_too() {
+    // A screenshot frame: composed for the picture, then shown.
+    let mut r = cpu_renderer(2, 1);
+    r.clear_gui_background(Rgb::from_hex(0x10_20_30));
+    r.gui(1).fill((0, 0, 1, 1), 0xFF_FF_00_00);
+    r.compose();
+    r.end_painting();
+    assert_eq!(r.overlay_stage, OverlayStage::Composed);
+    assert_eq!(r.framebuffer().color, vec![0xFF_00_00_u32, 0x10_20_30]);
+    // The next frame starts afresh either way.
+    r.clear_gui_background(Rgb::from_hex(0x10_20_30));
+    assert_eq!(r.overlay_stage, OverlayStage::Fresh);
+  }
+
+  #[test]
+  fn stage21_a_resize_without_a_window_surface_only_sizes_the_frame() {
+    let mut r = cpu_renderer(8, 6);
+    r.resize(10, 4);
+    assert_eq!(r.window, (10, 4));
+    assert_eq!(r.frame_size(), (10, 4));
+    assert!(r.gpu.is_none());
+  }
+
+  #[test]
+  #[ignore = "needs a GPU; run with --ignored"]
+  fn stage21_the_composite_at_window_size_is_present_of_the_cpu_frame(
+  ) -> Result<(), GpuError> {
+    // The picture a window would show: the composite pass at the size of
+    // the window, into an offscreen target of the format a surface most
+    // often has (Bgra8Unorm), against `present` of the frame that the
+    // CPU path composed. The first window shows its frame one to one.
+    // The second is 97 by 61 over a frame of 48 by 30, which is no whole
+    // multiple on either axis.
+    let background = Rgb::from_hex(0x10_20_30);
+    for (window, scale) in [((64_u32, 48_u32), 1_u32), ((97, 61), 2)] {
+      let settings = RenderSettings {
+        render_scale: scale,
+        ..RenderSettings::default()
+      };
+      let (w, h) = window;
+      let mut cpu = Renderer::new(Content::get(), settings, w, h);
+      let mut gpu = Renderer::new(Content::get(), settings, w, h);
+      gpu.use_gpu()?;
+      assert_eq!(gpu.frame_size(), (w / scale, h / scale));
+      for r in [&mut cpu, &mut gpu] {
+        r.clear_gui_background(background);
+        r.gui(1).fill((1, 1, 20, 10), 0xFF_12_34_56);
+        r.gui(1).fill((8, 4, 30, 20), 0xA0_10_10_10);
+        r.gui(1).fill((40, 2, 7, 27), 0x60_FF_E0_20);
+      }
+      cpu.compose();
+      let mut want = vec![0_u32; w as usize * h as usize];
+      cpu.present(&mut want, w, h);
+      let parts = gpu.show_offscreen()?;
+      assert_eq!(parts.readback, std::time::Duration::ZERO);
+      let mut got = vec![0_u32; want.len()];
+      let world = gpu.gpu.as_ref().expect("use_gpu() built the GPU world");
+      world.read_stand_in(&mut got)?;
+      let wrong = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+      assert_eq!(wrong, 0, "window {window:?}: {wrong} pixels differ");
+      // The frame was shown and not read back, and can still be read.
+      assert_eq!(gpu.overlay_stage, OverlayStage::Shown);
+      gpu.compose();
+      assert_eq!(gpu.framebuffer().color, cpu.framebuffer().color);
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn lag27_a_frame_with_no_world_has_no_screen_effects() {
+    let mut r = cpu_renderer(8, 6);
+    assert!(r.effects.is_plain(), "a new renderer has no effect");
+    assert_eq!(r.effects.size(), (8, 6));
+    // The effects of a world frame do not stay for a screen with no
+    // world.
+    let violet = Rgb::from_hex(0x8E_3C_FF);
+    let warps = (Some(6.0), Some(10.0));
+    r.effects = ScreenEffects::build(&[(violet, 0.4)], warps, 1.0, (8, 6));
+    assert!(!r.effects.is_plain());
+    r.clear_gui_background(Rgb::from_hex(0x10_20_30));
+    assert!(r.effects.is_plain());
+    // They follow the size of the frame, as the overlay does.
+    r.effects = ScreenEffects::build(&[], warps, 1.0, (8, 6));
+    r.resize(10, 4);
+    assert!(r.effects.is_plain());
+    assert_eq!(r.effects.size(), (10, 4));
+  }
+
+  #[test]
+  fn lag27_the_overlay_follows_the_size_of_the_frame() {
+    let mut r = cpu_renderer(8, 6);
+    r.resize(10, 4);
+    assert_eq!(r.frame_size(), (10, 4));
+    assert_eq!((r.overlay.width(), r.overlay.height()), (10, 4));
+    let halved = RenderSettings {
+      render_scale: 2,
+      ..RenderSettings::default()
+    };
+    r.set_settings(halved);
+    assert_eq!(r.frame_size(), (5, 2));
+    assert_eq!((r.overlay.width(), r.overlay.height()), (5, 2));
+    // The overlay is laid over the frame of the new size.
+    r.gui(1).fill((0, 0, 5, 2), 0xFF_FF_FF_FF);
+    r.compose();
+    assert!(r.framebuffer().color.iter().all(|&c| c == 0x00FF_FFFF));
+  }
+
+  #[test]
+  fn lag27_the_hud_over_a_world_frame_is_the_frame_of_the_old_painter() {
+    use crate::chat_line_view::ChatLineView;
+    use haiku_items::BlockEntities;
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    let world = world_of(&[]);
+    let player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    let entities = EntityStore::new(content);
+    let block_entities = BlockEntities::new();
+    let scene = Scene {
+      world: &world,
+      player: &player,
+      entities: &entities,
+      block_entities: &block_entities,
+      partial_tick: 0.0,
+      target: None,
+      show_hitboxes: false,
+      show_chunk_borders: false,
+      hide_hand: false,
+      seconds: 0.0,
+      portal: 0.0,
+    };
+    let (width, height) = (320, 240);
+    let mut r = cpu_renderer(width, height);
+    let world_frame = number_frame(&mut r);
+    // A hidden HUD paints nothing, so the frame is read as it is.
+    let hidden = HudState {
+      hidden: true,
+      ..HudState::default()
+    };
+    r.draw_hud(&scene, &hidden, 1);
+    assert_eq!(r.framebuffer().color, world_frame);
+    // The hotbar, the hearts, the food, the experience bar and the
+    // crosshair, with a chat line and a debug line on their strips.
+    let hud = HudState {
+      chat: vec![ChatLineView {
+        text: "hello".to_string(),
+        alpha: 1.0,
+        system: false,
+      }],
+      debug_left: vec!["60 fps".to_string()],
+      ..HudState::default()
+    };
+    // The old painter blended every fill straight over the frame. A fill
+    // over an opaque texel of an overlay is that blend, value for value
+    // (the tests of overlay.rs), so an overlay that starts as the world
+    // frame ends as the frame the old painter left.
+    let mut old = Overlay::new(width, height);
+    for (index, &colour) in world_frame.iter().enumerate() {
+      old.put(index, colour);
+    }
+    let mut sky_frame = Framebuffer::new(0, 0);
+    {
+      let mut gui = GuiPainter::new(
+        &mut old,
+        &mut sky_frame,
+        1,
+        content,
+        &r.sky,
+        &r.models,
+        &r.atlas,
+      );
+      draw_hud_overlay(&mut gui, &scene, &hud, r.settings.main_hand);
+    }
+    r.draw_hud(&scene, &hud, 1);
+    let painted = r.overlay.clone();
+    r.compose();
+    let frame = r.framebuffer();
+    let (mut opaque, mut translucent, mut empty) = (0_u32, 0_u32, 0_u32);
+    for (index, &shown) in frame.color.iter().enumerate() {
+      let expected = old.texel(index) & 0x00FF_FFFF;
+      match painted.texel(index) >> 24 {
+        0 => {
+          empty += 1;
+          assert_eq!(shown, world_frame[index], "the world at {index}");
+          assert_eq!(shown, expected, "the old frame at {index}");
+        }
+        255 => {
+          opaque += 1;
+          assert_eq!(shown, expected, "opaque texel {index}");
+        }
+        _ => {
+          translucent += 1;
+          let gap = apart(shown, expected);
+          assert!(gap <= 1, "texel {index}: {shown:06x} {expected:06x}");
+        }
+      }
+    }
+    assert!(opaque > 0, "the HUD has no opaque texel");
+    assert!(translucent > 0, "the HUD has no translucent texel");
+    assert!(empty > 0, "the HUD covers the whole frame");
   }
 }

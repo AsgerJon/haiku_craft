@@ -9,8 +9,9 @@
 //! Absent: the tracking range (no network in v1), the Villager and Pig
 //! conversions (their targets are out of the v1 roster, R96), and the
 //! strike rule's 8 point figure (Spec 10.1.2 leaves it unverified). The
-//! 15 block detection radius (L264) has no v1 user, so it is absent too:
-//! a creeper is charged by a direct strike only (APPROX, R96).
+//! 15 block detection radius (L264) has no v1 user, so it is absent too.
+//! A creeper is charged by a strike within `CHARGE_RANGE` (Spec 7.5), which
+//! is wider than the damage radius here, so it need not be struck.
 //!
 //! The skeleton horse trap of Spec 1.5.6 is absent too: a strike
 //! spawns no horse (R105).

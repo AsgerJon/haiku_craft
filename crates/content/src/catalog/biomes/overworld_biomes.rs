@@ -24,8 +24,7 @@ use crate::{
 /// One row per overworld biome (Spec 2.6.2, 8.2.5).
 pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
   // [L620] Plains: temperature 0.8, humidity 0.4, rain.
-  // Not built: Horse (a MobKind since R433, but no list here yet),
-  // Donkey, Zombie Horse, Zombie Villager, Slime, Enderman, Witch.
+  // Not built: Zombie Horse, Zombie Villager, Slime, Enderman, Witch.
   BiomeDef {
     biome: Biome::Plains,
     name: "plains",
@@ -46,12 +45,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     // [L620][L3376] Standard monsters, Zombie 90.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
@@ -97,6 +90,13 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L620][L3404] Horse 5, groups 2 to 6 (R435).
+      SpawnEntry {
+        mob: MobKind::Horse,
+        weight: 5,
+        min_group: 2,
+        max_group: 6,
+      },
     ],
     // [L3442] Default creature probability.
     creature_probability: 0.1,
@@ -107,8 +107,7 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     ],
   },
   // [L627] Forest: temperature 0.7, humidity 0.8, rain.
-  // Not built: Wolf (a MobKind since R433, but no list here yet),
-  // Zombie Villager, Slime, Enderman, Witch.
+  // Not built: Zombie Villager, Slime, Enderman, Witch.
   BiomeDef {
     biome: Biome::Forest,
     name: "forest",
@@ -129,12 +128,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     // [L3376] Standard monsters.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -180,6 +173,13 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L627][L3407] Wolf 5, group 4 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 5,
+        min_group: 4,
+        max_group: 4,
+      },
     ],
     // [L3442] Default creature probability.
     creature_probability: 0.1,
@@ -212,12 +212,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     // [L3376] Standard monsters.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -273,8 +267,7 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     ],
   },
   // [L634] Taiga: temperature 0.25, humidity 0.8.
-  // Not built: Wolf (a MobKind since R433, but no list here yet),
-  // Rabbit, Fox, Zombie Villager, Slime, Enderman, Witch.
+  // Not built: Zombie Villager, Slime, Enderman, Witch.
   BiomeDef {
     biome: Biome::Taiga,
     name: "taiga",
@@ -295,12 +288,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     // [L3376] Standard monsters.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -346,6 +333,27 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L634][L3407] Wolf 8, group 4 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 8,
+        min_group: 4,
+        max_group: 4,
+      },
+      // [L634][L3403] Rabbit 4, groups 2 to 3 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 4,
+        min_group: 2,
+        max_group: 3,
+      },
+      // [L634][L3408] Fox 8, groups 2 to 4 (R441).
+      SpawnEntry {
+        mob: MobKind::Fox,
+        weight: 8,
+        min_group: 2,
+        max_group: 4,
+      },
     ],
     // [L3442] Default creature probability.
     creature_probability: 0.1,
@@ -353,7 +361,7 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     flowers: &[],
   },
   // [L652] Snowy Plains: temperature 0.0, humidity 0.5, snow.
-  // Not representable (no MobKind): Rabbit, Polar Bear, Stray,
+  // Not representable (no MobKind): Polar Bear, Stray,
   // Zombie Horse, Zombie Villager, Slime, Enderman, Witch.
   BiomeDef {
     biome: Biome::SnowyPlains,
@@ -376,12 +384,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     // [L652][L3382] Standard monsters with Skeleton 20, Zombie 90.
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
         min_group: 4,
@@ -400,16 +402,21 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         max_group: 4,
       },
     ],
-    // No creature here maps to a MobKind.
-    creatures: &[],
+    // [L652][L3382] Rabbit 10, groups 2 to 3 (R440).
+    creatures: &[SpawnEntry {
+      mob: MobKind::Rabbit,
+      weight: 10,
+      min_group: 2,
+      max_group: 3,
+    }],
     // [L652] Animals at creation 7 percent of the time.
     creature_probability: 0.07,
     // [L652] No flowers listed for snowy plains.
     flowers: &[],
   },
   // [L646] Desert: temperature 2.0, dry.
-  // Not representable (no MobKind): Rabbit, Camel, Husk, Parched,
-  // Zombie Villager, Slime, Enderman, Witch.
+  // Not representable (no MobKind): Husk, Parched, Zombie Villager,
+  // Slime, Enderman, Witch.
   BiomeDef {
     biome: Biome::Desert,
     name: "desert",
@@ -429,14 +436,9 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_color: None,
     foliage_color: None,
     grass_modifier: GrassModifier::None,
-    // [L647][L3380] Spider 100, Zombie 19, Skeleton 50, Creeper 100.
+    // [L647][L3380] Zombie 19, Skeleton 50, Creeper 100. The Spider
+    // was removed (Cleanroom spec four hostile creatures, section 1).
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 19,
@@ -456,16 +458,29 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         max_group: 4,
       },
     ],
-    // No creature here maps to a MobKind.
-    creatures: &[],
+    // [L647][L3380] Rabbit 12, groups 2 to 3 (R440). [L3417] Camel 1,
+    // group 1 (R445).
+    creatures: &[
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 12,
+        min_group: 2,
+        max_group: 3,
+      },
+      SpawnEntry {
+        mob: MobKind::Camel,
+        weight: 1,
+        min_group: 1,
+        max_group: 1,
+      },
+    ],
     // [L3442] Default creature probability.
     creature_probability: 0.1,
     // [L646] No flowers listed for the desert.
     flowers: &[],
   },
   // [L624] Savanna: temperature 2.0, dry. Farm set, Zombie 90.
-  // Not built: Horse (a MobKind since R433, but no list here yet),
-  // Donkey, Armadillo, Zombie Horse, Zombie Villager, Slime, Enderman,
+  // Not built: Donkey, Zombie Horse, Zombie Villager, Slime, Enderman,
   // Witch.
   BiomeDef {
     biome: Biome::Savanna,
@@ -488,12 +503,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     // [L624][L3376] Standard monsters, Zombie 90.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
@@ -539,6 +548,20 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L624][L3404] Horse 1, groups 2 to 6 (R435).
+      SpawnEntry {
+        mob: MobKind::Horse,
+        weight: 1,
+        min_group: 2,
+        max_group: 6,
+      },
+      // [L624][L3414] Armadillo 10, groups 2 to 3 (R442).
+      SpawnEntry {
+        mob: MobKind::Armadillo,
+        weight: 10,
+        min_group: 2,
+        max_group: 3,
+      },
     ],
     // [L3442] Default creature probability.
     creature_probability: 0.1,
@@ -574,12 +597,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::Swamp,
     // [L664][L3381] Standard monsters with Skeleton 70.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -632,8 +649,8 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     flowers: &[(BlockKind::Flower(SmallFlower::BlueOrchid), 1)],
   },
   // [L639] Windswept Hills: temperature 0.2, humidity 0.3, rain.
-  // Not representable (no MobKind): Llama, Zombie Villager, Slime,
-  // Enderman, Witch.
+  // Not representable (no MobKind): Zombie Villager, Slime, Enderman,
+  // Witch.
   BiomeDef {
     biome: Biome::WindsweptHills,
     name: "windswept_hills",
@@ -654,12 +671,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     // [L3376] Standard monsters.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -705,6 +716,13 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L639][L3406] Llama 5, groups 4 to 6 (R444).
+      SpawnEntry {
+        mob: MobKind::Llama,
+        weight: 5,
+        min_group: 4,
+        max_group: 6,
+      },
     ],
     // [L3442] Default creature probability.
     creature_probability: 0.1,
@@ -734,12 +752,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     // [L3376] Standard monsters.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -793,12 +805,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     // [L661][L3376] Standard monsters.
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -847,12 +853,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     // [L660][L3376] Standard monsters.
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -904,12 +904,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     // [L3376][L3384] Standard monsters (Drowned has no MobKind).
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -960,12 +954,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     // [L3376][L3384] Standard monsters (Drowned has no MobKind).
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -1013,12 +1001,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
         min_group: 4,
@@ -1061,6 +1043,13 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         weight: 8,
         min_group: 4,
         max_group: 4,
+      },
+      // [L621][L3404] Horse 5, groups 2 to 6 (R435).
+      SpawnEntry {
+        mob: MobKind::Horse,
+        weight: 5,
+        min_group: 2,
+        max_group: 6,
       },
     ],
     creature_probability: 0.1,
@@ -1090,12 +1079,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
         min_group: 4,
@@ -1139,6 +1122,15 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L622][L3403] Rabbit 2, groups 2 to 6 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 2,
+        min_group: 2,
+        max_group: 6,
+      },
+      // [L622][R435] No Horse: the spec lists none for Meadow. The farm
+      // set here is a Stage A copy; Donkey is not built.
     ],
     creature_probability: 0.1,
     flowers: &[
@@ -1167,12 +1159,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
         min_group: 4,
@@ -1216,6 +1202,15 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L623][L3403] Rabbit 2, groups 2 to 6 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 2,
+        min_group: 2,
+        max_group: 6,
+      },
+      // [L623][R435] No Horse: the spec lists none for Cherry Grove. The
+      // farm set here is a Stage A copy.
     ],
     creature_probability: 0.1,
     flowers: &[
@@ -1245,12 +1240,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
         min_group: 4,
@@ -1293,6 +1282,34 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         weight: 8,
         min_group: 4,
         max_group: 4,
+      },
+      // [L624][L3404] Horse 1, groups 2 to 6 (R435).
+      SpawnEntry {
+        mob: MobKind::Horse,
+        weight: 1,
+        min_group: 2,
+        max_group: 6,
+      },
+      // [L624][L3406] Llama 8, group 4 (R444).
+      SpawnEntry {
+        mob: MobKind::Llama,
+        weight: 8,
+        min_group: 4,
+        max_group: 4,
+      },
+      // [L624][L3407] Wolf 8, groups 4 to 8 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 8,
+        min_group: 4,
+        max_group: 8,
+      },
+      // [L624][L3414] Armadillo 10, groups 2 to 3 (R442).
+      SpawnEntry {
+        mob: MobKind::Armadillo,
+        weight: 10,
+        min_group: 2,
+        max_group: 3,
       },
     ],
     creature_probability: 0.1,
@@ -1323,12 +1340,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
         min_group: 4,
@@ -1372,6 +1383,20 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L624][L3404] Horse 1, groups 2 to 6 (R435).
+      SpawnEntry {
+        mob: MobKind::Horse,
+        weight: 1,
+        min_group: 2,
+        max_group: 6,
+      },
+      // [L624][L3414] Armadillo 10, groups 2 to 3 (R442).
+      SpawnEntry {
+        mob: MobKind::Armadillo,
+        weight: 10,
+        min_group: 2,
+        max_group: 3,
+      },
     ],
     creature_probability: 0.1,
     flowers: &[
@@ -1400,12 +1425,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: None,
     grass_modifier: GrassModifier::None,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -1478,12 +1497,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -1527,6 +1540,7 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L630][R435] No Wolf: the spec gives Dark Forest the farm set.
     ],
     creature_probability: 0.1,
     flowers: &[
@@ -1555,12 +1569,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -1604,6 +1612,14 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L631][L3403] Rabbit 4, groups 2 to 3 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 4,
+        min_group: 2,
+        max_group: 3,
+      },
+      // [L631][R435] No Wolf: the spec gives the farm set and Rabbit only.
     ],
     creature_probability: 0.1,
     flowers: &[
@@ -1633,12 +1649,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -1680,6 +1690,21 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         mob: MobKind::Cow,
         weight: 8,
         min_group: 4,
+        max_group: 4,
+      },
+      // [L632][L3403] Rabbit 4, groups 2 to 4 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 4,
+        min_group: 2,
+        max_group: 4,
+      },
+      // [L632][L3408] Fox 4, groups 2 to 4 (R441). No Wolf: the spec
+      // gives the farm set, Rabbit and Fox (R435).
+      SpawnEntry {
+        mob: MobKind::Fox,
+        weight: 4,
+        min_group: 2,
         max_group: 4,
       },
     ],
@@ -1710,12 +1735,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -1759,6 +1778,8 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L633][R435] No Wolf: the spec gives Pale Garden no creatures.
+      // The farm set here is a Stage A copy (R435 gap).
     ],
     creature_probability: 0.1,
     flowers: &[
@@ -1787,12 +1808,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -1834,6 +1849,27 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         mob: MobKind::Cow,
         weight: 8,
         min_group: 4,
+        max_group: 4,
+      },
+      // [L635][L3407] Wolf 8, group 4 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 8,
+        min_group: 4,
+        max_group: 4,
+      },
+      // [L635][L3403] Rabbit 4, groups 2 to 3 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 4,
+        min_group: 2,
+        max_group: 3,
+      },
+      // [L635][L3408] Fox 8, groups 2 to 4 (R441).
+      SpawnEntry {
+        mob: MobKind::Fox,
+        weight: 8,
+        min_group: 2,
         max_group: 4,
       },
     ],
@@ -1862,12 +1898,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -1909,6 +1939,27 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         mob: MobKind::Cow,
         weight: 8,
         min_group: 4,
+        max_group: 4,
+      },
+      // [L636][L3407] Wolf 8, group 4 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 8,
+        min_group: 4,
+        max_group: 4,
+      },
+      // [L636][L3403] Rabbit 4, groups 2 to 3 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 4,
+        min_group: 2,
+        max_group: 3,
+      },
+      // [L636][L3408] Fox 8, groups 2 to 4 (R441).
+      SpawnEntry {
+        mob: MobKind::Fox,
+        weight: 8,
+        min_group: 2,
         max_group: 4,
       },
     ],
@@ -1937,12 +1988,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -1984,6 +2029,27 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         mob: MobKind::Cow,
         weight: 8,
         min_group: 4,
+        max_group: 4,
+      },
+      // [L637][L3407] Wolf 8, group 4 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 8,
+        min_group: 4,
+        max_group: 4,
+      },
+      // [L637][L3403] Rabbit 4, groups 2 to 3 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 4,
+        min_group: 2,
+        max_group: 3,
+      },
+      // [L637][L3408] Fox 8, groups 2 to 4 (R441).
+      SpawnEntry {
+        mob: MobKind::Fox,
+        weight: 8,
+        min_group: 2,
         max_group: 4,
       },
     ],
@@ -2011,12 +2077,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -2058,6 +2118,27 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         mob: MobKind::Cow,
         weight: 8,
         min_group: 4,
+        max_group: 4,
+      },
+      // [L638][L3407] Wolf 1, group 1 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 1,
+        min_group: 1,
+        max_group: 1,
+      },
+      // [L638][L3403] Rabbit 8, groups 2 to 3 (R440).
+      SpawnEntry {
+        mob: MobKind::Rabbit,
+        weight: 8,
+        min_group: 2,
+        max_group: 3,
+      },
+      // [L638][L3408] Fox 4, groups 2 to 4 (R441).
+      SpawnEntry {
+        mob: MobKind::Fox,
+        weight: 4,
+        min_group: 2,
         max_group: 4,
       },
     ],
@@ -2086,12 +2167,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -2134,6 +2209,13 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         weight: 8,
         min_group: 4,
         max_group: 4,
+      },
+      // [L639][L3406] Llama 5, groups 4 to 6 (R444).
+      SpawnEntry {
+        mob: MobKind::Llama,
+        weight: 5,
+        min_group: 4,
+        max_group: 6,
       },
     ],
     creature_probability: 0.1,
@@ -2161,12 +2243,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -2210,6 +2286,13 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L639][L3406] Llama 5, groups 4 to 6 (R444).
+      SpawnEntry {
+        mob: MobKind::Llama,
+        weight: 5,
+        min_group: 4,
+        max_group: 6,
+      },
     ],
     creature_probability: 0.1,
     flowers: &[],
@@ -2234,12 +2317,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: Some(Rgb::from_hex(0x6A7039)),
     grass_modifier: GrassModifier::Swamp,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -2309,12 +2386,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::Swamp,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -2358,6 +2429,13 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L643][L3407] Wolf 8, groups 2 to 4 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 8,
+        min_group: 2,
+        max_group: 4,
+      },
     ],
     creature_probability: 0.1,
     flowers: &[(BlockKind::Flower(SmallFlower::BlueOrchid), 1)],
@@ -2382,12 +2460,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: Some(Rgb::from_hex(0x6A7039)),
     grass_modifier: GrassModifier::Swamp,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -2458,12 +2530,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 19,
         min_group: 4,
@@ -2482,7 +2548,15 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         max_group: 4,
       },
     ],
-    creatures: &[],
+    // [L648][L3414] Armadillo 6, groups 1 to 2 (R442). Gap: the farm set
+    // that L648 lists for the badlands is not built, as these rows copy
+    // the Desert fold.
+    creatures: &[SpawnEntry {
+      mob: MobKind::Armadillo,
+      weight: 6,
+      min_group: 1,
+      max_group: 2,
+    }],
     creature_probability: 0.1,
     flowers: &[],
   },
@@ -2509,12 +2583,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 19,
         min_group: 4,
@@ -2533,7 +2601,15 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         max_group: 4,
       },
     ],
-    creatures: &[],
+    // [L648][L3414] Armadillo 6, groups 1 to 2 (R442). Gap: the farm set
+    // that L648 lists for the badlands is not built, as these rows copy
+    // the Desert fold.
+    creatures: &[SpawnEntry {
+      mob: MobKind::Armadillo,
+      weight: 6,
+      min_group: 1,
+      max_group: 2,
+    }],
     creature_probability: 0.1,
     flowers: &[],
   },
@@ -2559,12 +2635,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: None,
     grass_modifier: GrassModifier::None,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
@@ -2609,6 +2679,20 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         min_group: 4,
         max_group: 4,
       },
+      // [L649][L3407] Wolf 2, groups 4 to 8 (R435).
+      SpawnEntry {
+        mob: MobKind::Wolf,
+        weight: 2,
+        min_group: 4,
+        max_group: 8,
+      },
+      // [L649][L3414] Armadillo 6, groups 1 to 2 (R442).
+      SpawnEntry {
+        mob: MobKind::Armadillo,
+        weight: 6,
+        min_group: 1,
+        max_group: 2,
+      },
     ],
     creature_probability: 0.1,
     flowers: &[
@@ -2637,12 +2721,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
         min_group: 4,
@@ -2661,7 +2739,14 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         max_group: 4,
       },
     ],
-    creatures: &[],
+    // [L652][L3382] Rabbit 10, groups 2 to 3 (R440). Polar Bear is not
+    // built.
+    creatures: &[SpawnEntry {
+      mob: MobKind::Rabbit,
+      weight: 10,
+      min_group: 2,
+      max_group: 3,
+    }],
     creature_probability: 0.07,
     flowers: &[],
   },
@@ -2687,12 +2772,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
         min_group: 4,
@@ -2711,7 +2790,13 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         max_group: 4,
       },
     ],
-    creatures: &[],
+    // [L654][L3382] Rabbit 4, groups 2 to 3 (R440). Goat is not built.
+    creatures: &[SpawnEntry {
+      mob: MobKind::Rabbit,
+      weight: 4,
+      min_group: 2,
+      max_group: 3,
+    }],
     creature_probability: 0.07,
     flowers: &[],
   },
@@ -2736,12 +2821,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: None,
     grass_modifier: GrassModifier::None,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 90,
@@ -2786,12 +2865,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: None,
     grass_modifier: GrassModifier::None,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -2862,12 +2935,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -2936,12 +3003,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -2988,12 +3049,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -3039,12 +3094,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: Some(Rgb::from_hex(0x6A7039)),
     grass_modifier: GrassModifier::Swamp,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -3115,12 +3164,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -3164,12 +3207,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: None,
     grass_modifier: GrassModifier::None,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -3217,12 +3254,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -3269,12 +3300,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -3319,12 +3344,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: None,
     grass_modifier: GrassModifier::None,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -3372,12 +3391,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -3423,12 +3436,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     foliage_color: None,
     grass_modifier: GrassModifier::None,
     monsters: &[
-      SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
       SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
@@ -3476,12 +3483,6 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
     grass_modifier: GrassModifier::None,
     monsters: &[
       SpawnEntry {
-        mob: MobKind::Spider,
-        weight: 100,
-        min_group: 4,
-        max_group: 4,
-      },
-      SpawnEntry {
         mob: MobKind::Zombie,
         weight: 95,
         min_group: 4,
@@ -3521,7 +3522,7 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
 #[cfg(test)]
 mod tests {
   use super::OVERWORLD_BIOMES;
-  use crate::{Biome, GrassModifier, TemperatureModifier};
+  use crate::{Biome, GrassModifier, MobKind, TemperatureModifier};
   use haiku_core::Rgb;
 
   /// Temperature, downfall, precipitation, frozen modifier and the spec
@@ -3588,7 +3589,14 @@ mod tests {
   /// The 14 rows as they stood at git HEAD (R7), field by field:
   /// temperature, downfall, precipitation, frozen modifier, water,
   /// foliage, swamp grass, creature probability, monster, creature and
-  /// flower counts.
+  /// flower counts. R435 raised the creature count of Plains, Forest,
+  /// Taiga and Savanna by one each (a horse or a wolf). R440 raised Taiga
+  /// by one (a rabbit) and gave Snowy Plains and Desert one rabbit each,
+  /// R441 raised Taiga by one more (a fox), R442 raised Savanna by one
+  /// (an armadillo), R444 raised Windswept Hills by one more (a llama),
+  /// and R445 raised Desert by one (a camel). The rows hold the counts
+  /// after R445, less the Spider that Cleanroom spec four hostile
+  /// creatures (section 1) removed from each monster list.
   const HEAD_ROWS: [HeadRow; 14] = [
     (
       Biome::Plains,
@@ -3600,8 +3608,8 @@ mod tests {
       None,
       false,
       0.1,
-      4,
-      4,
+      3,
+      5,
       2,
     ),
     (
@@ -3614,8 +3622,8 @@ mod tests {
       None,
       false,
       0.1,
-      4,
-      4,
+      3,
+      5,
       2,
     ),
     (
@@ -3628,7 +3636,7 @@ mod tests {
       None,
       false,
       0.1,
-      4,
+      3,
       4,
       2,
     ),
@@ -3642,8 +3650,8 @@ mod tests {
       None,
       false,
       0.1,
-      4,
-      4,
+      3,
+      7,
       0,
     ),
     (
@@ -3656,8 +3664,8 @@ mod tests {
       None,
       false,
       0.07,
-      4,
-      0,
+      3,
+      1,
       0,
     ),
     (
@@ -3670,8 +3678,8 @@ mod tests {
       None,
       false,
       0.1,
-      4,
-      0,
+      3,
+      2,
       0,
     ),
     (
@@ -3684,8 +3692,8 @@ mod tests {
       None,
       false,
       0.1,
-      4,
-      4,
+      3,
+      6,
       2,
     ),
     (
@@ -3698,7 +3706,7 @@ mod tests {
       Some(0x6A7039),
       true,
       0.1,
-      4,
+      3,
       4,
       1,
     ),
@@ -3712,8 +3720,8 @@ mod tests {
       None,
       false,
       0.1,
-      4,
-      4,
+      3,
+      5,
       0,
     ),
     (
@@ -3726,7 +3734,7 @@ mod tests {
       None,
       false,
       0.1,
-      4,
+      3,
       0,
       2,
     ),
@@ -3740,7 +3748,7 @@ mod tests {
       None,
       false,
       0.1,
-      4,
+      3,
       0,
       0,
     ),
@@ -3754,7 +3762,7 @@ mod tests {
       None,
       false,
       0.1,
-      4,
+      3,
       0,
       0,
     ),
@@ -3768,7 +3776,7 @@ mod tests {
       None,
       false,
       0.1,
-      4,
+      3,
       0,
       0,
     ),
@@ -3782,7 +3790,7 @@ mod tests {
       None,
       false,
       0.1,
-      4,
+      3,
       0,
       0,
     ),
@@ -3855,6 +3863,240 @@ mod tests {
       assert_eq!(d.monsters.len(), monsters, "{biome:?} monsters");
       assert_eq!(d.creatures.len(), creatures, "{biome:?} creatures");
       assert_eq!(d.flowers.len(), flowers, "{biome:?} flowers");
+    }
+  }
+
+  /// The wolf and horse entries of R435, as (biome, mob, weight, min
+  /// group, max group). Sources: the biome lists (L620, L621, L624, L627,
+  /// L634, L635 to L638, L643, L649), the horse row of the table at L3404
+  /// and the wolf row at L3407. Each variant has its own list in the
+  /// spec (R435), so a variant the spec does not name lists neither.
+  const R435_SPAWNS: [(Biome, MobKind, u32, u8, u8); 14] = [
+    (Biome::Plains, MobKind::Horse, 5, 2, 6),
+    (Biome::SunflowerPlains, MobKind::Horse, 5, 2, 6),
+    (Biome::Forest, MobKind::Wolf, 5, 4, 4),
+    (Biome::Taiga, MobKind::Wolf, 8, 4, 4),
+    (Biome::SnowyTaiga, MobKind::Wolf, 8, 4, 4),
+    (Biome::OldGrowthPineTaiga, MobKind::Wolf, 8, 4, 4),
+    (Biome::OldGrowthSpruceTaiga, MobKind::Wolf, 8, 4, 4),
+    (Biome::Grove, MobKind::Wolf, 1, 1, 1),
+    (Biome::Savanna, MobKind::Horse, 1, 2, 6),
+    (Biome::SavannaPlateau, MobKind::Horse, 1, 2, 6),
+    (Biome::SavannaPlateau, MobKind::Wolf, 8, 4, 8),
+    (Biome::WindsweptSavanna, MobKind::Horse, 1, 2, 6),
+    (Biome::SparseJungle, MobKind::Wolf, 8, 2, 4),
+    (Biome::WoodedBadlands, MobKind::Wolf, 2, 4, 8),
+  ];
+
+  #[test]
+  fn r435_wolves_and_horses_are_listed_where_the_spec_says() {
+    for (biome, mob, weight, lo, hi) in R435_SPAWNS {
+      let found = row(biome).creatures.iter().find(|e| e.mob == mob);
+      let e = found.unwrap_or_else(|| panic!("{biome:?} lists no {mob:?}"));
+      assert_eq!(
+        (e.weight, e.min_group, e.max_group),
+        (weight, lo, hi),
+        "{biome:?} {mob:?}"
+      );
+    }
+    for d in OVERWORLD_BIOMES {
+      for e in d.creatures {
+        if !matches!(e.mob, MobKind::Wolf | MobKind::Horse) {
+          continue;
+        }
+        let listed = R435_SPAWNS
+          .iter()
+          .any(|&(b, m, _, _, _)| b == d.biome && m == e.mob);
+        assert!(listed, "{:?} lists {:?} without R435", d.biome, e.mob);
+      }
+    }
+  }
+
+  #[test]
+  fn r435_a_desert_lists_no_wolf_or_horse() {
+    let desert = row(Biome::Desert);
+    assert!(desert.creatures.iter().all(|e| e.mob != MobKind::Wolf));
+    assert!(desert.creatures.iter().all(|e| e.mob != MobKind::Horse));
+  }
+
+  /// The rabbit entries of R440, as (biome, weight, min group, max group).
+  /// Sources: the biome lists (L622, L623, L631, L632, L634 to L637, L638,
+  /// L647, L652, L654) and the rabbit row of the table at L3403. The four
+  /// taiga types each list the taiga creatures, so each lists the rabbit.
+  const R440_SPAWNS: [(Biome, u32, u8, u8); 13] = [
+    (Biome::Meadow, 2, 2, 6),
+    (Biome::CherryGrove, 2, 2, 6),
+    (Biome::FlowerForest, 4, 2, 3),
+    (Biome::DappledForest, 4, 2, 4),
+    (Biome::Taiga, 4, 2, 3),
+    (Biome::SnowyTaiga, 4, 2, 3),
+    (Biome::OldGrowthPineTaiga, 4, 2, 3),
+    (Biome::OldGrowthSpruceTaiga, 4, 2, 3),
+    (Biome::Grove, 8, 2, 3),
+    (Biome::Desert, 12, 2, 3),
+    (Biome::SnowyPlains, 10, 2, 3),
+    (Biome::IceSpikes, 10, 2, 3),
+    (Biome::SnowySlopes, 4, 2, 3),
+  ];
+
+  #[test]
+  fn r440_rabbits_are_listed_where_the_spec_says() {
+    for (biome, weight, lo, hi) in R440_SPAWNS {
+      let found = row(biome)
+        .creatures
+        .iter()
+        .find(|e| e.mob == MobKind::Rabbit);
+      let e = found.unwrap_or_else(|| panic!("{biome:?} lists no rabbit"));
+      assert_eq!(
+        (e.weight, e.min_group, e.max_group),
+        (weight, lo, hi),
+        "{biome:?} rabbit"
+      );
+    }
+    for d in OVERWORLD_BIOMES {
+      let listed = R440_SPAWNS.iter().any(|&(b, _, _, _)| b == d.biome);
+      let count = d
+        .creatures
+        .iter()
+        .filter(|e| e.mob == MobKind::Rabbit)
+        .count();
+      assert_eq!(count, usize::from(listed), "{:?} rabbit rows", d.biome);
+    }
+  }
+
+  /// The fox entries of R441, as (biome, weight, min group, max group).
+  /// Sources: the biome lists (L634 to L637 for the four taiga types,
+  /// L632 for Dappled Forest, L638 for Grove) and the fox row of the
+  /// table at L3408. The Dappled Forest and Grove lists name the fox at
+  /// weight 4, and the four taiga types at weight 8.
+  const R441_SPAWNS: [(Biome, u32, u8, u8); 6] = [
+    (Biome::Taiga, 8, 2, 4),
+    (Biome::SnowyTaiga, 8, 2, 4),
+    (Biome::OldGrowthPineTaiga, 8, 2, 4),
+    (Biome::OldGrowthSpruceTaiga, 8, 2, 4),
+    (Biome::DappledForest, 4, 2, 4),
+    (Biome::Grove, 4, 2, 4),
+  ];
+
+  #[test]
+  fn r441_foxes_are_listed_where_the_spec_says() {
+    for (biome, weight, lo, hi) in R441_SPAWNS {
+      let found = row(biome)
+        .creatures
+        .iter()
+        .find(|e| e.mob == MobKind::Fox);
+      let e = found.unwrap_or_else(|| panic!("{biome:?} lists no fox"));
+      assert_eq!(
+        (e.weight, e.min_group, e.max_group),
+        (weight, lo, hi),
+        "{biome:?} fox"
+      );
+    }
+    for d in OVERWORLD_BIOMES {
+      let listed = R441_SPAWNS.iter().any(|&(b, _, _, _)| b == d.biome);
+      let count = d
+        .creatures
+        .iter()
+        .filter(|e| e.mob == MobKind::Fox)
+        .count();
+      assert_eq!(count, usize::from(listed), "{:?} fox rows", d.biome);
+    }
+  }
+
+  /// The armadillo entries of R442, as (biome, weight, min group, max
+  /// group). Sources: the biome lists (L624 for the three savanna types,
+  /// L648 for Badlands and Eroded Badlands, L649 for Wooded Badlands) and
+  /// the armadillo row of the table at L3414. The savanna types weigh 10
+  /// in groups of 2 to 3, the badlands types 6 in groups of 1 to 2.
+  const R442_SPAWNS: [(Biome, u32, u8, u8); 6] = [
+    (Biome::Savanna, 10, 2, 3),
+    (Biome::SavannaPlateau, 10, 2, 3),
+    (Biome::WindsweptSavanna, 10, 2, 3),
+    (Biome::Badlands, 6, 1, 2),
+    (Biome::ErodedBadlands, 6, 1, 2),
+    (Biome::WoodedBadlands, 6, 1, 2),
+  ];
+
+  #[test]
+  fn r442_armadillos_are_listed_where_the_spec_says() {
+    for (biome, weight, lo, hi) in R442_SPAWNS {
+      let found = row(biome)
+        .creatures
+        .iter()
+        .find(|e| e.mob == MobKind::Armadillo);
+      let e = found.unwrap_or_else(|| panic!("{biome:?} has no armadillo"));
+      assert_eq!(
+        (e.weight, e.min_group, e.max_group),
+        (weight, lo, hi),
+        "{biome:?} armadillo"
+      );
+    }
+    for d in OVERWORLD_BIOMES {
+      let listed = R442_SPAWNS.iter().any(|&(b, _, _, _)| b == d.biome);
+      let count = d
+        .creatures
+        .iter()
+        .filter(|e| e.mob == MobKind::Armadillo)
+        .count();
+      assert_eq!(count, usize::from(listed), "{:?} armadillo rows", d.biome);
+    }
+  }
+
+  /// The llama entries of R444, as (biome, weight, min group, max
+  /// group). Sources: the biome lists (L624, L639) and the llama row of
+  /// the table at L3406. Each variant has its own list in the spec
+  /// (R435), so a variant the spec does not name lists none.
+  const R444_LLAMAS: [(Biome, u32, u8, u8); 4] = [
+    (Biome::SavannaPlateau, 8, 4, 4),
+    (Biome::WindsweptHills, 5, 4, 6),
+    (Biome::WindsweptGravellyHills, 5, 4, 6),
+    (Biome::WindsweptForest, 5, 4, 6),
+  ];
+
+  #[test]
+  fn r444_llamas_are_listed_where_the_spec_says() {
+    for (biome, weight, lo, hi) in R444_LLAMAS {
+      let found = row(biome)
+        .creatures
+        .iter()
+        .find(|e| e.mob == MobKind::Llama);
+      let e = found.unwrap_or_else(|| panic!("{biome:?} lists no llama"));
+      assert_eq!(
+        (e.weight, e.min_group, e.max_group),
+        (weight, lo, hi),
+        "{biome:?} llama"
+      );
+    }
+    for d in OVERWORLD_BIOMES {
+      let listed = R444_LLAMAS.iter().any(|&(b, _, _, _)| b == d.biome);
+      let has = d.creatures.iter().any(|e| e.mob == MobKind::Llama);
+      assert_eq!(has, listed, "{:?} llama", d.biome);
+    }
+  }
+
+  /// The camel entry of R445, as (biome, weight, min group, max group).
+  /// Sources: the desert list (L647) and the camel row of the table at
+  /// L3417. The spec names the desert alone, so no other biome lists one.
+  const R445_CAMELS: [(Biome, u32, u8, u8); 1] = [(Biome::Desert, 1, 1, 1)];
+
+  #[test]
+  fn r445_camels_are_listed_in_the_desert_only() {
+    for (biome, weight, lo, hi) in R445_CAMELS {
+      let found = row(biome)
+        .creatures
+        .iter()
+        .find(|e| e.mob == MobKind::Camel);
+      let e = found.unwrap_or_else(|| panic!("{biome:?} lists no camel"));
+      assert_eq!(
+        (e.weight, e.min_group, e.max_group),
+        (weight, lo, hi),
+        "{biome:?} camel"
+      );
+    }
+    for d in OVERWORLD_BIOMES {
+      let listed = R445_CAMELS.iter().any(|&(b, _, _, _)| b == d.biome);
+      let has = d.creatures.iter().any(|e| e.mob == MobKind::Camel);
+      assert_eq!(has, listed, "{:?} camel", d.biome);
     }
   }
 }

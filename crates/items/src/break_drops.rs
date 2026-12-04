@@ -79,6 +79,9 @@ pub fn drops_with_contents(
       drops.extend(stand.fuel);
       drops
     }
+    // R424: a sign's text goes with the sign, which drops its own item
+    // through the block's loot rule, so the entity adds no stacks.
+    BlockEntity::Sign(_) => drops,
   }
 }
 

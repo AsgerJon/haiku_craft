@@ -8,7 +8,9 @@
 use haiku_content::{BlockKind, Content, ContentCodec, DecodeContext};
 use haiku_core::{BinReader, BinWriter, CodecError};
 
-use crate::{BrewingStand, Container, Furnace, Hopper, ItemStack};
+use crate::{
+  BrewingStand, Container, Furnace, Hopper, ItemStack, SignText,
+};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -39,6 +41,10 @@ const HOPPER_TAG: u8 = 5;
 /// Disk tag of a brewing stand record: 6, after the hopper's tag (R402).
 /// Its layout is `BrewingStand::encode`.
 const BREWING_TAG: u8 = 6;
+
+/// Disk tag of a sign record: 7, after the brewing stand's tag (R424).
+/// Its layout is `SignText::encode`.
+const SIGN_TAG: u8 = 7;
 
 /// Field name for an unknown block entity tag (crate README, Disk
 /// layout; decision R83).
@@ -78,6 +84,9 @@ pub enum BlockEntity {
   /// A Brewing Stand's bottles, ingredient, fuel, and brew (Spec 7.6;
   /// R402). Boxed, since it is larger than the containers.
   BrewingStand(Box<BrewingStand>),
+  /// A sign's four lines on each side (Spec 4.4.5, 12.6.2; R424). Boxed,
+  /// since it holds eight strings.
+  Sign(Box<SignText>),
 }
 
 // --------------------------------------------------------------------------
@@ -106,6 +115,7 @@ impl BlockEntity {
       BlockKind::BrewingStand => {
         Some(BlockEntity::BrewingStand(Box::default()))
       }
+      kind if kind.is_sign() => Some(BlockEntity::Sign(Box::default())),
       BlockKind::Barrel
       | BlockKind::ShulkerBox
       | BlockKind::DyedShulkerBox(_) => {
@@ -128,7 +138,9 @@ impl BlockEntity {
       | BlockEntity::Dropper(c)
       | BlockEntity::Crafter(c) => Some(c),
       BlockEntity::Hopper(h) => Some(h.store()),
-      BlockEntity::Furnace(_) | BlockEntity::BrewingStand(_) => None,
+      BlockEntity::Furnace(_)
+      | BlockEntity::BrewingStand(_)
+      | BlockEntity::Sign(_) => None,
     }
   }
 
@@ -140,7 +152,9 @@ impl BlockEntity {
       | BlockEntity::Dropper(c)
       | BlockEntity::Crafter(c) => Some(c),
       BlockEntity::Hopper(h) => Some(h.store_mut()),
-      BlockEntity::Furnace(_) | BlockEntity::BrewingStand(_) => None,
+      BlockEntity::Furnace(_)
+      | BlockEntity::BrewingStand(_)
+      | BlockEntity::Sign(_) => None,
     }
   }
 
@@ -166,6 +180,9 @@ impl BlockEntity {
           .collect();
         signal(&slots, c)
       }
+      // A sign has no comparator reading: the spec's table of analog
+      // blocks (L2153) lists no sign (R424).
+      BlockEntity::Sign(_) => 0,
     }
   }
 }
@@ -201,6 +218,10 @@ impl ContentCodec for BlockEntity {
         w.u8(BREWING_TAG);
         b.encode(w, content);
       }
+      BlockEntity::Sign(text) => {
+        w.u8(SIGN_TAG);
+        text.encode(w, content);
+      }
     }
   }
 
@@ -223,6 +244,10 @@ impl ContentCodec for BlockEntity {
       BREWING_TAG => {
         let stand = BrewingStand::decode(r, ctx)?;
         Ok(BlockEntity::BrewingStand(Box::new(stand)))
+      }
+      SIGN_TAG => {
+        let text = SignText::decode(r, ctx)?;
+        Ok(BlockEntity::Sign(Box::new(text)))
       }
       tag => Err(CodecError::InvalidValue {
         what: TAG_FIELD,
@@ -266,7 +291,8 @@ fn container_signal(container: &Container, c: &Content) -> u8 {
 mod tests {
   use super::*;
   use crate::ItemStack;
-  use haiku_content::{CookingStation, ItemKind};
+  use crate::SignSide;
+  use haiku_content::{CookingStation, ItemKind, WoodType};
 
   fn content() -> &'static Content {
     Content::get()
@@ -374,14 +400,15 @@ mod tests {
 
   #[test]
   fn decode_rejects_unknown_tags() {
-    let bytes = [7_u8];
+    // Tag 7 is the sign record (R424), so 8 is the first unknown tag.
+    let bytes = [8_u8];
     let mut r = BinReader::new(&bytes);
     let mut ctx = DecodeContext::new(content());
     assert_eq!(
       BlockEntity::decode(&mut r, &mut ctx),
       Err(CodecError::InvalidValue {
         what: TAG_FIELD,
-        value: 7,
+        value: 8,
       })
     );
   }
@@ -534,5 +561,50 @@ mod tests {
   #[test]
   fn r364_a_container_with_no_slots_reads_0() {
     assert_eq!(BlockEntity::Chest(Container::new(0)).fullness(content()), 0);
+  }
+
+  #[test]
+  fn r424_a_sign_round_trips_with_its_lines_on_each_side() {
+    let mut text = SignText::default();
+    text.set_line(SignSide::Front, 0, "Spawn");
+    text.set_line(SignSide::Front, 3, "north");
+    text.set_line(SignSide::Back, 1, "back");
+    let e = BlockEntity::Sign(Box::new(text));
+    assert_eq!(round_trip(&e), e);
+  }
+
+  #[test]
+  fn r424_a_sign_has_no_container_and_reads_0() {
+    let c = content();
+    let mut e = BlockEntity::Sign(Box::default());
+    assert!(e.container().is_none(), "a sign keeps text, not slots");
+    assert!(e.container_mut().is_none());
+    assert_eq!(e.fullness(c), 0, "the spec gives no sign reading");
+  }
+
+  #[test]
+  fn r424_empty_for_each_sign_form_gives_an_empty_sign() {
+    let oak = WoodType::Oak;
+    let forms = [
+      BlockKind::WoodSign(oak),
+      BlockKind::WoodWallSign(oak),
+      BlockKind::WoodHangingSign(oak),
+      BlockKind::WoodWallHangingSign(oak),
+    ];
+    for kind in forms {
+      assert_eq!(
+        BlockEntity::empty_for(kind),
+        Some(BlockEntity::Sign(Box::default())),
+        "{kind:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn r424_the_sign_tag_follows_the_brewing_stand_tag() {
+    let c = content();
+    let mut w = BinWriter::new();
+    BlockEntity::Sign(Box::default()).encode(&mut w, c);
+    assert_eq!(w.into_bytes()[0], 7);
   }
 }

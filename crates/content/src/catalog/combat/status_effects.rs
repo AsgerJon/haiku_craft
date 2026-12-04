@@ -1,4 +1,4 @@
-//! Spec 10.9.2 (L4907-L4953): expected rows 7.
+//! Spec 10.9.2 (L4907-L4953): expected rows 16.
 //!
 //! One `StatusEffectDef` per `StatusEffect`; colours are ours (R21).
 //!
@@ -73,6 +73,78 @@ pub(crate) const STATUS_EFFECTS: &[StatusEffectDef] = &[
     // APPROX: the spec lists no colour (L4909), own palette (R21).
     color: Rgb::from_hex(0xE6C229),
     display_name: "Absorption",
+  },
+  // [L4913] Speed: beneficial, movement speed +20 percent per level.
+  StatusEffectDef {
+    effect: StatusEffect::Speed,
+    category: EffectCategory::Beneficial,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0x3FA7D6),
+    display_name: "Speed",
+  },
+  // [L4914] Slowness: harmful, movement speed -15 percent per level.
+  StatusEffectDef {
+    effect: StatusEffect::Slowness,
+    category: EffectCategory::Harmful,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0x4A5A78),
+    display_name: "Slowness",
+  },
+  // [L4917] Strength: beneficial, attack damage +3 per level.
+  StatusEffectDef {
+    effect: StatusEffect::Strength,
+    category: EffectCategory::Beneficial,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0xB0302A),
+    display_name: "Strength",
+  },
+  // [L4918] Weakness: harmful, attack damage -4 per level.
+  StatusEffectDef {
+    effect: StatusEffect::Weakness,
+    category: EffectCategory::Harmful,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0x5B5B5B),
+    display_name: "Weakness",
+  },
+  // [L4921] Jump Boost: beneficial, jump power and safe fall per level.
+  StatusEffectDef {
+    effect: StatusEffect::JumpBoost,
+    category: EffectCategory::Beneficial,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0x5FD35A),
+    display_name: "Jump Boost",
+  },
+  // [L4929] Night Vision: beneficial, see in the dark.
+  StatusEffectDef {
+    effect: StatusEffect::NightVision,
+    category: EffectCategory::Beneficial,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0x2B3FA8),
+    display_name: "Night Vision",
+  },
+  // [L4927] Invisibility: beneficial, hidden from sight.
+  StatusEffectDef {
+    effect: StatusEffect::Invisibility,
+    category: EffectCategory::Beneficial,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0x9AA3B0),
+    display_name: "Invisibility",
+  },
+  // [L4919] Instant Health: beneficial, heals at once, harms undead.
+  StatusEffectDef {
+    effect: StatusEffect::InstantHealth,
+    category: EffectCategory::Beneficial,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0xE8404C),
+    display_name: "Instant Health",
+  },
+  // [L4920] Instant Damage: harmful, magic damage at once, heals undead.
+  StatusEffectDef {
+    effect: StatusEffect::InstantDamage,
+    category: EffectCategory::Harmful,
+    // APPROX: the spec lists no colour (L4909), own palette (R21).
+    color: Rgb::from_hex(0x6E1F3A),
+    display_name: "Instant Damage",
   },
 ];
 

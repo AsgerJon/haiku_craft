@@ -36,6 +36,10 @@ pub struct PlayerInput {
   pub mine: bool,
   /// Whether the use button went down this tick.
   pub use_item: bool,
+  /// Whether the use button is held this tick. It continues an eating,
+  /// drinking or shield use, which releasing the button ends. Placing,
+  /// throwing, trading and feeding stay on `use_item`, the press edge.
+  pub use_held: bool,
   /// Whether the pick-block button went down this tick.
   pub pick_block: bool,
   /// A hotbar slot, 0 to 8, selected this tick.

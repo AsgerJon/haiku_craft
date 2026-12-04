@@ -153,4 +153,22 @@ mod tests {
     let mut w = DamageWindow::default();
     assert_eq!(w.admit(-2.0, false), Some(0.0));
   }
+
+  /// Spec 10.2.2 cadence. The window is 20 ticks long. For its first 10
+  /// ticks a hit of the same or a lower size deals nothing. In its last
+  /// 10 ticks a hit lands in full and restarts the window, so a constant
+  /// source lands once every 10 ticks.
+  #[test]
+  fn spec_10_2_2_constant_source_lands_every_10_ticks() {
+    let mut w = DamageWindow::default();
+    assert_eq!(w.admit(4.0, false), Some(4.0));
+    let mut landed: Vec<u32> = Vec::new();
+    for t in 1..=30_u32 {
+      w.tick();
+      if w.admit(4.0, false) == Some(4.0) {
+        landed.push(t);
+      }
+    }
+    assert_eq!(landed, vec![10, 20, 30]);
+  }
 }

@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::{PotionBase, PotionTier, StatusEffect};
+use crate::{PotionBase, PotionEffect, PotionTier, StatusEffect};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -188,6 +188,82 @@ impl PotionType {
     }
   }
 
+  /// The effects a drunk potion of this type grants, with amplifiers and
+  /// durations (Spec 10.10, 10.11). A strong form is one level up.
+  ///
+  /// APPROX: the table gives no level for the plain and long forms of
+  /// Slowness, so they are level I, as are the other bases without a
+  /// stated level. The bases with no effect built in v1 (Water, Mundane,
+  /// Thick, Awkward, Water Breathing, Luck, Slow Falling, Wind Charged,
+  /// Weaving, Oozing, Infested) give no effect.
+  ///
+  /// # Panics
+  ///
+  /// When a timed potion has no duration, which the table rules out.
+  pub fn effects(self) -> Vec<PotionEffect> {
+    let strong = self.tier == PotionTier::Strong;
+    let level = u8::from(strong);
+    let timed = |effect: StatusEffect, amplifier: u8| PotionEffect {
+      effect,
+      amplifier,
+      ticks: self
+        .duration_ticks()
+        .expect("a timed potion has a duration"),
+    };
+    let instant = |effect: StatusEffect, amplifier: u8| PotionEffect {
+      effect,
+      amplifier,
+      ticks: 0,
+    };
+    match self.base {
+      PotionBase::NightVision => vec![timed(StatusEffect::NightVision, 0)],
+      PotionBase::Invisibility => {
+        vec![timed(StatusEffect::Invisibility, 0)]
+      }
+      PotionBase::Leaping => vec![timed(StatusEffect::JumpBoost, level)],
+      PotionBase::Swiftness => vec![timed(StatusEffect::Speed, level)],
+      PotionBase::Slowness => {
+        let amplifier = if strong { 3 } else { 0 };
+        vec![timed(StatusEffect::Slowness, amplifier)]
+      }
+      PotionBase::TurtleMaster => {
+        // Slowness IV and Resistance III, or Slowness VI and Resistance
+        // IV for the strong form (Spec 10.11).
+        let (slow, resist) = if strong { (5, 3) } else { (3, 2) };
+        vec![
+          timed(StatusEffect::Slowness, slow),
+          timed(StatusEffect::Resistance, resist),
+        ]
+      }
+      PotionBase::Strength => vec![timed(StatusEffect::Strength, level)],
+      PotionBase::Weakness => vec![timed(StatusEffect::Weakness, 0)],
+      PotionBase::Healing => {
+        vec![instant(StatusEffect::InstantHealth, level)]
+      }
+      PotionBase::Harming => {
+        vec![instant(StatusEffect::InstantDamage, level)]
+      }
+      PotionBase::FireResistance => {
+        vec![timed(StatusEffect::FireResistance, 0)]
+      }
+      PotionBase::Regeneration => {
+        vec![timed(StatusEffect::Regeneration, level)]
+      }
+      PotionBase::Poison => vec![timed(StatusEffect::Poison, level)],
+      PotionBase::Water
+      | PotionBase::Mundane
+      | PotionBase::Thick
+      | PotionBase::Awkward
+      | PotionBase::WaterBreathing
+      | PotionBase::Luck
+      | PotionBase::SlowFalling
+      | PotionBase::WindCharged
+      | PotionBase::Weaving
+      | PotionBase::Oozing
+      | PotionBase::Infested => Vec::new(),
+    }
+  }
+
   /// The index of this potion's tier, 0 for plain, 1 for long, 2 for
   /// strong.
   fn tier_index(self) -> usize {
@@ -267,5 +343,28 @@ mod tests {
     assert_eq!(poison.status(), Some((StatusEffect::Poison, 0)));
     let night = at(PotionBase::NightVision, PotionTier::Normal);
     assert_eq!(night.status(), None, "Night Vision is a gap");
+  }
+
+  #[test]
+  fn spec_10_11_drunk_potion_effects_carry_level_and_duration() {
+    let slow = at(PotionBase::Slowness, PotionTier::Strong);
+    let want = vec![PotionEffect {
+      effect: StatusEffect::Slowness,
+      amplifier: 3,
+      ticks: 400,
+    }];
+    assert_eq!(slow.effects(), want, "Slowness IV for 0:20");
+    let turtle = at(PotionBase::TurtleMaster, PotionTier::Long);
+    let turtle_effects = turtle.effects();
+    assert_eq!(turtle_effects.len(), 2, "Slowness and Resistance");
+    assert_eq!(turtle_effects[0].ticks, 800, "0:40");
+    assert_eq!(turtle_effects[1].amplifier, 2, "Resistance III");
+    let heal = at(PotionBase::Healing, PotionTier::Strong);
+    let heal_effects = heal.effects();
+    assert_eq!(heal_effects[0].effect, StatusEffect::InstantHealth);
+    assert_eq!(heal_effects[0].amplifier, 1, "Instant Health II");
+    assert_eq!(heal_effects[0].ticks, 0, "instant");
+    let water = at(PotionBase::Water, PotionTier::Normal);
+    assert!(water.effects().is_empty(), "Water has no effect");
   }
 }

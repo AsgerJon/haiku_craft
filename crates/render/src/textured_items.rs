@@ -12,6 +12,7 @@ use haiku_mobs::Entity;
 use haiku_world::World;
 
 use crate::display_pose::GROUND_FLAT;
+use crate::item_model::ItemModel;
 use crate::texture_atlas::TextureAtlas;
 use crate::texture_id::{Front, TextureId};
 use crate::textured_batch::{box_corners, TexturedBatch};
@@ -103,18 +104,7 @@ pub(crate) fn push_dropped_item(
   let Some(model) = atlas.item_model(c.items.id(kind)) else {
     return false;
   };
-  for tri in model.triangles() {
-    let corners = tri.corners.map(|p| {
-      let placed = GROUND_FLAT.apply(p);
-      turn_y(placed, Vec3::ZERO, spin) + centre
-    });
-    batch.push_triangle(TexturedTriangle {
-      corners,
-      block_light: light.0,
-      sky_light: light.1,
-      ..*tri
-    });
-  }
+  push_dropped_model(batch, model, centre, spin, light);
   true
 }
 
@@ -189,11 +179,49 @@ fn push_dropped_boxes(
   }
 }
 
+/// Adds the sprite model of a dropped item to `batch`: each triangle of
+/// `model`, placed by `dropped_placement` for `spin` and `centre`, with
+/// the light `light` as (block, sky) (R156, R161). The placement is made
+/// once for the item and used for every corner (lag stage 27).
+fn push_dropped_model(
+  batch: &mut TexturedBatch,
+  model: &ItemModel,
+  centre: Vec3,
+  spin: f64,
+  light: (f32, f32),
+) {
+  let place = dropped_placement(spin, centre);
+  for tri in model.triangles() {
+    batch.push_triangle(TexturedTriangle {
+      corners: tri.corners.map(&place),
+      block_light: light.0,
+      sky_light: light.1,
+      ..*tri
+    });
+  }
+}
+
+/// The placement of a dropped sprite item as a function of the model
+/// point: the ground display of a flat item, then a turn by `spin` about
+/// the vertical axis through the origin, then a move to `centre` (R156,
+/// R161). The sines and cosines of the display and of the spin are taken
+/// once, here, so each corner of the item costs only products and sums
+/// (lag stage 27).
+fn dropped_placement(spin: f64, centre: Vec3) -> impl Fn(Vec3) -> Vec3 {
+  let pose = GROUND_FLAT.placement();
+  let turn = spin.sin_cos();
+  move |p| turned_y(pose(p), turn) + centre
+}
+
 /// `p` turned about the vertical axis through `centre` by `angle`.
 fn turn_y(p: Vec3, centre: Vec3, angle: f64) -> Vec3 {
-  let d = p - centre;
-  let (s, c) = angle.sin_cos();
-  centre + Vec3::new(d.x * c + d.z * s, d.y, -d.x * s + d.z * c)
+  centre + turned_y(p - centre, angle.sin_cos())
+}
+
+/// `d` turned about the vertical axis through the origin by the angle of
+/// sine `s` and cosine `c`.
+fn turned_y(d: Vec3, (s, c): (f64, f64)) -> Vec3 {
+  Vec3::new(d.x * c + d.z * s, d.y, -d.x * s + d.z * c)
 }
 
 /// Whether a block model is drawn as boxes with its face tiles: a full
@@ -243,9 +271,21 @@ pub(crate) fn block_boxes(content: &Content, block: BlockId) -> &[Aabb] {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::texture_atlas::TILE_SIDE;
+  use crate::texture_pack::TexturePack;
+  use crate::texture_pack_image::encode_png;
   use haiku_content::{BlockKind, WoodType};
   use haiku_core::Rng;
   use haiku_mobs::{EntityKind, EntityStore};
+
+  /// The placement of one corner of a dropped sprite item as it was
+  /// before lag stage 27, kept as the reference of the placement test:
+  /// the display and the turn take their sines and cosines again for
+  /// every corner.
+  fn placed_per_corner(p: Vec3, spin: f64, centre: Vec3) -> Vec3 {
+    let placed = GROUND_FLAT.apply(p);
+    turn_y(placed, Vec3::ZERO, spin) + centre
+  }
 
   #[test]
   fn the_face_order_is_the_batch_order() {
@@ -326,5 +366,82 @@ mod tests {
     assert!(drawn, "stairs fell back to the flat sprite path");
     let boxes = block_boxes(content, stairs);
     assert_eq!(batch.triangles().len(), 12 * boxes.len());
+  }
+
+  #[test]
+  fn a_sprite_placed_once_lands_where_each_corner_was_placed() {
+    // A sprite of scattered texels, so the model has many corners.
+    let texels: Vec<u32> = (0..TILE_SIDE * TILE_SIDE)
+      .map(|i| {
+        if i.is_multiple_of(3) {
+          0xFF_00_00_00
+        } else {
+          0
+        }
+      })
+      .collect();
+    let model = ItemModel::from_texels(&texels, 7);
+    let centre = Vec3::new(-203.25, 71.5, 1034.75);
+    let light = (3.0, 12.0);
+    for age in [0.0, 1.0, 37.0, 1234.0, 6000.0] {
+      let spin = age * DROP_SPIN_PER_TICK;
+      let mut batch = TexturedBatch::new();
+      push_dropped_model(&mut batch, &model, centre, spin, light);
+      assert_eq!(batch.triangles().len(), model.triangles().len());
+      for (placed, tri) in batch.triangles().iter().zip(model.triangles()) {
+        for (new, &p) in placed.corners.iter().zip(&tri.corners) {
+          let old = placed_per_corner(p, spin, centre);
+          assert!(
+            (*new - old).length() < 1e-9,
+            "age {age}: {new:?} is not {old:?}"
+          );
+        }
+        // Only the corners and the light of a triangle change.
+        assert_eq!((placed.block_light, placed.sky_light), light);
+        assert_eq!((placed.uv, placed.tile), (tri.uv, tri.tile));
+        assert_eq!((placed.shade, placed.tint), (tri.shade, tri.tint));
+      }
+    }
+  }
+
+  #[test]
+  fn a_dropped_sprite_item_is_drawn_as_its_model() {
+    let content = Content::get();
+    // A pack whose stick is a full tile of one opaque colour.
+    let data = vec![0xFF_u8; (TILE_SIDE * TILE_SIDE * 4) as usize];
+    let png = encode_png(TILE_SIDE, TILE_SIDE, png::ColorType::Rgba, &data);
+    let files = vec![("stick.png".to_string(), png)];
+    let pack = TexturePack::from_files(content, Vec::new(), files)
+      .expect("the sprite loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let world = World::new(0, Rng::new(1), content);
+    let mut store = EntityStore::new(content);
+    let stack = ItemStack::of(ItemKind::Stick, 1, content);
+    let pos = Vec3::new(0.5, 70.0, 0.5);
+    let id = store.throw_item(stack, pos, Vec3::ZERO, None);
+    let entity = store.get(id).expect("the item was thrown");
+    let EntityKind::Item(item) = &entity.kind else {
+      panic!("the thrown stack is not an item entity");
+    };
+    let mut batch = TexturedBatch::new();
+    let drawn = push_dropped_item(
+      &mut batch,
+      entity,
+      &item.stack,
+      0.0,
+      &atlas,
+      &world,
+    );
+    assert!(drawn, "the stick fell back to the flat cube");
+    // Two triangles each for the front and the back, and two for each
+    // of the 64 texel edges of the border. A quad per texel gave 1,152.
+    assert_eq!(batch.triangles().len(), 132);
+    // The item lies within its ground display of half a block around
+    // where it was thrown.
+    for tri in batch.triangles() {
+      for p in tri.corners {
+        assert!((p - pos).length() < 1.0, "{p:?} is far from the item");
+      }
+    }
   }
 }

@@ -1,0 +1,49 @@
+//! FrameBenchOptions: the settings of a `--frame-bench` run.
+
+// --------------------------------------------------------------------------
+// Imports
+// --------------------------------------------------------------------------
+
+use std::path::PathBuf;
+
+// --------------------------------------------------------------------------
+// Constants
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Types
+// --------------------------------------------------------------------------
+
+/// The settings of a `--frame-bench` run: how many frames it times, of
+/// what world, and with how many mobs in view (lag stage 15).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameBenchOptions {
+  /// The number of frames to time, at least 1.
+  pub frames: u64,
+  /// The seed text for the new world, or None for the bench default.
+  pub seed: Option<String>,
+  /// The window size in pixels, or None for the default size.
+  pub size: Option<(u32, u32)>,
+  /// The world clock in ticks, or None to keep the new world's clock.
+  pub time: Option<u64>,
+  /// The render distance in chunks, or None for the game's setting.
+  pub distance: Option<u32>,
+  /// The number of mobs placed in front of the player.
+  pub mobs: u32,
+  /// Whether the frames are drawn on the CPU instead of the GPU, which
+  /// gives the reference picture of the same scene.
+  pub cpu: bool,
+  /// A PNG of the last frame to write, or None to write no picture.
+  pub shot: Option<PathBuf>,
+  /// The resource packs whose textures the frames use, highest priority
+  /// first, or None for the default stack.
+  pub resource_packs: Option<Vec<PathBuf>>,
+}
+
+// --------------------------------------------------------------------------
+// Implementation
+// --------------------------------------------------------------------------
+
+// --------------------------------------------------------------------------
+// Tests
+// --------------------------------------------------------------------------

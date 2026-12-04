@@ -534,16 +534,17 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     properties: PropertySpec::NOTE_BLOCK,
     ..BlockRow::SOLID
   },
-  // [L1747][L1779][L2433] Jukebox, axe. APPROX: hardness 2.5 and resistance
-  // 2.5, as the other axe stations of L1747 (the spec gives no value for the
-  // Jukebox). APPROX: a drop of itself (the disc drop is not built). Light 0
+  // [L1741][L1779][L2433] Jukebox, axe. Hardness 2 (L1741, "2 / 6 axe").
+  // APPROX: resistance 2.5, as the other axe stations of L1747. The spec
+  // gives 6, but resistance is not break time, so it is left (R462 open
+  // point). APPROX: a drop of itself (the disc drop is not built). Light 0
   // and no facing, as the spec gives none. Its disc playing and its
   // comparator reading (L2153) are not built (R233).
   BlockRow {
     kind: BlockKind::Jukebox,
     name: "jukebox",
     display_name: "Jukebox",
-    hardness: 2.5,
+    hardness: 2.0,
     resistance: 2.5,
     mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
@@ -723,11 +724,12 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     flags: StateFlags::SOLID.union(StateFlags::HAS_BLOCK_ENTITY),
     ..BlockRow::SOLID
   },
-  // [L1741][L1457][L2423] Crafter 1.5 / 3.5 (L1741). The stone tier (L1457,
-  // L2423) gives the harvest tier Stone. APPROX: requires_tool is true, as
+  // [L1741][L1457][L2423] Crafter 1.5 / 3.5 (L1741).
+  // CSV (textures/minecraft_mining_data.csv): min_tier any, so the harvest
+  // tier is None. APPROX: requires_tool is true, as
   // the tier rule of 4.1.2 applies to the blocks that need a tool, and the
-  // spec names no explicit mark. APPROX: mineable is the pickaxe, as L2432
-  // does not name the Crafter. Its six facings are
+  // spec names no explicit mark. The mineable tool is the pickaxe (CSV).
+  // Its six facings are
   // `PropertySpec::TRIGGERED_SIX_WAY`, default north (APPROX, R234). Its
   // triggered state is APPROX (R307): L2274 names it for the Dispenser and
   // Dropper only, so the Crafter takes the same key, off by default.
@@ -757,7 +759,8 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     resistance: 3.5,
     mineable: Some(ToolKind::Pickaxe),
     requires_tool: true,
-    harvest_tier: HarvestTier::Stone,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    harvest_tier: HarvestTier::None,
     properties: PropertySpec::TRIGGERED_SIX_WAY,
     flags: StateFlags::SOLID.union(StateFlags::HAS_BLOCK_ENTITY),
     ..BlockRow::SOLID
@@ -1245,7 +1248,7 @@ mod tests {
     assert_eq!((r.hardness, r.resistance), (1.5, 3.5), "L1741");
     assert_eq!(r.mineable, Some(ToolKind::Pickaxe));
     assert!(r.requires_tool, "L1457, L2423");
-    assert_eq!(r.harvest_tier, HarvestTier::Stone, "L2423");
+    assert_eq!(r.harvest_tier, HarvestTier::None, "CSV: min_tier any");
     assert_eq!(r.model, BlockModel::Cube);
     assert_eq!(r.loot, BlockLoot::Itself);
   }

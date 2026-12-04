@@ -13,7 +13,12 @@
 //! with any tool, an APPROX box, no facing, and no recipe). R258 adds the
 //! Beacon and the Conduit (3 / 3, light 15, APPROX pickaxe, full cube, and
 //! translucent with opacity 0). R373 adds the Iron Trapdoor (5 / 5, pickaxe,
-//! opened by power only, no recipe).
+//! opened by power only, no recipe). R420 adds the four Copper Doors (3 / 6,
+//! any tool) and the four Copper Trapdoors (3 / 6, stone-tier pickaxe), one
+//! per stage, opened by a use and by power, with one ingot recipe each for
+//! the unaffected stage (building_recipes.rs). R423 adds the four Waxed
+//! Copper Doors and the four Waxed Copper Trapdoors, one per stage, with
+//! the copper door and trapdoor rows' values (APPROX, L2849).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -39,6 +44,43 @@ const PICKAXE: BlockRow = BlockRow {
   ..BlockRow::SOLID
 };
 
+/// Copper Door template (R420): hardness and resistance 3 and 6 (L1718).
+/// A pickaxe is needed, and the harvest tier is stone, as the CSV
+/// (textures/minecraft_mining_data.csv) gives min_tier stone. It is a
+/// pickaxe block (L2432) with the door schema and model (L1525, L1554).
+/// APPROX opacity 0: a door panel is not an opaque cube, as the Iron Door
+/// (R372). APPROX default states: the lower half, the left hinge, shut, and
+/// unpowered, as the spec gives no default (R372). It has no `Waxed` flag:
+/// its waxed form is a kind of its own (`WaxedCopperDoor`, R423).
+const COPPER_DOOR: BlockRow = BlockRow {
+  hardness: 3.0,
+  resistance: 6.0,
+  // CSV (textures/minecraft_mining_data.csv): min_tier stone.
+  requires_tool: true,
+  harvest_tier: HarvestTier::Stone,
+  model: BlockModel::Door,
+  properties: PropertySpec::DOOR,
+  opacity: 0,
+  ..PICKAXE
+};
+
+/// Copper Trapdoor template (R420): hardness and resistance 3 and 6
+/// (L1718), with a stone-tier pickaxe (L1718, L1457). It has the trapdoor
+/// schema and model (L1554, L1657). APPROX opacity 0: a trapdoor panel is
+/// not an opaque cube, as the Iron Trapdoor (R373). APPROX default states:
+/// the bottom half, shut, unpowered, and dry, as the spec gives no default
+/// (R373). It has no `Waxed` flag: its waxed form is a kind of its own
+/// (`WaxedCopperTrapdoor`, R423).
+const COPPER_TRAPDOOR: BlockRow = BlockRow {
+  hardness: 3.0,
+  resistance: 6.0,
+  harvest_tier: HarvestTier::Stone,
+  model: BlockModel::Trapdoor,
+  properties: PropertySpec::TRAPDOOR,
+  opacity: 0,
+  ..PICKAXE
+};
+
 /// The iron and copper family of Spec 4.4.10, one row per block.
 pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
   // [L1716][L1572] Iron Bars 5 / 6, pickaxe. APPROX: opacity 0, no
@@ -56,15 +98,16 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     render_layer: RenderLayer::Cutout,
     ..PICKAXE
   },
-  // [L1716][L1557][L1782] Iron Chain 5 / 6; pickaxe mineable, any tool
-  // drops (L1716 marks no tool). APPROX: opacity 0, no flags, Cutout.
+  // [L1716][L1557][L1782] Iron Chain 5 / 6; pickaxe mineable. The mining
+  // data (row Chain: min_tier any, 25 s by hand) says a pickaxe is
+  // needed, and it wins over L1716, which marks no tool (R512). APPROX:
+  // opacity 0, no flags, Cutout.
   BlockRow {
     kind: BlockKind::IronChain,
     name: "iron_chain",
     display_name: "Iron Chain",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
     model: BlockModel::Chain,
     properties: PropertySpec::CHAIN,
     opacity: 0,
@@ -385,7 +428,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Copper Bars",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Pane,
     properties: PropertySpec::COPPER_CONNECTED,
     opacity: 0,
@@ -401,7 +445,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Exposed Copper Bars",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Pane,
     properties: PropertySpec::COPPER_CONNECTED,
     opacity: 0,
@@ -417,7 +462,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Weathered Copper Bars",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Pane,
     properties: PropertySpec::COPPER_CONNECTED,
     opacity: 0,
@@ -433,7 +479,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Oxidized Copper Bars",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Pane,
     properties: PropertySpec::COPPER_CONNECTED,
     opacity: 0,
@@ -448,7 +495,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Copper Chain",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Chain,
     properties: PropertySpec::COPPER_CHAIN,
     opacity: 0,
@@ -464,7 +512,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Exposed Copper Chain",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Chain,
     properties: PropertySpec::COPPER_CHAIN,
     opacity: 0,
@@ -480,7 +529,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Weathered Copper Chain",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Chain,
     properties: PropertySpec::COPPER_CHAIN,
     opacity: 0,
@@ -496,7 +546,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Oxidized Copper Chain",
     hardness: 5.0,
     resistance: 6.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Chain,
     properties: PropertySpec::COPPER_CHAIN,
     opacity: 0,
@@ -691,9 +742,10 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     flags: StateFlags::SOLID.union(StateFlags::FALLS),
     ..PICKAXE
   },
-  // [L1716][L1814] Bell 5 / 5, any tool (L1716). Both values and the any
-  // tool mark are stated, and L1814 reads the bell as having no tool gate,
-  // so requires_tool is false. APPROX: the box shape (`BlockModel::Bell`,
+  // [L1716][L1814] Bell 5 / 5 (L1716). L1814 reads the bell as having no
+  // tool gate, but the CSV (textures/minecraft_mining_data.csv) gives tool
+  // pickaxe, min_tier any, and hand 25.0 (5 x 5): requires_tool is true.
+  // APPROX: the box shape (`BlockModel::Bell`,
   // R246), as the spec gives no bell shape. APPROX: opacity 0, as a non-full
   // model. APPROX: light 0 (none listed, L1725 to L1737), no flammability
   // (L2050), and the SOLID flags, as the spec names neither. APPROX: no
@@ -713,6 +765,10 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     resistance: 5.0,
     model: BlockModel::Bell,
     opacity: 0,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1716][L1725] Beacon 3 / 3 (L1716), light 15 (L1725). APPROX: the
@@ -738,6 +794,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     opacity: 0,
     light: 15,
     render_layer: RenderLayer::Translucent,
+    // CSV (textures/minecraft_mining_data.csv): min_tier none.
+    requires_tool: false,
     ..PICKAXE
   },
   // [L1716][L1725] Conduit 3 / 3 (L1716), light 15 (L1725). The same
@@ -758,6 +816,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     opacity: 0,
     light: 15,
     render_layer: RenderLayer::Translucent,
+    // CSV (textures/minecraft_mining_data.csv): min_tier none.
+    requires_tool: false,
     ..PICKAXE
   },
   // [L1716][L1655][L1782] Iron Door 5 / 5. Pickaxe mineable (L2432), and
@@ -771,7 +831,8 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     display_name: "Iron Door",
     hardness: 5.0,
     resistance: 5.0,
-    requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     model: BlockModel::Door,
     properties: PropertySpec::DOOR,
     opacity: 0,
@@ -792,6 +853,146 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     properties: PropertySpec::TRAPDOOR,
     opacity: 0,
     ..PICKAXE
+  },
+  // [L1718][L1655][L2162] Copper Door 3 / 6, stone tier (CSV, R420).
+  // Opened by a use and by power, not by a wind burst (L1655, L2162; R420).
+  // Weathers through four stages (L1718). Its picture is built in (gap,
+  // R420: the pack's door files are per half). APPROX name for the stages
+  // after the first (stage word added).
+  BlockRow {
+    kind: BlockKind::CopperDoor(CopperStage::Unaffected),
+    name: "copper_door",
+    display_name: "Copper Door",
+    ..COPPER_DOOR
+  },
+  // [L1718][L1655] Exposed Copper Door 3 / 6, stone tier (R420).
+  // APPROX name.
+  BlockRow {
+    kind: BlockKind::CopperDoor(CopperStage::Exposed),
+    name: "exposed_copper_door",
+    display_name: "Exposed Copper Door",
+    ..COPPER_DOOR
+  },
+  // [L1718][L1655] Weathered Copper Door 3 / 6, stone tier (R420).
+  // APPROX name.
+  BlockRow {
+    kind: BlockKind::CopperDoor(CopperStage::Weathered),
+    name: "weathered_copper_door",
+    display_name: "Weathered Copper Door",
+    ..COPPER_DOOR
+  },
+  // [L1718][L1655] Oxidized Copper Door 3 / 6, stone tier (R420).
+  // APPROX name.
+  BlockRow {
+    kind: BlockKind::CopperDoor(CopperStage::Oxidized),
+    name: "oxidized_copper_door",
+    display_name: "Oxidized Copper Door",
+    ..COPPER_DOOR
+  },
+  // [L1718][L1657][L2162] Copper Trapdoor 3 / 6, a stone-tier pickaxe
+  // (L1718, L1457). Opened by a use and by power, not by a wind burst
+  // (L1657, L2162; R420). Weathers through four stages (L1718). Its picture
+  // is the pack's `copper_trapdoor.png`, bound by name. APPROX name for the
+  // stages after the first (stage word added).
+  BlockRow {
+    kind: BlockKind::CopperTrapdoor(CopperStage::Unaffected),
+    name: "copper_trapdoor",
+    display_name: "Copper Trapdoor",
+    ..COPPER_TRAPDOOR
+  },
+  // [L1718][L1657] Exposed Copper Trapdoor 3 / 6, stone tier (R420).
+  // APPROX name. Its picture is the pack's `exposed_copper_trapdoor.png`.
+  BlockRow {
+    kind: BlockKind::CopperTrapdoor(CopperStage::Exposed),
+    name: "exposed_copper_trapdoor",
+    display_name: "Exposed Copper Trapdoor",
+    ..COPPER_TRAPDOOR
+  },
+  // [L1718][L1657] Weathered Copper Trapdoor 3 / 6, stone tier (R420).
+  // APPROX name. Its picture is the pack's `weathered_copper_trapdoor.png`.
+  BlockRow {
+    kind: BlockKind::CopperTrapdoor(CopperStage::Weathered),
+    name: "weathered_copper_trapdoor",
+    display_name: "Weathered Copper Trapdoor",
+    ..COPPER_TRAPDOOR
+  },
+  // [L1718][L1657] Oxidized Copper Trapdoor 3 / 6, stone tier (R420).
+  // APPROX name. Its picture is the pack's `oxidized_copper_trapdoor.png`.
+  BlockRow {
+    kind: BlockKind::CopperTrapdoor(CopperStage::Oxidized),
+    name: "oxidized_copper_trapdoor",
+    display_name: "Oxidized Copper Trapdoor",
+    ..COPPER_TRAPDOOR
+  },
+  // [L2849][L1718] Waxed Copper Door 3 / 6, stone tier (R423). The waxed
+  // form of the unaffected door: it never weathers (L1718). APPROX: the
+  // family gives one hardness for every stage and for the waxed forms
+  // (L1718 names none for them), and the stage word in each name (as L1132
+  // gives "Waxed Exposed Copper Bulb"). Its picture is the unwaxed door's
+  // (texture_pack).
+  BlockRow {
+    kind: BlockKind::WaxedCopperDoor(CopperStage::Unaffected),
+    name: "waxed_copper_door",
+    display_name: "Waxed Copper Door",
+    ..COPPER_DOOR
+  },
+  // [L2849][L1718] Waxed Exposed Copper Door 3 / 6, stone tier (R423).
+  // APPROX.
+  BlockRow {
+    kind: BlockKind::WaxedCopperDoor(CopperStage::Exposed),
+    name: "waxed_exposed_copper_door",
+    display_name: "Waxed Exposed Copper Door",
+    ..COPPER_DOOR
+  },
+  // [L2849][L1718] Waxed Weathered Copper Door 3 / 6, stone tier (R423).
+  // APPROX.
+  BlockRow {
+    kind: BlockKind::WaxedCopperDoor(CopperStage::Weathered),
+    name: "waxed_weathered_copper_door",
+    display_name: "Waxed Weathered Copper Door",
+    ..COPPER_DOOR
+  },
+  // [L2849][L1718] Waxed Oxidized Copper Door 3 / 6, stone tier (R423).
+  // APPROX.
+  BlockRow {
+    kind: BlockKind::WaxedCopperDoor(CopperStage::Oxidized),
+    name: "waxed_oxidized_copper_door",
+    display_name: "Waxed Oxidized Copper Door",
+    ..COPPER_DOOR
+  },
+  // [L2849][L1718] Waxed Copper Trapdoor 3 / 6, stone-tier pickaxe (R423).
+  // The waxed form of the unaffected trapdoor: it never weathers (L1718).
+  // APPROX as the waxed door: one hardness for the family, and the stage
+  // word in the name. Its picture is the unwaxed trapdoor's (texture_pack).
+  BlockRow {
+    kind: BlockKind::WaxedCopperTrapdoor(CopperStage::Unaffected),
+    name: "waxed_copper_trapdoor",
+    display_name: "Waxed Copper Trapdoor",
+    ..COPPER_TRAPDOOR
+  },
+  // [L2849][L1718] Waxed Exposed Copper Trapdoor 3 / 6, stone tier (R423).
+  // APPROX.
+  BlockRow {
+    kind: BlockKind::WaxedCopperTrapdoor(CopperStage::Exposed),
+    name: "waxed_exposed_copper_trapdoor",
+    display_name: "Waxed Exposed Copper Trapdoor",
+    ..COPPER_TRAPDOOR
+  },
+  // [L2849][L1718] Waxed Weathered Copper Trapdoor 3 / 6, stone tier (R423).
+  // APPROX.
+  BlockRow {
+    kind: BlockKind::WaxedCopperTrapdoor(CopperStage::Weathered),
+    name: "waxed_weathered_copper_trapdoor",
+    display_name: "Waxed Weathered Copper Trapdoor",
+    ..COPPER_TRAPDOOR
+  },
+  // [L2849][L1718] Waxed Oxidized Copper Trapdoor 3 / 6, stone tier (R423).
+  // APPROX.
+  BlockRow {
+    kind: BlockKind::WaxedCopperTrapdoor(CopperStage::Oxidized),
+    name: "waxed_oxidized_copper_trapdoor",
+    display_name: "Waxed Oxidized Copper Trapdoor",
+    ..COPPER_TRAPDOOR
   },
 ];
 
@@ -914,8 +1115,8 @@ mod tests {
     let content = Content::get();
     let def = content.blocks.def(content.blocks.id(BlockKind::Bell));
     assert_eq!((def.hardness, def.resistance), (5.0, 5.0), "L1716");
-    assert_eq!(def.mineable, None, "any tool (L1716)");
-    assert!(!def.requires_tool, "L1814 reads no tool gate");
+    assert_eq!(def.mineable, Some(ToolKind::Pickaxe), "CSV: tool pickaxe");
+    assert!(def.requires_tool, "CSV: min_tier any, hand 25.0");
     let state = content.blocks.default_state(BlockKind::Bell);
     assert_eq!(
       content.blocks.value(state, PropertyKey::HorizontalFacing),
@@ -932,8 +1133,8 @@ mod tests {
       let values = (def.hardness, def.resistance);
       assert_eq!(values, (3.0, 3.0), "{kind:?} L1716");
       assert_eq!(def.mineable, Some(ToolKind::Pickaxe), "{kind:?}: APPROX");
-      assert!(def.requires_tool, "{kind:?}: APPROX, a pickaxe is needed");
-      assert_eq!(def.harvest_tier, HarvestTier::None, "{kind:?}: APPROX");
+      assert!(!def.requires_tool, "{kind:?}: CSV min_tier none, hand 4.5");
+      assert_eq!(def.harvest_tier, HarvestTier::None, "{kind:?}: CSV");
       let state = content.blocks.default_state(kind);
       assert_eq!(content.blocks.info(state).emission, 15, "{kind:?} L1725");
     }
@@ -948,6 +1149,87 @@ mod tests {
       assert_eq!(info.render_layer, RenderLayer::Translucent, "{kind:?}");
       assert!(info.flags.contains(StateFlags::FULL_CUBE), "{kind:?}");
       assert_eq!(info.opacity, 0, "{kind:?}: APPROX, light passes");
+    }
+  }
+
+  #[test]
+  fn r420_each_copper_door_is_3_and_6_with_stone_tier_and_door_schema() {
+    let content = Content::get();
+    for stage in CopperStage::ALL {
+      let kind = BlockKind::CopperDoor(stage);
+      let def = content.blocks.def(content.blocks.id(kind));
+      assert_eq!((def.hardness, def.resistance), (3.0, 6.0), "{stage:?}");
+      assert_eq!(def.mineable, Some(ToolKind::Pickaxe), "{stage:?} L2432");
+      assert!(def.requires_tool, "{stage:?}: CSV min_tier stone");
+      assert_eq!(def.harvest_tier, HarvestTier::Stone, "{stage:?} CSV");
+      // Facing (4), half, hinge, open, and powered (R372): 64 states.
+      assert_eq!(def.state_count, 64, "{stage:?}: 64 states (R372)");
+      let off = content.blocks.default_state(kind);
+      assert_eq!(content.blocks.value(off, PropertyKey::Open), Some(0));
+      assert_eq!(content.blocks.value(off, PropertyKey::Powered), Some(0));
+      let half = PropertyKey::DoubleBlockHalf;
+      assert_eq!(content.blocks.value(off, half), Some(0), "lower half");
+      assert_eq!(content.blocks.value(off, PropertyKey::Hinge), Some(0));
+      let waxed = content.blocks.value(off, PropertyKey::Waxed);
+      assert_eq!(waxed, None, "no wax flag: the waxed form is its own kind");
+    }
+  }
+
+  #[test]
+  fn r420_each_copper_trapdoor_is_3_and_6_with_a_stone_tier_pickaxe() {
+    let content = Content::get();
+    for stage in CopperStage::ALL {
+      let kind = BlockKind::CopperTrapdoor(stage);
+      let def = content.blocks.def(content.blocks.id(kind));
+      assert_eq!((def.hardness, def.resistance), (3.0, 6.0), "{stage:?}");
+      assert_eq!(def.mineable, Some(ToolKind::Pickaxe), "{stage:?} L2432");
+      assert!(def.requires_tool, "{stage:?}: a pickaxe is needed (L1718)");
+      assert_eq!(def.harvest_tier, HarvestTier::Stone, "{stage:?} L1457");
+      // Facing (4), half, open, powered, and waterlogged (R373): 64 states.
+      assert_eq!(def.state_count, 64, "{stage:?}: 64 states (R373)");
+      let off = content.blocks.default_state(kind);
+      assert_eq!(content.blocks.value(off, PropertyKey::Open), Some(0));
+      assert_eq!(content.blocks.value(off, PropertyKey::Powered), Some(0));
+      assert_eq!(content.blocks.value(off, PropertyKey::Half), Some(0));
+      let water = content.blocks.value(off, PropertyKey::Waterlogged);
+      assert_eq!(water, Some(0), "dry by default");
+      let waxed = content.blocks.value(off, PropertyKey::Waxed);
+      assert_eq!(waxed, None, "no wax flag: the waxed form is its own kind");
+    }
+  }
+
+  #[test]
+  fn r423_each_waxed_copper_door_matches_the_unwaxed_door() {
+    let content = Content::get();
+    for stage in CopperStage::ALL {
+      let waxed = BlockKind::WaxedCopperDoor(stage);
+      let plain = content.blocks.def(content.blocks.id(
+        BlockKind::CopperDoor(stage),
+      ));
+      let def = content.blocks.def(content.blocks.id(waxed));
+      assert_eq!((def.hardness, def.resistance), (3.0, 6.0), "{stage:?}");
+      assert!(def.requires_tool, "{stage:?}: CSV min_tier stone");
+      assert_eq!(def.state_count, plain.state_count, "{stage:?}: 64 states");
+      let off = content.blocks.default_state(waxed);
+      assert_eq!(content.blocks.value(off, PropertyKey::Waxed), None);
+      assert_eq!(content.blocks.value(off, PropertyKey::Open), Some(0));
+    }
+  }
+
+  #[test]
+  fn r423_each_waxed_copper_trapdoor_matches_the_unwaxed_trapdoor() {
+    let content = Content::get();
+    for stage in CopperStage::ALL {
+      let waxed = BlockKind::WaxedCopperTrapdoor(stage);
+      let def = content.blocks.def(content.blocks.id(waxed));
+      assert_eq!((def.hardness, def.resistance), (3.0, 6.0), "{stage:?}");
+      assert_eq!(def.mineable, Some(ToolKind::Pickaxe), "{stage:?} L2432");
+      assert!(def.requires_tool, "{stage:?}: a pickaxe is needed (L1718)");
+      assert_eq!(def.harvest_tier, HarvestTier::Stone, "{stage:?} L1457");
+      assert_eq!(def.state_count, 64, "{stage:?}: 64 states (R373)");
+      let off = content.blocks.default_state(waxed);
+      assert_eq!(content.blocks.value(off, PropertyKey::Waxed), None);
+      assert_eq!(content.blocks.value(off, PropertyKey::Half), Some(0));
     }
   }
 }

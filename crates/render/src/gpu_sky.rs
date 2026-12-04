@@ -318,6 +318,16 @@ fn star_bytes(stars: &[Vec3]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_sky_shader_parses_and_is_valid() {
+    let source = shader_source();
+    let module = crate::gpu_pipeline::validated_wgsl("sky.wgsl", &source);
+    assert!(
+      !module.entry_points.is_empty(),
+      "the sky shader has no entry point"
+    );
+  }
   use crate::camera::Camera;
   use crate::framebuffer::Framebuffer;
   use crate::gpu_device::GpuDevice;

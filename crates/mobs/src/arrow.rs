@@ -93,6 +93,10 @@ pub struct Arrow {
   pub burning: bool,
   /// The Power level the shot carries, 0 for none (L4854, R335).
   pub power: u8,
+  /// The damage a skeleton rolled for this arrow at its shot, in whole
+  /// points (Spec 6.3), or None for the speed rule. Runtime only: the
+  /// save does not hold it, so a reloaded arrow takes the speed rule.
+  pub rolled_damage: Option<u8>,
 }
 
 // --------------------------------------------------------------------------
@@ -117,6 +121,7 @@ impl Arrow {
       pickup,
       burning,
       power: 0,
+      rolled_damage: None,
     }
   }
 
@@ -130,6 +135,12 @@ impl Arrow {
     let max = Enchantment::Power.max_level();
     assert!(level <= max, "Power has levels 1 to {max}, not {level}");
     self.power = level;
+    self
+  }
+
+  /// The arrow whose hit deals `points`, rolled at the shot (Spec 6.3).
+  pub fn with_rolled_damage(mut self, points: u8) -> Arrow {
+    self.rolled_damage = Some(points);
     self
   }
 
@@ -151,8 +162,12 @@ impl Arrow {
   /// It is the speed in blocks per tick times the base damage, 2 plus
   /// the Power points (L4753, L4854), rounded up. A critical arrow adds
   /// a whole number from 0 up to, but not including, `damage / 2 + 2`
-  /// (L4754).
+  /// (L4754). An arrow with a rolled damage deals exactly that, whatever
+  /// its speed (Spec 6.3).
   pub fn impact_damage(&self, body: &Body, rng: &mut Rng) -> f32 {
+    if let Some(points) = self.rolled_damage {
+      return f32::from(points);
+    }
     let base_points = BASE_DAMAGE
       + f64::from(Enchantment::power_points(self.power));
     let base = (body.velocity.length() * base_points).ceil();
@@ -188,6 +203,10 @@ impl Arrow {
   ) -> FlightStep {
     if self.stuck.is_some() {
       self.stuck_ticks += 1;
+      // A stuck arrow rests where it hit. Without this the place it was
+      // drawn at kept sliding from its last place in the air to the hit
+      // point on every tick, so stuck arrows seemed to float (R510).
+      body.prev_pos = body.pos;
       return FlightStep::Flying;
     }
     body.update_fluids(w);
@@ -282,6 +301,16 @@ mod tests {
   #[should_panic(expected = "Power has levels 1 to 5, not 6")]
   fn r335_a_power_above_five_is_refused() {
     Arrow::new(None, false, false, false, false).with_power(6);
+  }
+
+  #[test]
+  fn spec_6_3_a_rolled_damage_is_the_hit_whatever_the_speed() {
+    let arrow =
+      Arrow::new(None, false, false, false, false).with_rolled_damage(5);
+    let mut rng = Rng::new(4);
+    assert_eq!(arrow.impact_damage(&moving(0.1), &mut rng), 5.0);
+    assert_eq!(arrow.impact_damage(&moving(3.0), &mut rng), 5.0);
+    assert_eq!(arrow.rolled_damage, Some(5));
   }
 
   #[test]

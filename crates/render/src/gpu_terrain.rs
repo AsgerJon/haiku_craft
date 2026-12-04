@@ -177,6 +177,17 @@ mod tests {
   use super::*;
 
   #[test]
+  fn the_terrain_shader_parses_and_is_valid() {
+    let module =
+      crate::gpu_pipeline::validated_wgsl("terrain.wgsl", SHADER);
+    let names: Vec<&str> =
+      module.entry_points.iter().map(|e| e.name.as_str()).collect();
+    for wanted in ["vs_main", "fs_opaque", "fs_cutout", "fs_translucent"] {
+      assert!(names.contains(&wanted), "no entry point {wanted}");
+    }
+  }
+
+  #[test]
   fn attributes_fill_the_terrain_vertex() {
     let total: u64 = ATTRIBUTES.iter().map(|a| a.format.size()).sum();
     assert_eq!(total, TERRAIN_VERTEX_BYTES);

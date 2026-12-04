@@ -7347,6 +7347,138 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     )),
     count: 1,
   },
+  // [L2834][L2847][L2849] Copper Door: 6 copper ingots in a 2x3 block,
+  // yields 3 (R420). APPROX: the spec names the recipe with no shape or
+  // ingredient, so the wooden door's shape (L2834) and the copper ingot of
+  // the lightning rod (L2847) are used. Only the unaffected stage is
+  // crafted, as the lightning rod is; the other stages come by weathering
+  // (APPROX, R420).
+  RecipeRow::Shaped {
+    pattern: &["CC", "CC", "CC"],
+    key: &[('C', IngredientRow::Item(ItemKind::CopperIngot))],
+    result: ItemKind::Block(BlockKind::CopperDoor(CopperStage::Unaffected)),
+    count: 3,
+  },
+  // [L2834][L2847][L2849] Copper Trapdoor: 6 copper ingots in a 3x2 grid,
+  // yields 2 (R420). APPROX: the shape is the wooden trapdoor's (L2834,
+  // R373); the ingredient and the unaffected stage are as the Copper Door.
+  RecipeRow::Shaped {
+    pattern: &["CCC", "CCC"],
+    key: &[('C', IngredientRow::Item(ItemKind::CopperIngot))],
+    result: ItemKind::Block(BlockKind::CopperTrapdoor(
+      CopperStage::Unaffected,
+    )),
+    count: 2,
+  },
+  // [L2849] Waxed Copper Door: a copper door and honeycomb, shapeless,
+  // yields 1 (R423). The spec gives the waxing as an item plus honeycomb
+  // (shapeless), so the wooden shape is not used here. One row per stage,
+  // since the stages after the first come by weathering only (R420), and
+  // each stage's door is waxed as its own item.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperDoor(
+        CopperStage::Unaffected,
+      ))),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::WaxedCopperDoor(
+      CopperStage::Unaffected,
+    )),
+    count: 1,
+  },
+  // [L2849] Waxed Exposed Copper Door (R423). APPROX per stage: see above.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperDoor(
+        CopperStage::Exposed,
+      ))),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::WaxedCopperDoor(
+      CopperStage::Exposed,
+    )),
+    count: 1,
+  },
+  // [L2849] Waxed Weathered Copper Door (R423). APPROX per stage.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperDoor(
+        CopperStage::Weathered,
+      ))),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::WaxedCopperDoor(
+      CopperStage::Weathered,
+    )),
+    count: 1,
+  },
+  // [L2849] Waxed Oxidized Copper Door (R423). APPROX per stage.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperDoor(
+        CopperStage::Oxidized,
+      ))),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::WaxedCopperDoor(
+      CopperStage::Oxidized,
+    )),
+    count: 1,
+  },
+  // [L2849] Waxed Copper Trapdoor: a copper trapdoor and honeycomb,
+  // shapeless, yields 1 (R423). As the waxed door, one row per stage.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperTrapdoor(
+        CopperStage::Unaffected,
+      ))),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::WaxedCopperTrapdoor(
+      CopperStage::Unaffected,
+    )),
+    count: 1,
+  },
+  // [L2849] Waxed Exposed Copper Trapdoor (R423). APPROX per stage.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperTrapdoor(
+        CopperStage::Exposed,
+      ))),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::WaxedCopperTrapdoor(
+      CopperStage::Exposed,
+    )),
+    count: 1,
+  },
+  // [L2849] Waxed Weathered Copper Trapdoor (R423). APPROX per stage.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperTrapdoor(
+        CopperStage::Weathered,
+      ))),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::WaxedCopperTrapdoor(
+      CopperStage::Weathered,
+    )),
+    count: 1,
+  },
+  // [L2849] Waxed Oxidized Copper Trapdoor (R423). APPROX per stage.
+  RecipeRow::Shapeless {
+    ingredients: &[
+      IngredientRow::Item(ItemKind::Block(BlockKind::CopperTrapdoor(
+        CopperStage::Oxidized,
+      ))),
+      IngredientRow::Item(ItemKind::Honeycomb),
+    ],
+    result: ItemKind::Block(BlockKind::WaxedCopperTrapdoor(
+      CopperStage::Oxidized,
+    )),
+    count: 1,
+  },
   // [L2847] Iron Chain: nugget, ingot, nugget. APPROX: a column, and
   // no yield in spec, 1 used.
   RecipeRow::Shaped {

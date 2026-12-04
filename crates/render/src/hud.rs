@@ -295,8 +295,10 @@ const ATTACK_TRACK_RGB: u32 = 0xFF_40_40_40;
 /// The colour of the attack indicator fill and icon (own palette, R21).
 const ATTACK_FILL_RGB: u32 = 0xFF_E0_E0_E0;
 
-/// The colour of a system chat line (own palette, R21).
-const CHAT_SYSTEM: Rgb = Rgb::from_hex(0xAA_AA_AA);
+/// The colour of a system chat line (own palette, R21). White, as the
+/// player's lines are: the grey was too dim to read (APPROX, issue
+/// chat_font).
+const CHAT_SYSTEM: Rgb = Rgb::from_hex(0xFF_FF_FF);
 
 /// The colour of a player chat line (own palette, R21).
 const CHAT_PLAYER: Rgb = Rgb::from_hex(0xFF_FF_FF);
@@ -823,7 +825,7 @@ fn place_effect(
       } else {
         BLINK_PERIOD
       };
-      (remaining / period) % 2 == 0
+      (remaining / period).is_multiple_of(2)
     }
     _ => true,
   };

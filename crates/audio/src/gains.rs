@@ -15,9 +15,6 @@
 // --------------------------------------------------------------------------
 
 /// The level of one sound in each channel, from 0 (silent) to 1.
-///
-/// The spec makes a non-attenuating sound always full volume and centred
-/// (L6263), and `Gains::CENTRE_FULL` is that level.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Gains {
   /// The level in the left channel.
@@ -31,13 +28,6 @@ pub(crate) struct Gains {
 // --------------------------------------------------------------------------
 
 impl Gains {
-  /// Full volume in both channels: the centred, non-attenuating level
-  /// that `Audio::play` uses (L6263).
-  pub(crate) const CENTRE_FULL: Gains = Gains {
-    left: 1.0,
-    right: 1.0,
-  };
-
   /// These levels times `gain` in both channels, so a footstep plays at
   /// its own gain before the stereo levels of its source (R385).
   pub(crate) fn scaled(self, gain: f32) -> Gains {
@@ -69,10 +59,16 @@ impl Gains {
 mod tests {
   use super::*;
 
+  /// Full volume in both channels, centred.
+  const CENTRE_FULL: Gains = Gains {
+    left: 1.0,
+    right: 1.0,
+  };
+
   #[test]
   fn r381_the_centre_full_gains_copy_the_mono_sound_to_both_channels() {
     let mono = [0.5_f32, -0.25];
-    let stereo = Gains::CENTRE_FULL.interleave(&mono);
+    let stereo = CENTRE_FULL.interleave(&mono);
     assert_eq!(stereo, vec![0.5, 0.5, -0.25, -0.25]);
   }
 
@@ -89,7 +85,7 @@ mod tests {
   #[test]
   fn r381_a_stereo_mix_has_two_samples_per_mono_sample() {
     let mono = [0.1_f32; 7];
-    let stereo = Gains::CENTRE_FULL.interleave(&mono);
+    let stereo = CENTRE_FULL.interleave(&mono);
     assert_eq!(stereo.len(), 2 * mono.len());
   }
 

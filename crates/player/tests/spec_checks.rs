@@ -9,11 +9,11 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockKind, Content, DamageSource, DamageType, EffectCategory, RockKind,
-  StatusEffect,
+  BlockKind, Content, DamageSource, DamageType, EffectCategory, ItemKind,
+  RockKind, StatusEffect, ToolKind, ToolMaterial,
 };
 use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng, Vec3};
-use haiku_items::BlockEntities;
+use haiku_items::{BlockEntities, Hand, ItemStack};
 use haiku_player::{
   ActiveEffects, DamageWindow, EffectInstance, EffectPulse, Experience,
   FoodData, GameMode, Player, PlayerEvent, PlayerInput, PlayerTickContext,
@@ -973,4 +973,60 @@ fn spec_4_1_1_holding_attack_breaks_the_block_in_view() {
       .block_of(Content::get().blocks.default_state(BlockKind::Air)),
     "the floor block must be gone after holding attack"
   );
+}
+
+
+/// Block breaking spec, test T3, through the whole player tick: a plain
+/// diamond pickaxe held on a column of four stone blocks over the head.
+/// The break starts on the first tick with the button down, each block
+/// takes 6 ticks of progress, and 6 more ticks pass before the next
+/// break starts.
+#[test]
+fn block_breaking_t3_six_ticks_a_block_and_six_between() {
+  let content = Content::get();
+  let mut w = make_world();
+  let stone = content
+    .blocks
+    .default_state(BlockKind::Rock(RockKind::Stone));
+  let column: Vec<BlockPos> = (3..7)
+    .map(|above| BlockPos::new(0, FLOOR_Y + above, 0))
+    .collect();
+  for &pos in &column {
+    w.set_block(pos, stone, SetBlockFlags::RAW)
+      .expect("the column lies in a loaded chunk");
+  }
+  let mut p = spawn_at(FLOOR_TOP, GameMode::Survival);
+  land(&mut p, &mut w);
+  let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Diamond);
+  *p.inventory.hand_mut(Hand::Main) =
+    Some(ItemStack::new(content.items.id(pick), 1, content));
+  let held = PlayerInput {
+    pitch: -90.0,
+    mine: true,
+    ..PlayerInput::default()
+  };
+  let mut blocks = BlockEntities::new();
+  let mut rng = Rng::new(7);
+  let mut broke = Vec::new();
+  for tick in 1..=50_u32 {
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    p.tick(&held, &mut ctx);
+    let gone = column
+      .iter()
+      .filter(|&&pos| w.block(pos) != Some(stone))
+      .count();
+    if gone > broke.len() {
+      broke.push(tick);
+    }
+  }
+  assert_eq!(broke, vec![7, 19, 31, 43], "ticks of the four breaks");
+  let worn = p.inventory.hand(Hand::Main).map(|s| s.damage);
+  assert_eq!(worn, Some(4), "one durability a block");
 }

@@ -35,7 +35,7 @@ pub struct VersionInfo {
 // --------------------------------------------------------------------------
 
 impl VersionInfo {
-  /// This build: 26.3 of series main, stable, data version 5023.
+  /// This build: 26.3 of series main, stable, data version 5024.
   ///
   /// Spec 11.1 [L5043-L5046].
   pub const CURRENT: VersionInfo = VersionInfo {
@@ -43,7 +43,7 @@ impl VersionInfo {
     id: "26.3",
     series: "main",
     stable: true,
-    data_version: 5023,
+    data_version: 5024,
   };
 }
 
@@ -69,8 +69,8 @@ mod tests {
   }
 
   #[test]
-  fn spec_11_1_data_version_is_5023() {
-    assert_eq!(VersionInfo::CURRENT.data_version, 5023);
+  fn spec_11_1_data_version_is_5024() {
+    assert_eq!(VersionInfo::CURRENT.data_version, 5024);
   }
 
   #[test]

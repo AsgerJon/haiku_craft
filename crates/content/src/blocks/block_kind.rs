@@ -478,6 +478,30 @@ pub enum BlockKind {
   /// chest's shape and container, 3 / 6 with the pickaxe on the stone tier
   /// (L1457). It weathers through the four stages (R242).
   CopperChest(CopperStage),
+  /// Copper Door in one stage (Spec 4.4.10 (L1718), 4.4.5 (L1655); R420).
+  /// Two blocks tall as one kind, with the `DoubleBlockHalf` state (L1525).
+  /// Hardness and resistance 3 and 6, and any tool drops it (L1718). Opened
+  /// by a use and by power, not by a wind burst (L1655, L2162; R420). It
+  /// weathers through the four stages (L1718). Honeycomb waxes it into
+  /// `WaxedCopperDoor` of the same stage (L2849; R423).
+  CopperDoor(CopperStage),
+  /// Copper Trapdoor in one stage (Spec 4.4.10 (L1718), 4.4.5 (L1657);
+  /// R420). Hardness and resistance 3 and 6, with a stone-tier pickaxe
+  /// (L1718, L1457). Opened by a use and by power, not by a wind burst
+  /// (L1657, L2162; R420). It weathers through the four stages (L1718).
+  /// Honeycomb waxes it into `WaxedCopperTrapdoor` of the same stage
+  /// (L2849; R423).
+  CopperTrapdoor(CopperStage),
+  /// Waxed Copper Door in one stage (Spec 4.4.10 (L1718), L2849; R423). The
+  /// waxed form of `CopperDoor` of the same stage: it keeps its stage and
+  /// never weathers (L1718). It is a door in every other respect, opened by
+  /// a use and by power, and not by a wind burst (L1655, L2162).
+  WaxedCopperDoor(CopperStage),
+  /// Waxed Copper Trapdoor in one stage (Spec 4.4.10 (L1718), L2849; R423).
+  /// The waxed form of `CopperTrapdoor` of the same stage: it keeps its
+  /// stage and never weathers (L1718). It opens by a use and by power, and
+  /// not by a wind burst (L1657, L2162).
+  WaxedCopperTrapdoor(CopperStage),
   /// Dispenser (Spec 4.4.12 (L1741), 5.10): hardness 3.5 with the pickaxe
   /// (L1716), six facings (5.10). Its 9 slots, dispensing, and triggered
   /// state are not built (R234).
@@ -1113,7 +1137,8 @@ impl BlockKind {
   /// Redstone Lamp, a Copper Bulb in any stage, the Note Block, or TNT
   /// (L2161, L2163, L2168, L2169), and the pistons (L2256; R309). A full
   /// cube of these takes the power a cube carries (L2124). The doors
-  /// join them (L2162; R372), and so do the trapdoors (L2162; R373).
+  /// join them (L2162; R372), and so do the trapdoors (L2162; R373), the
+  /// copper doors and trapdoors too (L2162; R420).
   pub fn is_power_consumer(self) -> bool {
     matches!(
       self,
@@ -1125,8 +1150,12 @@ impl BlockKind {
         | BlockKind::StickyPiston
         | BlockKind::WoodDoor(_)
         | BlockKind::IronDoor
+        | BlockKind::CopperDoor(_)
+        | BlockKind::WaxedCopperDoor(_)
         | BlockKind::WoodTrapdoor(_)
         | BlockKind::IronTrapdoor
+        | BlockKind::CopperTrapdoor(_)
+        | BlockKind::WaxedCopperTrapdoor(_)
     )
   }
 
@@ -1155,10 +1184,13 @@ impl BlockKind {
     self == BlockKind::DetectorRail
   }
 
-  /// Whether this kind is a door: a wooden door of any wood or the Iron
-  /// Door (L1655; R372).
+  /// Whether this kind is a door: a wooden door of any wood, the Iron
+  /// Door, or a copper door of either family in any stage (L1655, L2849;
+  /// R372, R420, R423).
   pub fn is_door(self) -> bool {
-    self.is_wood_door() || self == BlockKind::IronDoor
+    self.is_wood_door()
+      || self == BlockKind::IronDoor
+      || self.is_copper_door()
   }
 
   /// Whether this kind is a wooden door, which a use, a wind burst, or
@@ -1167,16 +1199,60 @@ impl BlockKind {
     matches!(self, BlockKind::WoodDoor(_))
   }
 
-  /// Whether this kind is a trapdoor: a wooden trapdoor of any wood or the
-  /// Iron Trapdoor (L1657; R373).
+  /// Whether this kind is a Copper Door or a Waxed Copper Door, in any
+  /// stage (L1718, L2849; R420, R423).
+  pub fn is_copper_door(self) -> bool {
+    matches!(
+      self,
+      BlockKind::CopperDoor(_) | BlockKind::WaxedCopperDoor(_)
+    )
+  }
+
+  /// Whether this kind is a Waxed Copper Door in any stage (L2849; R423).
+  pub fn is_waxed_copper_door(self) -> bool {
+    matches!(self, BlockKind::WaxedCopperDoor(_))
+  }
+
+  /// Whether a use toggles this kind: a wooden door or a copper door
+  /// (L1655; R372, R420, R423). The Iron Door takes no use.
+  pub fn is_hand_door(self) -> bool {
+    self.is_wood_door() || self.is_copper_door()
+  }
+
+  /// Whether this kind is a trapdoor: a wooden trapdoor of any wood, the
+  /// Iron Trapdoor, or a copper trapdoor of either family in any stage
+  /// (L1657, L2849; R373, R420, R423).
   pub fn is_trapdoor(self) -> bool {
-    self.is_wood_trapdoor() || self == BlockKind::IronTrapdoor
+    self.is_wood_trapdoor()
+      || self == BlockKind::IronTrapdoor
+      || self.is_copper_trapdoor()
   }
 
   /// Whether this kind is a wooden trapdoor, which a use, a wind burst, or
   /// power opens (L1657, L2085, L2162; R373).
   pub fn is_wood_trapdoor(self) -> bool {
     matches!(self, BlockKind::WoodTrapdoor(_))
+  }
+
+  /// Whether this kind is a Copper Trapdoor or a Waxed Copper Trapdoor, in
+  /// any stage (L1718, L2849; R420, R423).
+  pub fn is_copper_trapdoor(self) -> bool {
+    matches!(
+      self,
+      BlockKind::CopperTrapdoor(_) | BlockKind::WaxedCopperTrapdoor(_)
+    )
+  }
+
+  /// Whether this kind is a Waxed Copper Trapdoor in any stage (L2849;
+  /// R423).
+  pub fn is_waxed_copper_trapdoor(self) -> bool {
+    matches!(self, BlockKind::WaxedCopperTrapdoor(_))
+  }
+
+  /// Whether a use toggles this kind: a wooden trapdoor or a copper
+  /// trapdoor (L1657; R373, R420, R423). The Iron Trapdoor takes no use.
+  pub fn is_hand_trapdoor(self) -> bool {
+    self.is_wood_trapdoor() || self.is_copper_trapdoor()
   }
 
   /// Whether this kind is a sign: a standing or wall sign, or a hanging
@@ -1504,6 +1580,13 @@ impl BlockKind {
     // end-relative anchors, they move no end-relative test.
     out.extend(PottedPlant::all().into_iter().map(BlockKind::Potted));
     out.extend(CopperStage::ALL.map(BlockKind::CopperChest));
+    // R420 adds the four Copper Doors and the four Copper Trapdoors, one
+    // per stage, after the Copper Chests (L1718, L1655, L1657). R423 adds
+    // their four waxed forms of each, after them (L2849).
+    out.extend(CopperStage::ALL.map(BlockKind::CopperDoor));
+    out.extend(CopperStage::ALL.map(BlockKind::CopperTrapdoor));
+    out.extend(CopperStage::ALL.map(BlockKind::WaxedCopperDoor));
+    out.extend(CopperStage::ALL.map(BlockKind::WaxedCopperTrapdoor));
     out.extend([
       BlockKind::Spawner,
       BlockKind::Observer,
@@ -1733,8 +1816,11 @@ mod tests {
     // wall fans, live and dead (five of each, 30 kinds): 1118. R377 adds
     // the 38 potted plants (APPROX set, L1741, L1754), after the coral:
     // 1156. R392 adds the End Portal, after the Nether Portal near the
-    // front of the list: 1157.
-    assert_eq!(BlockKind::all().len(), 1157);
+    // front of the list: 1157. R420 adds the four Copper Doors and the four
+    // Copper Trapdoors, after the Copper Chests: 1165. R423 adds the four
+    // Waxed Copper Doors and the four Waxed Copper Trapdoors, after them
+    // (L2849): 1173.
+    assert_eq!(BlockKind::all().len(), 1173);
   }
 
   #[test]
@@ -1809,8 +1895,10 @@ mod tests {
       assert_eq!(all[n - 80 + i], BlockKind::WoodDoor(*wood), "L1655");
     }
     assert_eq!(all[n - 67], BlockKind::IronDoor, "L1716 (R372)");
+    // R420 adds the four Copper Doors after them, and R423 the four Waxed
+    // Copper Doors, so the list holds 22 (L1788).
     let doors = all.iter().filter(|k| k.is_door()).count();
-    assert_eq!(doors, 14, "13 wooden doors and the Iron Door (L1788)");
+    assert_eq!(doors, 22, "13 wooden, 8 copper, Iron (L1788)");
   }
 
   #[test]
@@ -1823,8 +1911,10 @@ mod tests {
       assert_eq!(all[n - 66 + i], BlockKind::WoodTrapdoor(*wood), "L1657");
     }
     assert_eq!(all[n - 53], BlockKind::IronTrapdoor, "L1716 (R373)");
+    // R420 adds the four Copper Trapdoors and R423 the four Waxed Copper
+    // Trapdoors, so the list holds 22 (L1788).
     let trapdoors = all.iter().filter(|k| k.is_trapdoor()).count();
-    assert_eq!(trapdoors, 14, "13 wooden trapdoors and the Iron (L1788)");
+    assert_eq!(trapdoors, 22, "13 wooden, 8 copper, Iron (L1788)");
   }
 
   #[test]
@@ -1847,6 +1937,64 @@ mod tests {
     assert!(BlockKind::WoodDoor(WoodType::Bamboo).is_wood_door());
     assert!(BlockKind::IronDoor.is_power_consumer(), "L2162");
     assert!(BlockKind::WoodDoor(WoodType::Oak).is_power_consumer());
+  }
+
+  #[test]
+  fn r420_the_copper_doors_and_trapdoors_name_the_family() {
+    for stage in CopperStage::ALL {
+      let door = BlockKind::CopperDoor(stage);
+      let trap = BlockKind::CopperTrapdoor(stage);
+      assert!(door.is_door() && door.is_copper_door(), "{stage:?}");
+      assert!(!door.is_wood_door(), "{stage:?}: not a wooden door");
+      assert!(door.is_hand_door(), "{stage:?}: a use opens it (L1655)");
+      assert!(door.is_power_consumer(), "{stage:?}: power (L2162)");
+      assert!(trap.is_trapdoor() && trap.is_copper_trapdoor());
+      assert!(!trap.is_wood_trapdoor(), "{stage:?}: not a wooden one");
+      assert!(trap.is_hand_trapdoor(), "{stage:?}: a use opens it (L1657)");
+      assert!(trap.is_power_consumer(), "{stage:?}: power (L2162)");
+    }
+    assert!(!BlockKind::IronDoor.is_hand_door(), "opened only by power");
+    assert!(!BlockKind::IronTrapdoor.is_hand_trapdoor(), "power only");
+    assert!(!BlockKind::CopperBlock(CopperStage::Exposed).is_door());
+  }
+
+  #[test]
+  fn r423_the_waxed_copper_doors_and_trapdoors_name_the_family() {
+    for stage in CopperStage::ALL {
+      let door = BlockKind::WaxedCopperDoor(stage);
+      let trap = BlockKind::WaxedCopperTrapdoor(stage);
+      assert!(door.is_waxed_copper_door() && !trap.is_waxed_copper_door());
+      assert!(trap.is_waxed_copper_trapdoor(), "{stage:?}");
+      assert!(door.is_door() && door.is_copper_door(), "{stage:?}");
+      assert!(door.is_hand_door(), "{stage:?}: a use opens it (L1655)");
+      assert!(door.is_power_consumer(), "{stage:?}: power (L2162)");
+      assert!(trap.is_trapdoor() && trap.is_copper_trapdoor());
+      assert!(trap.is_hand_trapdoor(), "{stage:?}: a use opens it (L1657)");
+      assert!(trap.is_power_consumer(), "{stage:?}: power (L2162)");
+      assert!(!door.is_wood_door() && !trap.is_wood_trapdoor());
+      assert!(!door.is_copper_trapdoor(), "{stage:?}: a door, not a trap");
+    }
+  }
+
+  #[test]
+  fn r423_the_waxed_kinds_follow_the_unwaxed_copper_trapdoors() {
+    let all = BlockKind::all();
+    let trap = all
+      .iter()
+      .position(|k| *k == BlockKind::CopperTrapdoor(CopperStage::Oxidized))
+      .expect("the oxidized copper trapdoor is listed");
+    for (i, &stage) in CopperStage::ALL.iter().enumerate() {
+      assert_eq!(
+        all[trap + 1 + i],
+        BlockKind::WaxedCopperDoor(stage),
+        "{stage:?} waxed door (L2849)"
+      );
+      assert_eq!(
+        all[trap + 5 + i],
+        BlockKind::WaxedCopperTrapdoor(stage),
+        "{stage:?} waxed trapdoor (L2849)"
+      );
+    }
   }
 
   #[test]

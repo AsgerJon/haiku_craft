@@ -69,7 +69,16 @@ impl EffectPulse {
       StatusEffect::Absorption
       | StatusEffect::Resistance
       | StatusEffect::FireResistance
-      | StatusEffect::Nausea => {}
+      | StatusEffect::Nausea
+      | StatusEffect::Speed
+      | StatusEffect::Slowness
+      | StatusEffect::Strength
+      | StatusEffect::Weakness
+      | StatusEffect::JumpBoost
+      | StatusEffect::NightVision
+      | StatusEffect::Invisibility
+      | StatusEffect::InstantHealth
+      | StatusEffect::InstantDamage => {}
     }
   }
 }

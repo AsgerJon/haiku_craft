@@ -25,6 +25,15 @@ const BRIGHT_SLOPE: f32 = 3.0;
 /// Ambient light, about 4 percent of white (Spec 13.1.3 (L6008)).
 const AMBIENT: f32 = 0.04;
 
+/// The overworld ambient colour, the floor of every cell (Spec 13.1.3
+/// (L6008)).
+pub(crate) const OVERWORLD_AMBIENT: [f32; 3] = [AMBIENT; 3];
+
+/// The Night Vision colour of step 2 (Spec 13.1.3 (L6000)), a half grey
+/// at full strength. APPROX: the spec names the colour and the strength
+/// in no section, and the effect has no fade, so both are ours (R91).
+pub(crate) const NIGHT_VISION_AMBIENT: [f32; 3] = [0.5; 3];
+
 /// The Nether's ambient light: its 0.1 brightness floor in a warm brown,
 /// added to the dark grey (Spec 13.1.3 (L6009); the colour is APPROX,
 /// R249).
@@ -63,7 +72,9 @@ pub struct LightMap {
 // --------------------------------------------------------------------------
 
 impl LightMap {
-  /// Builds the table for one frame (Spec 13.1.3 steps 1 to 4 and 7).
+  /// Builds the table of an overworld frame with the plain ambient floor
+  /// (Spec 13.1.3 steps 1 to 4 and 7). The renderer calls `build_in`, so
+  /// Night Vision can raise the floor; this stays for the tests.
   ///
   /// `sky_factor` is the sky light multiplier of step 3 (1 by day, low at
   /// night), `sky_colour` the sky light colour (white by day, blue-violet
@@ -72,8 +83,9 @@ impl LightMap {
   /// # Panics
   ///
   /// When `sky_factor` or `gamma` lies outside 0 to 1.
+  #[cfg(test)]
   pub fn build(sky_factor: f32, sky_colour: Rgb, gamma: f32) -> LightMap {
-    LightMap::build_in(sky_factor, sky_colour, gamma, [AMBIENT; 3])
+    LightMap::build_in(sky_factor, sky_colour, gamma, OVERWORLD_AMBIENT)
   }
 
   /// The table as `build`, with the dimension's `ambient` colour as the
@@ -194,6 +206,23 @@ fn unit_rgb(c: Rgb) -> [f32; 3] {
   ]
 }
 
+/// The ambient floor of step 2 (Spec 13.1.3): with Night Vision active,
+/// the larger of `ambient` and the Night Vision colour, channel by
+/// channel; otherwise `ambient` as it is.
+pub(crate) fn night_vision_floor(
+  ambient: [f32; 3],
+  night_vision: bool,
+) -> [f32; 3] {
+  if !night_vision {
+    return ambient;
+  }
+  let mut floor = ambient;
+  for (k, slot) in floor.iter_mut().enumerate() {
+    *slot = slot.max(NIGHT_VISION_AMBIENT[k]);
+  }
+  floor
+}
+
 /// The two table indices around a level, and the fraction towards the
 /// upper one.
 fn bracket(level: f32) -> (usize, usize, f32) {
@@ -211,6 +240,21 @@ fn bracket(level: f32) -> (usize, usize, f32) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn spec_10_9_2_night_vision_lifts_the_ambient_floor() {
+    // [L6000] step 2: the larger of the dimension ambient and the Night
+    // Vision colour. A cell in the dark then shows, where it was black.
+    let plain = night_vision_floor(OVERWORLD_AMBIENT, false);
+    assert_eq!(plain, OVERWORLD_AMBIENT, "no effect, no change");
+    let lifted = night_vision_floor(OVERWORLD_AMBIENT, true);
+    assert_eq!(lifted, NIGHT_VISION_AMBIENT);
+    let dark = LightMap::build_in(0.0, Rgb::from_hex(0xFFFFFF), 0.0, plain);
+    let seen = LightMap::build_in(0.0, Rgb::from_hex(0xFFFFFF), 0.0, lifted);
+    let before = dark.sample(0.0, 0.0).r;
+    let after = seen.sample(0.0, 0.0).r;
+    assert!(after > before, "Night Vision {after} over {before}");
+  }
 
   #[test]
   fn spec_13_1_3_brightness_curve_ends_are_fixed() {

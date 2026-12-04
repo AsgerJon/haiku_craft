@@ -6,8 +6,9 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  Biome, BlockKind, BlockModel, BlockStateId, Content, GrassModifier,
-  PropertyKey, RailShape, RenderLayer, StateFlags, StateInfo, TintKind,
+  Biome, BlockKind, BlockModel, BlockStateId, Content, FluidKind, FluidState,
+  GrassModifier, PropertyKey, RailShape, RenderLayer, StateFlags, StateInfo,
+  TintKind,
 };
 use haiku_core::{mix64, Aabb, Axis, BlockPos, Direction, Rgb, SECTION_SIZE};
 
@@ -187,9 +188,10 @@ const QUAD_BACK: [usize; 6] = [0, 2, 1, 0, 3, 2];
 /// Triangle order of both sides of a cross plane (structural, R123).
 const CROSS_SIDES: [[usize; 6]; 2] = [QUAD_FRONT, QUAD_BACK];
 
-/// How far a wall torch's base stands out from its wall, in blocks (own
-/// placement, R167).
-const WALL_TORCH_OUT: f32 = 0.3;
+/// How far a wall torch's base stands out from its wall, in blocks
+/// (APPROX, R466: the spec gives no offset; half of the 2-wide stem of
+/// L1564, so the stick's back touches its wall).
+const WALL_TORCH_OUT: f32 = 0.0625;
 
 /// The height of a wall torch's base in its cell, in blocks (own placement,
 /// R167).
@@ -208,6 +210,14 @@ const FACE_CORNERS: [(usize, usize); 4] = [(0, 0), (1, 0), (1, 1), (0, 1)];
 /// The whole cell as one box in cell units (structural, R123; Spec 13.1.2
 /// (L5991)).
 const UNIT_BOX: CellBox = [[0.0; 3], [1.0; 3]];
+
+/// The whole face of a cell in its plane, as `[u_min, u_max, v_min, v_max]`
+/// (structural, R123).
+const WHOLE_FACE: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+
+/// The divisor of a fill height: a fluid cell of amount `n` is `n / 9`
+/// of a block tall (water document section 11).
+const FILL_DIVISOR: f32 = 9.0;
 
 /// The seed mixed into column noise (own value, R127).
 const COLUMN_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -239,6 +249,9 @@ pub struct MeshBuilder<'a> {
   /// The padded cells that hold a chest or a shulker box, whose lids are
   /// drawn apart (R223, R237).
   chests: Vec<[usize; 3]>,
+  /// The padded cells that hold a sign, whose text is drawn on its front
+  /// face apart from the mesh (R439).
+  signs: Vec<[usize; 3]>,
 }
 
 // --------------------------------------------------------------------------
@@ -262,6 +275,7 @@ impl<'a> MeshBuilder<'a> {
       cutout: Vec::new(),
       translucent: Vec::new(),
       chests: Vec::new(),
+      signs: Vec::new(),
     }
   }
 
@@ -288,17 +302,8 @@ impl<'a> MeshBuilder<'a> {
     // The cells are padded by one on each side, so cell `c` is at local
     // `c - 1` in the section (R223).
     let origin = pos.min_block();
-    let chests = self
-      .chests
-      .iter()
-      .map(|c| {
-        BlockPos::new(
-          origin.x + (c[0] - 1) as i32,
-          origin.y + (c[1] - 1) as i32,
-          origin.z + (c[2] - 1) as i32,
-        )
-      })
-      .collect();
+    let chests = self.chests.iter().map(|c| cell_pos(origin, *c)).collect();
+    let signs = self.signs.iter().map(|c| cell_pos(origin, *c)).collect();
     SectionMesh::new(
       pos,
       revision,
@@ -308,6 +313,7 @@ impl<'a> MeshBuilder<'a> {
       translucent,
       chests,
     )
+    .with_signs(signs)
   }
 
   /// Meshes the section at level `lod` (R365).
@@ -332,6 +338,15 @@ impl<'a> MeshBuilder<'a> {
     let front = self.front_of(state);
     if matches!(model, BlockModel::Chest | BlockModel::ShulkerBox) {
       self.chests.push(cell);
+    }
+    if matches!(
+      model,
+      BlockModel::StandingSign
+        | BlockModel::WallSign
+        | BlockModel::HangingSign
+        | BlockModel::WallHangingSign
+    ) {
+      self.signs.push(cell);
     }
     match model {
       BlockModel::Cube => self.cube(cell, info, None, front),
@@ -400,10 +415,10 @@ impl<'a> MeshBuilder<'a> {
       // (block_shapes.rs).
       BlockModel::Piston => self.cube(cell, info, None, None),
       BlockModel::PistonHead => self.shaped(cell, info, None),
-      // Water is meshed as a full block, so its surface is visible. The
-      // surface sits at the top of the cell, not at the fluid level (APPROX,
-      // R144).
-      BlockModel::Fluid => self.cube(cell, info, None, None),
+      // R457: water and lava are drawn to their fill height, with the top
+      // corners blended with the cells around them (water document,
+      // section 11). This supersedes the full cube of R144.
+      BlockModel::Fluid => self.fluid(cell, info),
       BlockModel::Slab
       | BlockModel::Stairs
       | BlockModel::Fence
@@ -514,25 +529,7 @@ impl<'a> MeshBuilder<'a> {
         } else {
           cell
         };
-        let texture = if self.inside_face_in(cell, info, face) {
-          TextureId::for_inside(info.block)
-        } else if face == Direction::Up && self.filled_top_in(cell, info) {
-          TextureId::for_filled_top(info.block)
-        } else if self.lit_as_a_whole_in(cell) {
-          TextureId::for_lit(info.block)
-        } else if self.filled_side_in(cell, info, face) {
-          TextureId::for_filled_side(info.block)
-        } else if let Some(role) = self.part_role_in(cell, info, &b, face) {
-          TextureId::for_part(info.block, role)
-        } else if let Some(state_tile) = self.speleothem_in(cell, info) {
-          state_tile
-        } else if let Some(hydrated) = self.hydration_in(cell, info, face) {
-          hydrated
-        } else if let Some(cracked) = self.cracked_in(cell, info) {
-          cracked
-        } else {
-          TextureId::for_oriented(info.block, face, axis, front)
-        };
+        let texture = self.face_texture(cell, info, face, &b, axis, front);
         let tint = self.face_tint(info.tint, texture, cell);
         for corner in quad_order(face) {
           let (cu, cv) = FACE_CORNERS[corner];
@@ -549,6 +546,41 @@ impl<'a> MeshBuilder<'a> {
           self.layer_mut(info.render_layer).push(vertex);
         }
       }
+    }
+  }
+
+  /// The tile of `face` of the block at `cell`: the block's own picture
+  /// for that face when it has one, else its oriented tile.
+  ///
+  /// The picture rules are tried in the order `boxed` has always used, and
+  /// the first that applies gives the tile.
+  fn face_texture(
+    &self,
+    cell: [usize; 3],
+    info: StateInfo,
+    face: Direction,
+    b: &CellBox,
+    axis: Option<Axis>,
+    front: Option<Front>,
+  ) -> TextureId {
+    if self.inside_face_in(cell, info, face) {
+      TextureId::for_inside(info.block)
+    } else if face == Direction::Up && self.filled_top_in(cell, info) {
+      TextureId::for_filled_top(info.block)
+    } else if self.lit_as_a_whole_in(cell) {
+      TextureId::for_lit(info.block)
+    } else if self.filled_side_in(cell, info, face) {
+      TextureId::for_filled_side(info.block)
+    } else if let Some(role) = self.part_role_in(cell, info, b, face) {
+      TextureId::for_part(info.block, role)
+    } else if let Some(state_tile) = self.speleothem_in(cell, info) {
+      state_tile
+    } else if let Some(hydrated) = self.hydration_in(cell, info, face) {
+      hydrated
+    } else if let Some(cracked) = self.cracked_in(cell, info) {
+      cracked
+    } else {
+      TextureId::for_oriented(info.block, face, axis, front)
     }
   }
 
@@ -580,6 +612,121 @@ impl<'a> MeshBuilder<'a> {
       }
       _ => neighbour.flags.contains(StateFlags::FULL_CUBE),
     }
+  }
+
+  /// Emits the faces of the water or lava cell at `cell` that are not
+  /// hidden (R457, water document section 11).
+  ///
+  /// A face against a cell holding the same fluid is not drawn, the
+  /// bottom included (APPROX, R457: no face is drawn between two water
+  /// cells, which the bottom would otherwise break). The top has one
+  /// height per corner (`top_corner_heights`), each side rises from the
+  /// base of the cell to the two corners of its edge, and the bottom is
+  /// flat. The cube rule of `hides` still applies: to the top only when
+  /// all four of its corners are full.
+  ///
+  /// # Panics
+  ///
+  /// When `info` holds no fluid, which a fluid model always does.
+  fn fluid(&mut self, cell: [usize; 3], info: StateInfo) {
+    let fluid = info.fluid.expect("a fluid model holds a fluid (R457)");
+    let top = self.top_corner_heights(cell, fluid.kind);
+    let flat_top = top.iter().flatten().all(|&h| h >= 1.0);
+    for face in Direction::ALL {
+      let neighbour = offset_cell(cell, offset_of(face));
+      if self.fluid_kind_in(neighbour) == Some(fluid.kind) {
+        continue;
+      }
+      let covered =
+        self.hides(self.state_at(neighbour), info, face, WHOLE_FACE);
+      if covered && (face != Direction::Up || flat_top) {
+        continue;
+      }
+      let texture =
+        self.face_texture(cell, info, face, &UNIT_BOX, None, None);
+      let tint = self.face_tint(info.tint, texture, cell);
+      for corner in quad_order(face) {
+        let p = fluid_corner(face, &top, corner);
+        let vertex = self.corner(face, cell, neighbour, p, texture, tint);
+        self.layer_mut(info.render_layer).push(vertex);
+      }
+    }
+  }
+
+  /// The heights of the four top corners of the fluid cell at `cell`, of
+  /// fluid `kind`, indexed `[x][z]` with 0 at the low side (R457, rule 2).
+  fn top_corner_heights(
+    &self,
+    cell: [usize; 3],
+    kind: FluidKind,
+  ) -> [[f32; 2]; 2] {
+    let mut out = [[0.0_f32; 2]; 2];
+    for (x, column) in out.iter_mut().enumerate() {
+      let dx = if x == 0 { -1 } else { 1 };
+      for (z, height) in column.iter_mut().enumerate() {
+        let dz = if z == 0 { -1 } else { 1 };
+        let cells = [
+          cell,
+          offset_cell(cell, [dx, 0, 0]),
+          offset_cell(cell, [0, 0, dz]),
+          offset_cell(cell, [dx, 0, dz]),
+        ];
+        *height = self.corner_height(cells, kind);
+      }
+    }
+    out
+  }
+
+  /// The height of one top corner, which the four cells around it share
+  /// (R457, rule 2).
+  ///
+  /// It is full when one of the cells holds `kind` and is falling or has
+  /// `kind` directly above it. Otherwise it is the mean fill height of the
+  /// cells that hold `kind`. `cells[0]` is the cell itself, which holds
+  /// `kind`, so the mean always has a count. The blending is ours (APPROX,
+  /// R457): section 11 allows any blending that keeps the surface
+  /// continuous across cell edges, and this one does, since the four cells
+  /// are the same for each of the cells that share the corner.
+  fn corner_height(&self, cells: [[usize; 3]; 4], kind: FluidKind) -> f32 {
+    let mut full = false;
+    let mut sum = 0.0_f32;
+    let mut count = 0_u32;
+    for c in cells {
+      let Some(fluid) = self.fluid_in(c) else {
+        continue;
+      };
+      if fluid.kind != kind {
+        continue;
+      }
+      if self.fills_in(c, fluid) {
+        full = true;
+      }
+      sum += nominal_fill(fluid);
+      count += 1;
+    }
+    assert!(count > 0, "the corner's cell holds {kind:?} (R457)");
+    if full {
+      1.0
+    } else {
+      sum / count as f32
+    }
+  }
+
+  /// Whether `fluid` at `cell` is full height: it is falling, or the cell
+  /// above holds the same fluid (R457, rule 1).
+  fn fills_in(&self, cell: [usize; 3], fluid: FluidState) -> bool {
+    let above = offset_cell(cell, [0, 1, 0]);
+    fluid.falling || self.fluid_kind_in(above) == Some(fluid.kind)
+  }
+
+  /// The fluid of the block at snapshot cell `cell`, if it holds one.
+  fn fluid_in(&self, cell: [usize; 3]) -> Option<FluidState> {
+    self.content.blocks.info(self.state_at(cell)).fluid
+  }
+
+  /// The kind of the fluid at snapshot cell `cell`, if it holds one.
+  fn fluid_kind_in(&self, cell: [usize; 3]) -> Option<FluidKind> {
+    self.fluid_in(cell).map(|fluid| fluid.kind)
   }
 
   /// One corner of a face at cell-unit position `p`, with its light and
@@ -661,6 +808,17 @@ impl<'a> MeshBuilder<'a> {
     } else {
       TextureId::for_face(info.block, Direction::North, None)
     };
+    self.cross_with(cell, info, texture);
+  }
+
+  /// Emits the two crossed planes at `cell`, drawn with the tile `texture`
+  /// (L6075). `cross` and the crop stages pick the tile.
+  fn cross_with(
+    &mut self,
+    cell: [usize; 3],
+    info: StateInfo,
+    texture: TextureId,
+  ) {
     let tint = self.face_tint(info.tint, texture, cell);
     let (block_light, sky_light) = self.light_at(cell);
     let local = local_position(cell, [0.0; 3]);
@@ -1247,6 +1405,18 @@ impl<'a> MeshBuilder<'a> {
   }
 }
 
+/// The block position of the padded `cell` of a section at `origin`.
+///
+/// The cells are padded by one on each side, so cell `c` is at local
+/// `c - 1` in the section (R223, R439).
+fn cell_pos(origin: BlockPos, cell: [usize; 3]) -> BlockPos {
+  BlockPos::new(
+    origin.x + (cell[0] - 1) as i32,
+    origin.y + (cell[1] - 1) as i32,
+    origin.z + (cell[2] - 1) as i32,
+  )
+}
+
 /// The tint of a Redstone Wire dot at `level` (R300, Spec 13.1.7 (L6054)):
 /// dark red at 0 to bright red at 15. APPROX: the red channel runs from
 /// 75 (0x4B) to 255 (0xFF), and the spec gives no values.
@@ -1309,6 +1479,34 @@ fn quad_order(face: Direction) -> [usize; 6] {
   } else {
     QUAD_BACK
   }
+}
+
+/// The nominal fill height of a fluid of amount `n`, which is `n / 9` of
+/// a block (water document section 11). Full height is set by the caller.
+fn nominal_fill(fluid: FluidState) -> f32 {
+  f32::from(fluid.amount) / FILL_DIVISOR
+}
+
+/// The cell-unit position of corner `corner` (an index into `FACE_CORNERS`)
+/// of a fluid face, whose top corners sit at the heights `top` (R457).
+fn fluid_corner(
+  face: Direction,
+  top: &[[f32; 2]; 2],
+  corner: usize,
+) -> [f32; 3] {
+  let (cu, cv) = FACE_CORNERS[corner];
+  let (a, u, v) = plane_axes(face);
+  let mut p = [0.0_f32; 3];
+  p[a] = if is_positive(face) { 1.0 } else { 0.0 };
+  p[u] = cu as f32;
+  p[v] = cv as f32;
+  // The top corners rise to the height of their column, and the bottom
+  // corners stay at 0. On a side the vertical axis is `u` or `v`.
+  let height = top[p[0] as usize][p[2] as usize];
+  if p[1] > 0.5 {
+    p[1] = height;
+  }
+  p
 }
 
 /// The offset of one step towards `face`, as (x, y, z) steps.
@@ -1577,6 +1775,206 @@ mod tests {
     assert_eq!(mesh.layer(RenderLayer::Translucent).len(), 5 * 6);
   }
 
+  /// How close two heights in blocks must be to count as equal (R457).
+  const FILL_EPS: f32 = 1.0e-5;
+
+  /// Whether `a` and `b` are the same height to within `FILL_EPS`.
+  fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < FILL_EPS
+  }
+
+  /// The state of `kind` at `Level` value `level` (R457): 0 is a source,
+  /// 1 to 7 flow with amount 8 - level, and 8 to 15 fall.
+  fn fluid_at_level(
+    content: &Content,
+    kind: BlockKind,
+    level: u8,
+  ) -> BlockStateId {
+    let base = content.blocks.default_state(kind);
+    content.blocks.with_value(base, PropertyKey::Level, level)
+  }
+
+  /// The heights above the base of snapshot cell 9 of the top-face
+  /// vertices that lie on the plane `x` = `at`.
+  fn top_heights_at_x(verts: &[Vertex], at: f32) -> Vec<f32> {
+    verts
+      .iter()
+      .filter(|v| v.shade == SHADE_TOP && near(v.position[0], at))
+      .map(|v| v.position[1] - 8.0)
+      .collect()
+  }
+
+  #[test]
+  fn r457_a_lone_source_sits_at_eight_ninths() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let water = content.blocks.default_state(BlockKind::Water);
+    let snap = snapshot_with(&[([9, 9, 9], water)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let tops = top_heights(mesh.layer(RenderLayer::Translucent));
+    assert_eq!(tops.len(), 6);
+    assert!(tops.iter().all(|&h| near(h, 8.0 / 9.0)), "{tops:?}");
+  }
+
+  #[test]
+  fn r457_a_lone_trickle_sits_at_one_ninth() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let trickle = fluid_at_level(content, BlockKind::Water, 7);
+    let amount = content.blocks.info(trickle).fluid.map(|f| f.amount);
+    assert_eq!(amount, Some(1));
+    let snap = snapshot_with(&[([9, 9, 9], trickle)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let tops = top_heights(mesh.layer(RenderLayer::Translucent));
+    assert_eq!(tops.len(), 6);
+    assert!(tops.iter().all(|&h| near(h, 1.0 / 9.0)), "{tops:?}");
+  }
+
+  #[test]
+  fn r457_falling_water_is_full_height() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let falling = fluid_at_level(content, BlockKind::Water, 8);
+    let fluid = content.blocks.info(falling).fluid;
+    assert!(fluid.is_some_and(|f| f.falling && f.amount == 8));
+    let snap = snapshot_with(&[([9, 9, 9], falling)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let verts = mesh.layer(RenderLayer::Translucent);
+    let tops = top_heights(verts);
+    assert_eq!(tops.len(), 6);
+    assert!(tops.iter().all(|&h| near(h, 1.0)), "{tops:?}");
+    let highest = verts
+      .iter()
+      .map(|v| v.position[1] - 8.0)
+      .fold(0.0_f32, f32::max);
+    assert!(near(highest, 1.0), "highest side: {highest}");
+  }
+
+  #[test]
+  fn r457_water_under_water_has_no_top_face() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let water = content.blocks.default_state(BlockKind::Water);
+    let snap = snapshot_with(&[([9, 9, 9], water), ([9, 10, 9], water)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let verts = mesh.layer(RenderLayer::Translucent);
+    // The lower cell keeps its bottom and four sides, and the upper cell
+    // keeps its top and four sides.
+    assert_eq!(verts.len(), 10 * 6);
+    let capped = verts
+      .iter()
+      .any(|v| v.shade == SHADE_TOP && near(v.position[1], 9.0));
+    assert!(!capped, "the lower cell draws a top face");
+  }
+
+  #[test]
+  fn r457_neighbours_share_their_corner_heights() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let source = content.blocks.default_state(BlockKind::Water);
+    let flowing = fluid_at_level(content, BlockKind::Water, 1);
+    let snap = snapshot_with(&[([9, 9, 9], source), ([10, 9, 9], flowing)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let verts = mesh.layer(RenderLayer::Translucent);
+    // The shared edge lies at x = 9, between the two cells. Both tops take
+    // the mean of 8/9 and 7/9 there.
+    let shared = top_heights_at_x(verts, 9.0);
+    assert!(!shared.is_empty());
+    assert!(shared.iter().all(|&h| near(h, 7.5 / 9.0)), "{shared:?}");
+    // The far edges keep the fill height of their own cell.
+    let west = top_heights_at_x(verts, 8.0);
+    assert!(!west.is_empty());
+    assert!(west.iter().all(|&h| near(h, 8.0 / 9.0)), "{west:?}");
+    let east = top_heights_at_x(verts, 10.0);
+    assert!(!east.is_empty());
+    assert!(east.iter().all(|&h| near(h, 7.0 / 9.0)), "{east:?}");
+  }
+
+  #[test]
+  fn r457_no_face_is_drawn_between_two_water_cells() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let water = content.blocks.default_state(BlockKind::Water);
+    let mut cells = Vec::new();
+    for x in 9..=10 {
+      for y in 9..=10 {
+        for z in 9..=10 {
+          cells.push(([x, y, z], water));
+        }
+      }
+    }
+    let snap = snapshot_with(&cells);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    // A 2 by 2 by 2 block has 24 outer squares and no inner one.
+    assert_eq!(mesh.layer(RenderLayer::Translucent).len(), 24 * 6);
+  }
+
+  #[test]
+  fn r457_a_side_face_rises_to_its_corner_heights() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let source = content.blocks.default_state(BlockKind::Water);
+    let trickle = fluid_at_level(content, BlockKind::Water, 7);
+    let snap = snapshot_with(&[([9, 9, 9], source), ([10, 9, 9], trickle)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let verts = mesh.layer(RenderLayer::Translucent);
+    // The north face of the source lies at z = 8. Its corner at x = 8 is
+    // 8/9 high, and its corner at x = 9 is the mean of 8/9 and 1/9, one
+    // half. The bottom edge is at 0.
+    let north_at = |x: f32| -> Vec<f32> {
+      verts
+        .iter()
+        .filter(|v| v.shade == SHADE_NORTH_SOUTH)
+        .filter(|v| near(v.position[0], x) && near(v.position[2], 8.0))
+        .map(|v| v.position[1] - 8.0)
+        .collect()
+    };
+    let west = north_at(8.0);
+    assert!(west.iter().any(|&h| near(h, 8.0 / 9.0)), "{west:?}");
+    assert!(
+      west.iter().all(|&h| near(h, 0.0) || near(h, 8.0 / 9.0)),
+      "{west:?}"
+    );
+    let east = north_at(9.0);
+    assert!(east.iter().any(|&h| near(h, 0.5)), "{east:?}");
+    assert!(
+      east.iter().all(|&h| near(h, 0.0) || near(h, 0.5)),
+      "{east:?}"
+    );
+  }
+
+  #[test]
+  fn r457_lava_follows_the_same_rule() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let lava = content.blocks.default_state(BlockKind::Lava);
+    let lava_flow = fluid_at_level(content, BlockKind::Lava, 1);
+    let water = content.blocks.default_state(BlockKind::Water);
+    // Lava beside flowing lava shares the mean height, as water does.
+    // Two lava sources stacked at (3, 3, 3) and (3, 4, 3) leave the lower
+    // one without a top. Water beside lava is another fluid, so its face
+    // toward the lava is drawn.
+    let snap = snapshot_with(&[
+      ([9, 9, 9], lava),
+      ([10, 9, 9], lava_flow),
+      ([3, 3, 3], lava),
+      ([3, 4, 3], lava),
+      ([12, 9, 9], lava),
+      ([13, 9, 9], water),
+    ]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let solid = mesh.layer(RenderLayer::Solid);
+    let shared = top_heights_at_x(solid, 9.0);
+    assert!(!shared.is_empty());
+    assert!(shared.iter().all(|&h| near(h, 7.5 / 9.0)), "{shared:?}");
+    let capped = solid
+      .iter()
+      .any(|v| v.shade == SHADE_TOP && near(v.position[1], 3.0));
+    assert!(!capped, "the lower lava cell draws a top face");
+    let water_faces = mesh.layer(RenderLayer::Translucent);
+    assert_eq!(water_faces.len(), 6 * 6);
+  }
+
   #[test]
   fn spec_13_1_2_touching_cubes_hide_their_shared_face() {
     let content = Content::get();
@@ -1669,7 +2067,7 @@ mod tests {
     assert_eq!(cutout.len(), 2 * 2 * 6);
     // Facing north, the wall is on the south side (z = 9 in mesh
     // coordinates is the south face of cell 9). The stick is at its base
-    // 0.3 blocks from that wall, and its top leans away from the wall.
+    // 1/16 block from that wall (R466), and its top leans away from it.
     let low = cutout
       .iter()
       .min_by(|a, b| a.position[1].total_cmp(&b.position[1]));
@@ -1678,7 +2076,7 @@ mod tests {
       .max_by(|a, b| a.position[1].total_cmp(&b.position[1]));
     let (low, high) = (low.expect("vertices"), high.expect("vertices"));
     assert!(
-      (low.position[2] - 8.7).abs() < 1e-3,
+      (low.position[2] - 8.9375).abs() < 1e-3,
       "base at {}",
       low.position[2]
     );
@@ -1686,6 +2084,51 @@ mod tests {
       high.position[2] < low.position[2] - 0.2,
       "the top does not lean away from the wall"
     );
+  }
+
+  #[test]
+  fn issue_torch_wall_base_stands_against_its_wall() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    // The outward step of each facing as (x, z), in the order of
+    // `Direction::HORIZONTAL`: north, east, south, west.
+    let outward: [[f32; 2]; 4] =
+      [[0.0, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]];
+    for facing in 0u8..4 {
+      let out = outward[usize::from(facing)];
+      let state = content.blocks.with_value(
+        content.blocks.default_state(BlockKind::WallTorch),
+        PropertyKey::HorizontalFacing,
+        facing,
+      );
+      let snap = snapshot_with(&[([9, 9, 9], state)]);
+      let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+      let cutout = mesh.layer(RenderLayer::Cutout);
+      let low = cutout
+        .iter()
+        .map(|v| v.position[1])
+        .fold(f32::INFINITY, f32::min);
+      // Cell 9 spans 8 to 9 in mesh coordinates, so its centre is at
+      // 8.5. The wall is the face half a block behind the centre, so
+      // `gap` is the distance from the wall along the outward step.
+      let gap = |p: [f32; 3]| {
+        (p[0] - 8.5) * out[0] + (p[2] - 8.5) * out[1] + 0.5
+      };
+      // The base is the lowest part. Vertices inside the wall are hidden
+      // in it, so only those on the torch's side count.
+      let nearest = cutout
+        .iter()
+        .filter(|v| (v.position[1] - low).abs() < 1e-4)
+        .map(|v| gap(v.position))
+        .filter(|g| *g >= -1e-3)
+        .fold(f32::INFINITY, f32::min);
+      // The stem is 2 wide (L1564), so a base 1/16 out has its back on
+      // the wall.
+      assert!(
+        nearest <= 1.0 / 16.0 + 1e-3,
+        "facing {facing}: the base is {nearest} blocks from its wall"
+      );
+    }
   }
 
   #[test]
@@ -1763,6 +2206,26 @@ mod tests {
     let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
     // The padded cell (9, 9, 9) is local (8, 8, 8) of the section at 0.
     assert_eq!(mesh.chests(), &[BlockPos::new(8, 8, 8)]);
+  }
+
+  #[test]
+  fn r439_each_sign_form_is_listed_for_its_text() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let oak = WoodType::Oak;
+    let forms = [
+      BlockKind::WoodSign(oak),
+      BlockKind::WoodWallSign(oak),
+      BlockKind::WoodHangingSign(oak),
+      BlockKind::WoodWallHangingSign(oak),
+    ];
+    for kind in forms {
+      let state = content.blocks.default_state(kind);
+      let snap = snapshot_with(&[([9, 9, 9], state)]);
+      let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+      assert_eq!(mesh.signs(), &[BlockPos::new(8, 8, 8)], "{kind:?}");
+      assert!(mesh.chests().is_empty(), "a sign is no chest");
+    }
   }
 
   #[test]

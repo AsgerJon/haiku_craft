@@ -15,7 +15,6 @@
 use crate::blocks::block_row::BlockRow;
 use crate::{
   BlockKind, BlockLoot, BlockModel, CoralKind, ItemKind, PropertySpec,
-  ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -33,12 +32,12 @@ const CORAL_LIVE: BlockRow = BlockRow {
   ..BlockRow::PLANT
 };
 
-/// Shared dead coral template (L1753; R376): hardness 0 and resistance 0,
-/// and a drop only with a pickaxe (L1753: "require a pickaxe or silk touch
-/// to drop"). Silk touch is DEFER (R208), so only the pickaxe gives a drop.
+/// Shared dead coral template (L1753; R376): hardness 0 and resistance 0.
+/// The dead forms name no mining tool, so no pickaxe is needed to drop.
+/// CSV (textures/minecraft_mining_data.csv): tool none.
 const CORAL_DEAD: BlockRow = BlockRow {
-  mineable: Some(ToolKind::Pickaxe),
-  requires_tool: true,
+  mineable: None,
+  requires_tool: false,
   ..CORAL_LIVE
 };
 
@@ -76,7 +75,8 @@ pub(crate) const CORAL_ROWS: &[BlockRow] = &[
     "horn_coral",
     "Horn Coral",
   ),
-  // [L1753][L1586] Dead Tube Coral plant (R376). Needs a pickaxe to drop.
+  // [L1753][L1586] Dead Tube Coral plant (R376).
+  // CSV (textures/minecraft_mining_data.csv): tool none, no pickaxe.
   dead_plant(
     BlockKind::DeadCoralPlant(CoralKind::Tube),
     "dead_tube_coral",
@@ -136,7 +136,8 @@ pub(crate) const CORAL_ROWS: &[BlockRow] = &[
     "horn_coral_fan",
     "Horn Coral Fan",
   ),
-  // [L1753] Dead Tube Coral Fan (R376). Needs a pickaxe to drop.
+  // [L1753] Dead Tube Coral Fan (R376).
+  // CSV (textures/minecraft_mining_data.csv): tool none, no pickaxe.
   dead_fan(
     BlockKind::DeadCoralFan(CoralKind::Tube),
     "dead_tube_coral_fan",
@@ -202,8 +203,8 @@ pub(crate) const CORAL_ROWS: &[BlockRow] = &[
     "Horn Coral Wall Fan",
     BlockKind::CoralFan(CoralKind::Horn),
   ),
-  // [L1753] Dead Tube Coral Wall Fan: drops the Dead Tube Coral Fan with a
-  // pickaxe (R376).
+  // [L1753] Dead Tube Coral Wall Fan: drops the Dead Tube Coral Fan
+  // (R376). CSV (textures/minecraft_mining_data.csv): tool none.
   dead_wall_fan(
     BlockKind::DeadCoralWallFan(CoralKind::Tube),
     "dead_tube_coral_wall_fan",
@@ -264,8 +265,9 @@ const fn live_plant(
   }
 }
 
-/// A dead coral plant of one type (L1753; R376). It needs a pickaxe to
+/// A dead coral plant of one type (L1753; R376). It needs no tool to
 /// drop, and no water (L1753 gives only the live form a water rule).
+/// CSV (textures/minecraft_mining_data.csv): tool none.
 const fn dead_plant(
   kind: BlockKind,
   name: &'static str,
@@ -296,7 +298,8 @@ const fn live_fan(
   }
 }
 
-/// A dead coral fan of one type (L1753; R376). It needs a pickaxe to drop.
+/// A dead coral fan of one type (L1753; R376). It needs no tool to drop.
+/// CSV (textures/minecraft_mining_data.csv): tool none.
 const fn dead_fan(
   kind: BlockKind,
   name: &'static str,
@@ -337,7 +340,8 @@ const fn live_wall_fan(
 }
 
 /// A dead coral wall fan of one type (L1753; R376). It drops `drop`, the
-/// Dead Coral Fan of its type, and only with a pickaxe.
+/// Dead Coral Fan of its type, with no tool needed.
+/// CSV (textures/minecraft_mining_data.csv): tool none.
 const fn dead_wall_fan(
   kind: BlockKind,
   name: &'static str,
@@ -369,7 +373,6 @@ mod tests {
   use crate::blocks::block_row::BlockRow;
   use crate::{
     BlockKind, BlockLoot, BlockModel, CoralKind, ItemKind, PropertySpec,
-    ToolKind,
   };
 
   use super::CORAL_ROWS;
@@ -425,7 +428,7 @@ mod tests {
   }
 
   #[test]
-  fn r376_dead_coral_needs_a_pickaxe_to_drop() {
+  fn r376_dead_coral_needs_no_tool_to_drop() {
     for kind in CoralKind::ALL {
       for k in [
         BlockKind::DeadCoralPlant(kind),
@@ -434,8 +437,8 @@ mod tests {
       ] {
         let row = row_of(k);
         assert_eq!(row.hardness, 0.0, "L1753: dead 0 hardness");
-        assert!(row.requires_tool, "L1753: a pickaxe to drop");
-        assert_eq!(row.mineable, Some(ToolKind::Pickaxe), "L1753");
+        assert!(!row.requires_tool, "CSV: tool none, no drop gate");
+        assert_eq!(row.mineable, None, "CSV: tool none");
       }
     }
   }

@@ -6,8 +6,11 @@
 
 use std::path::PathBuf;
 
+use haiku_game::{MAX_RENDER_DISTANCE, MIN_RENDER_DISTANCE};
+
 use crate::app_error::AppError;
 use crate::cli_mode::CliMode;
+use crate::frame_bench_options::FrameBenchOptions;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -16,11 +19,14 @@ use crate::cli_mode::CliMode;
 /// The usage text, printed by `--help` and after a usage error.
 /// Own text, R133.
 pub const USAGE: &str = "\
-usage: haiku_craft [--help] [--no-audio]
+usage: haiku_craft [--help] [--no-audio] [--cpu-present]
        haiku_craft --headless --world <dir> [--seed <s>] --ticks <n>
        haiku_craft --screenshot <out.png> [--seed <s>] [--size WxH]
                    [--time <t>] [--gpu] [--resource-pack <a;b>]
-       haiku_craft --gen-bench <n> [--seed <s>]";
+       haiku_craft --gen-bench <n> [--seed <s>]
+       haiku_craft --frame-bench <frames> [--seed <s>] [--size WxH]
+                   [--time <t>] [--distance <chunks>] [--mobs <n>]
+                   [--cpu] [--shot <out.png>] [--resource-pack <a;b>]";
 
 /// The flag that prints the usage text. Own addition, R130.
 const HELP_FLAG: &str = "--help";
@@ -69,14 +75,49 @@ const GEN_BENCH_FLAG: &str = "--gen-bench";
 /// Own flag name, R379.
 const NO_AUDIO_FLAG: &str = "--no-audio";
 
+/// The switch that presents the window's frames the old way: read back
+/// from the GPU and scaled into the window on the CPU (lag stage 27, the
+/// present to the window). Own flag name.
+const CPU_PRESENT_FLAG: &str = "--cpu-present";
+
+/// The flag that times drawn frames, with the number of frames (lag
+/// stage 15). Own flag, R133.
+const FRAME_BENCH_FLAG: &str = "--frame-bench";
+
+/// The flag for the render distance of a frame bench, in chunks. Own
+/// flag, R133.
+const DISTANCE_FLAG: &str = "--distance";
+
+/// The flag for the number of mobs a frame bench puts in view. Own
+/// flag, R133.
+const MOBS_FLAG: &str = "--mobs";
+
+/// The flag for the PNG a frame bench writes of its last frame. Own
+/// flag, R133.
+const SHOT_FLAG: &str = "--shot";
+
+/// The switch that draws the frames of a frame bench on the CPU. Own
+/// flag, R133.
+const CPU_FLAG: &str = "--cpu";
+
 /// The flags that take no value.
 /// Own flag list, R133.
-const SWITCH_FLAGS: [&str; 4] =
-  [HELP_FLAG, HEADLESS_FLAG, GPU_FLAG, NO_AUDIO_FLAG];
+const SWITCH_FLAGS: [&str; 6] = [
+  HELP_FLAG,
+  HEADLESS_FLAG,
+  GPU_FLAG,
+  NO_AUDIO_FLAG,
+  CPU_FLAG,
+  CPU_PRESENT_FLAG,
+];
+
+/// The switches that go with the window, which no mode flag selects.
+/// Own flag list.
+const WINDOW_FLAGS: [&str; 2] = [NO_AUDIO_FLAG, CPU_PRESENT_FLAG];
 
 /// The flags that take a value.
 /// Own flag list, R133.
-const VALUE_FLAGS: [&str; 8] = [
+const VALUE_FLAGS: [&str; 12] = [
   WORLD_FLAG,
   SEED_FLAG,
   TICKS_FLAG,
@@ -85,12 +126,20 @@ const VALUE_FLAGS: [&str; 8] = [
   TIME_FLAG,
   GEN_BENCH_FLAG,
   RESOURCE_PACK_FLAG,
+  FRAME_BENCH_FLAG,
+  DISTANCE_FLAG,
+  MOBS_FLAG,
+  SHOT_FLAG,
 ];
 
 /// The flags that select a mode.
 /// Own flag list, R133.
-const MODE_FLAGS: [&str; 3] =
-  [HEADLESS_FLAG, SCREENSHOT_FLAG, GEN_BENCH_FLAG];
+const MODE_FLAGS: [&str; 4] = [
+  HEADLESS_FLAG,
+  SCREENSHOT_FLAG,
+  GEN_BENCH_FLAG,
+  FRAME_BENCH_FLAG,
+];
 
 /// The size text a `--size` value must have, in words.
 /// Own text, R133.
@@ -114,7 +163,8 @@ pub struct Cli {
 impl Cli {
   /// Parses the arguments that follow the program name.
   ///
-  /// No arguments select the window. `--help` selects the usage text.
+  /// No arguments select the window, and so do its switches alone
+  /// (`--no-audio`, `--cpu-present`). `--help` selects the usage text.
   ///
   /// # Errors
   ///
@@ -230,8 +280,8 @@ fn check_allowed(
 
 /// Chooses the mode from the flags.
 ///
-/// No flags, or `--no-audio` alone, select the window. `--help` selects
-/// the usage text.
+/// No flags, or only the switches of the window (`--no-audio`,
+/// `--cpu-present`), select the window. `--help` selects the usage text.
 ///
 /// # Errors
 ///
@@ -255,21 +305,27 @@ fn mode_of(flags: &[(String, String)]) -> Result<CliMode, AppError> {
     [HEADLESS_FLAG] => headless_mode(flags),
     [SCREENSHOT_FLAG] => screenshot_mode(flags),
     [GEN_BENCH_FLAG] => gen_bench_mode(flags),
+    [FRAME_BENCH_FLAG] => frame_bench_mode(flags),
     _ => window_mode(flags),
   }
 }
 
-/// The window mode from its flags: none, or `--no-audio` alone (R379).
+/// The window mode from its flags: none, or any of `WINDOW_FLAGS`, which
+/// are `--no-audio` (R379) and `--cpu-present`.
 ///
 /// # Errors
 ///
 /// `NeedsMode` for the first flag that belongs to no mode, such as
 /// `--world` given without a mode flag.
 fn window_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
-  match flags.iter().find(|(flag, _)| flag != NO_AUDIO_FLAG) {
+  let stray = flags
+    .iter()
+    .find(|(flag, _)| !WINDOW_FLAGS.contains(&flag.as_str()));
+  match stray {
     Some((flag, _)) => Err(AppError::NeedsMode { flag: flag.clone() }),
     None => Ok(CliMode::Window {
       no_audio: has(flags, NO_AUDIO_FLAG),
+      cpu_present: has(flags, CPU_PRESENT_FLAG),
     }),
   }
 }
@@ -356,6 +412,58 @@ fn gen_bench_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
   })
 }
 
+/// The frame bench mode from its flags (lag stage 15).
+///
+/// # Errors
+///
+/// The value errors of `--frame-bench`, `--seed`, `--size`, `--time`,
+/// `--distance`, `--mobs`, and `--shot`. `--cpu` takes no value.
+fn frame_bench_mode(
+  flags: &[(String, String)],
+) -> Result<CliMode, AppError> {
+  check_allowed(
+    flags,
+    FRAME_BENCH_FLAG,
+    &[
+      FRAME_BENCH_FLAG,
+      SEED_FLAG,
+      SIZE_FLAG,
+      TIME_FLAG,
+      DISTANCE_FLAG,
+      MOBS_FLAG,
+      CPU_FLAG,
+      SHOT_FLAG,
+      RESOURCE_PACK_FLAG,
+    ],
+  )?;
+  let frames = required(flags, FRAME_BENCH_FLAG, FRAME_BENCH_FLAG)?;
+  let size = value_of(flags, SIZE_FLAG).map(parse_size).transpose()?;
+  let time = value_of(flags, TIME_FLAG)
+    .map(|value| parse_count(TIME_FLAG, value))
+    .transpose()?;
+  let distance = value_of(flags, DISTANCE_FLAG)
+    .map(parse_distance)
+    .transpose()?;
+  let mobs = match value_of(flags, MOBS_FLAG) {
+    Some(value) => parse_amount(MOBS_FLAG, value, "mobs")?,
+    None => 0,
+  };
+  let shot = value_of(flags, SHOT_FLAG)
+    .map(|value| path_of(SHOT_FLAG, value))
+    .transpose()?;
+  Ok(CliMode::FrameBench(FrameBenchOptions {
+    frames: u64::from(parse_positive(FRAME_BENCH_FLAG, frames, "frames")?),
+    seed: seed_of(flags)?,
+    size,
+    time,
+    distance,
+    mobs,
+    cpu: has(flags, CPU_FLAG),
+    shot,
+    resource_packs: value_of(flags, RESOURCE_PACK_FLAG).map(packs_of),
+  }))
+}
+
 /// Builds the error for a value that `flag` does not accept.
 fn bad_value(flag: &str, value: &str, expected: &str) -> AppError {
   AppError::BadValue {
@@ -419,6 +527,56 @@ fn parse_size(value: &str) -> Result<(u32, u32), AppError> {
   Ok((width, height))
 }
 
+/// A whole number of `things` from zero up, as a `u32`.
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is not such a number.
+fn parse_amount(
+  flag: &str,
+  value: &str,
+  things: &str,
+) -> Result<u32, AppError> {
+  value.parse::<u32>().map_err(|_| {
+    bad_value(flag, value, &format!("a whole number of {things}"))
+  })
+}
+
+/// A whole number of `things` of 1 or more, as a `u32`.
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is not such a number.
+fn parse_positive(
+  flag: &str,
+  value: &str,
+  things: &str,
+) -> Result<u32, AppError> {
+  value.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| {
+    bad_value(flag, value, &format!("a whole number of {things}, 1 up"))
+  })
+}
+
+/// A render distance in chunks, within the range of the game's setting.
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is not a whole number in the range.
+fn parse_distance(value: &str) -> Result<u32, AppError> {
+  let range = MIN_RENDER_DISTANCE..=MAX_RENDER_DISTANCE;
+  value
+    .parse::<u32>()
+    .ok()
+    .filter(|chunks| range.contains(chunks))
+    .ok_or_else(|| {
+      let expected = format!(
+        "a whole number of chunks from {MIN_RENDER_DISTANCE} to \
+         {MAX_RENDER_DISTANCE}"
+      );
+      bad_value(DISTANCE_FLAG, value, &expected)
+    })
+}
+
 /// A bench chunk count, which must be at least 1.
 ///
 /// # Errors
@@ -444,10 +602,18 @@ mod tests {
     Cli::parse(owned).map(Cli::into_mode)
   }
 
+  /// The window mode with the switches `no_audio` and `cpu_present`.
+  fn window(no_audio: bool, cpu_present: bool) -> CliMode {
+    CliMode::Window {
+      no_audio,
+      cpu_present,
+    }
+  }
+
   #[test]
   fn no_arguments_open_the_window() {
     let mode = mode_of_args(&[]).expect("no arguments parse");
-    assert_eq!(mode, CliMode::Window { no_audio: false });
+    assert_eq!(mode, window(false, false));
   }
 
   #[test]
@@ -531,6 +697,84 @@ mod tests {
       "--size",
       "2x2",
     ]);
+    assert!(matches!(result, Err(AppError::FlagNotAllowed { .. })));
+  }
+
+  #[test]
+  fn frame_bench_takes_its_flags() {
+    let mode = mode_of_args(&[
+      "--frame-bench",
+      "120",
+      "--size",
+      "1280x720",
+      "--distance",
+      "6",
+      "--mobs",
+      "80",
+      "--shot",
+      "last.png",
+    ])
+    .expect("the frame bench parses");
+    let expected = FrameBenchOptions {
+      frames: 120,
+      seed: None,
+      size: Some((1280, 720)),
+      time: None,
+      distance: Some(6),
+      mobs: 80,
+      cpu: false,
+      shot: Some(PathBuf::from("last.png")),
+      resource_packs: None,
+    };
+    assert_eq!(mode, CliMode::FrameBench(expected));
+  }
+
+  #[test]
+  fn frame_bench_draws_on_the_cpu_when_asked() {
+    let mode = mode_of_args(&["--frame-bench", "1", "--cpu"])
+      .expect("the bench parses");
+    match mode {
+      CliMode::FrameBench(options) => assert!(options.cpu),
+      other => panic!("not a frame bench: {other:?}"),
+    }
+  }
+
+  #[test]
+  fn frame_bench_keeps_the_distance_inside_the_range_of_the_game() {
+    for bad in ["0", "1", "33", "100", "six"] {
+      let result =
+        mode_of_args(&["--frame-bench", "3", "--distance", bad]);
+      assert!(
+        matches!(result, Err(AppError::BadValue { .. })),
+        "--distance {bad} was accepted"
+      );
+    }
+    for good in ["2", "6", "32"] {
+      mode_of_args(&["--frame-bench", "3", "--distance", good])
+        .expect("a distance of the game's range parses");
+    }
+  }
+
+  #[test]
+  fn frame_bench_needs_at_least_one_frame() {
+    let result = mode_of_args(&["--frame-bench", "0"]);
+    assert!(matches!(result, Err(AppError::BadValue { .. })));
+  }
+
+  #[test]
+  fn frame_bench_has_no_mobs_unless_asked() {
+    let mode =
+      mode_of_args(&["--frame-bench", "3"]).expect("the bench parses");
+    match mode {
+      CliMode::FrameBench(options) => assert_eq!(options.mobs, 0),
+      other => panic!("not a frame bench: {other:?}"),
+    }
+  }
+
+  #[test]
+  fn mobs_do_not_belong_to_a_screenshot() {
+    let result =
+      mode_of_args(&["--screenshot", "a.png", "--mobs", "3"]);
     assert!(matches!(result, Err(AppError::FlagNotAllowed { .. })));
   }
 
@@ -691,13 +935,13 @@ mod tests {
   #[test]
   fn r379_no_audio_alone_selects_the_silent_window() {
     let mode = mode_of_args(&["--no-audio"]).expect("the switch parses");
-    assert_eq!(mode, CliMode::Window { no_audio: true });
+    assert_eq!(mode, window(true, false));
   }
 
   #[test]
   fn r379_the_window_has_sound_without_the_switch() {
     let mode = mode_of_args(&[]).expect("no arguments parse");
-    assert_eq!(mode, CliMode::Window { no_audio: false });
+    assert_eq!(mode, window(false, false));
   }
 
   #[test]
@@ -761,5 +1005,86 @@ mod tests {
   #[test]
   fn r379_the_usage_text_names_no_audio() {
     assert!(USAGE.contains("[--no-audio]"));
+  }
+
+  #[test]
+  fn stage21_the_window_shows_in_its_surface_without_the_switch() {
+    let cases: [&[&str]; 2] = [&[], &["--no-audio"]];
+    for args in cases {
+      match mode_of_args(args).expect("the window parses") {
+        CliMode::Window { cpu_present, .. } => assert!(!cpu_present),
+        other => panic!("not the window: {other:?}"),
+      }
+    }
+  }
+
+  #[test]
+  fn stage21_cpu_present_alone_selects_the_old_way_of_presenting() {
+    let mode = mode_of_args(&["--cpu-present"]).expect("the switch parses");
+    assert_eq!(mode, window(false, true));
+  }
+
+  #[test]
+  fn stage21_cpu_present_goes_with_no_audio_in_either_order() {
+    let mode = mode_of_args(&["--cpu-present", "--no-audio"])
+      .expect("the switches parse");
+    assert_eq!(mode, window(true, true));
+    let mode = mode_of_args(&["--no-audio", "--cpu-present"])
+      .expect("the switches parse");
+    assert_eq!(mode, window(true, true));
+  }
+
+  #[test]
+  fn stage21_cpu_present_takes_no_value() {
+    let result = mode_of_args(&["--cpu-present", "on"]);
+    assert!(matches!(result, Err(AppError::UnexpectedArgument { .. })));
+  }
+
+  #[test]
+  fn stage21_cpu_present_given_twice_is_a_repeated_flag() {
+    let result = mode_of_args(&["--cpu-present", "--cpu-present"]);
+    assert!(matches!(result, Err(AppError::RepeatedFlag { .. })));
+  }
+
+  #[test]
+  fn stage21_cpu_present_with_help_prints_the_usage() {
+    let mode =
+      mode_of_args(&["--cpu-present", "--help"]).expect("help parses");
+    assert_eq!(mode, CliMode::Help);
+  }
+
+  #[test]
+  fn stage21_cpu_present_belongs_to_the_window_alone() {
+    let modes: [&[&str]; 4] = [
+      &["--headless", "--world", "w", "--ticks", "1"],
+      &["--screenshot", "a.png"],
+      &["--gen-bench", "2"],
+      &["--frame-bench", "3"],
+    ];
+    for mode in modes {
+      let mut args = mode.to_vec();
+      args.push("--cpu-present");
+      match mode_of_args(&args) {
+        Err(AppError::FlagNotAllowed { flag, mode: named }) => {
+          assert_eq!(flag, "--cpu-present");
+          assert_eq!(named, mode[0]);
+        }
+        other => panic!("expected FlagNotAllowed, got {other:?}"),
+      }
+    }
+  }
+
+  #[test]
+  fn stage21_a_mode_flag_value_beside_cpu_present_is_named() {
+    let result = mode_of_args(&["--cpu-present", "--size", "2x2"]);
+    match result {
+      Err(AppError::NeedsMode { flag }) => assert_eq!(flag, "--size"),
+      other => panic!("expected NeedsMode, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn stage21_the_usage_text_names_cpu_present() {
+    assert!(USAGE.contains("[--cpu-present]"));
   }
 }

@@ -75,30 +75,44 @@ pub(crate) struct DisplayPose {
 // --------------------------------------------------------------------------
 
 impl DisplayPose {
-  /// The point `p` of the model, placed by this pose.
+  /// The point `p` of the model, placed by this pose. Each call takes
+  /// the sines and cosines of the rotation again, so a caller that
+  /// places many points of one model uses `placement`.
   pub(crate) fn apply(&self, p: Vec3) -> Vec3 {
     let scaled = p * self.scale;
-    let [ax, ay, az] = self.rotation.map(f64::to_radians);
-    let turned = rot_x(rot_y(rot_z(scaled, az), ay), ax);
+    let [x, y, z] = self.turns();
+    let turned = rot_x(rot_y(rot_z(scaled, z), y), x);
     turned + self.translation
+  }
+
+  /// The placement of this pose as a function of the model point. The
+  /// sine and cosine of each rotation are taken once, when the function
+  /// is made, so each point then costs only products and sums (lag stage
+  /// 27). The function returns what `apply` returns for the same point.
+  pub(crate) fn placement(&self) -> impl Fn(Vec3) -> Vec3 {
+    let (scale, translation) = (self.scale, self.translation);
+    let [x, y, z] = self.turns();
+    move |p| rot_x(rot_y(rot_z(p * scale, z), y), x) + translation
+  }
+
+  /// The sine and the cosine of the rotation about x, y, and z.
+  fn turns(&self) -> [(f64, f64); 3] {
+    self.rotation.map(|angle| angle.to_radians().sin_cos())
   }
 }
 
-/// `v` rotated about x by `a` radians.
-fn rot_x(v: Vec3, a: f64) -> Vec3 {
-  let (s, c) = a.sin_cos();
+/// `v` rotated about x by the angle of sine `s` and cosine `c`.
+fn rot_x(v: Vec3, (s, c): (f64, f64)) -> Vec3 {
   Vec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
 }
 
-/// `v` rotated about y by `a` radians.
-fn rot_y(v: Vec3, a: f64) -> Vec3 {
-  let (s, c) = a.sin_cos();
+/// `v` rotated about y by the angle of sine `s` and cosine `c`.
+fn rot_y(v: Vec3, (s, c): (f64, f64)) -> Vec3 {
   Vec3::new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
 }
 
-/// `v` rotated about z by `a` radians.
-fn rot_z(v: Vec3, a: f64) -> Vec3 {
-  let (s, c) = a.sin_cos();
+/// `v` rotated about z by the angle of sine `s` and cosine `c`.
+fn rot_z(v: Vec3, (s, c): (f64, f64)) -> Vec3 {
   Vec3::new(v.x * c - v.y * s, v.x * s + v.y * c, v.z)
 }
 
@@ -160,5 +174,53 @@ mod tests {
     assert!(q.x.abs() < 1e-12, "{q:?}");
     assert!((q.y - c).abs() < 1e-12, "{q:?}");
     assert!((q.z + s).abs() < 1e-12, "{q:?}");
+  }
+
+  #[test]
+  fn r215_a_placement_made_once_keeps_the_order_of_the_turns() {
+    // As the test above, through the function that takes the sines and
+    // cosines once: the roll about z still comes before the turn about y.
+    let pose = DisplayPose {
+      rotation: [0.0, -90.0, 25.0],
+      translation: Vec3::ZERO,
+      scale: 1.0,
+    };
+    let place = pose.placement();
+    let q = place(Vec3::new(0.0, 1.0, 0.0));
+    let (s, c) = 25.0_f64.to_radians().sin_cos();
+    assert!(q.x.abs() < 1e-12, "{q:?}");
+    assert!((q.y - c).abs() < 1e-12, "{q:?}");
+    assert!((q.z + s).abs() < 1e-12, "{q:?}");
+  }
+
+  #[test]
+  fn a_placement_made_once_places_every_point_as_apply_does() {
+    let poses = [
+      FIRST_PERSON_FLAT,
+      FIRST_PERSON_BLOCK,
+      GROUND_FLAT,
+      DisplayPose {
+        rotation: [33.0, -71.0, 128.0],
+        translation: Vec3::new(0.3, -1.2, 2.5),
+        scale: 0.37,
+      },
+    ];
+    let points = [
+      Vec3::ZERO,
+      Vec3::new(0.5, 0.5, 0.03125),
+      Vec3::new(-0.5, 0.25, -0.03125),
+      Vec3::new(0.1, -0.4, 0.7),
+    ];
+    for pose in poses {
+      // One function for the pose, used for every point.
+      let place = pose.placement();
+      for p in points {
+        let (once, each) = (place(p), pose.apply(p));
+        assert!(
+          (once - each).length() < 1e-9,
+          "{pose:?} at {p:?}: {once:?} is not {each:?}"
+        );
+      }
+    }
   }
 }

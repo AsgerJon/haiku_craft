@@ -1,6 +1,6 @@
 [package]
 name = "haiku_audio"
-description = "Procedural sound bank for Haiku Craft"
+description = "Footstep sound output for Haiku Craft"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,12 +14,14 @@ workspace = true
 
 [dependencies]
 haiku_core.workspace = true
-# The mob kinds of the voice map (R383); content depends on core only.
+# The block kinds of the footstep group map (R385); content depends on
+# core only.
 haiku_content.workspace = true
 # rodio 0.23.0 is the newest 0.23 release on the crates.io index
-# (checked 2026-12-01, R379). Only the playback feature is wanted: no
-# decoders, since every sound is generated in code (R378).
+# (checked 2026-12-01, R379). The playback feature plays the footsteps.
+# The vorbis decoder reads the footstep clips of textures/sounds, and
+# nothing else: the game makes no other sound (R461).
 [dependencies.rodio]
 version = "0.23.0"
 default-features = false
-features = ["playback"]
+features = ["playback", "vorbis"]

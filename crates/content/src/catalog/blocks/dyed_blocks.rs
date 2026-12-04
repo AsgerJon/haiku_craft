@@ -1979,6 +1979,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Orange Bed 0.2 / 0.2; 2 blocks.
@@ -1996,6 +1998,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Magenta Bed 0.2 / 0.2; 2 blocks.
@@ -2013,6 +2017,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Light Blue Bed 0.2 / 0.2; 2 blocks.
@@ -2030,6 +2036,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Yellow Bed 0.2 / 0.2; 2 blocks.
@@ -2047,6 +2055,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Lime Bed 0.2 / 0.2; 2 blocks.
@@ -2064,6 +2074,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Pink Bed 0.2 / 0.2; 2 blocks.
@@ -2081,6 +2093,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Gray Bed 0.2 / 0.2; 2 blocks.
@@ -2098,6 +2112,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Light Gray Bed 0.2 / 0.2; 2 blocks.
@@ -2115,6 +2131,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Cyan Bed 0.2 / 0.2; 2 blocks.
@@ -2132,6 +2150,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Purple Bed 0.2 / 0.2; 2 blocks.
@@ -2149,6 +2169,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Blue Bed 0.2 / 0.2; 2 blocks.
@@ -2166,6 +2188,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Brown Bed 0.2 / 0.2; 2 blocks.
@@ -2183,6 +2207,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Green Bed 0.2 / 0.2; 2 blocks.
@@ -2200,6 +2226,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Red Bed 0.2 / 0.2; 2 blocks.
@@ -2217,6 +2245,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1711][L1530][L1564][L2367] Black Bed 0.2 / 0.2; 2 blocks.
@@ -2234,6 +2264,8 @@ pub(crate) const DYED_BLOCKS: &[BlockRow] = &[
     bounce: 0.75,
     fall_damage_factor: 0.5,
     item_stack: Some(1),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1709][L2836] Candle: the undyed candle, string over honeycomb (L2836).

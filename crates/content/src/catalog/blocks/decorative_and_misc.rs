@@ -336,6 +336,9 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::WASHABLE,
     render_layer: RenderLayer::Cutout,
+    // CSV: min_tier never, so no pickaxe tier. Tier None lets a sword
+    // or shears mine it; the CSV gives both 0.4 s.
+    harvest_tier: HarvestTier::None,
     ..BlockRow::SOLID
   },
   // [L1491] TNT, flammability 15 / 100.
@@ -387,8 +390,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     mineable: Some(ToolKind::Hoe),
     ..BlockRow::SOLID
   },
-  // [L1751][L1586] Bone Block 2 / 2, an axis block like a log. No tool
-  // is named for it (4.6.1 lists none), so no tool is required.
+  // [L1751][L1586] Bone Block 2 / 2, an axis block like a log.
+  // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
   BlockRow {
     kind: BlockKind::BoneBlock,
     name: "bone_block",
@@ -397,6 +400,10 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     resistance: 2.0,
     model: BlockModel::Column,
     properties: PropertySpec::AXIS,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1751][L1541][L1779] Creaking Heart 10 / 10, an axis block (L1541),
@@ -639,8 +646,9 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     xp: Some((15, 43)),
     ..BlockRow::SOLID
   },
-  // [L1751] Observer 3 / 3. No tool is named (L1751, L2432). APPROX:
-  // requires_tool is false, as for the Scaffolding (R230, R236). Its six
+  // [L1751] Observer 3 / 3. The CSV (min_tier any, hand 15.0) gives
+  // requires_tool true, not as for the Scaffolding (R230, R236).
+  // CSV (textures/minecraft_mining_data.csv): tool pickaxe. Its six
   // facings and its powered state are `PropertySpec::OBSERVER`, the facing
   // default north (APPROX, R234). Its 2 tick pulse from the back (L2194) is
   // built in `observer.rs` (R305), and it watches the cell in front of it
@@ -652,6 +660,10 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 3.0,
     properties: PropertySpec::OBSERVER,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1751][L2134][L2847] Lever (R301): hardness 0.5 (L1751). No tool is
@@ -787,6 +799,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::WASHABLE,
     render_layer: RenderLayer::Cutout,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1665][L2140][L2847] Heavy Weighted Pressure Plate (R302), the iron
@@ -806,6 +820,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::WASHABLE,
     render_layer: RenderLayer::Cutout,
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1564][L1520][L2853] Cake: bites 0 to 6 (`PropertySpec::CAKE`, default
@@ -1034,11 +1050,12 @@ mod tests {
   }
 
   #[test]
-  fn r234_observer_is_a_cube_of_hardness_3_with_no_tool_named() {
+  fn r234_observer_is_a_cube_of_hardness_3_mined_by_a_pickaxe() {
     let r = row(BlockKind::Observer);
     assert_eq!((r.hardness, r.resistance), (3.0, 3.0));
-    assert_eq!(r.mineable, None);
-    assert!(!r.requires_tool, "no tool is named for the Observer");
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe (was none).
+    assert_eq!(r.mineable, Some(ToolKind::Pickaxe), "CSV: tool pickaxe");
+    assert!(r.requires_tool, "CSV: min_tier any, hand 15.0");
     assert_eq!(r.model, BlockModel::Cube);
   }
 

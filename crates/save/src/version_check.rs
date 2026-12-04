@@ -12,7 +12,7 @@ use haiku_core::VersionInfo;
 // Constants
 // --------------------------------------------------------------------------
 
-/// The world data version of this build, 5023 (L5046).
+/// The world data version of this build, 5024 (L5046).
 ///
 /// Read from `VersionInfo::CURRENT`, which holds the 11.1 identifiers.
 pub const DATA_VERSION: u32 = VersionInfo::CURRENT.data_version;
@@ -81,13 +81,13 @@ mod tests {
   use super::*;
 
   #[test]
-  fn spec_11_1_data_version_is_5023() {
-    assert_eq!(DATA_VERSION, 5023);
+  fn spec_11_1_data_version_is_5024() {
+    assert_eq!(DATA_VERSION, 5024);
   }
 
   #[test]
   fn spec_11_1_equal_data_version_is_current() {
-    assert_eq!(VersionCheck::judge(5023, "main"), VersionCheck::Current);
+    assert_eq!(VersionCheck::judge(5024, "main"), VersionCheck::Current);
   }
 
   #[test]
@@ -101,15 +101,15 @@ mod tests {
   #[test]
   fn spec_11_1_higher_data_version_is_newer() {
     assert_eq!(
-      VersionCheck::judge(5024, "main"),
-      VersionCheck::Newer { data_version: 5024 }
+      VersionCheck::judge(5025, "main"),
+      VersionCheck::Newer { data_version: 5025 }
     );
   }
 
   #[test]
   fn spec_11_1_other_series_is_incompatible_whatever_the_data_version() {
     assert_eq!(
-      VersionCheck::judge(5023, "snapshot"),
+      VersionCheck::judge(5024, "snapshot"),
       VersionCheck::Incompatible {
         series: "snapshot".to_string()
       }

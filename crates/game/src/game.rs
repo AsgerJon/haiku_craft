@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use haiku_audio::Audio;
 use haiku_content::Content;
 use haiku_core::{
-  mix64, ChunkPos, Rgb, Rng, VersionInfo, WorldSeed, TICK_MILLIS,
+  mix64, BlockPos, ChunkPos, Rgb, Rng, VersionInfo, WorldSeed, TICK_MILLIS,
 };
 use haiku_gen::Generator;
-use haiku_items::{ClickAction, Hand, Menu, SlotRef};
+use haiku_items::{
+  BlockEntity, ClickAction, Hand, Menu, SignSide, SlotRef, SIGN_LINES,
+};
 use haiku_player::{GameMode, MainHand, Perspective, PlayerInput};
 use haiku_save::{
   LevelData, SaveError, SaveLayout, VersionCheck, WorldSave, WorldSummary,
@@ -24,6 +26,7 @@ use haiku_world::{Clock, Difficulty, GameRules, Weather};
 
 use crate::action::Action;
 use crate::chat::{Chat, SCROLL_STEP};
+use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::command::Command;
 use crate::command_error::CommandError;
 use crate::command_output::CommandOutput;
@@ -36,14 +39,25 @@ use crate::game_error::GameError;
 use crate::input_event::InputEvent;
 use crate::key::Key;
 use crate::key_bindings::KeyBindings;
+use crate::perf_counter::Counter;
+use crate::perf_counters::PerfCounters;
+use crate::perf_counts::Counts;
+use crate::perf_log::{PerfLog, ENV_VAR, SUMMARY_INTERVAL};
+use crate::perf_phase::Phase;
 use crate::screen::Screen;
 use crate::screen_layout::{ScreenLayout, CHAT_LINE_H};
 use crate::session::Session;
+use crate::text_edit::{Modifiers, TextEdit, MAX_FIELD_CHARS};
 use crate::settings::{
-  Settings, MAX_FOV, MAX_RENDER_DISTANCE, MIN_FOV, MIN_RENDER_DISTANCE,
+  fov_effects_from_fraction, Settings, MAX_FOV, MAX_RENDER_DISTANCE,
+  MAX_SIMULATION_DISTANCE, MIN_FOV, MIN_RENDER_DISTANCE,
+  MIN_SIMULATION_DISTANCE,
 };
 use crate::ui_frame::UiFrame;
 use crate::ui_prim::UiPrim;
+use crate::use_sample::UseSample;
+use crate::use_trace::UseTrace;
+use crate::world_counts::WorldCounts;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -64,6 +78,13 @@ const TICK_RATE: f64 = 1000.0 / TICK_MILLIS as f64;
 
 /// The double-tap window for sprint and for flight, in ticks (L5800).
 const DOUBLE_TAP_TICKS: u64 = 7;
+
+/// The window in which a second click on the same world row opens it.
+///
+/// APPROX: the spec gives no double-click time for the world list; the
+/// issue select_world asks for a double click to load the world. Half a
+/// second is our choice.
+const WORLD_DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// The loading status while the spawn terrain generates. Own text, R139.
 const LOADING_TERRAIN: &str = "Loading terrain...";
@@ -162,7 +183,7 @@ pub struct Game {
   pub(crate) config: GameConfig,
   /// The catalog every world reads.
   pub(crate) content: &'static Content,
-  /// The sound handle, given to each session (R380). It is the one the
+  /// The sound handle, given to each session (R385). It is the one the
   /// app opened, so the device stays open for the whole run.
   pub(crate) audio: Rc<Audio>,
   /// The key bindings (12.10.1).
@@ -181,6 +202,10 @@ pub struct Game {
   terrain_built: bool,
   /// The share of the terrain meshed, shown by the loading bar (R143).
   terrain_progress: f32,
+  /// The wall time that the main-thread chunk work of one tick may take
+  /// during play, or `None` for no limit (lag stage 24). `tick` hands it
+  /// to the session, except while the loading screen is up.
+  chunk_budget: Option<Duration>,
   /// The menus open on top of the game, first to last.
   pub(crate) screens: Vec<Screen>,
   /// The saved worlds, as read when Select World last refreshed.
@@ -209,6 +234,11 @@ pub struct Game {
   pub(crate) last_jump_tap: Option<u64>,
   /// Whether a forward double tap holds the sprint on.
   pub(crate) sprint_latch: bool,
+  /// The world row of the last click on Select World, and when it came,
+  /// for the double click that opens the world (issue select_world).
+  pub(crate) last_world_click: Option<(usize, Instant)>,
+  /// The clipboard that copy, cut and paste use (issue cua).
+  pub(crate) clipboard: Box<dyn Clipboard>,
   /// The cursor position in canvas units.
   pub(crate) cursor: (i32, i32),
   /// The framebuffer size in pixels, from the last resize. The canvas is
@@ -247,6 +277,24 @@ pub struct Game {
   pub(crate) skip_text: bool,
   /// The time the game started, for the panorama.
   pub(crate) started: Instant,
+  /// The timers and counters of the frame loop, for the lag log (stage
+  /// 10a). The open session keeps the timers of its own ticks.
+  perf: PerfCounters,
+  /// The lag log, while it is open (stage 10a).
+  perf_log: Option<PerfLog>,
+  /// Whether the lag log was tried, which happens once, at the first
+  /// world open of the run (stage 10a).
+  perf_started: bool,
+  /// When the last lag log summary was due (stage 10a).
+  perf_summary_at: Instant,
+  /// The GPU that the lag log header names, as the app reports it once the
+  /// renderer starts, or `None` for a CPU or headless run (stage 10b).
+  gpu_label: Option<String>,
+  /// The trace that decides when a `USE` line is due (stage 13).
+  use_trace: UseTrace,
+  /// The chunk section meshes held when the last drawn world was drawn,
+  /// which the lag log header takes (stage 13).
+  meshes_held: u32,
 }
 
 // --------------------------------------------------------------------------
@@ -256,8 +304,8 @@ pub struct Game {
 impl Game {
   /// A game with the options of `config.game_dir` (missing file: the
   /// defaults). The title screen is open. `audio` is the sound handle
-  /// every session plays its events through (R380); a headless run gives
-  /// `Audio::silent()`.
+  /// every session plays its footsteps through (R385); a headless run
+  /// gives `Audio::silent()`.
   ///
   /// # Errors
   ///
@@ -284,6 +332,7 @@ impl Game {
       seen_travels: 0,
       terrain_built: true,
       terrain_progress: 0.0,
+      chunk_budget: None,
       screens: vec![Screen::Title {
         splash: String::new(),
       }],
@@ -300,6 +349,8 @@ impl Game {
       last_forward_tap: None,
       last_jump_tap: None,
       sprint_latch: false,
+      last_world_click: None,
+      clipboard: Box::new(MemoryClipboard::default()),
       cursor: (0, 0),
       framebuffer: START_FRAMEBUFFER,
       drag: None,
@@ -317,6 +368,13 @@ impl Game {
       held_since: 0,
       skip_text: false,
       started: Instant::now(),
+      perf: PerfCounters::new(),
+      perf_log: None,
+      perf_started: false,
+      perf_summary_at: Instant::now(),
+      gpu_label: None,
+      use_trace: UseTrace::new(),
+      meshes_held: 0,
     })
   }
 
@@ -338,6 +396,25 @@ impl Game {
       None => Duration::ZERO,
     };
     self.last_frame = Some(now);
+    self.perf.add(Counter::Frames, 1);
+    self.perf.note_frame_gap(elapsed);
+    let run = self.run_due_ticks(elapsed)?;
+    self.write_perf_summary(now);
+    Ok(run)
+  }
+
+  /// Runs the ticks that `elapsed` makes due, at most
+  /// `MAX_TICKS_PER_FRAME`, and notes the lag the frame leaves. Returns
+  /// the ticks run, and counts them and the dropped ones (stage 10a).
+  ///
+  /// # Errors
+  ///
+  /// Whatever a tick returns.
+  ///
+  /// # Panics
+  ///
+  /// When a world invariant breaks during a tick (see `Session::tick`).
+  fn run_due_ticks(&mut self, elapsed: Duration) -> Result<u32, GameError> {
     let running = self.session.as_ref().is_some_and(|s| !s.paused);
     if !running {
       self.tick_accum = Duration::ZERO;
@@ -351,14 +428,16 @@ impl Game {
     for _ in 0..run {
       self.tick()?;
     }
+    let ran = u32::try_from(run).expect("run is at most 10");
     self.tick_accum = if dropped > 0 {
       Duration::ZERO
     } else {
-      let ran = u32::try_from(run).expect("run is at most 10");
       self.tick_accum - TICK_DURATION * ran
     };
     let dropped = u32::try_from(dropped.min(u128::from(u32::MAX)))
       .expect("clamped to u32");
+    self.perf.add(Counter::Ticks, u64::from(ran));
+    self.perf.add(Counter::DroppedTicks, u64::from(dropped));
     let warning = match self.session.as_mut() {
       Some(session) => {
         let stats = session.stats_mut();
@@ -374,15 +453,17 @@ impl Game {
     if let Some(lag) = warning {
       self.system_message(format!("Cannot keep up: {lag} ticks behind"));
     }
-    Ok(u32::try_from(run).expect("run is at most 10"))
+    Ok(ran)
   }
 
   /// Runs one tick: builds the input from the key states and mouse
   /// counts since the last tick, then ticks the session.
   ///
-  /// A paused session returns `Ok` without ticking (R71). After the
-  /// tick the chat ages, the held item is tracked, and the loading and
-  /// death screens follow the player.
+  /// A paused session returns `Ok` without ticking (R71). The session
+  /// ticks under the chunk budget of `set_chunk_budget`, or under none
+  /// while the loading screen is up (lag stage 24). After the tick the
+  /// chat ages, the held item is tracked, and the loading and death
+  /// screens follow the player.
   ///
   /// # Errors
   ///
@@ -398,9 +479,15 @@ impl Game {
       Some(session) if session.paused => return Ok(()),
       Some(session) => session.world.game_time,
     };
+    let input_started = Instant::now();
     let input = self.player_input(now);
+    let input_time = input_started.elapsed();
+    let chunk_budget = self.session_chunk_budget();
     let session = self.session.as_mut().ok_or(GameError::NoSession)?;
-    let lines = session.tick(&input)?;
+    session.chunk_budget = chunk_budget;
+    let lines = session.tick_with_input_time(&input, input_time)?;
+    self.note_slow_tick();
+    self.note_use(&input);
     for line in lines {
       self.chat.push_line(line, true);
     }
@@ -408,6 +495,76 @@ impl Game {
     self.pressed.clear();
     self.track_held_item();
     self.sync_screens()
+  }
+
+  /// Records the render time and the whole frame time of a frame that the
+  /// app has drawn (stage 10a). The app calls it once per frame, after
+  /// `frame`, so the figures in a summary are those of the frames before
+  /// it.
+  pub fn record_frame_times(&mut self, render: Duration, frame: Duration) {
+    self.perf.record(Phase::FrameRender, render);
+    self.perf.record(Phase::FrameTotal, frame);
+  }
+
+  /// Records the parts of a frame that drew a world (stage 10b): the
+  /// world, the entities, the main thread's mesh build, and the number of
+  /// chunk section meshes the workers finished. The app calls it only for
+  /// a frame that drew the world, so the loading screen adds no zeros.
+  ///
+  /// `counts` are the draw, section, and mesh counts of the same frame
+  /// (stage 13). The draws, sections, and culled sections add to the span,
+  /// and the meshes held are kept as the last value seen.
+  pub fn record_world_times(
+    &mut self,
+    world: Duration,
+    entities: Duration,
+    mesh_build: Duration,
+    meshes_built: u64,
+    counts: WorldCounts,
+  ) {
+    self.perf.record(Phase::RenderWorld, world);
+    self.perf.record(Phase::RenderEntities, entities);
+    self.perf.record(Phase::MeshBuild, mesh_build);
+    self.perf.add(Counter::MeshBuilds, meshes_built);
+    self.perf.add(Counter::RenderDraws, u64::from(counts.draws));
+    self.perf.add(Counter::SectionsDrawn, u64::from(counts.sections));
+    self.perf.add(Counter::SectionsCulled, u64::from(counts.culled));
+    self.meshes_held = counts.meshes_held;
+  }
+
+  /// Records the steps inside the world's drawing of a frame (lag stage
+  /// 17): the upload of the batches, the submit of the render pass, the
+  /// readback of the colour, and the first-person hand. The app calls it
+  /// with `record_world_times`, for a frame that drew the world.
+  pub fn record_world_parts(
+    &mut self,
+    upload: Duration,
+    submit: Duration,
+    readback: Duration,
+    hand: Duration,
+  ) {
+    self.perf.record(Phase::RenderUpload, upload);
+    self.perf.record(Phase::RenderSubmit, submit);
+    self.perf.record(Phase::RenderReadback, readback);
+    self.perf.record(Phase::RenderHand, hand);
+  }
+
+  /// Records the scaling of a frame into the window and its present (lag
+  /// stage 17), which the loading screen also does.
+  pub fn record_present_time(&mut self, present: Duration) {
+    self.perf.record(Phase::Present, present);
+  }
+
+  /// Records the HUD and GUI painting of a frame (stage 10b), which the
+  /// loading screen also does.
+  pub fn record_hud_time(&mut self, hud: Duration) {
+    self.perf.record(Phase::RenderHud, hud);
+  }
+
+  /// Sets the GPU that the lag log header names (stage 10b). The app
+  /// calls it once the renderer starts; `None` means the CPU draws.
+  pub fn set_gpu_label(&mut self, label: Option<String>) {
+    self.gpu_label = label;
   }
 
   /// The fraction of the next tick that has passed at `now`, in 0 to 1.
@@ -504,15 +661,18 @@ impl Game {
         scroll,
       } => {
         let rows: Vec<Vec<String>> = self
-          .filtered_worlds(search)
+          .filtered_worlds(search.text())
           .iter()
           .map(|world| vec![world.name.clone(), world.folder.clone()])
           .collect();
         layout.select_world(search, *selected, *scroll, &rows)
       }
-      Screen::CreateWorld { options, tab } => {
-        layout.create_world(options, *tab)
-      }
+      Screen::CreateWorld {
+        options,
+        tab,
+        name,
+        seed,
+      } => layout.create_world(options, *tab, name, seed),
       Screen::EditWorld { name, .. } => layout.edit_world(name),
       Screen::ConfirmDelete { folder } => layout.confirm_delete(folder),
       Screen::Loading { status, progress } => {
@@ -551,9 +711,10 @@ impl Game {
         layout.chat(
           &self.chat.input(),
           self.chat.cursor(),
+          self.chat.selection(),
           &history,
           &suggestions,
-          self.chat.highlight(),
+          self.chat.highlight_in(suggestions.len()),
         )
       }
       Screen::Container => {
@@ -572,6 +733,10 @@ impl Game {
           &session.block_entities,
           self.content,
         )
+      }
+      Screen::SignEdit { pos, side, line } => {
+        let lines = self.sign_lines(*pos, *side);
+        layout.sign_edit(&lines, *line)
       }
       Screen::ConfirmQuit => layout.confirm_quit(),
       Screen::NewerWorld { folder } => layout.newer_world(folder),
@@ -878,6 +1043,33 @@ impl Game {
     self.terrain_built = built;
   }
 
+  /// Sets the wall time that the main-thread chunk work of one tick may
+  /// take during play, or `None` for no limit (lag stage 24).
+  ///
+  /// `None` is the default, with which every tick does all the chunk work
+  /// that is ready, as the headless modes need. The window sets a limit,
+  /// so that the chunks of a border crossing are spread over several
+  /// ticks. The loading screen always runs without a limit.
+  pub fn set_chunk_budget(&mut self, budget: Option<Duration>) {
+    self.chunk_budget = budget;
+  }
+
+  /// The chunk budget that the session's next tick runs under (lag stage
+  /// 24): none while the loading screen is anywhere on the screen stack,
+  /// since the player waits for the terrain then, and the budget of
+  /// `set_chunk_budget` otherwise.
+  fn session_chunk_budget(&self) -> Option<Duration> {
+    let loading = self
+      .screens
+      .iter()
+      .any(|screen| matches!(screen, Screen::Loading { .. }));
+    if loading {
+      None
+    } else {
+      self.chunk_budget
+    }
+  }
+
   /// Whether the cursor is captured for looking around: a world is open
   /// and no menu is.
   pub fn mouse_grabbed(&self) -> bool {
@@ -935,6 +1127,8 @@ impl Game {
     let mut session =
       Session::create(save, level, self.content, threads, audio)?;
     session.render_distance = self.settings.render_distance;
+    session.simulation_distance = self.settings.simulation_distance;
+    self.start_perf_log(&session);
     self.session = Some(session);
     self.session_serial += 1;
     self.seen_travels = 0;
@@ -945,6 +1139,132 @@ impl Game {
       progress: 0.0,
     });
     self.sync_pause()
+  }
+
+  /// Opens the lag log at the first world open of the run, and writes its
+  /// header from the settings of that world (stage 10a).
+  ///
+  /// `HAIKU_PERF=off` opens no file. A failure is reported once, and the
+  /// run goes on without the log.
+  fn start_perf_log(&mut self, session: &Session) {
+    if self.perf_started {
+      return;
+    }
+    self.perf_started = true;
+    let value = std::env::var(ENV_VAR).ok();
+    if !PerfLog::env_allows(value.as_deref()) {
+      return;
+    }
+    let difficulty = format!("{:?}", session.world.difficulty);
+    let build = VersionInfo::CURRENT.name;
+    let opened = PerfLog::open(&self.config.game_dir, build);
+    let gpu = self.gpu_label.as_deref();
+    let meshes_held = self.meshes_held;
+    let opened = opened.and_then(|mut log| {
+      log.write_header(
+        session.render_distance,
+        session.simulation_distance,
+        &difficulty,
+        gpu,
+        meshes_held,
+      )?;
+      Ok(log)
+    });
+    match opened {
+      Ok(log) => {
+        eprintln!("haiku_craft: lag log at {}", log.path().display());
+        self.perf_log = Some(log);
+        self.perf_summary_at = Instant::now();
+        // The frames drawn before the log opened belong to no summary.
+        self.perf.take_interval();
+      }
+      Err(source) => self.perf_failed(source),
+    }
+  }
+
+  /// Writes a `SUMMARY` and a `COUNTS` line when one is due, and takes the
+  /// span that they cover (stage 10a). Nothing happens without a log.
+  fn write_perf_summary(&mut self, now: Instant) {
+    let due = now.saturating_duration_since(self.perf_summary_at);
+    if self.perf_log.is_none() || due < SUMMARY_INTERVAL {
+      return;
+    }
+    self.perf_summary_at = now;
+    let mut interval = self.perf.take_interval();
+    let counts = match self.session.as_mut() {
+      Some(session) => {
+        interval.absorb(&session.take_perf_interval());
+        session.count_snapshot()
+      }
+      None => Counts::default(),
+    };
+    let at_secs = now.saturating_duration_since(self.started).as_secs_f64();
+    let Some(log) = self.perf_log.as_mut() else {
+      return;
+    };
+    let result = log.write_summary(at_secs, &interval, &counts);
+    if let Err(source) = result {
+      self.perf_failed(source);
+    }
+  }
+
+  /// Writes a `SLOW_TICK` line when the last tick of the open session was
+  /// lagged (stage 10a). Nothing happens without a log.
+  fn note_slow_tick(&mut self) {
+    let Some(session) = self.session.as_ref() else {
+      return;
+    };
+    let perf = session.perf();
+    if !perf.last_lagged() || self.perf_log.is_none() {
+      return;
+    }
+    let breakdown = perf.last_breakdown();
+    let total_ms = perf.last_total().as_secs_f64() * 1000.0;
+    let tick = session.stats().ticks();
+    let at_secs = self.started.elapsed().as_secs_f64();
+    let Some(log) = self.perf_log.as_mut() else {
+      return;
+    };
+    let result = log.write_slow_tick(at_secs, tick, total_ms, &breakdown);
+    if let Err(source) = result {
+      self.perf_failed(source);
+    }
+  }
+
+  /// Writes a `USE` line when the use button, the eating state, or the
+  /// screens changed, or every 20 ticks while the button is held (stage
+  /// 13). The values are read from the open session after the tick ran,
+  /// and `held_use` and `pressed_use` are those of the tick's input.
+  /// Nothing happens without a log.
+  fn note_use(&mut self, input: &PlayerInput) {
+    if self.perf_log.is_none() {
+      return;
+    }
+    let Some(session) = self.session.as_ref() else {
+      return;
+    };
+    let open = self.screens.len();
+    let sample = UseSample::read(session, self.content, input, open);
+    let Some(edge) = self.use_trace.observe(&sample, Instant::now()) else {
+      return;
+    };
+    let at_secs = self.started.elapsed().as_secs_f64();
+    let Some(log) = self.perf_log.as_mut() else {
+      return;
+    };
+    let result = log.write_use(at_secs, edge, &sample);
+    if let Err(source) = result {
+      self.perf_failed(source);
+    }
+  }
+
+  /// Reports a lag log failure on stderr and once in chat, then drops the
+  /// log, so that the run goes on without it (stage 10a).
+  fn perf_failed(&mut self, source: std::io::Error) {
+    self.perf_log = None;
+    let text = format!("lag log failed: {source}; the game runs without it");
+    eprintln!("haiku_craft: {text}");
+    self.system_message(text);
   }
 
   /// Pushes a screen on top of the stack.
@@ -996,12 +1316,14 @@ impl Game {
   /// opens and closes with the death.
   fn sync_screens(&mut self) -> Result<(), GameError> {
     self.sync_travel();
+    self.sync_sign();
     let Some(session) = self.session.as_ref() else {
       return Ok(());
     };
     let spawned = session.spawn_ready();
     let dead = session.player.dead;
     let menu_open = session.player.menu.is_some();
+    let sign_open = session.player.sign_edit;
     let death = Screen::Death {
       score: session.player.score,
       ticks_dead: session.player.death_ticks,
@@ -1053,6 +1375,26 @@ impl Game {
     if !menu_open && matches!(self.screens.last(), Some(Screen::Container)) {
       self.screens.pop();
     }
+    match sign_open {
+      Some((pos, side)) => {
+        let sign_showing = self
+          .screens
+          .iter()
+          .any(|s| matches!(s, Screen::SignEdit { .. }));
+        if !sign_showing {
+          self.screens.push(Screen::SignEdit {
+            pos,
+            side,
+            line: 0,
+          });
+        }
+      }
+      None => {
+        if matches!(self.screens.last(), Some(Screen::SignEdit { .. })) {
+          self.screens.pop();
+        }
+      }
+    }
     self.sync_pause()
   }
 
@@ -1069,7 +1411,9 @@ impl Game {
     }
     self.seen_travels = travels;
     self.session_serial += 1;
-    self.screens.retain(|s| !matches!(s, Screen::Container));
+    self
+      .screens
+      .retain(|s| !matches!(s, Screen::Container | Screen::SignEdit { .. }));
     let loading =
       matches!(self.screens.last(), Some(Screen::Loading { .. }));
     if !loading {
@@ -1120,6 +1464,7 @@ impl Game {
       attack: pressed(Action::Attack),
       mine: held(Action::Attack),
       use_item: pressed(Action::UseItem),
+      use_held: held(Action::UseItem),
       pick_block: pressed(Action::PickBlock),
       hotbar: self.pressed.iter().find_map(|a| a.hotbar_slot()),
       drop: pressed(Action::DropItem).then_some(false),
@@ -1305,16 +1650,14 @@ impl Game {
     match top {
       Screen::Chat => return self.chat_key(key),
       Screen::Container => return self.container_key(key),
+      Screen::SignEdit { .. } => return self.sign_key(key),
       _ => {}
+    }
+    if self.top_text().is_some() && self.menu_text_key(key) {
+      return Ok(());
     }
     if key == Key::Escape {
       return self.escape();
-    }
-    if key == Key::Backspace {
-      self.edit_top_text(|text| {
-        text.pop();
-      });
-      return Ok(());
     }
     if key == Key::MouseLeft && !repeat {
       return self.click();
@@ -1338,6 +1681,7 @@ impl Game {
       Some(Screen::Death { .. }) | Some(Screen::Loading { .. }) => Ok(()),
       Some(Screen::Container) => self.close_container(),
       Some(Screen::Chat) => self.close_chat(),
+      Some(Screen::SignEdit { .. }) => self.close_sign(),
       Some(_) => self.pop(),
     }
   }
@@ -1348,16 +1692,134 @@ impl Game {
     match key {
       Key::Enter => self.submit_chat(),
       Key::Escape => self.close_chat(),
+      Key::C | Key::X | Key::V if self.control_down => {
+        self.clipboard_key(key);
+        Ok(())
+      }
       _ => {
         let texts: Vec<String> = self
           .chat_suggestions()
           .into_iter()
           .map(|(text, _)| text)
           .collect();
-        self.chat.key(key, &texts);
+        let mods = self.modifiers();
+        self.chat.key_with(key, mods, &texts);
         Ok(())
       }
     }
+  }
+
+  /// The modifier keys held now, for the edit boxes (issue cua).
+  fn modifiers(&self) -> Modifiers {
+    Modifiers::new(self.shift_down, self.control_down)
+  }
+
+  /// The edit box of the menu on top, for the three menus that type text:
+  /// the world search, the world name, and the Create World name or seed
+  /// (the tab shown picks one). `None` for any other screen.
+  fn top_text(&self) -> Option<&TextEdit> {
+    match self.screens.last()? {
+      Screen::SelectWorld { search, .. } => Some(search),
+      Screen::EditWorld { name, .. } => Some(name),
+      Screen::CreateWorld {
+        name, seed, tab, ..
+      } => Some(if *tab == 0 { name } else { seed }),
+      _ => None,
+    }
+  }
+
+  /// The edit box of the menu on top, mutably. See `top_text`.
+  fn top_text_mut(&mut self) -> Option<&mut TextEdit> {
+    match self.screens.last_mut()? {
+      Screen::SelectWorld { search, .. } => Some(search),
+      Screen::EditWorld { name, .. } => Some(name),
+      Screen::CreateWorld {
+        name, seed, tab, ..
+      } => Some(if *tab == 0 { name } else { seed }),
+      _ => None,
+    }
+  }
+
+  /// Applies a key to the edit box of the menu on top, with the CUA keys
+  /// (issue cua). Copy, cut and paste go to the clipboard. Returns false
+  /// when the key is not one of the box's keys.
+  fn menu_text_key(&mut self, key: Key) -> bool {
+    let mods = self.modifiers();
+    if mods.control && matches!(key, Key::C | Key::X | Key::V) {
+      self.clipboard_key(key);
+      return true;
+    }
+    let Some(edit) = self.top_text_mut() else {
+      return false;
+    };
+    let before = edit.text().to_string();
+    if !edit.key(key, mods) {
+      return false;
+    }
+    if edit.text() != before {
+      self.clear_selection();
+    }
+    true
+  }
+
+  /// Copy, cut or paste on the text box of the chat or of the menu on top,
+  /// through the game's clipboard (issue cua). A clipboard that fails
+  /// shows its reason as a notice, and the text box keeps its text.
+  fn clipboard_key(&mut self, key: Key) {
+    let chat = matches!(self.screens.last(), Some(Screen::Chat));
+    match key {
+      Key::C => {
+        let text = if chat {
+          self.chat.copy()
+        } else {
+          self.top_text().and_then(TextEdit::copy)
+        };
+        if let Some(text) = text {
+          self.write_clipboard(&text);
+        }
+      }
+      Key::X => {
+        let text = if chat {
+          self.chat.cut()
+        } else {
+          self.top_text_mut().and_then(TextEdit::cut)
+        };
+        if let Some(text) = text {
+          self.write_clipboard(&text);
+        }
+        if !chat {
+          self.clear_selection();
+        }
+      }
+      Key::V => match self.clipboard.read() {
+        Ok(text) => {
+          if chat {
+            self.chat.paste(&text);
+          } else {
+            if let Some(edit) = self.top_text_mut() {
+              edit.paste(&text);
+            }
+            self.clear_selection();
+          }
+        }
+        Err(reason) => self.notice = Some(format!("clipboard: {reason}")),
+      },
+      _ => {}
+    }
+  }
+
+  /// Puts `text` on the game's clipboard, or shows why it could not.
+  fn write_clipboard(&mut self, text: &str) {
+    if let Err(reason) = self.clipboard.write(text) {
+      self.notice = Some(format!("clipboard: {reason}"));
+    }
+  }
+
+  /// Replaces the game's clipboard with `clipboard`, for the app to give
+  /// the system clipboard (issue cua). A game without one keeps the memory
+  /// clipboard.
+  pub fn set_clipboard(&mut self, clipboard: Box<dyn Clipboard>) {
+    self.clipboard = clipboard;
   }
 
   /// Sends the chat line: a command runs, a message is added to the
@@ -1381,6 +1843,106 @@ impl Game {
   /// Closes the chat and drops the unsent line.
   fn close_chat(&mut self) -> Result<(), GameError> {
     self.chat.close();
+    self.pop()
+  }
+
+  /// Clears the sign being edited once its text is gone or the player is
+  /// dead, so that no sign screen outlives its sign (R424).
+  fn sync_sign(&mut self) {
+    let Some(session) = self.session.as_mut() else {
+      return;
+    };
+    let Some((pos, _)) = session.player.sign_edit else {
+      return;
+    };
+    let kept =
+      matches!(session.block_entities.get(pos), Some(BlockEntity::Sign(_)));
+    if !kept || session.player.dead {
+      session.player.sign_edit = None;
+    }
+  }
+
+  /// The four lines of `side` of the sign at `pos`, from the top down.
+  ///
+  /// # Panics
+  ///
+  /// When no world runs, or the sign at `pos` holds no sign text, which
+  /// `sync_sign` keeps from happening while the screen is open (R424).
+  fn sign_lines(&self, pos: BlockPos, side: SignSide) -> Vec<String> {
+    let session = self
+      .session
+      .as_ref()
+      .expect("the sign screen opens only in a world");
+    match session.block_entities.get(pos) {
+      Some(BlockEntity::Sign(text)) => text.lines(side).to_vec(),
+      other => panic!("the sign screen at {pos:?} found {other:?}"),
+    }
+  }
+
+  /// Handles a key in the sign screen (12.6.2; R424): Enter and Down move
+  /// to the next line, Up to the one above, both stopping at the ends
+  /// (APPROX: the spec gives no wrap). Backspace erases a character, and
+  /// Escape closes the screen, keeping the text.
+  fn sign_key(&mut self, key: Key) -> Result<(), GameError> {
+    match key {
+      Key::Escape => return self.close_sign(),
+      Key::Enter | Key::Down => self.move_sign_line(1),
+      Key::Up => self.move_sign_line(-1),
+      Key::Backspace => self.sign_erase(),
+      _ => {}
+    }
+    Ok(())
+  }
+
+  /// Moves the caret of the sign screen by `step` lines, clamped to the
+  /// four lines of the sign.
+  fn move_sign_line(&mut self, step: i32) {
+    if let Some(Screen::SignEdit { line, .. }) = self.screens.last_mut() {
+      let next = i64::try_from(*line).expect("a line index is small")
+        + i64::from(step);
+      *line = next.clamp(0, (SIGN_LINES - 1) as i64) as usize;
+    }
+  }
+
+  /// Types `c` on the caret line of the sign screen. The character is
+  /// refused when the line would pass 90 units (L5639; R424).
+  fn sign_type(&mut self, c: char) {
+    let Some(Screen::SignEdit { pos, side, line }) =
+      self.screens.last().cloned()
+    else {
+      return;
+    };
+    let Some(session) = self.session.as_mut() else {
+      return;
+    };
+    let entity = session.block_entities.get_mut(pos);
+    if let Some(BlockEntity::Sign(text)) = entity {
+      text.push_char(side, line, c);
+    }
+  }
+
+  /// Erases the last character of the caret line of the sign screen.
+  fn sign_erase(&mut self) {
+    let Some(Screen::SignEdit { pos, side, line }) =
+      self.screens.last().cloned()
+    else {
+      return;
+    };
+    let Some(session) = self.session.as_mut() else {
+      return;
+    };
+    let entity = session.block_entities.get_mut(pos);
+    if let Some(BlockEntity::Sign(text)) = entity {
+      text.pop_char(side, line);
+    }
+  }
+
+  /// Closes the sign screen. The text is already in the sign, so closing
+  /// keeps it (R424).
+  fn close_sign(&mut self) -> Result<(), GameError> {
+    if let Some(session) = self.session.as_mut() {
+      session.player.sign_edit = None;
+    }
     self.pop()
   }
 
@@ -1454,7 +2016,22 @@ impl Game {
       return self.attempt(result);
     }
     if let Some(index) = frame.row_at(x, y) {
-      return self.pick_world(index);
+      // A second click on the same row inside the window opens the world,
+      // as the Play button does (issue select_world).
+      let now = Instant::now();
+      let double = double_click(self.last_world_click, index, now);
+      self.last_world_click = Some((index, now));
+      self.pick_world(index)?;
+      if double {
+        self.last_world_click = None;
+        if let Some(top @ Screen::SelectWorld { .. }) =
+          self.screens.last().cloned()
+        {
+          let result = self.press_button(top, 0);
+          return self.attempt(result);
+        }
+      }
+      return Ok(());
     }
     if let Some((index, fraction)) = frame.slider_at(x, y) {
       return self.slide(&top, index, fraction);
@@ -1498,18 +2075,19 @@ impl Game {
       Screen::SelectWorld {
         search, selected, ..
       } => {
-        let chosen = selected
-          .and_then(|row| self.filtered_worlds(&search).get(row).cloned());
+        let chosen = selected.and_then(|row| {
+          self.filtered_worlds(search.text()).get(row).cloned()
+        });
         let chosen = chosen.map(|world| (world.folder, world.name));
         match (index, chosen) {
           (0, Some((folder, _))) => self.open_world(&folder),
-          (1, _) => self.push(Screen::CreateWorld {
-            options: CreateWorldOptions::defaults(),
-            tab: 0,
-          }),
-          (2, Some((folder, name))) => {
-            self.push(Screen::EditWorld { folder, name })
+          (1, _) => {
+            self.push(create_world_screen(CreateWorldOptions::defaults()))
           }
+          (2, Some((folder, name))) => self.push(Screen::EditWorld {
+            folder,
+            name: TextEdit::new(&name, MAX_FIELD_CHARS),
+          }),
           (3, Some((folder, _))) => {
             self.push(Screen::ConfirmDelete { folder })
           }
@@ -1517,12 +2095,20 @@ impl Game {
           _ => Ok(()),
         }
       }
-      Screen::CreateWorld { options, tab } => {
+      Screen::CreateWorld {
+        mut options,
+        tab,
+        name,
+        seed,
+      } => {
+        // The boxes hold the text typed; the options take it for creation.
+        options.name = name.text().to_string();
+        options.seed_text = seed.text().to_string();
         self.press_create(options, tab, index)
       }
       Screen::EditWorld { folder, name } => match index {
         0 => {
-          let result = self.rename_world(&folder, &name);
+          let result = self.rename_world(&folder, name.text());
           self.attempt(result)?;
           self.pop()
         }
@@ -1623,6 +2209,10 @@ impl Game {
         }
         _ => self.save_and_quit(),
       },
+      Screen::SignEdit { .. } => match index {
+        0 => self.close_sign(),
+        _ => Ok(()),
+      },
       Screen::Chat | Screen::Container | Screen::Loading { .. } => Ok(()),
     }
   }
@@ -1674,12 +2264,25 @@ impl Game {
             MIN_FOV + fraction * (MAX_FOV - MIN_FOV);
         }
         1 => {
+          self.settings.fov_effects = fov_effects_from_fraction(fraction);
+        }
+        2 => {
           let span = (MAX_RENDER_DISTANCE - MIN_RENDER_DISTANCE) as f32;
           let distance =
             MIN_RENDER_DISTANCE + (fraction * span).round() as u32;
           self.settings.render_distance = distance;
           if let Some(session) = self.session.as_mut() {
             session.render_distance = distance;
+          }
+        }
+        3 => {
+          let span =
+            (MAX_SIMULATION_DISTANCE - MIN_SIMULATION_DISTANCE) as f32;
+          let distance =
+            MIN_SIMULATION_DISTANCE + (fraction * span).round() as u32;
+          self.settings.simulation_distance = distance;
+          if let Some(session) = self.session.as_mut() {
+            session.simulation_distance = distance;
           }
         }
         _ => {
@@ -1766,31 +2369,14 @@ impl Game {
       Some(Screen::Chat) => {
         self.chat.insert_char(c);
       }
+      Some(Screen::SignEdit { .. }) => self.sign_type(c),
       Some(Screen::SelectWorld { .. })
       | Some(Screen::EditWorld { .. })
       | Some(Screen::CreateWorld { .. }) => {
-        self.edit_top_text(|text| text.push(c));
-      }
-      _ => {}
-    }
-  }
-
-  /// Applies `edit` to the text field of the menu on top, if it has one.
-  fn edit_top_text(&mut self, edit: impl FnOnce(&mut String)) {
-    match self.screens.last_mut() {
-      Some(Screen::SelectWorld {
-        search, selected, ..
-      }) => {
-        edit(search);
-        *selected = None;
-      }
-      Some(Screen::EditWorld { name, .. }) => edit(name),
-      Some(Screen::CreateWorld { options, tab }) => {
-        if *tab == 0 {
-          edit(&mut options.name);
-        } else {
-          edit(&mut options.seed_text);
+        if let Some(edit) = self.top_text_mut() {
+          edit.type_char(c);
         }
+        self.clear_selection();
       }
       _ => {}
     }
@@ -1806,9 +2392,11 @@ impl Game {
     if rest.contains(' ') {
       return Vec::new();
     }
+    // Case-insensitive, as the parser is (issue case_insensitive_commands).
+    let typed = rest.to_ascii_lowercase();
     COMMAND_NAMES
       .iter()
-      .filter(|name| name.starts_with(rest))
+      .filter(|name| name.starts_with(typed.as_str()))
       .map(|name| (format!("/{name} "), SUGGESTION_RGB))
       .collect()
   }
@@ -1817,7 +2405,7 @@ impl Game {
   fn open_select_world(&mut self) -> Result<(), GameError> {
     self.refresh_worlds()?;
     self.push(Screen::SelectWorld {
-      search: String::new(),
+      search: TextEdit::new("", MAX_FIELD_CHARS),
       selected: None,
       scroll: 0,
     })
@@ -2093,6 +2681,34 @@ fn double_tap(last: &mut Option<u64>, now: u64) -> bool {
   }
 }
 
+/// The Create World screen for `options`, on the Game tab, with its two
+/// boxes holding the name and the seed (issue cua).
+fn create_world_screen(options: CreateWorldOptions) -> Screen {
+  Screen::CreateWorld {
+    name: TextEdit::new(&options.name, MAX_FIELD_CHARS),
+    seed: TextEdit::new(&options.seed_text, MAX_FIELD_CHARS),
+    options,
+    tab: 0,
+  }
+}
+
+/// Whether a click on world row `index` at `now` completes a double
+/// click: the last click was on the same row, no more than
+/// WORLD_DOUBLE_CLICK before. A click on another row, or the first
+/// click, does not.
+fn double_click(
+  last: Option<(usize, Instant)>,
+  index: usize,
+  now: Instant,
+) -> bool {
+  match last {
+    Some((row, at)) => {
+      row == index && now.saturating_duration_since(at) <= WORLD_DOUBLE_CLICK
+    }
+    None => false,
+  }
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -2100,6 +2716,17 @@ fn double_tap(last: &mut Option<u64>, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn issue_select_world_a_second_click_on_the_same_row_is_a_double_click() {
+    let first = Instant::now();
+    let soon = first + Duration::from_millis(300);
+    assert!(double_click(Some((2, first)), 2, soon));
+    assert!(!double_click(Some((2, first)), 3, soon), "another row");
+    assert!(!double_click(None, 2, soon), "the first click");
+    let late = first + Duration::from_millis(900);
+    assert!(!double_click(Some((2, first)), 2, late), "too slow");
+  }
 
   #[test]
   fn two_presses_inside_the_window_are_a_double_tap() {
@@ -2154,5 +2781,101 @@ mod tests {
     assert_eq!(tps_of(0.0), 20.0);
     assert_eq!(tps_of(100.0), 10.0);
     assert_eq!(tps_of(10.0), 20.0);
+  }
+
+  /// A new scratch folder for the slider test, emptied first.
+  fn slider_scratch() -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_slider_{}", std::process::id()));
+    if dir.exists() {
+      std::fs::remove_dir_all(&dir).expect("the old scratch dir goes");
+    }
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+  }
+
+  /// A new scratch folder for a chunk budget test, emptied first.
+  fn budget_scratch(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_game_budget_{tag}_{}", std::process::id()));
+    if dir.exists() {
+      std::fs::remove_dir_all(&dir).expect("the old scratch dir goes");
+    }
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+  }
+
+  /// A loading screen, as `open_session` pushes it.
+  fn loading_screen() -> Screen {
+    Screen::Loading {
+      status: LOADING_TERRAIN.to_string(),
+      progress: 0.0,
+    }
+  }
+
+  #[test]
+  fn stage_24_the_chunk_budget_is_none_by_default_and_while_loading() {
+    let config = GameConfig::in_game_dir(budget_scratch("rule"), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
+    assert_eq!(game.session_chunk_budget(), None, "no budget is set");
+    let budget = Some(Duration::from_millis(4));
+    game.set_chunk_budget(budget);
+    assert_eq!(game.session_chunk_budget(), budget, "the title screen");
+    game.screens.clear();
+    assert_eq!(game.session_chunk_budget(), budget, "in the world");
+    game.screens.push(loading_screen());
+    assert_eq!(game.session_chunk_budget(), None, "the loading screen");
+    // A death screen can lie on top of the loading screen.
+    game.screens.push(Screen::Death {
+      score: 0,
+      ticks_dead: 0,
+      message: String::new(),
+    });
+    assert_eq!(game.session_chunk_budget(), None, "still loading below");
+    game.screens.clear();
+    game.set_chunk_budget(None);
+    assert_eq!(game.session_chunk_budget(), None, "the budget is cleared");
+  }
+
+  #[test]
+  fn stage_24_a_tick_hands_the_session_its_chunk_budget() {
+    let config = GameConfig::in_game_dir(budget_scratch("tick"), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
+    game.settings.render_distance = MIN_RENDER_DISTANCE;
+    game.settings.simulation_distance = MIN_SIMULATION_DISTANCE;
+    let budget = Some(Duration::from_millis(4));
+    game.set_chunk_budget(budget);
+    let mut options = CreateWorldOptions::defaults();
+    options.seed_text = "haiku".to_string();
+    game.create_world(options).expect("world created");
+    let top = game.screens.last();
+    let loading = matches!(top, Some(Screen::Loading { .. }));
+    assert!(loading, "a new world opens behind the loading screen");
+    game.tick().expect("the game ticks");
+    let session = game.session().expect("a world is open");
+    assert_eq!(session.chunk_budget, None, "no limit while loading");
+    // The terrain cannot be ready after one tick, so the loading screen
+    // is taken down by hand to see a tick of play.
+    game.screens.clear();
+    game.tick().expect("the game ticks");
+    let session = game.session().expect("a world is open");
+    assert_eq!(session.chunk_budget, budget, "the limit of play");
+  }
+
+  #[test]
+  fn issue_simulation_distance_slider_sets_settings_and_session() {
+    let config = GameConfig::in_game_dir(slider_scratch(), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
+    let mut options = CreateWorldOptions::defaults();
+    options.seed_text = "haiku".to_string();
+    game.create_world(options).expect("world created");
+    game.slide(&Screen::Options, 3, 0.5).expect("the slider runs");
+    // Halfway from 2 to 32 is 2 + 15 = 17 chunks.
+    assert_eq!(game.settings.simulation_distance, 17);
+    let session = game.session().expect("a world is open");
+    assert_eq!(session.simulation_distance, 17);
   }
 }

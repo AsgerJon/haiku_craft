@@ -208,7 +208,14 @@ impl BlockSound {
       | BlockKind::CutCopperSlab(_)
       | BlockKind::ChiseledCopper(_)
       | BlockKind::LightningRod(_)
-      | BlockKind::CopperChest(_) => BlockSound::Copper,
+      | BlockKind::CopperChest(_)
+      // R420, APPROX: the copper doors and trapdoors take the copper group,
+      // as the other copper blocks do (the spec names no group, L6295). R423
+      // gives the waxed forms the same group (APPROX).
+      | BlockKind::CopperDoor(_)
+      | BlockKind::WaxedCopperDoor(_)
+      | BlockKind::CopperTrapdoor(_)
+      | BlockKind::WaxedCopperTrapdoor(_) => BlockSound::Copper,
       BlockKind::CopperGrate(_) | BlockKind::CopperBars(_) => {
         BlockSound::CopperGrate
       }

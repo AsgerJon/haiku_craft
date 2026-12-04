@@ -29,7 +29,7 @@ use haiku_world::{Chunk, Clock, Difficulty, GameRules, Weather};
 // --------------------------------------------------------------------------
 
 /// World data version (spec 11.1).
-const DATA_VERSION: u32 = 5023;
+const DATA_VERSION: u32 = 5024;
 
 /// Chunks per side of a region (spec 11.5.2).
 const REGION_SIDE: i32 = 32;
@@ -209,13 +209,13 @@ fn spec_11_1_stable_flag_is_true() {
 }
 
 #[test]
-fn spec_11_1_world_data_version_is_5023() {
+fn spec_11_1_world_data_version_is_5024() {
   let v = VersionEntry::current();
   assert_eq!(v.data_version, DATA_VERSION, "spec 11.1 data version");
 }
 
 #[test]
-fn spec_11_1_saved_headers_stamp_data_version_5023() {
+fn spec_11_1_saved_headers_stamp_data_version_5024() {
   for magic in [*b"HCLV", *b"HCPL", *b"HCRG"] {
     let h = FileHeader::current(magic);
     assert_eq!(h.magic, magic, "spec 11.1 header magic");
@@ -232,14 +232,14 @@ fn spec_11_1_judge_current_data_version_is_current() {
 #[test]
 fn spec_11_1_judge_lower_data_version_is_older() {
   let got = VersionCheck::judge(DATA_VERSION - 1, "main");
-  let ok = matches!(&got, VersionCheck::Older { data_version: 5022 });
+  let ok = matches!(&got, VersionCheck::Older { data_version: 5023 });
   assert!(ok, "spec 11.1 older world, got {:?}", got);
 }
 
 #[test]
 fn spec_11_1_judge_higher_data_version_is_newer() {
   let got = VersionCheck::judge(DATA_VERSION + 1, "main");
-  let ok = matches!(&got, VersionCheck::Newer { data_version: 5024 });
+  let ok = matches!(&got, VersionCheck::Newer { data_version: 5025 });
   assert!(ok, "spec 11.1 future world, got {:?}", got);
 }
 

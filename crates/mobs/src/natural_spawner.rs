@@ -4,15 +4,13 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use std::collections::HashSet;
+use std::f64::consts::TAU;
 
 use haiku_content::{
-  BiomeDef, BlockKind, Content, MobDef, MobKind, SpawnCategory, SpawnEntry,
-  SpawnRule, StateFlags,
+  Biome, BiomeDef, BlockKind, Content, FluidKind, MobDef, MobKind,
+  SpawnCategory, SpawnEntry, SpawnRule, StateFlags,
 };
-use haiku_core::{
-  BlockPos, ChunkPos, DimensionType, Rng, Vec3, CHUNK_WIDTH,
-};
+use haiku_core::{BlockPos, ChunkPos, Rng, Vec3, CHUNK_WIDTH};
 use haiku_player::Player;
 use haiku_world::{
   Difficulty, GameRuleKey, GameRuleValue, HeightmapKind, World,
@@ -26,9 +24,6 @@ use crate::summon_error::SummonError;
 // Constants
 // --------------------------------------------------------------------------
 
-/// Chunks in the 17 by 17 area the caps are scaled to (L3323, R49).
-const SPAWN_AREA_CHUNKS: u64 = 289;
-
 /// Packs tried per category in each chunk attempt (L3327).
 const PACKS_PER_ATTEMPT: u32 = 3;
 
@@ -39,12 +34,34 @@ const MAX_TRIES_PER_PACK: u32 = 4;
 /// (L3330).
 const TRY_OFFSET_MAX: i32 = 5;
 
-/// The squared distance, in blocks squared, that must be exceeded from a
-/// player and from the world spawn (L3331).
-const MIN_DISTANCE_SQ: i64 = 576;
+/// The squared distance, in blocks squared, that a passive mob must exceed
+/// from a player and from the world spawn (L3331). Passive categories keep
+/// this rule. Hostiles use the two hostile constants below.
+const PASSIVE_MIN_DISTANCE_SQ: i64 = 576;
 
-/// The default largest pack, in mobs (L3333).
+/// The squared distance, in blocks squared, that a hostile must exceed
+/// from the player: 24 blocks, so a hostile is never within 24 cells
+/// (Spec 3.1). It equals `PASSIVE_MIN_DISTANCE_SQ`, and replaces the
+/// earlier 32 block user rule.
+const HOSTILE_MIN_DISTANCE_SQ: i64 = 576;
+
+/// The greatest squared distance, in blocks squared, from the player to a
+/// hostile: 128 blocks (Spec 3.1). A hostile past it vanishes at once, so
+/// it is never placed past it.
+const HOSTILE_MAX_DISTANCE_SQ: i64 = 16384;
+
+/// The opacity of a block that lets no light through (Spec 1.7.1 (L293)).
+const FULL_OPACITY: u8 = 15;
+
+/// The largest pack of a zombie, skeleton or creeper, in mobs (Spec 3.1).
 const MAX_PACK_SIZE: u32 = 4;
+
+/// The largest pack of a wither skeleton, in mobs (Spec 3.1).
+const WITHER_PACK_SIZE: u32 = 5;
+
+/// The brightest light level at which a skeleton may spawn in a soul sand
+/// valley, 7 or less (Spec 6.2). No other monster gets this exception.
+const SOUL_SAND_SKELETON_LIGHT: u8 = 7;
 
 /// The sky roll is uniform from 0 to 31, so 32 sides (L3337).
 const SKY_ROLL_SIDES: u32 = 32;
@@ -56,6 +73,23 @@ const THUNDER_DARKENING: u8 = 10;
 
 /// Animals need a light above this level (L3339).
 const ANIMAL_LIGHT_ABOVE: u8 = 8;
+
+/// The nearest a reinforcement appears to the zombie that called it, in
+/// blocks, measured across the ground (Spec 5.6).
+const REINFORCE_MIN_DISTANCE: f64 = 7.0;
+
+/// The farthest a reinforcement appears from the zombie that called it, in
+/// blocks, measured across the ground (Spec 5.6).
+const REINFORCE_MAX_DISTANCE: f64 = 40.0;
+
+/// APPROX: the tries a reinforcement makes for a bearing and a distance
+/// before it gives up, since the spec gives no search count. Nothing
+/// appears when all of them fail (Spec 5.6).
+const REINFORCE_TRIES: u32 = 16;
+
+/// APPROX: the cells above and below the caller's feet that a reinforcement
+/// searches for a floor, since the spec gives no height search (Spec 5.6).
+const REINFORCE_HEIGHT_SPAN: i32 = 8;
 
 // --------------------------------------------------------------------------
 // Types
@@ -86,12 +120,12 @@ impl NaturalSpawner {
 
   /// Runs one tick of natural spawning over `spawnable` (L3323).
   ///
-  /// Monsters are attempted every tick and creatures once every 400
-  /// ticks (L3323), each only while the game rules allow it (L3466). A
-  /// category's budget is `cap() x spawnable.len() / 289` (R49) less the
-  /// mobs of that category already in `spawnable`. This is also the
-  /// per-player cap of L3323, since v1 has one player. Returns the number
-  /// of mobs spawned.
+  /// Each category is attempted at its `spawn_interval`: monsters every
+  /// tick and creatures once every 400 ticks (L3323), each only while the
+  /// game rules allow it (L3466). A category's budget is its full cap
+  /// (`category_cap`) less every loaded mob of that category in `s`,
+  /// wherever it stands (owner, 2026-12-03). Only the chunks of
+  /// `spawnable` hold spawn spots. Returns the number of mobs spawned.
   ///
   /// # Panics
   ///
@@ -104,15 +138,15 @@ impl NaturalSpawner {
     spawnable: &[ChunkPos],
     rng: &mut Rng,
   ) -> u32 {
-    let area = u64::try_from(spawnable.len()).expect("chunk count fits u64");
-    let set: HashSet<ChunkPos> = spawnable.iter().copied().collect();
     let mut spawned = 0;
-    for category in [SpawnCategory::Monster, SpawnCategory::Creature] {
+    // APPROX: all seven categories are attempted, so each cap binds once a
+    // mob of that category exists. The five new ones have no biome list.
+    for category in SpawnCategory::ALL {
       if !category_active(category, w) {
         continue;
       }
-      let cap = category_cap(category, area);
-      let mut budget = cap.saturating_sub(s.count_in(category, &set));
+      let cap = category_cap(category);
+      let mut budget = cap.saturating_sub(u64::from(s.count(category)));
       for chunk in spawnable {
         if budget == 0 {
           break;
@@ -200,9 +234,14 @@ fn rule_on(w: &World, key: GameRuleKey) -> bool {
   }
 }
 
-/// The mob budget of `category` over `area` chunks (L3323, R49).
-fn category_cap(category: SpawnCategory, area: u64) -> u64 {
-  u64::from(category.cap()) * area / SPAWN_AREA_CHUNKS
+/// The mob cap of `category` for the whole dimension (L3300).
+///
+/// This is the full `SpawnCategory::cap` value, with no scaling by the
+/// spawn area. It follows the owner's instruction of 2026-12-03, which
+/// counts the mobs of the whole dimension against the cap, wherever they
+/// stand.
+fn category_cap(category: SpawnCategory) -> u64 {
+  u64::from(category.cap())
 }
 
 /// One chunk attempt for `category`: up to three packs (L3327).
@@ -240,9 +279,9 @@ fn attempt_chunk(
 /// One pack of up to `MAX_PACK_SIZE` mobs from one weighted entry (L3330).
 ///
 /// The first try picks the entry, and its group roll caps the pack (L3332).
-/// Each later try moves the position first. A try spawns when it lies
-/// beyond 24 blocks from the player and the spawn (L3331) and the
-/// placement rule holds (L3333).
+/// Each later try moves the position first. A try spawns when it is in
+/// range (L3331: `far_enough` for hostiles, `passive_far_enough` for the
+/// rest) and the placement rule holds (L3333).
 fn spawn_pack(
   s: &mut EntityStore,
   w: &World,
@@ -267,7 +306,7 @@ fn spawn_pack(
     rng.range_i32(i32::from(entry.min_group), i32::from(entry.max_group)),
   )
   .expect("group sizes are not negative");
-  let limit = group.min(MAX_PACK_SIZE);
+  let limit = pack_limit(entry.mob, group);
   let player = BlockPos::containing(p.body.pos);
   let mut pos = start;
   let mut pack = 0;
@@ -278,7 +317,12 @@ fn spawn_pack(
     if attempt > 0 {
       pos = offset_try(pos, rng);
     }
-    if !far_enough(player, w.spawn, pos) {
+    let in_range = if category == SpawnCategory::Monster {
+      far_enough(player, pos)
+    } else {
+      passive_far_enough(player, w.spawn, pos)
+    };
+    if !in_range {
       continue;
     }
     let why = SpawnReason::Natural;
@@ -290,11 +334,44 @@ fn spawn_pack(
   pack
 }
 
-/// Whether `pos` is more than 24 blocks from the player and the spawn
-/// (L3331).
-fn far_enough(player: BlockPos, spawn: BlockPos, pos: BlockPos) -> bool {
-  player.distance_sq(pos) > MIN_DISTANCE_SQ
-    && spawn.distance_sq(pos) > MIN_DISTANCE_SQ
+/// The largest pack that a group roll of `group` makes for `kind`, in mobs
+/// (Spec 3.1): 5 for the wither skeleton, 4 for the rest.
+fn pack_limit(kind: MobKind, group: u32) -> u32 {
+  let cap = match kind {
+    MobKind::WitherSkeleton => WITHER_PACK_SIZE,
+    _ => MAX_PACK_SIZE,
+  };
+  group.min(cap)
+}
+
+/// Whether a hostile at `pos` is more than 24 blocks from the player
+/// (Spec 3.1). The test is Euclidean. A hostile is never within 24 cells,
+/// so a distance of exactly 24 is refused.
+///
+/// The player counts as the centre of its containing block, so the +0.5
+/// offsets of the two cell centres cancel and the squared distance is an
+/// integer (APPROX: the player's exact position is not used).
+fn clear_of_player(player: BlockPos, pos: BlockPos) -> bool {
+  player.distance_sq(pos) > HOSTILE_MIN_DISTANCE_SQ
+}
+
+/// Whether a hostile at `pos` may spawn for the player: more than 24 and
+/// at most 128 blocks from the player (Spec 3.1). A hostile past 128
+/// blocks would vanish at once, so it is not placed there.
+fn far_enough(player: BlockPos, pos: BlockPos) -> bool {
+  clear_of_player(player, pos)
+    && player.distance_sq(pos) <= HOSTILE_MAX_DISTANCE_SQ
+}
+
+/// Whether a passive mob at `pos` is more than 24 blocks from the player
+/// and the spawn (L3331). Passive categories keep this rule.
+fn passive_far_enough(
+  player: BlockPos,
+  spawn: BlockPos,
+  pos: BlockPos,
+) -> bool {
+  player.distance_sq(pos) > PASSIVE_MIN_DISTANCE_SQ
+    && spawn.distance_sq(pos) > PASSIVE_MIN_DISTANCE_SQ
 }
 
 /// Checks the placement rule at `at` and summons `mob` there if it holds.
@@ -323,6 +400,53 @@ fn place_and_summon(
   }
 }
 
+/// Calls one reinforcement zombie near `from`, the feet of the zombie that
+/// the player hit (Spec 5.6).
+///
+/// Each try picks a bearing and a distance from `REINFORCE_MIN_DISTANCE`
+/// to `REINFORCE_MAX_DISTANCE`, measured across the ground from cell
+/// centres. It then scans `REINFORCE_HEIGHT_SPAN` cells down and up for a
+/// spot where a zombie could ordinarily appear (`placement_ok`) and that
+/// is more than 24 blocks from `player` (Spec 3.1). A newcomer past 128
+/// blocks is left to the despawn rule. The first spot that holds gets the
+/// zombie. When no try finds one, nothing appears.
+pub(crate) fn reinforce(
+  s: &mut EntityStore,
+  w: &World,
+  from: Vec3,
+  player: BlockPos,
+  rng: &mut Rng,
+) {
+  for _ in 0..REINFORCE_TRIES {
+    let bearing = rng.next_f64() * TAU;
+    let reach = REINFORCE_MIN_DISTANCE
+      + rng.next_f64() * (REINFORCE_MAX_DISTANCE - REINFORCE_MIN_DISTANCE);
+    let x = from.x + bearing.cos() * reach;
+    let z = from.z + bearing.sin() * reach;
+    let column = BlockPos::containing(Vec3::new(x, from.y, z));
+    let dx = f64::from(column.x) + 0.5 - from.x;
+    let dz = f64::from(column.z) + 0.5 - from.z;
+    let across = (dx * dx + dz * dz).sqrt();
+    let band = REINFORCE_MIN_DISTANCE..=REINFORCE_MAX_DISTANCE;
+    if !band.contains(&across) {
+      continue;
+    }
+    for dy in -REINFORCE_HEIGHT_SPAN..=REINFORCE_HEIGHT_SPAN {
+      let at = BlockPos::new(column.x, column.y + dy, column.z);
+      if !w.dimension.heights.contains_y(at.y) {
+        continue;
+      }
+      if !clear_of_player(player, at) {
+        continue;
+      }
+      let why = SpawnReason::Reinforcement;
+      if place_and_summon(s, w, MobKind::Zombie, at, why, rng) {
+        return;
+      }
+    }
+  }
+}
+
 /// The placement rule of `def` at `at`: its floor and its light (L3343).
 fn placement_ok(
   w: &World,
@@ -334,15 +458,47 @@ fn placement_ok(
     return false;
   };
   match def.spawn_rule {
+    // Hostiles (Monster) need a solid, opaque floor and light 0 (user
+    // rules, which replace the floor and light tests of Spec 8.2.3 for
+    // them), and no water in the cells of their body (the owner's rule
+    // of R521). The other categories keep the SPAWNABLE_ON floor. No
+    // non-hostile mob uses these rules in the roster.
     SpawnRule::MonsterLight | SpawnRule::EnderLight => {
-      let flags = w.content().blocks.info(floor).flags;
-      let exempt = brightness_exempt(&w.dimension, def.spawn_rule);
-      flags.contains(StateFlags::SPAWNABLE_ON)
-        && monster_light(w, at, exempt, rng)
+      let info = w.content().blocks.info(floor);
+      if def.category == SpawnCategory::Monster {
+        let limit = monster_light_limit(w, at, def.kind);
+        hostile_biome_ok(w, at)
+          && hostile_floor(info.flags, info.opacity)
+          && out_of_water(w, def, at)
+          && monster_light(w, at, limit, rng)
+      } else {
+        info.flags.contains(StateFlags::SPAWNABLE_ON)
+          && monster_light(w, at, 0, rng)
+      }
     }
     SpawnRule::Animal => {
       let grass = w.content().blocks.kind_of(floor) == BlockKind::GrassBlock;
       grass && animal_light(w, at)
+    }
+    SpawnRule::WolfFloor => {
+      let kind = w.content().blocks.kind_of(floor);
+      wolf_floor(kind) && animal_light(w, at)
+    }
+    SpawnRule::RabbitFloor => {
+      let kind = w.content().blocks.kind_of(floor);
+      rabbit_floor(kind) && animal_light(w, at)
+    }
+    SpawnRule::FoxFloor => {
+      let kind = w.content().blocks.kind_of(floor);
+      fox_floor(kind) && animal_light(w, at)
+    }
+    SpawnRule::ArmadilloFloor => {
+      let kind = w.content().blocks.kind_of(floor);
+      armadillo_floor(kind) && animal_light(w, at)
+    }
+    SpawnRule::SandFloor => {
+      let kind = w.content().blocks.kind_of(floor);
+      sand_floor(kind) && animal_light(w, at)
     }
     // No biome list names such a mob (R430), so reaching this arm means
     // a spawn list was edited wrongly: fail loudly rather than refuse.
@@ -352,43 +508,76 @@ fn placement_ok(
   }
 }
 
-/// The monster light rule at `at` (Spec 1.7.2 (L298 to L300), R362).
+/// The floor test for a hostile (user rule, in place of SPAWNABLE_ON).
 ///
-/// `exempt` lifts the light-level-0 requirement (R393), see
-/// `brightness_exempt`.
+/// The top must be solid and opaque. `SOLID` holds `SPAWNABLE_ON` and
+/// `REDSTONE_CONDUCTOR`, so leaves and glass fail on it. `FULL_CUBE`
+/// fails slabs and other shaped blocks, and opacity must be
+/// `FULL_OPACITY`. APPROX: `FULL_CUBE` is read as the solid top face, as
+/// the spec names no test.
+fn hostile_floor(flags: StateFlags, opacity: u8) -> bool {
+  flags.contains(StateFlags::SOLID)
+    && flags.contains(StateFlags::FULL_CUBE)
+    && opacity == FULL_OPACITY
+}
+
+/// Whether no cell that the body of `def` fills at `at` holds water (the
+/// owner's rule, 2026-12-03: "mobs can't spawn in water, hostile mobs").
+///
+/// A mob appears in the middle of the cell `at`, and no mob is wider than
+/// a cell, so its body fills the cells from `at` up to its height, rounded
+/// up: two cells for a zombie, three for a wither skeleton. A cell holds
+/// water when it is a water block, flowing or still, or a waterlogged
+/// block. Lava is not named by the rule; a lava cell fails the light test
+/// already.
+fn out_of_water(w: &World, def: &MobDef, at: BlockPos) -> bool {
+  let cells = def.height.ceil().max(1.0) as i32;
+  (0..cells).all(|up| {
+    let fluid = w.fluid(at.add(0, up, 0));
+    !fluid.is_some_and(|f| f.kind == FluidKind::Water)
+  })
+}
+
+/// Whether a hostile may stand in the biome at `at` (Spec 3.1).
+///
+/// No hostile appears in mushroom fields. The deep dark is not in the v1
+/// biome enum, so it has no test here. An unloaded cell has no biome and
+/// fails.
+fn hostile_biome_ok(w: &World, at: BlockPos) -> bool {
+  w.biome(at).is_some_and(|biome| biome != Biome::MushroomFields)
+}
+
+/// The brightest level a monster of `kind` may stand at `at` (Spec 3.1,
+/// 6.2).
+///
+/// Every monster needs brightness 0, except a skeleton in a soul sand
+/// valley, which may stand at `SOUL_SAND_SKELETON_LIGHT` or less (Spec
+/// 6.2). That exception covers that biome and that kind only.
+fn monster_light_limit(w: &World, at: BlockPos, kind: MobKind) -> u8 {
+  let soul_sand = w.biome(at) == Some(Biome::SoulSandValley);
+  if kind == MobKind::Skeleton && soul_sand {
+    SOUL_SAND_SKELETON_LIGHT
+  } else {
+    0
+  }
+}
+
+/// The monster light rule at `at`, with the brightest level `limit`
+/// (Spec 1.7.2 (L298 to L300), R362, Spec 6.2).
+///
+/// The sky and block light of the cell and the darkening of the current
+/// weather feed `monster_light_passes`.
 fn monster_light(
   w: &World,
   at: BlockPos,
-  exempt: bool,
+  limit: u8,
   rng: &mut Rng,
 ) -> bool {
   let (Some(sky), Some(block)) = (w.sky_light(at), w.block_light(at)) else {
     return false;
   };
   let darkening = darkening_for(w.weather.thundering, w.sky_darkening());
-  monster_light_passes(
-    sky,
-    block,
-    darkening,
-    w.dimension.monster_block_light_limit,
-    (
-      w.dimension.monster_light_max,
-      w.dimension.monster_light_fixed,
-    ),
-    exempt,
-    rng,
-  )
-}
-
-/// Whether a mob under `rule` in `dimension` is exempt from the
-/// light-level-0 requirement of R362 (R393).
-///
-/// Only the `EnderLight` rule in the End is exempt (user ruling R390
-/// item 2). The End is identified by its rules, since `World` holds a
-/// `DimensionType` and not a `DimensionId`. Sky light (Spec 1.7.2 L298)
-/// and block light (L299) still apply in the End.
-fn brightness_exempt(dimension: &DimensionType, rule: SpawnRule) -> bool {
-  rule == SpawnRule::EnderLight && *dimension == DimensionType::END
+  monster_light_passes(sky, block, darkening, limit, rng)
 }
 
 /// The sky darkening that spawning uses (Spec 1.7.2 (L300), R362).
@@ -413,39 +602,29 @@ fn monster_brightness(sky: u8, block: u8, darkening: u8) -> u8 {
 }
 
 /// The monster light rule on given light levels (Spec 1.7.2 (L298 to
-/// L300), R362).
+/// L300), R362, Spec 6.2).
 ///
-/// Sky light must not exceed a roll from 0 to 31 (L298). Block light must
-/// not exceed the dimension's limit (L299). The monster brightness must
-/// not exceed a roll from 0 to the dimension's monster light maximum, or
-/// the maximum itself where the dimension fixes it (the Nether's 7, Spec
-/// 1.2.2 (L102)). The Overworld maximum is 0 by the R362 ruling (user
-/// ruling R360 item 3, in place of the spec's 7), so only brightness 0
-/// spawns there. `exempt` skips the brightness test altogether (R393,
-/// endermen in the End); the sky and block tests still run.
+/// Sky light must not exceed a roll from 0 to 31 (L298). The monster
+/// brightness must then not exceed `limit`. `monster_light_limit` gives 0
+/// for every monster but the soul sand valley skeleton (Spec 6.2).
+///
+/// The brightness rule is a user rule that overrides spec 8.2.3 (L299 to
+/// L300). That spec allowed a block light limit, a roll up to the
+/// dimension maximum, and the Nether's fixed 7 (Spec 1.2.2 (L102)). None
+/// of them applies now, so the Overworld, Nether and End all spawn only at
+/// brightness 0 (R362), bar the soul sand skeleton. Block light above the
+/// limit gives a brightness above it, and so fails.
 fn monster_light_passes(
   sky: u8,
   block: u8,
   darkening: u8,
-  block_limit: u8,
-  (level_max, fixed): (u8, bool),
-  exempt: bool,
+  limit: u8,
   rng: &mut Rng,
 ) -> bool {
   if u32::from(sky) > rng.below(SKY_ROLL_SIDES) {
     return false;
   }
-  if block > block_limit {
-    return false;
-  }
-  if exempt {
-    return true;
-  }
-  let level = u32::from(monster_brightness(sky, block, darkening));
-  if fixed {
-    return level <= u32::from(level_max);
-  }
-  level <= rng.below(u32::from(level_max) + 1)
+  monster_brightness(sky, block, darkening) <= limit
 }
 
 /// The animal light rule at `at` (L3339).
@@ -461,6 +640,73 @@ fn animal_light_passes(sky: u8, block: u8) -> bool {
   sky.max(block) > ANIMAL_LIGHT_ABOVE
 }
 
+/// Whether a wolf may stand on a block of `kind` (Spec 8.2.4 table,
+/// L3351, R435): grass, snow layer, snow block, coarse dirt, or podzol.
+/// APPROX: the table's "snow" is read as the snow layer (L1611).
+fn wolf_floor(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::GrassBlock
+      | BlockKind::SnowLayer
+      | BlockKind::SnowBlock
+      | BlockKind::CoarseDirt
+      | BlockKind::Podzol
+  )
+}
+
+/// Whether a rabbit may stand on a block of `kind` (Spec 8.2.4 table,
+/// L3352, R440): grass, snow layer, snow block, or sand. APPROX: the
+/// table's "snow" is read as the snow layer, as the wolf's is (R435).
+fn rabbit_floor(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::GrassBlock
+      | BlockKind::SnowLayer
+      | BlockKind::SnowBlock
+      | BlockKind::Sand
+  )
+}
+
+/// Whether a fox may stand on a block of `kind` (Spec 8.2.4 table, L3356,
+/// R441): grass, snow layer, snow block, podzol, or coarse dirt. APPROX:
+/// the table's "snow" is read as the snow layer, as the wolf's is (R435).
+fn fox_floor(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::GrassBlock
+      | BlockKind::SnowLayer
+      | BlockKind::SnowBlock
+      | BlockKind::Podzol
+      | BlockKind::CoarseDirt
+  )
+}
+
+/// Whether an armadillo may stand on a block of `kind` (Spec 8.2.4 table,
+/// L3359, R442): grass, plain or dyed terracotta, red sand, or coarse
+/// dirt. APPROX: the terracotta is read as the plain and the 16 dyed
+/// blocks, since the spec names no set; glazed terracotta is left out.
+fn armadillo_floor(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::GrassBlock
+      | BlockKind::Terracotta
+      | BlockKind::DyedTerracotta(_)
+      | BlockKind::RedSand
+      | BlockKind::CoarseDirt
+  )
+}
+
+/// Whether a camel may stand on a block of `kind` (Spec 8.2.4 table,
+/// L3357, R445): any sand block. APPROX: the sand blocks are read as
+/// sand, red sand, and suspicious sand (L1609), since the spec names no
+/// list of them.
+fn sand_floor(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::Sand | BlockKind::RedSand | BlockKind::SuspiciousSand
+  )
+}
+
 /// The spawn list of `category` in a biome (L3370).
 fn biome_list(
   def: &'static BiomeDef,
@@ -469,6 +715,13 @@ fn biome_list(
   match category {
     SpawnCategory::Monster => def.monsters,
     SpawnCategory::Creature => def.creatures,
+    // No biome list names a mob of these five categories yet (APPROX:
+    // the roster has none), so their attempts pick no entry and spawn none.
+    SpawnCategory::Ambient
+    | SpawnCategory::WaterCreature
+    | SpawnCategory::WaterAmbient
+    | SpawnCategory::UndergroundWaterCreature
+    | SpawnCategory::Axolotl => &[],
   }
 }
 
@@ -518,11 +771,13 @@ fn offset_axis(rng: &mut Rng) -> i32 {
 // --------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
-
-  /// The Overworld monster light: block light 0 and a draw top of 0 (R362).
-  const OVERWORLD: (u8, bool) = (0, false);
+  use crate::{EntityKind, Mob};
+  use haiku_content::{DyeColor, LeafType, RockKind};
+  use haiku_core::DimensionHeights;
+  use haiku_player::{Body, GameMode};
+  use haiku_world::{Chunk, SetBlockFlags};
 
   fn entry(mob: MobKind, weight: u32) -> SpawnEntry {
     SpawnEntry {
@@ -534,11 +789,23 @@ mod tests {
   }
 
   #[test]
-  fn spec_8_2_1_caps_scale_with_the_289_chunk_area() {
-    assert_eq!(category_cap(SpawnCategory::Monster, 289), 70);
-    assert_eq!(category_cap(SpawnCategory::Creature, 289), 10);
-    assert_eq!(category_cap(SpawnCategory::Monster, 144), 34);
-    assert_eq!(category_cap(SpawnCategory::Creature, 144), 4);
+  fn owner_2026_12_03_caps_are_the_full_values() {
+    assert_eq!(category_cap(SpawnCategory::Monster), 70);
+    assert_eq!(category_cap(SpawnCategory::Creature), 10);
+    assert_eq!(category_cap(SpawnCategory::Ambient), 15);
+    assert_eq!(category_cap(SpawnCategory::WaterCreature), 5);
+    assert_eq!(category_cap(SpawnCategory::WaterAmbient), 20);
+    assert_eq!(category_cap(SpawnCategory::UndergroundWaterCreature), 5);
+    assert_eq!(category_cap(SpawnCategory::Axolotl), 5);
+  }
+
+  #[test]
+  fn owner_2026_12_03_cap_is_the_full_value_for_every_category() {
+    // The cap takes no spawn area, so no area can scale it.
+    for category in SpawnCategory::ALL {
+      let full = u64::from(category.cap());
+      assert_eq!(category_cap(category), full, "{category:?}");
+    }
   }
 
   #[test]
@@ -551,9 +818,7 @@ mod tests {
   fn spec_8_2_3_sky_light_above_the_roll_never_spawns() {
     let mut rng = Rng::new(7);
     for _ in 0..500 {
-      assert!(!monster_light_passes(
-        32, 0, 0, 0, OVERWORLD, false, &mut rng
-      ));
+      assert!(!monster_light_passes(32, 0, 0, 0, &mut rng));
     }
   }
 
@@ -561,9 +826,7 @@ mod tests {
   fn spec_8_2_3_block_light_above_the_limit_never_spawns() {
     let mut rng = Rng::new(8);
     for _ in 0..500 {
-      assert!(!monster_light_passes(
-        0, 1, 0, 0, OVERWORLD, false, &mut rng
-      ));
+      assert!(!monster_light_passes(0, 1, 0, 0, &mut rng));
     }
   }
 
@@ -571,9 +834,7 @@ mod tests {
   fn spec_8_2_3_full_darkness_always_passes() {
     let mut rng = Rng::new(9);
     for _ in 0..500 {
-      assert!(monster_light_passes(
-        0, 0, 0, 0, OVERWORLD, false, &mut rng
-      ));
+      assert!(monster_light_passes(0, 0, 0, 0, &mut rng));
     }
   }
 
@@ -582,13 +843,9 @@ mod tests {
     let mut rng = Rng::new(12);
     for _ in 0..500 {
       // Sky light 1 by day: brightness 1.
-      assert!(!monster_light_passes(
-        1, 0, 0, 0, OVERWORLD, false, &mut rng
-      ));
+      assert!(!monster_light_passes(1, 0, 0, 0, &mut rng));
       // Sky light 12 at night: brightness 1 after darkening 11.
-      assert!(!monster_light_passes(
-        12, 0, 11, 0, OVERWORLD, false, &mut rng
-      ));
+      assert!(!monster_light_passes(12, 0, 11, 0, &mut rng));
     }
     assert_eq!(monster_brightness(12, 0, 11), 1);
   }
@@ -597,17 +854,14 @@ mod tests {
   fn r362_a_dark_cave_cell_at_light_0_spawns() {
     let mut rng = Rng::new(13);
     for _ in 0..500 {
-      assert!(monster_light_passes(
-        0, 0, 11, 0, OVERWORLD, false, &mut rng
-      ));
+      assert!(monster_light_passes(0, 0, 11, 0, &mut rng));
     }
     // Sky light 5 under night darkening 11 is brightness 0. It spawns
     // whenever the sky roll passes, so over 500 tries it spawns at least
     // once.
     let mut spawned = false;
     for _ in 0..500 {
-      spawned |=
-        monster_light_passes(5, 0, 11, 0, OVERWORLD, false, &mut rng);
+      spawned |= monster_light_passes(5, 0, 11, 0, &mut rng);
     }
     assert!(spawned);
   }
@@ -617,9 +871,7 @@ mod tests {
     let mut rng = Rng::new(14);
     assert_eq!(monster_brightness(15, 0, 11), 4);
     for _ in 0..500 {
-      assert!(!monster_light_passes(
-        15, 0, 11, 0, OVERWORLD, false, &mut rng
-      ));
+      assert!(!monster_light_passes(15, 0, 11, 0, &mut rng));
     }
   }
 
@@ -632,14 +884,11 @@ mod tests {
     assert_eq!(monster_brightness(11, 0, 10), 1);
     assert_eq!(monster_brightness(10, 0, 10), 0);
     for _ in 0..500 {
-      assert!(!monster_light_passes(
-        11, 0, 10, 0, OVERWORLD, false, &mut rng
-      ));
+      assert!(!monster_light_passes(11, 0, 10, 0, &mut rng));
     }
     let mut spawned = false;
     for _ in 0..500 {
-      spawned |=
-        monster_light_passes(10, 0, 10, 0, OVERWORLD, false, &mut rng);
+      spawned |= monster_light_passes(10, 0, 10, 0, &mut rng);
     }
     assert!(spawned);
   }
@@ -657,102 +906,47 @@ mod tests {
   }
 
   #[test]
-  fn spec_1_2_2_nether_spawns_at_light_7_and_never_at_8() {
+  fn issue_hostile_spawn_nether_light_7_is_refused() {
+    // The Nether's fixed 7 (Spec 1.2.2 (L102)) no longer lets a hostile
+    // spawn: only brightness 0 does, in every dimension.
     let mut rng = Rng::new(11);
     for _ in 0..200 {
-      assert!(monster_light_passes(
-        0, 7, 0, 15, (7, true), false, &mut rng
-      ));
-      assert!(!monster_light_passes(
-        0, 8, 0, 15, (7, true), false, &mut rng
-      ));
+      assert!(!monster_light_passes(0, 7, 0, 0, &mut rng));
+      assert!(!monster_light_passes(0, 1, 0, 0, &mut rng));
+      assert!(monster_light_passes(0, 0, 0, 0, &mut rng));
     }
   }
 
   #[test]
-  fn r393_an_ender_light_mob_spawns_at_light_1_in_the_end() {
+  fn issue_hostile_spawn_end_light_1_is_refused() {
+    // The End's ender exemption (R393) is gone: light 1 fails there too.
     let mut rng = Rng::new(16);
-    let end = DimensionType::END;
-    let exempt = brightness_exempt(&end, SpawnRule::EnderLight);
-    assert!(exempt);
     assert_eq!(monster_brightness(1, 0, 0), 1);
-    let top = end.monster_light_max;
-    let fixed = end.monster_light_fixed;
-    let mut spawned = false;
     for _ in 0..500 {
-      spawned |= monster_light_passes(
-        1, 0, 0, end.monster_block_light_limit, (top, fixed), exempt,
-        &mut rng,
-      );
-    }
-    assert!(spawned);
-  }
-
-  #[test]
-  fn r393_an_ender_light_mob_does_not_spawn_at_light_1_in_the_overworld() {
-    let mut rng = Rng::new(17);
-    let over = DimensionType::OVERWORLD;
-    let exempt = brightness_exempt(&over, SpawnRule::EnderLight);
-    assert!(!exempt);
-    let top = over.monster_light_max;
-    let fixed = over.monster_light_fixed;
-    for _ in 0..500 {
-      assert!(!monster_light_passes(
-        1, 0, 0, over.monster_block_light_limit, (top, fixed), exempt,
-        &mut rng,
-      ));
+      assert!(!monster_light_passes(1, 0, 0, 0, &mut rng));
     }
   }
 
   #[test]
-  fn r393_other_hostiles_still_need_light_0_in_the_end() {
-    let mut rng = Rng::new(18);
-    let end = DimensionType::END;
-    let exempt = brightness_exempt(&end, SpawnRule::MonsterLight);
-    assert!(!exempt);
-    let top = end.monster_light_max;
-    let fixed = end.monster_light_fixed;
-    for _ in 0..500 {
-      assert!(!monster_light_passes(
-        1, 0, 0, end.monster_block_light_limit, (top, fixed), exempt,
-        &mut rng,
-      ));
-      assert!(monster_light_passes(
-        0, 0, 0, end.monster_block_light_limit, (top, fixed), exempt,
-        &mut rng,
-      ));
-    }
-  }
-
-  #[test]
-  fn r393_the_exemption_keeps_the_sky_and_block_tests() {
+  fn issue_hostile_spawn_sky_and_block_light_still_refuse() {
     let mut rng = Rng::new(19);
-    let end = DimensionType::END;
-    let exempt = brightness_exempt(&end, SpawnRule::EnderLight);
-    assert!(exempt);
-    let top = end.monster_light_max;
-    let fixed = end.monster_light_fixed;
     for _ in 0..500 {
-      assert!(!monster_light_passes(
-        32, 0, 0, end.monster_block_light_limit, (top, fixed), exempt,
-        &mut rng,
-      ));
-      assert!(!monster_light_passes(
-        0, 1, 0, end.monster_block_light_limit, (top, fixed), exempt,
-        &mut rng,
-      ));
+      assert!(!monster_light_passes(32, 0, 0, 0, &mut rng));
+      assert!(!monster_light_passes(0, 1, 0, 0, &mut rng));
     }
   }
 
   #[test]
-  fn r393_the_exemption_needs_the_ender_rule_and_the_end() {
-    let end = DimensionType::END;
-    let over = DimensionType::OVERWORLD;
-    let nether = DimensionType::NETHER;
-    assert!(brightness_exempt(&end, SpawnRule::EnderLight));
-    assert!(!brightness_exempt(&end, SpawnRule::MonsterLight));
-    assert!(!brightness_exempt(&over, SpawnRule::EnderLight));
-    assert!(!brightness_exempt(&nether, SpawnRule::EnderLight));
+  fn issue_hostile_spawn_refused_at_light_1_on_an_opaque_floor() {
+    let content = Content::get();
+    let grass = content.blocks.default_state(BlockKind::GrassBlock);
+    let info = content.blocks.info(grass);
+    let mut rng = Rng::new(21);
+    assert!(hostile_floor(info.flags, info.opacity));
+    for _ in 0..500 {
+      assert!(!monster_light_passes(1, 0, 0, 0, &mut rng));
+      assert!(!monster_light_passes(0, 1, 0, 0, &mut rng));
+    }
   }
 
   #[test]
@@ -774,10 +968,894 @@ mod tests {
   }
 
   #[test]
-  fn spec_8_2_2_far_enough_needs_more_than_24_blocks() {
+  fn spec_3_1_a_hostile_needs_more_than_24_and_at_most_128_blocks() {
+    let player = BlockPos::new(0, 64, 0);
+    assert!(!far_enough(player, BlockPos::new(23, 64, 0)));
+    assert!(!far_enough(player, BlockPos::new(24, 64, 0)));
+    assert!(far_enough(player, BlockPos::new(25, 64, 0)));
+    assert!(far_enough(player, BlockPos::new(0, 64, 128)));
+    assert!(!far_enough(player, BlockPos::new(0, 64, 129)));
+  }
+
+  #[test]
+  fn spec_3_1_hostile_distance_is_geometric() {
+    let player = BlockPos::new(0, 64, 0);
+    // 17 by 17 is about 24.04 blocks, so it passes. Chebyshev would say 17.
+    assert!(far_enough(player, BlockPos::new(17, 64, 17)));
+    // 16 by 16 is about 22.6 blocks, so it fails.
+    assert!(!far_enough(player, BlockPos::new(16, 64, 16)));
+    // 90 by 90 is about 127.3 blocks, so it passes; 91 by 91 is about
+    // 128.7 blocks, so it fails.
+    assert!(far_enough(player, BlockPos::new(90, 64, 90)));
+    assert!(!far_enough(player, BlockPos::new(91, 64, 91)));
+  }
+
+  #[test]
+  fn spec_8_2_2_passive_far_enough_needs_more_than_24_blocks() {
     let player = BlockPos::new(0, 64, 0);
     let spawn = BlockPos::new(1000, 64, 1000);
-    assert!(!far_enough(player, spawn, BlockPos::new(24, 64, 0)));
-    assert!(far_enough(player, spawn, BlockPos::new(25, 64, 0)));
+    assert!(!passive_far_enough(player, spawn, BlockPos::new(24, 64, 0)));
+    assert!(passive_far_enough(player, spawn, BlockPos::new(25, 64, 0)));
+  }
+
+  #[test]
+  fn spec_8_2_2_passive_far_enough_keeps_the_world_spawn_check() {
+    let player = BlockPos::new(0, 64, 0);
+    let spawn = BlockPos::new(30, 64, 0);
+    // 40 blocks from the player but 10 from the spawn: refused.
+    assert!(!passive_far_enough(player, spawn, BlockPos::new(40, 64, 0)));
+  }
+
+  /// A world with the chunk at (0, 0) in `biome`: a stone base at y 62, a
+  /// grass layer at y 63, and a stone roof at (3, 70, 3) when `roof` is
+  /// set (R435).
+  fn grass_world(biome: Biome, roof: bool) -> World {
+    floor_world(biome, BlockKind::GrassBlock, roof)
+  }
+
+  /// As `grass_world`, with `floor` in place of the grass layer (R445).
+  pub(crate) fn floor_world(
+    biome: Biome,
+    floor: BlockKind,
+    roof: bool,
+  ) -> World {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let mut chunk =
+      Chunk::new(ChunkPos::new(0, 0), DimensionHeights::OVERWORLD);
+    for cz in 0..4 {
+      for cx in 0..4 {
+        chunk.set_biome(cx, cz, biome);
+      }
+    }
+    world.insert_chunk(chunk);
+    // A stone base at y 62 gives the snow layer of the floor test a solid
+    // top face. Snow on air below breaks, so it would leave no floor.
+    let rock = BlockKind::Rock(RockKind::Stone);
+    let base = content.blocks.default_state(rock);
+    let top = content.blocks.default_state(floor);
+    for z in 0..CHUNK_WIDTH {
+      for x in 0..CHUNK_WIDTH {
+        world
+          .set_block(BlockPos::new(x, 62, z), base, SetBlockFlags::DEFAULT)
+          .expect("a loaded block takes stone");
+        world
+          .set_block(BlockPos::new(x, 63, z), top, SetBlockFlags::DEFAULT)
+          .expect("a loaded block takes its floor");
+      }
+    }
+    if roof {
+      let stone = content.blocks.default_state(rock);
+      world
+        .set_block(BlockPos::new(3, 70, 3), stone, SetBlockFlags::DEFAULT)
+        .expect("a loaded block takes stone");
+    }
+    world.finish_chunk(ChunkPos::new(0, 0));
+    world.spawn = BlockPos::new(1000, 64, 1000);
+    world
+  }
+
+  /// A world with `floor` at y 63 over a stone base at y 62, under a stone
+  /// ceiling at y 70 over the whole chunk. Every cell at y 64 has sky light
+  /// 0 and block light 0 (R362), so only the floor decides a hostile spawn.
+  /// The chunk is plains.
+  pub(crate) fn sealed_world(floor: BlockKind) -> World {
+    sealed_world_in(Biome::Plains, floor)
+  }
+
+  /// As `sealed_world`, with every cell of the chunk in `biome`.
+  pub(crate) fn sealed_world_in(biome: Biome, floor: BlockKind) -> World {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let mut chunk =
+      Chunk::new(ChunkPos::new(0, 0), DimensionHeights::OVERWORLD);
+    for cz in 0..4 {
+      for cx in 0..4 {
+        chunk.set_biome(cx, cz, biome);
+      }
+    }
+    world.insert_chunk(chunk);
+    let rock = BlockKind::Rock(RockKind::Stone);
+    let base = content.blocks.default_state(rock);
+    let top = content.blocks.default_state(floor);
+    for z in 0..CHUNK_WIDTH {
+      for x in 0..CHUNK_WIDTH {
+        world
+          .set_block(BlockPos::new(x, 62, z), base, SetBlockFlags::DEFAULT)
+          .expect("a loaded block takes stone");
+        world
+          .set_block(BlockPos::new(x, 63, z), top, SetBlockFlags::DEFAULT)
+          .expect("a loaded block takes its floor");
+        world
+          .set_block(BlockPos::new(x, 70, z), base, SetBlockFlags::DEFAULT)
+          .expect("a loaded block takes stone");
+      }
+    }
+    world.finish_chunk(ChunkPos::new(0, 0));
+    world
+  }
+
+  #[test]
+  fn issue_hostile_spawn_needs_a_solid_opaque_floor() {
+    let content = Content::get();
+    let zombie = content.mob(MobKind::Zombie);
+    let at = BlockPos::new(8, 64, 8);
+    let cases = [
+      (BlockKind::GrassBlock, true),
+      (BlockKind::Rock(RockKind::Stone), true),
+      (BlockKind::Glass, false),
+    ];
+    for (floor, ok) in cases {
+      let world = sealed_world(floor);
+      let mut rng = Rng::new(20);
+      let got = placement_ok(&world, zombie, at, &mut rng);
+      assert_eq!(got, ok, "a hostile on {floor:?}");
+    }
+  }
+
+  #[test]
+  fn issue_hostile_spawn_refused_on_leaves_and_slabs() {
+    let content = Content::get();
+    let zombie = content.mob(MobKind::Zombie);
+    let at = BlockPos::new(8, 64, 8);
+    let cases = [
+      BlockKind::Leaves(LeafType::Oak),
+      BlockKind::RockSlab(RockKind::Stone),
+    ];
+    for floor in cases {
+      let world = sealed_world(floor);
+      let mut rng = Rng::new(22);
+      let got = placement_ok(&world, zombie, at, &mut rng);
+      assert!(!got, "a hostile on {floor:?}");
+    }
+  }
+
+  /// A player far from the test cells and from the world spawn (R435).
+  fn far_player() -> Player {
+    let at = Vec3::new(200.5, 64.0, 200.5);
+    Player::new(at, GameMode::Survival, Content::get())
+  }
+
+  /// The number of mobs of `kind` in `store` (R435).
+  fn count_kind(store: &EntityStore, kind: MobKind) -> usize {
+    store
+      .ids()
+      .into_iter()
+      .filter_map(|id| match store.get(id).map(|e| &e.kind) {
+        Some(EntityKind::Mob(mob)) => Some(mob.kind),
+        _ => None,
+      })
+      .filter(|found| *found == kind)
+      .count()
+  }
+
+  /// Runs `rounds` creature pack attempts at (8, 64, 8) of a grass world
+  /// in `biome`, and returns the mobs of `kind` that they leave (R435).
+  fn spawns_of(biome: Biome, kind: MobKind, rounds: u32) -> usize {
+    spawns_on(biome, BlockKind::GrassBlock, kind, rounds)
+  }
+
+  /// As `spawns_of`, on a world whose floor is `floor` (R445).
+  fn spawns_on(
+    biome: Biome,
+    floor: BlockKind,
+    kind: MobKind,
+    rounds: u32,
+  ) -> usize {
+    spawns_in(biome, floor, kind, SpawnCategory::Creature, rounds)
+  }
+
+  /// As `spawns_on`, for any spawn category: the mobs of `kind` that
+  /// `rounds` pack attempts of `category` leave.
+  fn spawns_in(
+    biome: Biome,
+    floor: BlockKind,
+    kind: MobKind,
+    category: SpawnCategory,
+    rounds: u32,
+  ) -> usize {
+    let world = floor_world(biome, floor, false);
+    let player = far_player();
+    let mut store = EntityStore::new(Content::get());
+    let mut rng = Rng::new(435);
+    let mut budget: u64 = 1 << 20;
+    let start = BlockPos::new(8, 64, 8);
+    for _ in 0..rounds {
+      spawn_pack(
+        &mut store,
+        &world,
+        &player,
+        start,
+        category,
+        &mut budget,
+        &mut rng,
+      );
+    }
+    count_kind(&store, kind)
+  }
+
+  #[test]
+  fn r435_a_wolf_spawns_in_a_forest_and_never_in_a_desert() {
+    assert!(spawns_of(Biome::Forest, MobKind::Wolf, 300) > 0);
+    assert_eq!(spawns_of(Biome::Desert, MobKind::Wolf, 300), 0);
+    let desert = Content::get().biome(Biome::Desert);
+    assert!(desert.creatures.iter().all(|e| e.mob != MobKind::Wolf));
+  }
+
+  #[test]
+  fn r435_a_horse_spawns_in_plains() {
+    assert!(spawns_of(Biome::Plains, MobKind::Horse, 300) > 0);
+  }
+
+  #[test]
+  fn r435_a_wolf_needs_one_of_its_five_floors() {
+    let content = Content::get();
+    let mut world = grass_world(Biome::Plains, false);
+    let wolf = content.mob(MobKind::Wolf);
+    let horse = content.mob(MobKind::Horse);
+    let mut rng = Rng::new(436);
+    let cases = [
+      (BlockKind::GrassBlock, true),
+      (BlockKind::SnowLayer, true),
+      (BlockKind::SnowBlock, true),
+      (BlockKind::CoarseDirt, true),
+      (BlockKind::Podzol, true),
+      (BlockKind::Rock(RockKind::Stone), false),
+    ];
+    for (x, (floor, wolf_ok)) in (0..).zip(cases) {
+      let state = content.blocks.default_state(floor);
+      world
+        .set_block(BlockPos::new(x, 63, 0), state, SetBlockFlags::DEFAULT)
+        .expect("a loaded block takes a floor");
+      let at = BlockPos::new(x, 64, 0);
+      let wolf_got = placement_ok(&world, wolf, at, &mut rng);
+      assert_eq!(wolf_got, wolf_ok, "a wolf on {floor:?}");
+      let horse_ok = floor == BlockKind::GrassBlock;
+      let horse_got = placement_ok(&world, horse, at, &mut rng);
+      assert_eq!(horse_got, horse_ok, "a horse on {floor:?}");
+    }
+  }
+
+  #[test]
+  fn r435_passive_spawns_keep_the_r362_light_rule() {
+    let content = Content::get();
+    let world = grass_world(Biome::Forest, true);
+    let roofed = BlockPos::new(3, 64, 3);
+    let open = BlockPos::new(9, 64, 9);
+    let mut rng = Rng::new(437);
+    assert_eq!(world.sky_light(roofed), Some(0), "the roof shades it");
+    // The monster rule passes at brightness 0, but the passive rule needs
+    // light above 8, so the same roofed cell takes no wolf or horse.
+    assert!(monster_light(&world, roofed, 0, &mut rng));
+    let wolf = content.mob(MobKind::Wolf);
+    let horse = content.mob(MobKind::Horse);
+    assert!(!placement_ok(&world, wolf, roofed, &mut rng));
+    assert!(!placement_ok(&world, horse, roofed, &mut rng));
+    assert!(placement_ok(&world, wolf, open, &mut rng));
+    assert!(placement_ok(&world, horse, open, &mut rng));
+  }
+
+  /// The biomes whose creature list names a rabbit (R440): Meadow, Cherry
+  /// Grove, Flower Forest, Dappled Forest, the four taiga types, Grove,
+  /// Desert, Snowy Plains, Ice Spikes, and Snowy Slopes.
+  const RABBIT_BIOMES: [Biome; 13] = [
+    Biome::Meadow,
+    Biome::CherryGrove,
+    Biome::FlowerForest,
+    Biome::DappledForest,
+    Biome::Taiga,
+    Biome::SnowyTaiga,
+    Biome::OldGrowthPineTaiga,
+    Biome::OldGrowthSpruceTaiga,
+    Biome::Grove,
+    Biome::Desert,
+    Biome::SnowyPlains,
+    Biome::IceSpikes,
+    Biome::SnowySlopes,
+  ];
+
+  #[test]
+  fn r440_a_rabbit_spawns_in_each_listed_biome_and_in_no_other() {
+    for biome in Biome::ALL {
+      let spawned = spawns_of(biome, MobKind::Rabbit, 300);
+      if RABBIT_BIOMES.contains(&biome) {
+        assert!(spawned > 0, "{biome:?} spawns no rabbit");
+      } else {
+        assert_eq!(spawned, 0, "{biome:?} spawns a rabbit");
+      }
+    }
+  }
+
+  #[test]
+  fn r440_a_rabbit_needs_one_of_its_four_floors() {
+    let content = Content::get();
+    let mut world = grass_world(Biome::Plains, false);
+    let rabbit = content.mob(MobKind::Rabbit);
+    let mut rng = Rng::new(440);
+    let cases = [
+      (BlockKind::GrassBlock, true),
+      (BlockKind::SnowLayer, true),
+      (BlockKind::SnowBlock, true),
+      (BlockKind::Sand, true),
+      (BlockKind::CoarseDirt, false),
+      (BlockKind::Rock(RockKind::Stone), false),
+    ];
+    for (x, (floor, ok)) in (0..).zip(cases) {
+      let state = content.blocks.default_state(floor);
+      world
+        .set_block(BlockPos::new(x, 63, 0), state, SetBlockFlags::DEFAULT)
+        .expect("a loaded block takes a floor");
+      let at = BlockPos::new(x, 64, 0);
+      let got = placement_ok(&world, rabbit, at, &mut rng);
+      assert_eq!(got, ok, "a rabbit on {floor:?}");
+    }
+  }
+
+  /// The biomes whose creature list names a fox (R441): the four taiga
+  /// types, Dappled Forest, and Grove.
+  const FOX_BIOMES: [Biome; 6] = [
+    Biome::Taiga,
+    Biome::SnowyTaiga,
+    Biome::OldGrowthPineTaiga,
+    Biome::OldGrowthSpruceTaiga,
+    Biome::DappledForest,
+    Biome::Grove,
+  ];
+
+  #[test]
+  fn r441_a_fox_spawns_in_each_listed_biome_and_in_no_other() {
+    for biome in Biome::ALL {
+      let spawned = spawns_of(biome, MobKind::Fox, 300);
+      if FOX_BIOMES.contains(&biome) {
+        assert!(spawned > 0, "{biome:?} spawns no fox");
+      } else {
+        assert_eq!(spawned, 0, "{biome:?} spawns a fox");
+      }
+    }
+  }
+
+  #[test]
+  fn r441_a_fox_needs_one_of_its_five_floors() {
+    let content = Content::get();
+    let mut world = grass_world(Biome::Plains, false);
+    let fox = content.mob(MobKind::Fox);
+    let mut rng = Rng::new(441);
+    let cases = [
+      (BlockKind::GrassBlock, true),
+      (BlockKind::SnowLayer, true),
+      (BlockKind::SnowBlock, true),
+      (BlockKind::Podzol, true),
+      (BlockKind::CoarseDirt, true),
+      (BlockKind::Sand, false),
+      (BlockKind::Rock(RockKind::Stone), false),
+    ];
+    for (x, (floor, ok)) in (0..).zip(cases) {
+      let state = content.blocks.default_state(floor);
+      world
+        .set_block(BlockPos::new(x, 63, 0), state, SetBlockFlags::DEFAULT)
+        .expect("a loaded block takes a floor");
+      let at = BlockPos::new(x, 64, 0);
+      let got = placement_ok(&world, fox, at, &mut rng);
+      assert_eq!(got, ok, "a fox on {floor:?}");
+    }
+  }
+
+  /// The biomes whose creature list names an armadillo (R442): the three
+  /// savanna types and the three badlands types.
+  const ARMADILLO_BIOMES: [Biome; 6] = [
+    Biome::Savanna,
+    Biome::SavannaPlateau,
+    Biome::WindsweptSavanna,
+    Biome::Badlands,
+    Biome::ErodedBadlands,
+    Biome::WoodedBadlands,
+  ];
+
+  #[test]
+  fn r442_an_armadillo_spawns_in_each_listed_biome_and_in_no_other() {
+    for biome in Biome::ALL {
+      let spawned = spawns_of(biome, MobKind::Armadillo, 300);
+      if ARMADILLO_BIOMES.contains(&biome) {
+        assert!(spawned > 0, "{biome:?} spawns no armadillo");
+      } else {
+        assert_eq!(spawned, 0, "{biome:?} spawns an armadillo");
+      }
+    }
+  }
+
+  #[test]
+  fn r442_an_armadillo_needs_one_of_its_five_floors() {
+    let content = Content::get();
+    let mut world = grass_world(Biome::Savanna, false);
+    let armadillo = content.mob(MobKind::Armadillo);
+    let mut rng = Rng::new(442);
+    let cases = [
+      (BlockKind::GrassBlock, true),
+      (BlockKind::Terracotta, true),
+      (BlockKind::DyedTerracotta(DyeColor::Red), true),
+      (BlockKind::RedSand, true),
+      (BlockKind::CoarseDirt, true),
+      (BlockKind::GlazedTerracotta(DyeColor::White), false),
+      (BlockKind::Sand, false),
+      (BlockKind::Rock(RockKind::Stone), false),
+    ];
+    for (x, (floor, ok)) in (0..).zip(cases) {
+      let state = content.blocks.default_state(floor);
+      world
+        .set_block(BlockPos::new(x, 63, 0), state, SetBlockFlags::DEFAULT)
+        .expect("a loaded block takes a floor");
+      let at = BlockPos::new(x, 64, 0);
+      let got = placement_ok(&world, armadillo, at, &mut rng);
+      assert_eq!(got, ok, "an armadillo on {floor:?}");
+    }
+  }
+
+  #[test]
+  fn r444_a_llama_spawns_in_the_four_biomes_the_spec_names() {
+    for biome in [
+      Biome::SavannaPlateau,
+      Biome::WindsweptHills,
+      Biome::WindsweptGravellyHills,
+      Biome::WindsweptForest,
+    ] {
+      assert!(spawns_of(biome, MobKind::Llama, 500) > 0, "{biome:?}");
+    }
+  }
+
+  #[test]
+  fn r444_a_llama_spawns_in_no_other_biome() {
+    let listed = [
+      Biome::SavannaPlateau,
+      Biome::WindsweptHills,
+      Biome::WindsweptGravellyHills,
+      Biome::WindsweptForest,
+    ];
+    for biome in Biome::ALL {
+      if listed.contains(&biome) {
+        continue;
+      }
+      assert_eq!(spawns_of(biome, MobKind::Llama, 60), 0, "{biome:?}");
+    }
+  }
+
+  #[test]
+  fn r445_a_camel_spawns_in_the_desert_on_sand() {
+    let spawned =
+      spawns_on(Biome::Desert, BlockKind::Sand, MobKind::Camel, 500);
+    assert!(spawned > 0, "the desert lists the camel (L3417)");
+  }
+
+  #[test]
+  fn r445_a_camel_spawns_in_no_other_biome() {
+    for biome in Biome::ALL {
+      if biome == Biome::Desert {
+        continue;
+      }
+      let spawned = spawns_on(biome, BlockKind::Sand, MobKind::Camel, 60);
+      assert_eq!(spawned, 0, "{biome:?}");
+    }
+  }
+
+  #[test]
+  fn r445_a_camel_needs_a_sand_block_under_it() {
+    let content = Content::get();
+    let mut world = floor_world(Biome::Desert, BlockKind::Sand, false);
+    let camel = content.mob(MobKind::Camel);
+    let mut rng = Rng::new(445);
+    let cases = [
+      (BlockKind::Sand, true),
+      (BlockKind::RedSand, true),
+      (BlockKind::SuspiciousSand, true),
+      (BlockKind::GrassBlock, false),
+      (BlockKind::Rock(RockKind::Stone), false),
+    ];
+    for (x, (floor, camel_ok)) in (0..).zip(cases) {
+      let state = content.blocks.default_state(floor);
+      world
+        .set_block(BlockPos::new(x, 63, 0), state, SetBlockFlags::DEFAULT)
+        .expect("a loaded block takes a floor");
+      let at = BlockPos::new(x, 64, 0);
+      let got = placement_ok(&world, camel, at, &mut rng);
+      assert_eq!(got, camel_ok, "a camel on {floor:?}");
+    }
+  }
+
+  #[test]
+  fn spec_5_6_a_reinforcement_appears_7_to_40_cells_from_the_zombie() {
+    let content = Content::get();
+    let from = Vec3::new(1.5, 64.0, 1.5);
+    let player = BlockPos::new(-20, 64, 1);
+    let mut spawned = 0;
+    for seed in 0..40 {
+      let world = sealed_world(BlockKind::GrassBlock);
+      let mut store = EntityStore::new(content);
+      let mut rng = Rng::new(seed);
+      reinforce(&mut store, &world, from, player, &mut rng);
+      for id in store.ids() {
+        if store.reason(id) != Some(SpawnReason::Reinforcement) {
+          continue;
+        }
+        spawned += 1;
+        let at = store.get(id).map(|e| e.body.pos);
+        let at = at.expect("the newcomer is in the store");
+        let across = (at.x - from.x).hypot(at.z - from.z);
+        assert!((7.0..=40.0).contains(&across), "{across} cells away");
+      }
+    }
+    assert!(spawned > 0, "a reinforcement in 40 tries");
+  }
+
+  #[test]
+  fn spec_5_6_no_reinforcement_appears_without_a_zombie_floor() {
+    let content = Content::get();
+    let from = Vec3::new(1.5, 64.0, 1.5);
+    let player = BlockPos::new(-20, 64, 1);
+    for seed in 0..10 {
+      let world = sealed_world(BlockKind::Glass);
+      let mut store = EntityStore::new(content);
+      let mut rng = Rng::new(seed);
+      reinforce(&mut store, &world, from, player, &mut rng);
+      assert!(store.is_empty(), "no spot on glass, seed {seed}");
+    }
+  }
+
+  /// A player standing at height 64 over (`x`, `z`), for the spawn tests.
+  fn player_at(x: f64, z: f64) -> Player {
+    Player::new(Vec3::new(x, 64.0, z), GameMode::Survival, Content::get())
+  }
+
+  /// The cells of every mob in `store` (Spec 3.1).
+  fn mob_cells(store: &EntityStore) -> Vec<BlockPos> {
+    store
+      .ids()
+      .into_iter()
+      .filter_map(|id| store.get(id))
+      .filter(|e| matches!(e.kind, EntityKind::Mob(_)))
+      .map(|e| BlockPos::containing(e.body.pos))
+      .collect()
+  }
+
+  /// The cells of the mobs that `rounds` Monster pack attempts from `start`
+  /// leave in `world`, with the player at `player` (Spec 3.1).
+  fn hostile_cells(
+    world: &World,
+    player: &Player,
+    start: BlockPos,
+    seed: u64,
+    rounds: u32,
+  ) -> Vec<BlockPos> {
+    let mut store = EntityStore::new(Content::get());
+    let mut rng = Rng::new(seed);
+    let mut budget: u64 = 1 << 20;
+    for _ in 0..rounds {
+      spawn_pack(
+        &mut store,
+        world,
+        player,
+        start,
+        SpawnCategory::Monster,
+        &mut budget,
+        &mut rng,
+      );
+    }
+    mob_cells(&store)
+  }
+
+  #[test]
+  fn spec_3_1_a_hostile_is_refused_at_23_blocks_and_allowed_at_25() {
+    let world = sealed_world(BlockKind::GrassBlock);
+    let start = BlockPos::new(8, 64, 8);
+    let near = player_at(31.5, 8.5);
+    let far = player_at(33.5, 8.5);
+    let near_cell = BlockPos::containing(near.body.pos);
+    let far_cell = BlockPos::containing(far.body.pos);
+    assert_eq!(near_cell.distance_sq(start), 529, "23 blocks");
+    assert_eq!(far_cell.distance_sq(start), 625, "25 blocks");
+    assert!(!far_enough(near_cell, start));
+    assert!(far_enough(far_cell, start));
+    let mut allowed = 0;
+    for seed in 0..8 {
+      for cell in hostile_cells(&world, &near, start, seed, 4) {
+        assert!(
+          near_cell.distance_sq(cell) > HOSTILE_MIN_DISTANCE_SQ,
+          "{cell:?} is within 24 blocks of the player, seed {seed}"
+        );
+      }
+      allowed += hostile_cells(&world, &far, start, seed, 4).len();
+    }
+    assert!(allowed > 0, "no hostile at 25 blocks");
+  }
+
+  #[test]
+  fn spec_3_1_a_reinforcement_is_refused_within_24_blocks_of_the_player() {
+    let content = Content::get();
+    let from = Vec3::new(1.5, 64.0, 1.5);
+    let near = BlockPos::new(12, 64, 8);
+    let far = BlockPos::new(-20, 64, 1);
+    let mut near_spawns = 0;
+    let mut far_spawns = 0;
+    for seed in 0..40 {
+      let world = sealed_world(BlockKind::GrassBlock);
+      let mut rng = Rng::new(seed);
+      let mut store = EntityStore::new(content);
+      reinforce(&mut store, &world, from, near, &mut rng);
+      near_spawns += store.len();
+      let mut store = EntityStore::new(content);
+      reinforce(&mut store, &world, from, far, &mut rng);
+      far_spawns += store.len();
+    }
+    assert_eq!(near_spawns, 0, "a reinforcement within 24 blocks");
+    assert!(far_spawns > 0, "no reinforcement on the control");
+  }
+
+  #[test]
+  fn spec_3_1_no_hostile_spawns_in_mushroom_fields() {
+    let content = Content::get();
+    let start = BlockPos::new(8, 64, 8);
+    let player = player_at(33.5, 8.5);
+    let plains = sealed_world(BlockKind::GrassBlock);
+    let fields =
+      sealed_world_in(Biome::MushroomFields, BlockKind::GrassBlock);
+    let zombie = content.mob(MobKind::Zombie);
+    let mut rng = Rng::new(31);
+    assert!(placement_ok(&plains, zombie, start, &mut rng));
+    assert!(!placement_ok(&fields, zombie, start, &mut rng));
+    let mut plains_spawns = 0;
+    for seed in 0..8 {
+      let cells = hostile_cells(&fields, &player, start, seed, 4);
+      assert!(cells.is_empty(), "a hostile in mushroom fields, {seed}");
+      plains_spawns += hostile_cells(&plains, &player, start, seed, 4).len();
+    }
+    assert!(plains_spawns > 0, "the control spawns in plains");
+  }
+
+  /// Fills the layer `y` of the sealed world's chunk with still water.
+  fn flood_layer(world: &mut World, y: i32) {
+    let water = Content::get().blocks.default_state(BlockKind::Water);
+    for z in 0..CHUNK_WIDTH {
+      for x in 0..CHUNK_WIDTH {
+        world
+          .set_block(BlockPos::new(x, y, z), water, SetBlockFlags::RAW)
+          .expect("a loaded block takes water");
+      }
+    }
+  }
+
+  #[test]
+  fn r521_no_hostile_spawns_with_its_body_in_water() {
+    // The owner's rule (2026-12-03): hostile mobs cannot spawn in water.
+    // The sealed world is dark, with a grass floor at y 63, so only the
+    // water decides.
+    let content = Content::get();
+    let at = BlockPos::new(8, 64, 8);
+    let mut rng = Rng::new(31);
+    let dry = sealed_world(BlockKind::GrassBlock);
+    let mut feet = sealed_world(BlockKind::GrassBlock);
+    flood_layer(&mut feet, 64);
+    let mut head = sealed_world(BlockKind::GrassBlock);
+    flood_layer(&mut head, 65);
+    let mut above = sealed_world(BlockKind::GrassBlock);
+    flood_layer(&mut above, 66);
+    let land = [MobKind::Zombie, MobKind::Skeleton, MobKind::Creeper];
+    for kind in land {
+      let def = content.mob(kind);
+      assert!(def.height > 1.0 && def.height <= 2.0, "{kind:?} is 2 tall");
+      assert!(placement_ok(&dry, def, at, &mut rng), "{kind:?} on land");
+      assert!(!placement_ok(&feet, def, at, &mut rng), "{kind:?}, feet");
+      assert!(!placement_ok(&head, def, at, &mut rng), "{kind:?}, head");
+      // Water over the head does not touch the body.
+      assert!(placement_ok(&above, def, at, &mut rng), "{kind:?}, above");
+    }
+    // The wither skeleton is 2.4 tall, so the third cell counts for it.
+    // It is placed by its structure and has no natural placement rule,
+    // so the water test is asked directly.
+    let wither = content.mob(MobKind::WitherSkeleton);
+    assert!(wither.height > 2.0 && wither.height <= 3.0);
+    assert!(out_of_water(&dry, wither, at));
+    assert!(!out_of_water(&feet, wither, at));
+    assert!(!out_of_water(&head, wither, at));
+    assert!(!out_of_water(&above, wither, at));
+    let zombie = content.mob(MobKind::Zombie);
+    assert!(out_of_water(&above, zombie, at), "two cells for a zombie");
+  }
+
+  #[test]
+  fn r521_a_flooded_cave_spawns_no_hostile_pack() {
+    // The same rule through the pack spawner: a dark, flooded chamber
+    // gets no hostile in any of 8 seeds, and the dry one does.
+    let start = BlockPos::new(8, 64, 8);
+    let player = player_at(33.5, 8.5);
+    let dry = sealed_world(BlockKind::GrassBlock);
+    let mut wet = sealed_world(BlockKind::GrassBlock);
+    for y in 64..70 {
+      flood_layer(&mut wet, y);
+    }
+    let mut dry_spawns = 0;
+    for seed in 0..8 {
+      let cells = hostile_cells(&wet, &player, start, seed, 4);
+      assert!(cells.is_empty(), "a hostile in water, seed {seed}");
+      dry_spawns += hostile_cells(&dry, &player, start, seed, 4).len();
+    }
+    assert!(dry_spawns > 0, "the control spawns on dry ground");
+  }
+
+  #[test]
+  fn spec_2_peaceful_spawns_no_hostile() {
+    let content = Content::get();
+    let hostiles = [
+      MobKind::Zombie,
+      MobKind::Skeleton,
+      MobKind::Creeper,
+      MobKind::WitherSkeleton,
+    ];
+    for kind in hostiles {
+      let allowed = content.mob(kind).allowed_in_peaceful;
+      assert!(!allowed, "{kind:?} is allowed on Peaceful");
+    }
+    let mut world = sealed_world(BlockKind::GrassBlock);
+    world.difficulty = Difficulty::Peaceful;
+    let start = BlockPos::new(8, 64, 8);
+    let player = player_at(33.5, 8.5);
+    for seed in 0..8 {
+      let cells = hostile_cells(&world, &player, start, seed, 4);
+      assert!(cells.is_empty(), "a hostile on Peaceful, seed {seed}");
+    }
+  }
+
+  #[test]
+  fn spec_3_1_a_zombie_is_refused_at_light_1_and_allowed_at_light_0() {
+    let world = sealed_world(BlockKind::GrassBlock);
+    let at = BlockPos::new(8, 64, 8);
+    let limit = monster_light_limit(&world, at, MobKind::Zombie);
+    assert_eq!(limit, 0, "the ordinary world allows brightness 0 only");
+    let zombie = Content::get().mob(MobKind::Zombie);
+    let mut rng = Rng::new(31);
+    assert!(placement_ok(&world, zombie, at, &mut rng));
+    for _ in 0..200 {
+      assert!(monster_light_passes(0, 0, 0, limit, &mut rng));
+      assert!(!monster_light_passes(0, 1, 0, limit, &mut rng));
+    }
+  }
+
+  #[test]
+  fn spec_6_2_a_soul_sand_skeleton_is_allowed_at_light_7_and_refused_at_8() {
+    let floor = BlockKind::GrassBlock;
+    let soul_sand = floor_world(Biome::SoulSandValley, floor, false);
+    let at = BlockPos::new(8, 64, 8);
+    let limit = monster_light_limit(&soul_sand, at, MobKind::Skeleton);
+    assert_eq!(limit, 7, "the soul sand valley skeleton");
+    assert_eq!(monster_light_limit(&soul_sand, at, MobKind::Zombie), 0);
+    assert_eq!(monster_light_limit(&soul_sand, at, MobKind::Creeper), 0);
+    let plains = floor_world(Biome::Plains, floor, false);
+    assert_eq!(monster_light_limit(&plains, at, MobKind::Skeleton), 0);
+    let mut rng = Rng::new(62);
+    for _ in 0..200 {
+      assert!(monster_light_passes(0, 7, 0, limit, &mut rng));
+      assert!(!monster_light_passes(0, 8, 0, limit, &mut rng));
+    }
+  }
+
+  #[test]
+  fn spec_3_1_a_wither_pack_is_capped_at_5_and_a_zombie_pack_at_4() {
+    assert_eq!(pack_limit(MobKind::WitherSkeleton, 9), 5);
+    assert_eq!(pack_limit(MobKind::WitherSkeleton, 4), 4);
+    assert_eq!(pack_limit(MobKind::Zombie, 9), 4);
+    assert_eq!(pack_limit(MobKind::Zombie, 3), 3);
+    assert_eq!(pack_limit(MobKind::Creeper, 5), 4);
+    assert_eq!(pack_limit(MobKind::Skeleton, 5), 4);
+  }
+
+  /// Adds `count` zombies with their feet at `feet` to `store` (R435).
+  ///
+  /// The cap counts every mob of the store, so these zombies need no
+  /// loaded chunk of their own for the test.
+  fn add_zombies(store: &mut EntityStore, count: u32, feet: Vec3) {
+    let content = Content::get();
+    let mut rng = Rng::new(100);
+    for _ in 0..count {
+      let mob = Mob::new(MobKind::Zombie, content, &mut rng);
+      let params = Mob::body_params(content.mob(MobKind::Zombie), false);
+      let body = Body::new(feet, params);
+      store.spawn(EntityKind::Mob(mob), body, SpawnReason::Command);
+    }
+  }
+
+  #[test]
+  fn owner_2026_12_03_seventy_far_zombies_leave_no_monster_room() {
+    let content = Content::get();
+    let world = sealed_world(BlockKind::GrassBlock);
+    let player = player_at(40.5, 8.5);
+    let spawnable = [ChunkPos::new(0, 0)];
+    for seed in 0..5 {
+      let mut store = EntityStore::new(content);
+      // 100 blocks east of the player, outside the spawnable chunk.
+      add_zombies(&mut store, 70, Vec3::new(140.5, 64.0, 8.5));
+      let mut spawner = NaturalSpawner::new();
+      let mut rng = Rng::new(seed);
+      for _ in 0..3000 {
+        spawner.tick(&mut store, &world, &player, &spawnable, &mut rng);
+      }
+      assert_eq!(store.count(SpawnCategory::Monster), 70, "seed {seed}");
+      assert_eq!(store.len(), 70, "seed {seed}");
+    }
+  }
+
+  #[test]
+  fn owner_2026_12_03_sixty_nine_far_zombies_leave_one_monster_room() {
+    let content = Content::get();
+    let world = sealed_world(BlockKind::GrassBlock);
+    let player = player_at(40.5, 8.5);
+    let here = BlockPos::containing(player.body.pos);
+    let spawnable = [ChunkPos::new(0, 0)];
+    let mut spawned_near = 0;
+    for seed in 0..5 {
+      let mut store = EntityStore::new(content);
+      add_zombies(&mut store, 69, Vec3::new(140.5, 64.0, 8.5));
+      let mut spawner = NaturalSpawner::new();
+      let mut rng = Rng::new(seed);
+      for _ in 0..3000 {
+        spawner.tick(&mut store, &world, &player, &spawnable, &mut rng);
+      }
+      let monsters = store.count(SpawnCategory::Monster);
+      assert!(monsters <= 70, "seed {seed} holds {monsters} monsters");
+      for cell in mob_cells(&store) {
+        if cell.chunk() == ChunkPos::new(0, 0) {
+          assert!(far_enough(here, cell), "seed {seed} spawned at {cell:?}");
+          spawned_near += 1;
+        }
+      }
+    }
+    assert!(spawned_near > 0, "no seed of five spawned a monster nearby");
+  }
+
+  #[test]
+  fn s9_natural_hostiles_are_not_persistent() {
+    let world = sealed_world(BlockKind::GrassBlock);
+    let player = player_at(33.5, 8.5);
+    let start = BlockPos::new(8, 64, 8);
+    let mut spawned = 0;
+    for seed in 0..8 {
+      let mut store = EntityStore::new(Content::get());
+      let mut rng = Rng::new(seed);
+      let mut budget: u64 = 1 << 20;
+      for _ in 0..4 {
+        spawn_pack(
+          &mut store,
+          &world,
+          &player,
+          start,
+          SpawnCategory::Monster,
+          &mut budget,
+          &mut rng,
+        );
+      }
+      for id in store.ids() {
+        if let Some(EntityKind::Mob(mob)) = store.get(id).map(|e| &e.kind) {
+          spawned += 1;
+          assert!(!mob.persistent, "seed {seed}: {:?}", mob.kind);
+        }
+      }
+    }
+    assert!(spawned > 0, "no hostile spawned to check");
   }
 }

@@ -39,13 +39,17 @@ pub(crate) struct WorldFrame<'a> {
   pub(crate) sections: &'a [(SectionPos, f32)],
   /// Entities and the player, drawn with the fog.
   pub(crate) world: &'a FlatBatch,
-  /// The first-person hand, drawn without the fog.
+  /// The first-person hand, drawn without the fog in a pass of its own,
+  /// with a cleared depth, so that no block hides it (R171).
   pub(crate) hand: &'a FlatBatch,
   /// The hitboxes, chunk borders, and block outline, drawn last.
   pub(crate) lines: &'a FlatBatch,
-  /// The textured geometry: dropped items, the held item, and the destroy
-  /// overlay, drawn over the sections (R156).
+  /// The textured geometry of the world: dropped items, lids, and the
+  /// destroy overlay, drawn over the sections (R156).
   pub(crate) textured: &'a TexturedBatch,
+  /// The textured geometry of the first-person hand: the held item,
+  /// drawn in the hand pass without the fog (R171, lag stage 27).
+  pub(crate) hand_textured: &'a TexturedBatch,
 }
 
 // --------------------------------------------------------------------------

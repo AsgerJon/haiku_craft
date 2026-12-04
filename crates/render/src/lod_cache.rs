@@ -115,6 +115,11 @@ impl LodCache {
     })
   }
 
+  /// The number of meshes cached, of every section and level (stage 13).
+  pub fn held(&self) -> usize {
+    self.meshes.len()
+  }
+
   /// Drops every mesh and drawn level of the sections of chunk `chunk`.
   pub fn forget_chunk(&mut self, chunk: ChunkPos) {
     self.meshes.retain(|(pos, _), _| pos.chunk() != chunk);

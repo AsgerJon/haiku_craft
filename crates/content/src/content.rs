@@ -57,7 +57,7 @@ use crate::{
   ArmorMaterial, Biome, BiomeDef, BlockDef, BlockId, BlockKind, BlockLoot,
   BlockRegistry, BlockStateId, BlockTag, BrewingBook, CookingBook,
   CookingKind,
-  DamageType, DropContext, FoodKind, ItemDrop, ItemId, ItemKind,
+  DamageType, DropContext, FoodKind, HarvestTier, ItemDrop, ItemId, ItemKind,
   ItemRegistry, MiningSpeed, MobDef, MobKind, PropertyKey, RecipeBook,
   SlabType, StatusEffect, StonecuttingBook, StonecuttingRecipe, TagRegistry,
   ToolKind, ToolMaterial,
@@ -70,17 +70,24 @@ use crate::{
 /// Mining speed by hand or with an unsuited item (L1445).
 pub(crate) const HAND_SPEED: f32 = 1.0;
 
-/// Sword and shears speed on Cobweb (L2485)(L2446).
+/// Sword and shears speed on Cobweb (L2485, L2446; the block breaking
+/// spec, sections 4 and 10: "both speed 15", 8 ticks). R481 had given the
+/// shears 30 by the user's rule of that day; the block breaking spec is
+/// the newer word (R517).
 const COBWEB_SPEED: f32 = 15.0;
 
-/// Sword speed on the sword-efficient blocks (L2485).
+/// Sword speed on the sword-efficient blocks (L2485, 6.3.2).
 const SWORD_EFFICIENT_SPEED: f32 = 1.5;
 
-/// Shears speed on leaves (L2446).
+/// Shears speed on leaves (L2446). L1784 says 14; the detailed section
+/// L2446 wins, a spec conflict recorded in R462.
 const SHEARS_LEAVES_SPEED: f32 = 15.0;
 
-/// Shears speed on wool and wool carpets (L2446).
+/// Shears speed on wool, carpets, wool slabs, and wool stairs (L2446).
 const SHEARS_WOOL_SPEED: f32 = 5.0;
+
+/// Shears speed on Vine and Glow Lichen (L2446, minor on L1784).
+const SHEARS_MINOR_SPEED: f32 = 2.0;
 
 /// Sticks dropped by leaves: 1 to 2 (L1677).
 const LEAF_STICKS: (i32, i32) = (1, 2);
@@ -284,7 +291,7 @@ impl Content {
         if cobweb {
           MiningSpeed {
             speed: COBWEB_SPEED,
-            correct: true,
+            correct: def.harvest_tier != HarvestTier::Never,
           }
         } else if self.tags.block_has(BlockTag::SwordEfficient, id) {
           plain(SWORD_EFFICIENT_SPEED)
@@ -306,12 +313,14 @@ impl Content {
         if cobweb {
           MiningSpeed {
             speed: COBWEB_SPEED,
-            correct: true,
+            correct: def.harvest_tier != HarvestTier::Never,
           }
         } else if self.tags.block_has(BlockTag::Leaves, id) {
           plain(SHEARS_LEAVES_SPEED)
         } else if self.tags.block_has(BlockTag::ShearsEfficient, id) {
           plain(SHEARS_WOOL_SPEED)
+        } else if self.tags.block_has(BlockTag::ShearsMinor, id) {
+          plain(SHEARS_MINOR_SPEED)
         } else {
           plain(HAND_SPEED)
         }
@@ -764,8 +773,11 @@ mod tests {
     // plants, fans, and wall fans, live and dead (coral table, after the
     // banner table): 1118. R377 adds the 38 potted plants (potted table,
     // after the coral table): 1156. The set is APPROX (L1741, L1754).
-    // R392 adds the End Portal (technical table): 1157.
-    assert_eq!(rows.len(), 1157);
+    // R392 adds the End Portal (technical table): 1157. R420 adds the four
+    // Copper Doors and the four Copper Trapdoors (metal table, one row each
+    // per stage): 1165. R423 adds the four Waxed Copper Doors and the four
+    // Waxed Copper Trapdoors (metal table, after them): 1173.
+    assert_eq!(rows.len(), 1173);
   }
 
   #[test]
@@ -786,17 +798,26 @@ mod tests {
     // of R402 (Potion, Splash Potion, Lingering Potion; stack 1): 219.
     // The Empty Map and Filled Map rows of R403 (stack 64, APPROX): 221.
     // The Villager Spawn Egg row of R430 (L3462): 222. The Saddle row and
-    // the Wolf, Cat, and Horse Spawn Egg rows of R433: 226.
-    assert_eq!(rows.len(), 226);
+    // the Wolf, Cat, and Horse Spawn Egg rows of R433: 226. The Rabbit
+    // Spawn Egg row of R440: 227. The Fox Spawn Egg row of R441: 228.
+    // The Armadillo Spawn Egg row of R442: 229. The Llama Spawn Egg row
+    // of R444: 230. The Camel Spawn Egg row of R445: 231. The Spider
+    // Spawn Egg row goes, since the Spider was removed (Cleanroom spec
+    // four hostile creatures, section 1): 230. The Wither Skeleton Spawn
+    // Egg row of the four-creatures spec (section 8): 231.
+    assert_eq!(rows.len(), 231);
   }
 
   #[test]
   fn catalog_closed_def_tables_have_one_row_per_member() {
     let mobs: Vec<MobKind> = ROSTER.iter().map(|d| d.kind).collect();
     exactly_one_each("mob", &MobKind::ALL, &mobs);
-    // The eight MUST creatures (R75), the Villager of R430, and the
-    // Wolf, Cat, and Horse of R433: 12.
-    assert_eq!(mobs.len(), 12);
+    // The seven MUST creatures (R75), less the Spider that spec section
+    // 1 removed, the Villager of R430, the Wolf, Cat, and Horse of R433,
+    // the Rabbit of R440, the Fox of R441, the Armadillo of R442, the
+    // Llama of R444, the Camel of R445, and the Wither Skeleton of the
+    // four-creatures spec (section 8): 17.
+    assert_eq!(mobs.len(), 17);
     let biomes: Vec<Biome> = OVERWORLD_BIOMES
       .iter()
       .chain(NETHER_BIOMES)
@@ -830,6 +851,18 @@ mod tests {
   }
 
   #[test]
+  fn r435_no_biome_spawns_a_cat() {
+    // Cats come from structures only (L3420), so no biome list may name
+    // one (SpawnRule::Structure, R435).
+    let biomes = OVERWORLD_BIOMES.iter().chain(NETHER_BIOMES);
+    for d in biomes {
+      for e in d.monsters.iter().chain(d.creatures) {
+        assert_ne!(e.mob, MobKind::Cat, "{:?} lists one", d.biome);
+      }
+    }
+  }
+
+  #[test]
   fn spec_4_6_every_tag_has_exactly_one_nonempty_row() {
     let listed: Vec<BlockTag> = BlockTag::ALL
       .iter()
@@ -839,8 +872,9 @@ mod tests {
     let rows: Vec<BlockTag> = BLOCK_TAGS.iter().map(|r| r.tag).collect();
     exactly_one_each("block tag", &listed, &rows);
     // 27 rows, plus the Candles tag of R235 (L1788): 28. The Shulker Boxes
-    // tag of R237 (L1788) makes 29.
-    assert_eq!(rows.len(), 29);
+    // tag of R237 (L1788) makes 29. The ShearsMinor tag of R462 (L2446)
+    // makes 30.
+    assert_eq!(rows.len(), 30);
     let rows: Vec<ItemTag> = ITEM_TAGS.iter().map(|r| r.tag).collect();
     exactly_one_each("item tag", &ItemTag::ALL, &rows);
     for row in BLOCK_TAGS {
@@ -2136,10 +2170,11 @@ mod tests {
   }
 
   #[test]
-  fn r252_the_dripleaves_and_chorus_are_sword_efficient_and_have_models() {
+  fn r252_big_dripleaf_and_chorus_are_sword_efficient_and_have_models() {
+    // R462: the Small Dripleaf left this list (L2485 names only the big
+    // one), so it is checked by l2485_small_dripleaf_is_not_sword_efficient.
     let c = Content::get();
     for kind in [
-      BlockKind::SmallDripleaf,
       BlockKind::BigDripleaf,
       BlockKind::BigDripleafStem,
       BlockKind::ChorusPlant,
@@ -2148,12 +2183,148 @@ mod tests {
       let id = c.blocks.id(kind);
       assert!(
         c.tags.block_has(crate::BlockTag::SwordEfficient, id),
-        "{kind:?} (L1784)"
+        "{kind:?} (L1784, L2485)"
       );
     }
     assert_eq!(def_of(BlockKind::BigDripleafStem).model, BlockModel::Strand);
     assert_eq!(def_of(BlockKind::BigDripleaf).model, BlockModel::Cross);
     assert_eq!(def_of(BlockKind::ChorusPlant).model, BlockModel::ChorusPost);
+  }
+
+  /// The mining speed of `kind` for the held `item` (Spec 6.2.3).
+  fn speed_of(item: ItemKind, kind: BlockKind) -> f32 {
+    let c = Content::get();
+    let held = c.items.id(item);
+    let state = c.blocks.default_state(kind);
+    c.mining_speed(Some(held), state).speed
+  }
+
+  #[test]
+  fn l2485_glow_lichen_is_sword_efficient() {
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    assert_eq!(speed_of(sword, BlockKind::GlowLichen), 1.5, "L2485");
+  }
+
+  #[test]
+  fn l2485_small_dripleaf_is_not_sword_efficient() {
+    // L1784 lists the dripleaves; L2485 names only the big one. The
+    // detailed section wins (R462).
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let got = speed_of(sword, BlockKind::SmallDripleaf);
+    assert_eq!(got, 1.0, "L2485: every other block at 1.0");
+  }
+
+  #[test]
+  fn l2446_shears_mine_vine_and_glow_lichen_at_two() {
+    let vine = speed_of(ItemKind::Shears, BlockKind::Vine);
+    assert_eq!(vine, 2.0, "L2446: Vines at 2");
+    let lichen = speed_of(ItemKind::Shears, BlockKind::GlowLichen);
+    assert_eq!(lichen, 2.0, "L2446: Glow Lichen at 2");
+  }
+
+  #[test]
+  fn l2446_shears_mine_wool_slabs_and_stairs_at_five() {
+    for color in DyeColor::ALL {
+      let slab = BlockKind::WoolSlab(color);
+      let stairs = BlockKind::WoolStairs(color);
+      assert_eq!(speed_of(ItemKind::Shears, slab), 5.0, "L2446 slab");
+      assert_eq!(speed_of(ItemKind::Shears, stairs), 5.0, "L2446 stairs");
+    }
+  }
+
+  #[test]
+  fn l2446_shears_mine_leaves_at_fifteen() {
+    // L1784 gives 14 for leaves; the detailed section L2446 gives 15.
+    let leaves = BlockKind::Leaves(LeafType::Oak);
+    assert_eq!(speed_of(ItemKind::Shears, leaves), 15.0, "L2446");
+  }
+
+  /// The ticks `item` takes to mine `kind` for a correct tool: the
+  /// hardness times 30 over the speed (L1444), as the player computes.
+  fn ticks_of(item: ItemKind, kind: BlockKind) -> f32 {
+    let c = Content::get();
+    let held = c.items.id(item);
+    let state = c.blocks.default_state(kind);
+    let speed = c.mining_speed(Some(held), state);
+    assert!(speed.correct, "a correct tool mines {kind:?}");
+    def_of(kind).hardness * 30.0 / speed.speed
+  }
+
+  #[test]
+  fn r517_cobweb_takes_eight_ticks_with_a_sword_or_shears() {
+    // The block breaking spec, section 10: cobweb has hardness 4 and is
+    // mined correctly only by a sword or shears, "both speed 15", so the
+    // break takes 8 ticks. By hand it is not a correct break.
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let shears_ticks = ticks_of(ItemKind::Shears, BlockKind::Cobweb);
+    let sword_ticks = ticks_of(sword, BlockKind::Cobweb);
+    assert_eq!(shears_ticks, 8.0, "shears on cobweb: 4 * 30 / 15");
+    assert_eq!(sword_ticks, 8.0, "sword on cobweb: 4 * 30 / 15");
+    let c = Content::get();
+    let web = c.blocks.default_state(BlockKind::Cobweb);
+    let hand = c.mining_speed(None, web);
+    assert_eq!((hand.speed, hand.correct), (1.0, false), "400 ticks");
+  }
+
+  #[test]
+  fn r520_cobweb_drops_itself_to_shears_string_to_a_sword_else_nothing() {
+    // The owner's rule (2026-12-03): shears give the cobweb, a sword
+    // gives string, and every other break gives nothing.
+    let c = Content::get();
+    let web = c.blocks.default_state(BlockKind::Cobweb);
+    let web_item = c.items.id(ItemKind::Block(BlockKind::Cobweb));
+    let string = c.items.id(ItemKind::String);
+    let mut rng = Rng::new(5);
+    let mut drops = |correct: bool, shears: bool| -> Vec<(ItemId, u8)> {
+      c.block_drops(web, DropContext::mined(correct, shears), &mut rng)
+        .into_iter()
+        .map(|d| (d.item, d.count))
+        .collect()
+    };
+    for _ in 0..50 {
+      assert_eq!(drops(true, true), vec![(web_item, 1)], "shears");
+      assert_eq!(drops(true, false), vec![(string, 1)], "a sword");
+      assert!(drops(false, false).is_empty(), "any other break");
+    }
+    // Which breaks are the correct ones: shears and swords only.
+    let correct = |kind: Option<ItemKind>| {
+      c.mining_speed(kind.map(|k| c.items.id(k)), web).correct
+    };
+    let iron = ToolMaterial::Iron;
+    assert!(correct(Some(ItemKind::Shears)));
+    assert!(correct(Some(ItemKind::Tool(ToolKind::Sword, iron))));
+    assert!(!correct(None), "a bare hand");
+    assert!(!correct(Some(ItemKind::Tool(ToolKind::Pickaxe, iron))));
+    assert!(!correct(Some(ItemKind::Tool(ToolKind::Axe, iron))));
+    assert!(!correct(Some(ItemKind::Stick)));
+  }
+
+  #[test]
+  fn r517_reinforced_deepslate_breaks_slowly_and_drops_nothing() {
+    // The block breaking spec, section 10: hardness 55, and it demands
+    // a level no tool has, so every break uses the divisor 100 and
+    // drops nothing. A pickaxe keeps its own speed (the mining data
+    // gives 34.4 s for diamond: 55 * 100 / 8 = 687.5, so 688 ticks).
+    let def = def_of(BlockKind::ReinforcedDeepslate);
+    assert_eq!(def.hardness, 55.0);
+    assert!(def.requires_tool, "no break is a correct one");
+    assert_eq!(def.harvest_tier, HarvestTier::Never);
+    let c = Content::get();
+    let state = c.blocks.default_state(BlockKind::ReinforcedDeepslate);
+    for material in [ToolMaterial::Wood, ToolMaterial::Netherite] {
+      let pick = c.items.id(ItemKind::Tool(ToolKind::Pickaxe, material));
+      let speed = c.mining_speed(Some(pick), state);
+      assert_eq!(speed.speed, material.speed(), "{material:?}");
+      assert!(!speed.correct, "{material:?} is too weak");
+    }
+    let hand = c.mining_speed(None, state);
+    assert_eq!((hand.speed, hand.correct), (1.0, false));
+  }
+
+  #[test]
+  fn l1741_the_jukebox_has_hardness_two() {
+    let got = def_of(BlockKind::Jukebox).hardness;
+    assert_eq!(got, 2.0, "L1741: Jukebox 2 / 6 axe");
   }
 
   #[test]
@@ -2257,6 +2428,77 @@ mod tests {
       assert!(takes(copper), "{stage:?}: its own copper block");
       assert!(takes(ItemKind::BlazeRod), "{stage:?}: a blaze rod");
       assert!(takes(ItemKind::Redstone), "{stage:?}: redstone");
+    }
+  }
+
+  #[test]
+  fn r420_the_copper_door_and_trapdoor_are_made_from_ingots_once() {
+    // Six copper ingots: a 2 by 3 block gives 3 doors, and a 3 by 2 grid
+    // gives 2 trapdoors (L2834, L2847; APPROX, R420). Only the unaffected
+    // stage is crafted, as the lightning rod is.
+    let c = Content::get();
+    let ingot = c.items.id(ItemKind::CopperIngot);
+    let stage = CopperStage::Unaffected;
+    let door = c.items.id(ItemKind::Block(BlockKind::CopperDoor(stage)));
+    let trap = c
+      .items
+      .id(ItemKind::Block(BlockKind::CopperTrapdoor(stage)));
+    let cases = [(door, 3, (2, 3)), (trap, 2, (3, 2))];
+    for (item, yields, (width, height)) in cases {
+      let made: Vec<_> = c
+        .recipes
+        .all()
+        .iter()
+        .filter(|r| r.result().0 == item)
+        .collect();
+      assert_eq!(made.len(), 1, "one recipe (L2847)");
+      assert_eq!(made[0].result().1, yields, "the yield (APPROX)");
+      let Recipe::Shaped(s) = made[0] else {
+        panic!("the wooden shape is shaped (APPROX)");
+      };
+      assert_eq!((s.width, s.height), (width, height), "the shape (APPROX)");
+      assert_eq!(s.cells.len(), 6, "six cells");
+      let copper = s.cells.iter().flatten().all(|i| i.matches(ingot));
+      assert!(copper, "every cell is a copper ingot (L2847)");
+    }
+  }
+
+  #[test]
+  fn r423_each_waxed_copper_door_and_trapdoor_is_door_plus_honeycomb() {
+    // The waxing is an item plus honeycomb, shapeless, yielding one
+    // (L2849; R423). One recipe per stage and per family.
+    let c = Content::get();
+    let mut pairs = Vec::new();
+    for stage in CopperStage::ALL {
+      pairs.push((
+        BlockKind::CopperDoor(stage),
+        BlockKind::WaxedCopperDoor(stage),
+      ));
+      pairs.push((
+        BlockKind::CopperTrapdoor(stage),
+        BlockKind::WaxedCopperTrapdoor(stage),
+      ));
+    }
+    for (plain, waxed) in pairs {
+      let item = c.items.id(ItemKind::Block(waxed));
+      let made: Vec<_> = c
+        .recipes
+        .all()
+        .iter()
+        .filter(|r| r.result().0 == item)
+        .collect();
+      assert_eq!(made.len(), 1, "{waxed:?}: one waxing (L2849)");
+      assert_eq!(made[0].result().1, 1, "{waxed:?}: yields 1 (L2849)");
+      let Recipe::Shapeless(s) = made[0] else {
+        panic!("{waxed:?}: waxing is shapeless (L2849)");
+      };
+      assert_eq!(s.ingredients.len(), 2, "{waxed:?}: two ingredients");
+      let takes = |k: ItemKind| {
+        let id = c.items.id(k);
+        s.ingredients.iter().any(|i| i.items.contains(&id))
+      };
+      assert!(takes(ItemKind::Block(plain)), "{plain:?}: its item");
+      assert!(takes(ItemKind::Honeycomb), "{waxed:?}: honeycomb");
     }
   }
 
@@ -2601,5 +2843,28 @@ mod tests {
       assert_eq!(c.blocks.info(lit).emission, 3, "{kind:?} lit (L1735)");
       assert_eq!(def_of(kind).state_count, 2, "{kind:?}: lit or unlit");
     }
+  }
+
+  #[test]
+  fn csv_hardness_big_dripleaf_is_0_1() {
+    // CSV (textures/minecraft_mining_data.csv): hardness 0.1.
+    let def = def_of(BlockKind::BigDripleaf);
+    assert_eq!(def.hardness, 0.1);
+  }
+
+  #[test]
+  fn csv_tool_black_bed_is_mined_by_an_axe() {
+    // CSV (textures/minecraft_mining_data.csv): tool axe, min_tier none.
+    let def = def_of(BlockKind::Bed(DyeColor::Black));
+    assert_eq!(def.mineable, Some(ToolKind::Axe));
+    assert!(!def.requires_tool);
+  }
+
+  #[test]
+  fn csv_min_tier_crafter_is_any_tier() {
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    let def = def_of(BlockKind::Crafter);
+    assert_eq!(def.harvest_tier, HarvestTier::None);
+    assert!(def.requires_tool);
   }
 }

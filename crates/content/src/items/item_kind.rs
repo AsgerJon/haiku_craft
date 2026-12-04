@@ -393,14 +393,51 @@ mod tests {
     assert_eq!(wart, 1, "one Nether Wart item (L1687)");
     assert_eq!(
       all.len(),
-      226,
+      231,
       "204 before R256, plus the Nether Wart and the six of R257, plus \
        the Enchanted Book of R331, plus the three throwables of R367, plus \
        the Netherite Upgrade Smithing Template of R401, plus the three \
        potion items of R402, plus the Empty Map and Filled Map of R403, \
        plus the Villager Spawn Egg of R430, and the Saddle and the Wolf, \
-       Cat, and Horse Spawn Eggs of R433"
+       Cat, and Horse Spawn Eggs of R433, the Rabbit Spawn Egg of R440, \
+       the Fox Spawn Egg of R441, the Armadillo Spawn Egg of R442, the \
+       Llama Spawn Egg of R444, and the Camel Spawn Egg of R445, less \
+       the Spider Spawn Egg, which Cleanroom spec four hostile \
+       creatures (section 1) removed, plus the Wither Skeleton Spawn \
+       Egg of the four-creatures spec (section 8)"
     );
+  }
+
+  #[test]
+  fn four_creatures_the_wither_skeleton_spawn_egg_is_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let egg = ItemKind::SpawnEgg(MobKind::WitherSkeleton);
+    let count = all.iter().filter(|k| **k == egg).count();
+    assert_eq!(count, 1, "one Wither Skeleton Spawn Egg (section 8)");
+  }
+
+  #[test]
+  fn r441_the_fox_spawn_egg_is_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let egg = ItemKind::SpawnEgg(MobKind::Fox);
+    let count = all.iter().filter(|k| **k == egg).count();
+    assert_eq!(count, 1, "one Fox Spawn Egg (L3462)");
+  }
+
+  #[test]
+  fn r442_the_armadillo_spawn_egg_is_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let egg = ItemKind::SpawnEgg(MobKind::Armadillo);
+    let count = all.iter().filter(|k| **k == egg).count();
+    assert_eq!(count, 1, "one Armadillo Spawn Egg (L3462)");
+  }
+
+  #[test]
+  fn r440_the_rabbit_spawn_egg_is_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let egg = ItemKind::SpawnEgg(MobKind::Rabbit);
+    let count = all.iter().filter(|k| **k == egg).count();
+    assert_eq!(count, 1, "one Rabbit Spawn Egg (L3462)");
   }
 
   #[test]
@@ -421,6 +458,22 @@ mod tests {
       let count = all.iter().filter(|k| **k == egg).count();
       assert_eq!(count, 1, "one {kind:?} Spawn Egg (L3462)");
     }
+  }
+
+  #[test]
+  fn r444_the_llama_spawn_egg_is_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let egg = ItemKind::SpawnEgg(MobKind::Llama);
+    let count = all.iter().filter(|k| **k == egg).count();
+    assert_eq!(count, 1, "one Llama Spawn Egg (L3462)");
+  }
+
+  #[test]
+  fn r445_the_camel_spawn_egg_is_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    let egg = ItemKind::SpawnEgg(MobKind::Camel);
+    let count = all.iter().filter(|k| **k == egg).count();
+    assert_eq!(count, 1, "one Camel Spawn Egg (L3462)");
   }
 
   #[test]

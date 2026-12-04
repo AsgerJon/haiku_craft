@@ -64,7 +64,7 @@ impl TagRegistry {
         HarvestTier::Stone => derived.push(BlockTag::NeedsStoneTool),
         HarvestTier::Iron => derived.push(BlockTag::NeedsIronTool),
         HarvestTier::Diamond => derived.push(BlockTag::NeedsDiamondTool),
-        HarvestTier::None => {}
+        HarvestTier::None | HarvestTier::Never => {}
       }
       if flags.contains(StateFlags::REPLACEABLE) {
         derived.push(BlockTag::Replaceable);

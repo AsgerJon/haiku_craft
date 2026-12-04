@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use haiku_audio::AudioError;
 use haiku_game::GameError;
-use haiku_render::{ScreenshotError, TexturePackError};
+use haiku_render::{GpuError, ScreenshotError, TexturePackError};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -113,6 +113,11 @@ pub enum AppError {
     /// The ticks run before the limit was reached.
     ticks: u64,
   },
+  /// A frame bench could not set its scene up (lag stage 15).
+  Bench {
+    /// What failed.
+    reason: String,
+  },
   /// The resource pack folder could not be read (spec 11.7, R149).
   ResourcePack(TexturePackError),
   /// The player's skin could not be fetched or read (R162), with the step
@@ -129,6 +134,11 @@ pub enum AppError {
     /// The step and the error, in words.
     reason: String,
   },
+  /// The window's own GPU surface could not be started, or a frame could
+  /// not be shown in it, and `--cpu-present` was not given. There is no
+  /// silent fallback to the old way of presenting (lag stage 27, the
+  /// present to the window).
+  Surface(GpuError),
 }
 
 // --------------------------------------------------------------------------
@@ -220,6 +230,22 @@ impl fmt::Display for AppError {
       AppError::Window { reason } => {
         write!(f, "window system failed: {reason}")
       }
+      // A lost device is lost for the old way of presenting too, so the
+      // hint is left out for it (R519).
+      AppError::Surface(e @ GpuError::DeviceLost(_)) => {
+        write!(f, "showing the game in the window failed: {e}")
+      }
+      AppError::Surface(e) => {
+        write!(
+          f,
+          "showing the game in the window's GPU surface failed: {e}; \
+           use --cpu-present to start the game the old way, with frames \
+           read back and scaled on the CPU"
+        )
+      }
+      AppError::Bench { reason } => {
+        write!(f, "the frame bench failed: {reason}")
+      }
     }
   }
 }
@@ -231,6 +257,7 @@ impl Error for AppError {
       AppError::Screenshot(e) => Some(e),
       AppError::ResourcePack(e) => Some(e),
       AppError::Audio(e) => Some(e),
+      AppError::Surface(e) => Some(e),
       AppError::Io { source, .. } => Some(source),
       AppError::UnexpectedArgument { .. }
       | AppError::UnknownFlag { .. }
@@ -246,6 +273,7 @@ impl Error for AppError {
       | AppError::SeedForExistingWorld { .. }
       | AppError::ChunksNotReady { .. }
       | AppError::Skin { .. }
+      | AppError::Bench { .. }
       | AppError::Window { .. } => None,
     }
   }
@@ -310,5 +338,36 @@ mod tests {
     assert!(text.contains("--no-audio"));
     assert!(!e.is_usage());
     assert!(e.source().is_some());
+  }
+
+  #[test]
+  fn stage21_the_surface_error_names_the_failure_and_cpu_present() {
+    let e = AppError::Surface(GpuError::SurfaceFormat {
+      offered: Vec::new(),
+    });
+    let text = e.to_string();
+    // The failure itself, in the words of the renderer.
+    assert!(text.contains("offers no format"), "{text}");
+    // The way to start the game all the same.
+    assert!(text.contains("use --cpu-present to start the game"), "{text}");
+    assert!(!e.is_usage());
+    assert!(e.source().is_some());
+  }
+
+  #[test]
+  fn r519_a_lost_device_is_reported_without_the_cpu_present_hint() {
+    // `--cpu-present` draws on a device of the same kind, so it is no
+    // way around a lost device.
+    let lost = GpuError::DeviceLost("driver reset".to_string());
+    let text = AppError::Surface(lost).to_string();
+    assert!(text.contains("driver reset"), "{text}");
+    assert!(!text.contains("--cpu-present"), "{text}");
+  }
+
+  #[test]
+  fn stage21_a_lost_surface_is_reported_with_its_own_words() {
+    let text = AppError::Surface(GpuError::SurfaceLost).to_string();
+    assert!(text.contains("was lost again"), "{text}");
+    assert!(text.contains("--cpu-present"), "{text}");
   }
 }

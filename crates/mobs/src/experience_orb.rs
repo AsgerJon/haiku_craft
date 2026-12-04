@@ -14,7 +14,6 @@ use haiku_core::Vec3;
 use haiku_player::{Body, BodyParams, Player};
 use haiku_world::World;
 
-use crate::entity_event::EntityEvent;
 use crate::item_entity::{
   ground_scale, hazard_at, step_fall, AIR_DRAG, HAZARD_DAMAGE,
 };
@@ -162,15 +161,14 @@ impl ExperienceOrb {
   /// Takes one tick of the orb and returns true when it is removed.
   ///
   /// Order: lifetime, hazards, drift toward and collection by the
-  /// player, then motion. A collection pushes
-  /// `EntityEvent::ExperiencePickedUp` into `events` (R380).
+  /// player, then motion. A collection adds the orb's points to the
+  /// player's experience and removes the orb.
   pub(crate) fn tick(
     &mut self,
     body: &mut Body,
     age: u32,
     w: &World,
     player: &mut Player,
-    events: &mut Vec<EntityEvent>,
   ) -> bool {
     if age >= LIFETIME_TICKS {
       return true;
@@ -192,7 +190,6 @@ impl ExperienceOrb {
       }
       if body.aabb().intersects(&player.body.aabb()) {
         player.experience.add_points(self.value);
-        events.push(EntityEvent::ExperiencePickedUp { points: self.value });
         return true;
       }
     }
@@ -218,17 +215,16 @@ mod tests {
   use haiku_player::GameMode;
 
   #[test]
-  fn r380_a_collected_orb_reports_its_points() {
+  fn r380_a_collected_orb_gives_its_points_and_is_removed() {
     let content = Content::get();
     let world = World::new(1, Rng::new(1), content);
     let mut player =
       Player::new(Vec3::new(0.0, 0.0, 0.0), GameMode::Survival, content);
     let mut body = Body::new(player.body.pos, ExperienceOrb::body_params());
     let mut orb = ExperienceOrb::new(7);
-    let mut events = Vec::new();
-    let removed = orb.tick(&mut body, 0, &world, &mut player, &mut events);
+    let removed = orb.tick(&mut body, 0, &world, &mut player);
     assert!(removed, "an orb on the player is collected");
-    assert_eq!(events, vec![EntityEvent::ExperiencePickedUp { points: 7 }]);
+    assert_eq!(player.experience.total, 7, "the points went to the player");
   }
 
   #[test]

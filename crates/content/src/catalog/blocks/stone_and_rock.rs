@@ -198,6 +198,11 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
   // [L1579][L1763] Reinforced Deepslate 55 / 1200, drops nothing. The
   // tool is not named; a pickaxe is used, as for the stone family. The
   // immovable flag (L1476) is read by the piston rules (R309).
+  // The block breaking spec (section 10) gives hardness 55 and a harvest
+  // level no tool has, so every break uses the divisor 100 and drops
+  // nothing; the mining data agrees. R481 had made it unbreakable by the
+  // user's rule of that day; the block breaking spec is the newer word
+  // (R517).
   BlockRow {
     kind: BlockKind::ReinforcedDeepslate,
     name: "reinforced_deepslate",
@@ -205,6 +210,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
     hardness: 55.0,
     resistance: 1200.0,
     loot: BlockLoot::Nothing,
+    // CSV (textures/minecraft_mining_data.csv): min_tier never.
+    harvest_tier: HarvestTier::Never,
     ..PICKAXE
   },
   // [L1591] Heavy Core 10 / 1200. The tool and the drop are not named, so
@@ -545,8 +552,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
     ..PICKAXE
   },
   // [L1582] Crimson Nylium 0.4 hardness; resistance 0.4 is APPROX (one
-  // value is stated). No tool is named (L1582), so no tool rule is set
-  // (APPROX). Drops one Netherrack (count APPROX: L1582 states no count).
+  // value is stated). CSV (textures/minecraft_mining_data.csv): tool
+  // pickaxe. Drops one Netherrack (count APPROX: L1582 states no count).
   // Silk touch, which gives the Nylium (L1582), and spread onto Netherrack
   // (a random tick) are not built.
   BlockRow {
@@ -560,11 +567,16 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1582] Warped Nylium: as Crimson Nylium, 0.4 / 0.4 (resistance
-  // APPROX), no tool named, drops one Netherrack (count APPROX). Silk
+  // APPROX), drops one Netherrack (count APPROX). Silk
   // touch and spread are not built.
+  // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
   BlockRow {
     kind: BlockKind::WarpedNylium,
     name: "warped_nylium",
@@ -576,6 +588,10 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1583] End Stone 3 / 9, drops itself.
@@ -819,8 +835,9 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
     ..PICKAXE
   },
   // [L1577] Infested Stone: half the host's hardness (0.75) and resistance
-  // 0.75. A pickaxe speeds mining, but any tool drops it, so the drop does
-  // not need a tool. It drops the plain host with or without silk touch.
+  // 0.75. CSV (textures/minecraft_mining_data.csv): tool none, so no
+  // mining tool speeds it. It drops the plain host with or without silk
+  // touch.
   // Breaking it releases a silverfish, which is not built (R220).
   BlockRow {
     kind: BlockKind::Rock(RockKind::InfestedStone),
@@ -834,6 +851,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       max: 1,
     },
     requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): tool none.
+    mineable: None,
     ..PICKAXE
   },
   // [L1577] Infested Cobblestone: half of 2 (1), resistance 0.75.
@@ -849,6 +868,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       max: 1,
     },
     requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): tool none.
+    mineable: None,
     ..PICKAXE
   },
   // [L1577] Infested Stone Bricks: half of 1.5 (0.75), resistance 0.75.
@@ -864,6 +885,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       max: 1,
     },
     requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): tool none.
+    mineable: None,
     ..PICKAXE
   },
   // [L1577] Infested Mossy Stone Bricks: 0.75 / 0.75.
@@ -879,6 +902,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       max: 1,
     },
     requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): tool none.
+    mineable: None,
     ..PICKAXE
   },
   // [L1577] Infested Cracked Stone Bricks: 0.75 / 0.75.
@@ -894,6 +919,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       max: 1,
     },
     requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): tool none.
+    mineable: None,
     ..PICKAXE
   },
   // [L1577] Infested Chiseled Stone Bricks: 0.75 / 0.75.
@@ -909,6 +936,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       max: 1,
     },
     requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): tool none.
+    mineable: None,
     ..PICKAXE
   },
   // [L1577][L1578] Infested Deepslate: half of 3 (1.5), resistance 0.75.
@@ -927,6 +956,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       max: 1,
     },
     requires_tool: false,
+    // CSV (textures/minecraft_mining_data.csv): tool none.
+    mineable: None,
     ..PICKAXE
   },
   // [L1589][L1572][L2432] Pointed Dripstone 1.5 / 3, with a pickaxe, and it
@@ -1062,7 +1093,7 @@ mod tests {
     let infested = row(BlockKind::Rock(RockKind::InfestedStone));
     assert_eq!((infested.hardness, infested.resistance), (0.75, 0.75));
     assert!(!infested.requires_tool);
-    assert_eq!(infested.mineable, Some(ToolKind::Pickaxe));
+    assert_eq!(infested.mineable, None, "CSV: tool none");
     assert_eq!(
       infested.loot,
       BlockLoot::Item {

@@ -30,6 +30,10 @@ pub enum ItemUse {
   Eat,
   /// Drinks milk, clearing effects.
   DrinkMilk,
+  /// Drinks the potion the stack carries, applying its effects and
+  /// leaving a Glass Bottle (Spec 6.8.2, 6.8.4, 10.10). The potion type
+  /// rides on the stack, not on the item kind, so the use has no payload.
+  DrinkPotion,
   /// Draws a bow (Spec 6.6.1).
   DrawBow,
   /// Raises a shield (Spec 6.4).

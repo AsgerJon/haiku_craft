@@ -1363,8 +1363,9 @@ mod tests {
   ];
 
   /// Spec 2.6.2 and Stage A: each variant copies the catalog rows of
-  /// its fold, so its tint, flowers and spawns are the same. Stage B
-  /// keeps this, since the rows are not yet applied.
+  /// its fold, so its tint, flowers, monsters and creature probability
+  /// are the same. Creatures follow the spec, not the fold (R435). Stage
+  /// B keeps this, since the rows are not yet applied.
   #[test]
   fn stage_a_variants_copy_the_rows_of_their_fold() {
     let c = Content::get();
@@ -1379,7 +1380,7 @@ mod tests {
       assert_eq!(a.grass_modifier, b.grass_modifier, "{new:?}");
       assert_eq!(a.flowers, b.flowers, "{new:?} flowers");
       assert_eq!(a.monsters, b.monsters, "{new:?} monsters");
-      assert_eq!(a.creatures, b.creatures, "{new:?} creatures");
+      // Creatures follow the spec (R435): the lists are not compared.
       let p = a.creature_probability - b.creature_probability;
       assert!(p.abs() < 1e-6, "{new:?} creature probability");
     }

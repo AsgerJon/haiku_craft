@@ -63,7 +63,8 @@ pub(crate) const NETHER_BIOMES: &[BiomeDef] = &[
     flowers: &[],
   },
   // [L910][L3387][L6035] Soul Sand Valley: a dark teal fog. Skeleton
-  // weight 20, group 5. Ghast, Enderman, and Strider are not `MobKind`s.
+  // weight 20, packs of 4 (Four-creatures spec 6.2). Ghast, Enderman, and
+  // Strider are not `MobKind`s.
   BiomeDef {
     biome: Biome::SoulSandValley,
     name: "soul_sand_valley",
@@ -82,8 +83,8 @@ pub(crate) const NETHER_BIOMES: &[BiomeDef] = &[
     monsters: &[SpawnEntry {
       mob: MobKind::Skeleton,
       weight: 20,
-      min_group: 5,
-      max_group: 5,
+      min_group: 4,
+      max_group: 4,
     }],
     creatures: &[],
     creature_probability: 0.0,

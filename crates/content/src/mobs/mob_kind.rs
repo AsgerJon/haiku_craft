@@ -12,9 +12,15 @@
 // Types
 // --------------------------------------------------------------------------
 
-/// One of the twelve creatures of the v1 scope (Spec 8.3). The first
-/// eight are the MUST creatures; Villager was added by R430 (Spec 8.3,
-/// 8.7), and Wolf, Cat, and Horse by R433 (Spec 8.5.2).
+/// One of the seventeen creatures of the v1 scope (Spec 8.3). The first
+/// seven are the MUST creatures. The Spider was removed at the owner's
+/// request (Cleanroom spec four hostile creatures, section 1), and its
+/// save slot is retired (see `SAVE_SLOTS`). Villager was added by R430
+/// (Spec 8.3, 8.7), Wolf, Cat, and Horse by R433 (Spec 8.5.2), Rabbit by
+/// R440 (Spec 8.3.1), Fox by R441 (Spec 8.3.1), Armadillo by R442 (Spec
+/// 8.3.1), Llama by R444 (Spec 8.3.1), and Camel by R445 (Spec 8.3.1).
+/// The Wither Skeleton is the last kind, from the four-creatures spec
+/// section 8, and its save slot is the last one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MobKind {
   /// Pig, a passive animal (Spec 8.3.1).
@@ -31,8 +37,6 @@ pub enum MobKind {
   Skeleton,
   /// Creeper, a hostile monster (Spec 8.3.3).
   Creeper,
-  /// Spider, a hostile monster (Spec 8.3.3).
-  Spider,
   /// Villager, a land creature that trades (Spec 8.3, 8.7; R430).
   Villager,
   /// Wolf, a pack animal that tames to a bone (Spec 8.3.1; R433).
@@ -41,6 +45,24 @@ pub enum MobKind {
   Cat,
   /// Horse, a rideable animal that tames by riding (Spec 8.3.1; R433).
   Horse,
+  /// Rabbit, a small passive animal that breeds on carrots (Spec 8.3.1,
+  /// 8.5.1; R440).
+  Rabbit,
+  /// Fox, a small forest animal that breeds on sweet berries (Spec 8.3.1,
+  /// 8.5.1; R441).
+  Fox,
+  /// Armadillo, a small passive animal of the dry biomes that breeds on
+  /// spider eyes (Spec 8.3.1, 8.5.1; R442).
+  Armadillo,
+  /// Llama, a land animal of the savanna plateau and the windswept
+  /// hills (Spec 8.3.1, 2.6.2; R444).
+  Llama,
+  /// Camel, a desert animal that stands on sand (Spec 8.3.1, 8.2.4;
+  /// R445).
+  Camel,
+  /// Wither Skeleton, a hostile monster of the Nether fortress, with a
+  /// withering blow (four-creatures spec 8.1 to 8.5).
+  WitherSkeleton,
 }
 
 // --------------------------------------------------------------------------
@@ -48,9 +70,9 @@ pub enum MobKind {
 // --------------------------------------------------------------------------
 
 impl MobKind {
-  /// Every member in declaration order. Saves index this table, so new
-  /// members go at the end.
-  pub const ALL: [MobKind; 12] = [
+  /// Every live member in declaration order. Saves do not index this
+  /// table: they index `SAVE_SLOTS`, which keeps the old positions.
+  pub const ALL: [MobKind; 17] = [
     MobKind::Pig,
     MobKind::Cow,
     MobKind::Sheep,
@@ -58,11 +80,46 @@ impl MobKind {
     MobKind::Zombie,
     MobKind::Skeleton,
     MobKind::Creeper,
-    MobKind::Spider,
     MobKind::Villager,
     MobKind::Wolf,
     MobKind::Cat,
     MobKind::Horse,
+    MobKind::Rabbit,
+    MobKind::Fox,
+    MobKind::Armadillo,
+    MobKind::Llama,
+    MobKind::Camel,
+    MobKind::WitherSkeleton,
+  ];
+
+  /// The save slot of each kind: a chunk blob writes a mob as its index
+  /// here. A slot never moves, so a removed kind leaves `None` behind,
+  /// and new kinds go at the end.
+  ///
+  /// Slot 7 held the Spider until it was removed (Cleanroom spec four
+  /// hostile creatures, section 1). A saved mob in that slot is dropped
+  /// when its chunk loads (see `Mob::decode`).
+  pub const SAVE_SLOTS: [Option<MobKind>; 18] = [
+    Some(MobKind::Pig),
+    Some(MobKind::Cow),
+    Some(MobKind::Sheep),
+    Some(MobKind::Chicken),
+    Some(MobKind::Zombie),
+    Some(MobKind::Skeleton),
+    Some(MobKind::Creeper),
+    // Retired: the Spider, removed at the owner's request (spec 1).
+    None,
+    Some(MobKind::Villager),
+    Some(MobKind::Wolf),
+    Some(MobKind::Cat),
+    Some(MobKind::Horse),
+    Some(MobKind::Rabbit),
+    Some(MobKind::Fox),
+    Some(MobKind::Armadillo),
+    Some(MobKind::Llama),
+    Some(MobKind::Camel),
+    // Added by the four-creatures spec (section 8): the last slot.
+    Some(MobKind::WitherSkeleton),
   ];
 
   /// The snake_case name used in block and item names.
@@ -75,11 +132,64 @@ impl MobKind {
       MobKind::Zombie => "zombie",
       MobKind::Skeleton => "skeleton",
       MobKind::Creeper => "creeper",
-      MobKind::Spider => "spider",
       MobKind::Villager => "villager",
       MobKind::Wolf => "wolf",
       MobKind::Cat => "cat",
       MobKind::Horse => "horse",
+      MobKind::Rabbit => "rabbit",
+      MobKind::Fox => "fox",
+      MobKind::Armadillo => "armadillo",
+      MobKind::Llama => "llama",
+      MobKind::Camel => "camel",
+      MobKind::WitherSkeleton => "wither_skeleton",
+    }
+  }
+
+  /// Whether the kind is in the horse family: a horse.
+  ///
+  /// The family tames by riding, takes the horse feeding table, and
+  /// takes a saddle (Spec 8.5.2, 8.5.3, 8.5.4; R433).
+  pub fn is_horse_family(self) -> bool {
+    matches!(self, MobKind::Horse)
+  }
+
+  /// The size of a baby of this kind as a share of the grown size, so a
+  /// baby is drawn smaller (L3611; R448). Only the Horse value is the
+  /// spec's; every other value is APPROX, labelled in the match.
+  pub fn baby_scale(self) -> f64 {
+    match self {
+      // [L3611] A baby horse has a base size of 0.7.
+      MobKind::Horse => 0.7,
+      // APPROX: the spec gives no baby size for a pig. 0.6 is the spec's
+      // value for the land animals of a similar build (Fox, Camel).
+      MobKind::Pig => 0.6,
+      // APPROX: the spec gives no baby size for a cow, so as for the pig.
+      MobKind::Cow => 0.6,
+      // APPROX: the spec gives no baby size for a sheep. 0.55 is the
+      // spec's value for the Goat, a hoofed animal of a similar build.
+      MobKind::Sheep => 0.55,
+      // APPROX: the spec gives no baby size for a chicken. 0.4 sits
+      // between the Turtle (0.3) and the land animals (0.6).
+      MobKind::Chicken => 0.4,
+      // APPROX: the spec gives no baby size for a wolf. 0.6 is the value
+      // of the Fox, a canine-sized animal.
+      MobKind::Wolf => 0.6,
+      // APPROX: the spec gives no baby size for a cat. A cat is smaller
+      // than the Fox, so it gets half size.
+      MobKind::Cat => 0.5,
+      // APPROX: the spec gives no baby size for a villager, so a half
+      // size baby (R448).
+      MobKind::Villager => 0.5,
+      // APPROX: v1 breeds none of these hostile kinds, so no baby of
+      // them is drawn. 0.5 is the half size of a baby (R448).
+      MobKind::Zombie
+      | MobKind::Skeleton
+      | MobKind::Creeper
+      | MobKind::WitherSkeleton => 0.5,
+      // [L3611] A baby fox, camel and armadillo is 0.6 of its grown size.
+      MobKind::Fox | MobKind::Camel | MobKind::Armadillo => 0.6,
+      // APPROX: the spec gives no baby size for a rabbit or a llama.
+      MobKind::Rabbit | MobKind::Llama => 0.5,
     }
   }
 }
@@ -93,20 +203,115 @@ mod tests {
   use super::*;
 
   #[test]
-  fn r430_villager_is_index_eight_and_named_villager() {
-    assert_eq!(MobKind::ALL[8], MobKind::Villager);
+  fn r430_villager_is_save_slot_eight_and_named_villager() {
+    assert_eq!(MobKind::SAVE_SLOTS[8], Some(MobKind::Villager));
     assert_eq!(MobKind::Villager.name(), "villager");
   }
 
   #[test]
   fn r433_wolf_cat_and_horse_follow_the_villager_in_the_save_table() {
-    // Saves index `ALL`, so the new kinds go at the end (R430).
-    assert_eq!(MobKind::ALL.len(), 12, "the twelve kinds of v1 so far");
-    assert_eq!(MobKind::ALL[9], MobKind::Wolf);
-    assert_eq!(MobKind::ALL[10], MobKind::Cat);
-    assert_eq!(MobKind::ALL[11], MobKind::Horse);
+    // Saves index `SAVE_SLOTS`, so the new kinds go at the end (R430).
+    assert_eq!(MobKind::SAVE_SLOTS[9], Some(MobKind::Wolf));
+    assert_eq!(MobKind::SAVE_SLOTS[10], Some(MobKind::Cat));
+    assert_eq!(MobKind::SAVE_SLOTS[11], Some(MobKind::Horse));
     assert_eq!(MobKind::Wolf.name(), "wolf");
     assert_eq!(MobKind::Cat.name(), "cat");
     assert_eq!(MobKind::Horse.name(), "horse");
+  }
+
+  #[test]
+  fn r440_rabbit_follows_the_horse_and_is_named_rabbit() {
+    // Saves index `SAVE_SLOTS`, so the rabbit goes after the horse (R440).
+    assert_eq!(MobKind::SAVE_SLOTS[12], Some(MobKind::Rabbit));
+    assert_eq!(MobKind::Rabbit.name(), "rabbit");
+  }
+
+  #[test]
+  fn r441_fox_follows_the_rabbit_and_is_named_fox() {
+    // Saves index `SAVE_SLOTS`, so the fox goes after the rabbit (R441).
+    assert_eq!(MobKind::SAVE_SLOTS[13], Some(MobKind::Fox));
+    assert_eq!(MobKind::Fox.name(), "fox");
+  }
+
+  #[test]
+  fn r442_armadillo_follows_the_fox_and_is_named_armadillo() {
+    // Saves index `SAVE_SLOTS`, so the armadillo goes after the fox (R442).
+    assert_eq!(MobKind::SAVE_SLOTS[14], Some(MobKind::Armadillo));
+    assert_eq!(MobKind::Armadillo.name(), "armadillo");
+  }
+
+  #[test]
+  fn r444_llama_follows_the_armadillo_and_is_named_llama() {
+    // Saves index `SAVE_SLOTS`, so the llama goes after the armadillo
+    // (R444).
+    assert_eq!(MobKind::SAVE_SLOTS[15], Some(MobKind::Llama));
+    assert_eq!(MobKind::Llama.name(), "llama");
+  }
+
+  #[test]
+  fn r445_camel_follows_the_llama_and_is_named_camel() {
+    // Saves index `SAVE_SLOTS`, so the camel goes after the llama (R445).
+    assert_eq!(MobKind::SAVE_SLOTS[16], Some(MobKind::Camel));
+    assert_eq!(MobKind::Camel.name(), "camel");
+  }
+
+  #[test]
+  fn wither_skeleton_is_the_last_slot_and_named_wither_skeleton() {
+    // Saves index `SAVE_SLOTS`, so the new kind goes after the camel and
+    // no older slot moves (four-creatures spec 8).
+    assert_eq!(MobKind::SAVE_SLOTS.len(), 18, "the eighteen slots");
+    assert_eq!(MobKind::SAVE_SLOTS[17], Some(MobKind::WitherSkeleton));
+    assert_eq!(MobKind::ALL.len(), 17, "the seventeen live kinds of v1");
+    assert_eq!(MobKind::ALL[16], MobKind::WitherSkeleton);
+    assert_eq!(MobKind::WitherSkeleton.name(), "wither_skeleton");
+  }
+
+  #[test]
+  fn wither_skeleton_babies_are_drawn_at_half_size() {
+    // APPROX: no baby of a hostile kind is drawn in v1 (see baby_scale).
+    assert_eq!(MobKind::WitherSkeleton.baby_scale(), 0.5);
+  }
+
+  #[test]
+  fn spider_removal_keeps_every_other_kind_in_its_old_slot() {
+    // The slot of each kind before the Spider was removed (R430 to R445).
+    // A save holds these positions, so none of them may move.
+    let old: [(MobKind, usize); 16] = [
+      (MobKind::Pig, 0),
+      (MobKind::Cow, 1),
+      (MobKind::Sheep, 2),
+      (MobKind::Chicken, 3),
+      (MobKind::Zombie, 4),
+      (MobKind::Skeleton, 5),
+      (MobKind::Creeper, 6),
+      (MobKind::Villager, 8),
+      (MobKind::Wolf, 9),
+      (MobKind::Cat, 10),
+      (MobKind::Horse, 11),
+      (MobKind::Rabbit, 12),
+      (MobKind::Fox, 13),
+      (MobKind::Armadillo, 14),
+      (MobKind::Llama, 15),
+      (MobKind::Camel, 16),
+    ];
+    for (kind, slot) in old {
+      assert_eq!(MobKind::SAVE_SLOTS[slot], Some(kind), "slot {slot}");
+    }
+    assert_eq!(MobKind::SAVE_SLOTS[7], None, "the Spider slot is retired");
+  }
+
+  #[test]
+  fn the_live_slots_are_exactly_the_kinds_in_all() {
+    let live: Vec<MobKind> =
+      MobKind::SAVE_SLOTS.iter().flatten().copied().collect();
+    assert_eq!(live, MobKind::ALL.to_vec());
+  }
+
+  #[test]
+  fn r433_the_horse_family_is_the_horse() {
+    for kind in MobKind::ALL {
+      let want = matches!(kind, MobKind::Horse);
+      assert_eq!(kind.is_horse_family(), want, "{kind:?}");
+    }
   }
 }

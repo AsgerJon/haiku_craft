@@ -27,7 +27,9 @@ use crate::thrown::Thrown;
 // Constants
 // --------------------------------------------------------------------------
 
-/// Chunk blob tag of a mob (structural, R108).
+/// Chunk blob tag of a mob without the state of R447 (structural, R108).
+/// Saves from before R447 hold it, and it reads with that state at its
+/// defaults. No record is written with it any more.
 const TAG_MOB: u8 = 0;
 
 /// Chunk blob tag of a dropped item (structural, R108).
@@ -51,6 +53,13 @@ const TAG_PEARL: u8 = 6;
 /// The tag of a thrown item in flight, a Snowball, Egg, Fire Charge, Wind
 /// Charge, or Experience Bottle (R367). Its kind is one index byte.
 const TAG_THROWN: u8 = 7;
+
+/// The tag of a mob with the breeding, taming, and saddle state
+/// (structural, R447). Every mob is written with it. Its layout is the
+/// `TAG_MOB` fields, then `Mob::encode_state`. The data version is
+/// unchanged, so a build from before R447 refuses this tag with an
+/// unknown entity tag rather than reading the mob wrong.
+const TAG_MOB_STATE: u8 = 8;
 
 // --------------------------------------------------------------------------
 // Types
@@ -93,9 +102,10 @@ impl Entity {
   pub(crate) fn encode(&self, w: &mut BinWriter, c: &Content) {
     match &self.kind {
       EntityKind::Mob(mob) => {
-        w.u8(TAG_MOB);
+        w.u8(TAG_MOB_STATE);
         w.u32(self.age);
         mob.encode(w);
+        mob.encode_state(w);
       }
       EntityKind::Item(item) => {
         w.u8(TAG_ITEM);
@@ -160,6 +170,10 @@ impl Entity {
   /// Arrows owned by the player keep the player as owner; every other
   /// owner becomes none, and a hunt target is reset to idle (R31).
   ///
+  /// A mob in a retired save slot (see `MobKind::SAVE_SLOTS`) is read
+  /// in full, so the blob stays aligned, and `Ok(None)` is returned:
+  /// the mob is dropped.
+  ///
   /// # Errors
   ///
   /// `CodecError` for truncated data, an unknown tag or family index,
@@ -168,14 +182,25 @@ impl Entity {
     r: &mut BinReader<'_>,
     ctx: &mut DecodeContext,
     id: EntityId,
-  ) -> Result<Entity, CodecError> {
+  ) -> Result<Option<Entity>, CodecError> {
     let content = ctx.content;
     let tag = r.u8()?;
     let age = r.u32()?;
     let (kind, params) = match tag {
-      TAG_MOB => {
-        let mob = Mob::decode(r)?;
-        let params = Mob::body_params(content.mob(mob.kind));
+      TAG_MOB | TAG_MOB_STATE => {
+        let Some(mut mob) = Mob::decode(r)? else {
+          // A retired slot: the record is read to its end, then dropped.
+          if tag == TAG_MOB_STATE {
+            Mob::skip_state(r)?;
+          }
+          skip_body(r)?;
+          return Ok(None);
+        };
+        if tag == TAG_MOB_STATE {
+          mob.decode_state(r)?;
+        }
+        let params =
+          Mob::body_params(content.mob(mob.kind), mob.is_baby());
         (EntityKind::Mob(mob), params)
       }
       TAG_ITEM => {
@@ -254,12 +279,12 @@ impl Entity {
       }
     };
     let body = read_body(r, params)?;
-    Ok(Entity {
+    Ok(Some(Entity {
       id,
       body,
       kind,
       age,
-    })
+    }))
   }
 }
 
@@ -348,6 +373,36 @@ fn read_body(
   Ok(body)
 }
 
+/// Reads the body fields of a retired record and drops them.
+///
+/// This is `read_body` without the body, for a record that is not kept
+/// (see `Entity::decode`). It reads the fields in the order that
+/// `write_body` writes them.
+///
+/// # Errors
+///
+/// `CodecError` for truncated data or a malformed vector.
+fn skip_body(r: &mut BinReader<'_>) -> Result<(), CodecError> {
+  Vec3::decode(r)?;
+  Vec3::decode(r)?;
+  Vec3::decode(r)?;
+  r.f32()?;
+  r.f32()?;
+  r.f32()?;
+  r.f32()?;
+  r.bool()?;
+  r.bool()?;
+  r.f64()?;
+  r.bool()?;
+  r.bool()?;
+  r.bool()?;
+  r.bool()?;
+  r.i32()?;
+  r.i32()?;
+  r.i32()?;
+  Ok(())
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -357,7 +412,7 @@ mod tests {
   use super::*;
   use crate::lightning_bolt::LightningBolt;
   use haiku_content::MobKind;
-  use haiku_core::Vec3;
+  use haiku_core::{Rng, Vec3};
   use haiku_player::BodyParams;
 
   fn bolt_at(feet: Vec3) -> Entity {
@@ -394,16 +449,165 @@ mod tests {
   }
 
   #[test]
-  fn family_index_round_trips_over_mob_kinds() {
+  fn family_index_round_trips_over_mob_slots() {
     for kind in MobKind::ALL {
-      let index = encode_index(&MobKind::ALL, &kind);
-      assert_eq!(decode_index(&MobKind::ALL, index), Ok(kind));
+      let index = encode_index(&MobKind::SAVE_SLOTS, &Some(kind));
+      let back = decode_index(&MobKind::SAVE_SLOTS, index);
+      assert_eq!(back, Ok(Some(kind)));
     }
   }
 
   #[test]
   fn family_index_past_the_table_is_an_error() {
-    let past = u8::try_from(MobKind::ALL.len()).expect("small table");
-    assert!(decode_index(&MobKind::ALL, past).is_err());
+    let past = u8::try_from(MobKind::SAVE_SLOTS.len())
+      .expect("small table");
+    assert!(decode_index(&MobKind::SAVE_SLOTS, past).is_err());
+  }
+
+  /// A horse with every R447 field set away from its default.
+  fn saddled_horse(content: &Content) -> Mob {
+    let mut rng = Rng::new(60);
+    let mut horse = Mob::new(MobKind::Horse, content, &mut rng);
+    horse.love_ticks = 120;
+    horse.breed_cooldown = 3000;
+    horse.growth = -9000;
+    horse.tamed = true;
+    horse.temper = 40;
+    horse.saddled = true;
+    horse
+  }
+
+  /// The R447 fields of a mob entity, in the order of `Mob`.
+  fn mob_state(entity: &Entity) -> (i32, i32, i32, bool, i32, bool) {
+    match &entity.kind {
+      EntityKind::Mob(mob) => (
+        mob.love_ticks,
+        mob.breed_cooldown,
+        mob.growth,
+        mob.tamed,
+        mob.temper,
+        mob.saddled,
+      ),
+      _ => panic!("the entity is not a mob"),
+    }
+  }
+
+  #[test]
+  fn r447_a_mob_entity_keeps_its_state_through_the_blob() {
+    let content = Content::get();
+    let feet = Vec3::new(2.5, 64.0, 2.5);
+    let params = Mob::body_params(content.mob(MobKind::Horse), false);
+    let entity = Entity {
+      id: EntityId(1),
+      body: Body::new(feet, params),
+      kind: EntityKind::Mob(saddled_horse(content)),
+      age: 7,
+    };
+    let mut w = BinWriter::new();
+    entity.encode(&mut w, content);
+    let bytes = w.into_bytes();
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(content);
+    let loaded = Entity::decode(&mut r, &mut ctx, EntityId(2))
+      .expect("decodes")
+      .expect("a live kind");
+    r.finish().expect("the blob holds one entity");
+    assert_eq!(mob_state(&loaded), (120, 3000, -9000, true, 40, true));
+    assert_eq!(mob_state(&loaded), mob_state(&entity));
+    assert_eq!(loaded.age, 7);
+    assert_eq!(loaded.body, entity.body);
+  }
+
+  #[test]
+  fn r447_a_record_from_before_the_state_loads_with_the_defaults() {
+    // A save from before R447 holds `TAG_MOB`, the age, the base mob
+    // fields, and the body, and no state after the base.
+    let content = Content::get();
+    let feet = Vec3::new(2.5, 64.0, 2.5);
+    let params = Mob::body_params(content.mob(MobKind::Horse), false);
+    let body = Body::new(feet, params);
+    let mut w = BinWriter::new();
+    w.u8(TAG_MOB);
+    w.u32(7);
+    saddled_horse(content).encode(&mut w);
+    write_body(&body, &mut w);
+    let bytes = w.into_bytes();
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(content);
+    let loaded = Entity::decode(&mut r, &mut ctx, EntityId(2))
+      .expect("decodes")
+      .expect("a live kind");
+    r.finish().expect("nothing follows the body");
+    assert_eq!(mob_state(&loaded), (0, 0, 0, false, 0, false));
+    assert_eq!(loaded.age, 7);
+    assert_eq!(loaded.body, body);
+  }
+
+  /// The bytes of one Creeper as a state record (`TAG_MOB_STATE`).
+  fn creeper_blob(content: &Content, id: u64) -> Vec<u8> {
+    let feet = Vec3::new(2.5, 64.0, 2.5);
+    let params = Mob::body_params(content.mob(MobKind::Creeper), false);
+    let mob = Mob::new(MobKind::Creeper, content, &mut Rng::new(id));
+    let entity = Entity {
+      id: EntityId(1),
+      body: Body::new(feet, params),
+      kind: EntityKind::Mob(mob),
+      age: 7,
+    };
+    let mut w = BinWriter::new();
+    entity.encode(&mut w, content);
+    w.into_bytes()
+  }
+
+  #[test]
+  fn spec_1_a_state_record_in_a_retired_slot_is_dropped() {
+    let content = Content::get();
+    let mut bytes = creeper_blob(content, 3);
+    // The tag is one byte and the age four, so the slot is byte five.
+    assert_eq!(bytes[5], 6, "the Creeper keeps its old save slot");
+    bytes[5] = 7;
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(content);
+    let kept = Entity::decode(&mut r, &mut ctx, EntityId(2));
+    assert!(kept.expect("decodes").is_none(), "the mob is dropped");
+    r.finish().expect("the retired record is read in full");
+  }
+
+  #[test]
+  fn spec_1_a_retired_record_keeps_the_next_record_aligned() {
+    let content = Content::get();
+    let feet = Vec3::new(2.5, 64.0, 2.5);
+    // A pre-R447 record of a Creeper: tag, age, base mob, body.
+    let creeper = Mob::new(MobKind::Creeper, content, &mut Rng::new(4));
+    let creeper_def = content.mob(MobKind::Creeper);
+    let creeper_params = Mob::body_params(creeper_def, false);
+    let mut w = BinWriter::new();
+    w.u8(TAG_MOB);
+    w.u32(7);
+    creeper.encode(&mut w);
+    write_body(&Body::new(feet, creeper_params), &mut w);
+    // Then a Horse as a state record, which must still read.
+    let horse_params = Mob::body_params(content.mob(MobKind::Horse), false);
+    let horse = Entity {
+      id: EntityId(1),
+      body: Body::new(feet, horse_params),
+      kind: EntityKind::Mob(saddled_horse(content)),
+      age: 9,
+    };
+    horse.encode(&mut w, content);
+    let mut bytes = w.into_bytes();
+    // The tag is one byte and the age four, so the slot is byte five.
+    assert_eq!(bytes[5], 6, "the Creeper keeps its old save slot");
+    bytes[5] = 7;
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(content);
+    let first = Entity::decode(&mut r, &mut ctx, EntityId(2));
+    assert!(first.expect("decodes").is_none(), "the mob is dropped");
+    let second = Entity::decode(&mut r, &mut ctx, EntityId(3));
+    let second = second.expect("decodes").expect("a live kind");
+    r.finish().expect("nothing follows the horse");
+    assert_eq!(mob_state(&second), (120, 3000, -9000, true, 40, true));
+    assert_eq!(second.body, horse.body);
+    assert_eq!(second.age, 9);
   }
 }

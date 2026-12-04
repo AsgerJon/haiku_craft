@@ -22,9 +22,11 @@ use haiku_world::ChunkRegion;
 
 use crate::adaptation::Adaptation;
 use crate::feature_step::FeatureStep;
+use crate::layout_fill::LayoutFill;
 use crate::placement::Placement;
 use crate::plan_grid::PlanGrid;
 use crate::planned_cell::PlannedCell;
+use crate::planned_layout::PlannedLayout;
 use crate::set_kind::SetKind;
 use crate::structure_set::TYPE_STREAM;
 use crate::structure_start::StructureStart;
@@ -93,10 +95,15 @@ pub(crate) fn collect_from<'a>(
 
 /// The starts that reach the centre chunk of `region`, for `types`.
 ///
-/// Only types with a shape or a plan take part. Starts come out sorted by
-/// candidate and set, so every chunk lists the same starts in the same
-/// order. `biome` gives the biome of a column, or `None` when the biome is
-/// not known; a candidate whose biome is not known is not placed.
+/// Only types with a shape, a plan or a layout take part. Starts come out
+/// sorted by candidate and set, so every chunk lists the same starts in the
+/// same order. `biome` gives the biome of a column, or `None` when the
+/// biome is not known; a candidate whose biome is not known is not placed.
+///
+/// A layout type draws its plan seed before its origin, and its origin
+/// takes no draw, so the seed is the first draw after the type (R356).
+/// The layout is grown only for a candidate that meets the centre,
+/// and the origin's height is then the layout's floor.
 ///
 /// # Panics
 ///
@@ -119,7 +126,11 @@ pub(crate) fn collect_with<'a>(
     if members.is_empty() {
       continue;
     }
-    let reach = members.iter().map(|t| reach_of(t)).max().unwrap_or(REACH);
+    let reach = members
+      .iter()
+      .map(|t| reach_of(t))
+      .max()
+      .expect("members is not empty, as checked above");
     for dz in -reach..=reach {
       for dx in -reach..=reach {
         let k = ChunkPos::new(centre.x + dx, centre.z + dz);
@@ -141,6 +152,20 @@ pub(crate) fn collect_with<'a>(
         let Some(size) = ty.footprint() else {
           continue;
         };
+        if let Some((_, rule)) = ty.layout {
+          let plan = rng.next_u64();
+          let origin = origin_of(&mut rng, k, size, ty, ground);
+          if meets(origin, size, centre) {
+            let floor = rule(plan).floor();
+            out.push(StructureStart {
+              ty,
+              candidate: k,
+              origin: BlockPos::new(origin.x, floor, origin.z),
+              plan,
+            });
+          }
+          continue;
+        }
         let origin = origin_of(&mut rng, k, size, ty, ground);
         let plan = if ty.plan.is_some() { rng.next_u64() } else { 0 };
         if meets(origin, size, centre) {
@@ -163,9 +188,11 @@ pub(crate) fn collect_with<'a>(
 ///
 /// Every drawn type reads the nine chunks around the centre (`REACH`). A
 /// centred footprint reaches as far as its half width plus one chunk, so
-/// a village of radius 80 [L1077] is read from six chunks away.
+/// a village of radius 80 [L1077] is read from six chunks away. A layout
+/// is always centred (see `origin_of`), so it reads as a centred type does:
+/// its envelope of 304 cells reaches ten chunks (R357).
 fn reach_of(ty: &StructureType) -> i32 {
-  if !ty.centred {
+  if !ty.centred && ty.layout.is_none() {
     return REACH;
   }
   let Some(size) = ty.footprint() else {
@@ -237,6 +264,10 @@ fn pick<'a>(
 /// type's vertical rule, over the raw ground under the footprint's middle
 /// column when the rule reads the ground.
 ///
+/// A layout type is centred whatever its `centred` flag says, draws
+/// nothing, and reads no ground. Its height is 0 here: its layout sets the
+/// floor, which the caller writes into the origin (R356).
+///
 /// # Panics
 ///
 /// When a locate offset lies outside the candidate chunk.
@@ -257,7 +288,7 @@ fn origin_of(
       );
       (k.min_block_x() + dx, k.min_block_z() + dz)
     }
-    None if ty.centred => (
+    None if ty.centred || ty.layout.is_some() => (
       k.min_block_x() + CHUNK_WIDTH / 2 - w / 2,
       k.min_block_z() + CHUNK_WIDTH / 2 - d / 2,
     ),
@@ -270,6 +301,9 @@ fn origin_of(
       k.min_block_z() - CHUNK_WIDTH + draw(rng, ORIGIN_SPAN - d),
     ),
   };
+  if ty.layout.is_some() {
+    return BlockPos::new(x, 0, z);
+  }
   // A floor that reads no ground takes 0, which `Vertical::floor` ignores
   // (R356). A Nether start passes a ground that panics, so a mistaken read
   // fails loudly instead of using the overworld surface.
@@ -316,7 +350,8 @@ fn span_in(lo: i32, len: i32, chunk_lo: i32) -> Range<i32> {
 /// # Panics
 ///
 /// When a start uses an adaptation the spec names and the code does not
-/// build yet (see `Adaptation`).
+/// build yet (see `Adaptation`), or a layout names an adaptation at all,
+/// since no layout adaptation is built.
 pub(crate) fn write_step(
   region: &mut ChunkRegion,
   starts: &[StructureStart<'_>],
@@ -341,9 +376,156 @@ pub(crate) fn write_step(
         encapsulate(region, start, size, &grid);
       }
       write_grid(region, start, size, &grid);
+    } else if let Some((_, rule)) = start.ty.layout {
+      assert!(
+        start.ty.adaptation == Adaptation::Unchanged,
+        "{} is a layout with {:?}, which is not built",
+        start.ty.name,
+        start.ty.adaptation
+      );
+      write_layout(region, start, size, &rule(start.plan));
     }
     adapt(region, start, size, ground);
   }
+}
+
+/// Writes the cells of a planned layout that lie in the centre chunk
+/// (Nether Fortress spec 7.5).
+///
+/// The layout comes from the start's plan seed, so every chunk that the
+/// start reaches writes the same cells in its own columns. The block fills
+/// are written first, in order, and then the supports, so a support sees
+/// the cells of every piece. A support stops at any box cell, so it never
+/// overwrites a piece (spec 7.4).
+///
+/// # Panics
+///
+/// When the layout is not of the footprint's `size`, when it does not stand
+/// at the start's floor, or when a cell names loot it cannot hold.
+fn write_layout(
+  region: &mut ChunkRegion,
+  start: &StructureStart<'_>,
+  size: [i32; 3],
+  layout: &PlannedLayout,
+) {
+  assert_eq!(
+    layout.size(),
+    size,
+    "{} grows a layout of another size",
+    start.ty.name
+  );
+  assert_eq!(
+    layout.floor(),
+    start.origin.y,
+    "{} grows a layout with another floor",
+    start.ty.name
+  );
+  let origin = start.origin;
+  for fill in layout.fills() {
+    if let LayoutFill::Block { lo, hi, cell } = *fill {
+      write_block(region, origin, lo, hi, cell, start.ty.name);
+    }
+  }
+  for fill in layout.fills() {
+    if let LayoutFill::Support { x, z, top } = *fill {
+      write_support(region, origin, layout, x, z, top);
+    }
+  }
+}
+
+/// Writes `cell` into every cell of the layout-local box from `lo` to `hi`
+/// that lies in the centre chunk, with `origin` the layout's origin.
+///
+/// The columns are tested with `span_in`, as `write_grid` tests them, and
+/// the height range is tested by `ChunkRegion::contains`.
+fn write_block(
+  region: &mut ChunkRegion,
+  origin: BlockPos,
+  lo: [i32; 3],
+  hi: [i32; 3],
+  cell: PlannedCell,
+  name: &str,
+) {
+  let centre = region.center();
+  let len_x = hi[0] - lo[0] + 1;
+  let len_z = hi[2] - lo[2] + 1;
+  let xs = span_in(origin.x + lo[0], len_x, centre.min_block_x());
+  let zs = span_in(origin.z + lo[2], len_z, centre.min_block_z());
+  for ly in lo[1]..=hi[1] {
+    for z in zs.clone() {
+      for x in xs.clone() {
+        let pos = BlockPos::new(x, origin.y + ly, z);
+        if region.contains(pos) {
+          write_cell(region, pos, cell, name);
+        }
+      }
+    }
+  }
+}
+
+/// Walks one support column down from its top, in world coordinates
+/// (Nether Fortress spec 7.4).
+///
+/// The column at layout-local `(x, z)` belongs to the chunk whose columns
+/// hold it, so the walk runs only in the centre chunk and only when the
+/// world column lies there. Each cell from `top` down is tested in this
+/// order: a cell of a piece box stops the walk, a cell below world height
+/// 1 stops it, a cell outside the region's height range stops it, and a
+/// cell that is not `passable` stops it. Any other cell takes nether
+/// bricks and the walk goes on.
+///
+/// APPROX: the stop at the region's height range is ours. The spec gives
+/// only the bottom of the world, and a walk that starts above the range
+/// writes nothing, the same in every chunk of the column.
+fn write_support(
+  region: &mut ChunkRegion,
+  origin: BlockPos,
+  layout: &PlannedLayout,
+  x: i32,
+  z: i32,
+  top: i32,
+) {
+  let (wx, wz) = (origin.x + x, origin.z + z);
+  let centre = region.center();
+  let owned = !span_in(wx, 1, centre.min_block_x()).is_empty()
+    && !span_in(wz, 1, centre.min_block_z()).is_empty();
+  if !owned {
+    return;
+  }
+  let content = region.content();
+  let bricks = content
+    .blocks
+    .default_state(BlockKind::Rock(RockKind::NetherBricks));
+  let mut y = origin.y + top;
+  loop {
+    if layout.covers(x, y - origin.y, z) || y < 1 {
+      break;
+    }
+    let pos = BlockPos::new(wx, y, wz);
+    if !region.contains(pos) {
+      break;
+    }
+    let kind = content.blocks.kind_of(region.block(pos));
+    if !passable(kind) {
+      break;
+    }
+    region.set_block(pos, bricks);
+    y -= 1;
+  }
+}
+
+/// Whether a support column passes through a block of `kind` (Nether
+/// Fortress spec 7.4): empty cells, liquids, glow lichen and seagrass.
+fn passable(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::Air
+      | BlockKind::Water
+      | BlockKind::Lava
+      | BlockKind::GlowLichen
+      | BlockKind::Seagrass
+      | BlockKind::TallSeagrass
+  )
 }
 
 /// Writes the cells of a planned grid that lie in the centre chunk (R355).
@@ -370,7 +552,6 @@ fn write_grid(
   );
   let origin = start.origin;
   let centre = region.center();
-  let content = region.content();
   let [w, h, d] = size;
   for y in 0..h {
     for z in span_in(origin.z, d, centre.min_block_z()) {
@@ -382,33 +563,51 @@ fn write_grid(
         if !region.contains(pos) {
           continue;
         }
-        let state = cell.props.iter().flatten().fold(
-          content.blocks.default_state(cell.kind),
-          |s, &(key, v)| content.blocks.with_value(s, key, v),
-        );
-        region.set_block(pos, state);
-        match (PlannedCell::holds_loot(cell.kind), cell.loot) {
-          (true, Some(loot)) => region.push_pending_chest(pos, loot),
-          (true, None) if cell.arrows.is_none() => {
-            panic!("{} places a container with no loot", start.ty.name)
-          }
-          (true, None) => {}
-          (false, Some(_)) => {
-            panic!("{} names loot for a {:?}", start.ty.name, cell.kind)
-          }
-          (false, None) => {}
-        }
-        if let Some(fill) = cell.arrows {
-          assert!(
-            PlannedCell::holds_arrows(cell.kind) && cell.loot.is_none(),
-            "{} gives a {:?} fixed arrows and no other content",
-            start.ty.name,
-            cell.kind
-          );
-          region.push_pending_arrows(pos, fill);
-        }
+        write_cell(region, pos, cell, start.ty.name);
       }
     }
+  }
+}
+
+/// Writes one planned cell at `pos`: its block with the states it sets,
+/// and its loot or its fixed arrows when it holds them (R355, R358, R359).
+///
+/// `name` is the spec's name of the structure, for messages.
+///
+/// # Panics
+///
+/// When a container cell names no loot, a cell that holds no loot names
+/// one, or fixed arrows go to a kind that does not hold them.
+fn write_cell(
+  region: &mut ChunkRegion,
+  pos: BlockPos,
+  cell: PlannedCell,
+  name: &str,
+) {
+  let content = region.content();
+  let state = cell.props.iter().flatten().fold(
+    content.blocks.default_state(cell.kind),
+    |s, &(key, v)| content.blocks.with_value(s, key, v),
+  );
+  region.set_block(pos, state);
+  match (PlannedCell::holds_loot(cell.kind), cell.loot) {
+    (true, Some(loot)) => region.push_pending_chest(pos, loot),
+    (true, None) if cell.arrows.is_none() => {
+      panic!("{name} places a container with no loot")
+    }
+    (true, None) => {}
+    (false, Some(_)) => {
+      panic!("{name} names loot for a {:?}", cell.kind)
+    }
+    (false, None) => {}
+  }
+  if let Some(fill) = cell.arrows {
+    assert!(
+      PlannedCell::holds_arrows(cell.kind) && cell.loot.is_none(),
+      "{name} gives a {:?} fixed arrows and no other content",
+      cell.kind
+    );
+    region.push_pending_arrows(pos, fill);
   }
 }
 
@@ -605,11 +804,17 @@ fn fill(
 
 #[cfg(test)]
 mod tests {
-  use super::{collect_from, places_at, span_in, write_step};
+  use super::{
+    collect_from, collect_with, fill, origin_of, passable, pick, places_at,
+    span_in, write_layout, write_step,
+  };
   use crate::adaptation::Adaptation;
   use crate::biome_group::BiomeGroup;
   use crate::feature_step::FeatureStep;
+  use crate::layout_fill::LayoutFill;
   use crate::placement::Placement;
+  use crate::planned_cell::PlannedCell;
+  use crate::planned_layout::PlannedLayout;
   use crate::set_kind::SetKind;
   use crate::structure_start::StructureStart;
   use crate::structure_type::{CellRule, StructureType};
@@ -620,6 +825,7 @@ mod tests {
     BlockPos, ChunkPos, DimensionHeights, DimensionType, Rng, CHUNK_WIDTH,
   };
   use haiku_world::{ChestLoot, Chunk, ChunkRegion, World};
+  use std::collections::BTreeMap;
 
   /// The seed of the tests that do not search for one.
   const SEED: i64 = 7;
@@ -1298,26 +1504,469 @@ mod tests {
     assert_eq!(a, b);
   }
 
-  #[test]
-  fn r356_a_fortress_chest_takes_the_nether_bridge_table() {
-    let mut chests = 0;
-    for seed in 0..64_i64 {
-      let k = candidate_of(SetKind::NetherComplexes, seed);
-      let types = only("Nether Fortress");
-      let mut region = nether_region(k, Biome::NetherWastes);
-      let starts = collect_from(&region, seed, &no_ground, &types);
-      write_step(
-        &mut region,
-        &starts,
-        FeatureStep::UndergroundDecoration,
-        &no_ground,
-      );
-      for (_, loot) in region.take_pending_chests() {
-        assert_eq!(loot, ChestLoot::NetherBridge, "seed {seed}");
-        chests += 1;
+  /// The envelope of the synthetic layouts of these tests, as wide as the
+  /// fortress envelope (R356).
+  const TEST_SIZE: [i32; 3] = [304, 80, 304];
+
+  /// The layout-local box of the start piece of `test_layout`, inclusive.
+  const START_BOX: [i32; 6] = [146, 0, 146, 164, 3, 164];
+
+  /// A synthetic layout: an air box over the start box, a floor of nether
+  /// bricks at its bottom, and one support under the middle of the box.
+  /// The floor is 60 to 63, drawn from the plan seed, so that the layout
+  /// depends on the seed as a grown layout does (R356).
+  fn test_layout(plan: u64) -> PlannedLayout {
+    let floor = 60 + (plan % 4) as i32;
+    let [x0, y0, z0, x1, y1, z1] = START_BOX;
+    let air = PlannedCell::block(BlockKind::Air);
+    let bricks = PlannedCell::block(BlockKind::Rock(RockKind::NetherBricks));
+    let fills = vec![
+      LayoutFill::Block {
+        lo: [x0, y0, z0],
+        hi: [x1, y1, z1],
+        cell: air,
+      },
+      LayoutFill::Block {
+        lo: [x0, y0, z0],
+        hi: [x1, y0, z1],
+        cell: bricks,
+      },
+      LayoutFill::Support { x: 155, z: 155, top: -1 },
+    ];
+    PlannedLayout::new(TEST_SIZE, floor, START_BOX, vec![START_BOX], fills)
+  }
+
+  /// The test type: one layout of `test_layout`, centred, in nether wastes.
+  fn layout_type() -> StructureType {
+    let biomes = BiomeGroup::new(&[&[Biome::NetherWastes]]);
+    StructureType::new(
+      "Test Layout",
+      SetKind::NetherComplexes,
+      1,
+      biomes,
+      Vertical::Surface,
+      Adaptation::Unchanged,
+      FeatureStep::UndergroundDecoration,
+    )
+    .with_layout(TEST_SIZE, test_layout)
+    .with_centred_origin()
+  }
+
+  /// The biome of every column, for the tests whose candidates are all
+  /// nether wastes (R356).
+  fn nether_biome(_: BlockPos) -> Option<Biome> {
+    Some(Biome::NetherWastes)
+  }
+
+  /// The kinds of every cell of the centre chunks in `centres`, keyed by
+  /// world position, with each chunk written by `write_step` in the
+  /// order the chunks are given (spec 7.5).
+  fn fortress_map(
+    centres: &[ChunkPos],
+    types: &[StructureType],
+  ) -> BTreeMap<(i32, i32, i32), BlockKind> {
+    let mut cells = BTreeMap::new();
+    for &centre in centres {
+      let mut region = biome_region(centre, Biome::NetherWastes);
+      let starts =
+        collect_with(&region, SEED, &no_ground, &nether_biome, types);
+      let step = FeatureStep::UndergroundDecoration;
+      write_step(&mut region, &starts, step, &no_ground);
+      let (x0, z0) = (centre.min_block_x(), centre.min_block_z());
+      for z in z0..z0 + CHUNK_WIDTH {
+        for x in x0..x0 + CHUNK_WIDTH {
+          for y in 0..80 {
+            let pos = BlockPos::new(x, y, z);
+            cells.insert((x, y, z), kind(&region, pos));
+          }
+        }
       }
     }
-    assert!(chests > 0, "no fortress chest in the centre chunks");
+    cells
+  }
+
+  #[test]
+  fn c1_a_chest_cell_is_recorded_in_the_chunk_that_holds_it() {
+    let k = ChunkPos::new(10, 10);
+    let loot = ChestLoot::NetherBridge;
+    let fills = vec![LayoutFill::Block {
+      lo: [155, 1, 155],
+      hi: [155, 1, 155],
+      cell: PlannedCell::chest(loot),
+    }];
+    let layout =
+      PlannedLayout::new(TEST_SIZE, 60, START_BOX, vec![START_BOX], fills);
+    let ty = layout_type();
+    let origin =
+      BlockPos::new(k.min_block_x() - 144, 60, k.min_block_z() - 144);
+    let start = StructureStart {
+      ty: &ty,
+      candidate: k,
+      origin,
+      plan: 0,
+    };
+    let mut own = biome_region(k, Biome::NetherWastes);
+    write_layout(&mut own, &start, TEST_SIZE, &layout);
+    let at = BlockPos::new(origin.x + 155, 61, origin.z + 155);
+    assert_eq!(own.take_pending_chests(), vec![(at, loot)]);
+    let mut east = biome_region(ChunkPos::new(11, 10), Biome::NetherWastes);
+    write_layout(&mut east, &start, TEST_SIZE, &layout);
+    let chests = east.take_pending_chests();
+    assert!(chests.is_empty(), "the neighbour wrote {chests:?}");
+  }
+
+  #[test]
+  fn u2_a_support_is_walked_by_the_chunk_that_owns_its_column() {
+    let k = ChunkPos::new(10, 10);
+    let fills = vec![LayoutFill::Support { x: 171, z: 155, top: -1 }];
+    let layout = PlannedLayout::new(
+      TEST_SIZE,
+      60,
+      [0, 0, 0, 0, 0, 0],
+      vec![[0, 0, 0, 0, 0, 0]],
+      fills,
+    );
+    let ty = layout_type();
+    let origin =
+      BlockPos::new(k.min_block_x() - 144, 60, k.min_block_z() - 144);
+    let start = StructureStart {
+      ty: &ty,
+      candidate: k,
+      origin,
+      plan: 0,
+    };
+    let bricks = BlockKind::Rock(RockKind::NetherBricks);
+    let mut home = biome_region(k, Biome::NetherWastes);
+    write_layout(&mut home, &start, TEST_SIZE, &layout);
+    let (x0, z0) = (k.min_block_x(), k.min_block_z());
+    for z in z0..z0 + CHUNK_WIDTH {
+      for x in x0..x0 + CHUNK_WIDTH {
+        for y in 0..80 {
+          let pos = BlockPos::new(x, y, z);
+          let got = kind(&home, pos);
+          assert_ne!(got, bricks, "the home chunk wrote {pos:?}");
+        }
+      }
+    }
+    let east = ChunkPos::new(k.x + 1, k.z);
+    let mut own = biome_region(east, Biome::NetherWastes);
+    write_layout(&mut own, &start, TEST_SIZE, &layout);
+    let (wx, wz) = (origin.x + 171, origin.z + 155);
+    for y in 1..=59 {
+      let pos = BlockPos::new(wx, y, wz);
+      assert_eq!(kind(&own, pos), bricks, "the support missed {y}");
+    }
+    let bottom = BlockPos::new(wx, 0, wz);
+    assert_eq!(kind(&own, bottom), BlockKind::Air, "below height 1");
+    let above = BlockPos::new(wx, 60, wz);
+    assert_eq!(kind(&own, above), BlockKind::Air, "above the top");
+  }
+
+  #[test]
+  fn u2_passable_lets_a_support_through_fluids_and_plants_only() {
+    let open = [
+      BlockKind::Air,
+      BlockKind::Water,
+      BlockKind::Lava,
+      BlockKind::GlowLichen,
+      BlockKind::Seagrass,
+      BlockKind::TallSeagrass,
+    ];
+    for block in open {
+      assert!(passable(block), "{block:?} stops a support");
+    }
+    let closed = [
+      BlockKind::Rock(RockKind::Stone),
+      BlockKind::Dirt,
+      BlockKind::SoulSand,
+      BlockKind::Rock(RockKind::NetherBricks),
+    ];
+    for block in closed {
+      assert!(!passable(block), "{block:?} lets a support through");
+    }
+  }
+
+  #[test]
+  fn f13_a_layout_clears_its_boxes_and_leaves_the_rock_outside() {
+    let k = candidate_of(SetKind::NetherComplexes, SEED);
+    let types = [layout_type()];
+    let mut region = biome_region(k, Biome::NetherWastes);
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let (x0, z0) = (k.min_block_x(), k.min_block_z());
+    for z in z0..z0 + CHUNK_WIDTH {
+      for x in x0..x0 + CHUNK_WIDTH {
+        fill(&mut region, x, z, 40..90, stone);
+      }
+    }
+    let starts =
+      collect_with(&region, SEED, &no_ground, &nether_biome, &types);
+    let start = starts
+      .iter()
+      .find(|s| s.candidate == k)
+      .expect("the candidate's start reaches its own centre");
+    let floor = start.origin.y;
+    let step = FeatureStep::UndergroundDecoration;
+    write_step(&mut region, &starts, step, &no_ground);
+    let bricks = BlockKind::Rock(RockKind::NetherBricks);
+    for z in z0 + 2..z0 + CHUNK_WIDTH {
+      for x in x0 + 2..x0 + CHUNK_WIDTH {
+        let at = |y: i32| BlockPos::new(x, y, z);
+        assert_eq!(kind(&region, at(floor)), bricks, "floor at {x}, {z}");
+        for y in floor + 1..=floor + 3 {
+          assert_eq!(kind(&region, at(y)), BlockKind::Air, "walkway {y}");
+        }
+        assert_eq!(kind(&region, at(floor + 4)), stone, "above the box");
+        assert_eq!(kind(&region, at(floor - 1)), stone, "under the box");
+      }
+    }
+    let beside = BlockPos::new(x0, floor, z0);
+    assert_eq!(kind(&region, beside), stone, "rock beside the box");
+  }
+
+  #[test]
+  fn f14_a_support_runs_down_through_lava_and_stops_on_stone() {
+    let k = candidate_of(SetKind::NetherComplexes, SEED);
+    let types = [layout_type()];
+    let mut region = biome_region(k, Biome::NetherWastes);
+    let starts =
+      collect_with(&region, SEED, &no_ground, &nether_biome, &types);
+    let start = starts
+      .iter()
+      .find(|s| s.candidate == k)
+      .expect("the candidate's start reaches its own centre");
+    let floor = start.origin.y;
+    let (x, z) = (k.min_block_x() + 11, k.min_block_z() + 11);
+    let stone = BlockKind::Rock(RockKind::Stone);
+    fill(&mut region, x, z, 1..floor - 10, stone);
+    fill(&mut region, x, z, floor - 10..floor, BlockKind::Lava);
+    let step = FeatureStep::UndergroundDecoration;
+    write_step(&mut region, &starts, step, &no_ground);
+    let bricks = BlockKind::Rock(RockKind::NetherBricks);
+    for y in floor - 10..floor {
+      let pos = BlockPos::new(x, y, z);
+      assert_eq!(kind(&region, pos), bricks, "lava at {y} was not walked");
+    }
+    let stop = BlockPos::new(x, floor - 11, z);
+    assert_eq!(kind(&region, stop), stone, "the stone was passed");
+  }
+
+  #[test]
+  fn f1_a_fortress_is_written_the_same_from_every_chunk_and_order() {
+    let k = candidate_of(SetKind::NetherComplexes, SEED);
+    let types = [layout_type()];
+    let east = ChunkPos::new(k.x + 1, k.z);
+    let from_k = collect_with(
+      &biome_region(k, Biome::NetherWastes),
+      SEED,
+      &no_ground,
+      &nether_biome,
+      &types,
+    );
+    let from_east = collect_with(
+      &biome_region(east, Biome::NetherWastes),
+      SEED,
+      &no_ground,
+      &nether_biome,
+      &types,
+    );
+    let start_k = from_k
+      .iter()
+      .find(|s| s.candidate == k)
+      .expect("the start reaches its own centre");
+    let start_e = from_east
+      .iter()
+      .find(|s| s.candidate == k)
+      .expect("the start reaches the centre to the east");
+    assert_eq!(start_k, start_e, "the start differs between two centres");
+    let (_, rule) = start_k.ty.layout.expect("the test type is a layout");
+    assert_eq!(rule(start_k.plan), rule(start_e.plan), "the layouts differ");
+    let mut centres = Vec::new();
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        centres.push(ChunkPos::new(k.x + dx, k.z + dz));
+      }
+    }
+    let forward = fortress_map(&centres, &types);
+    let mut reversed = centres.clone();
+    reversed.reverse();
+    let backward = fortress_map(&reversed, &types);
+    assert_eq!(forward, backward, "the chunk order changes the cells");
+    let bricks = BlockKind::Rock(RockKind::NetherBricks);
+    assert!(forward.values().any(|cell| *cell == bricks), "nothing written");
+  }
+
+  #[test]
+  fn f2_candidates_are_uniform_on_each_axis_and_the_start_stays_inside() {
+    let spread = match SetKind::NetherComplexes.placement() {
+      Placement::Spread(spread) => spread,
+      Placement::Rings(_) => panic!("nether complexes are placed on a grid"),
+    };
+    let ty = layout_type();
+    let mut rng = Rng::new(SEED as u64);
+    // APPROX reading of spec 3.2: each coordinate is drawn on its own, so
+    // every value of one axis is counted over the 23000 regions, and the
+    // 2D square itself would hold only about 43 regions per cell.
+    let mut on_x = [0_u32; 23];
+    let mut on_z = [0_u32; 23];
+    for rz in 0..115 {
+      for rx in 0..200 {
+        let region = ChunkPos::new(rx, rz);
+        let k = spread.candidate(SEED, region);
+        let (ox, oz) = (k.x - rx * 27, k.z - rz * 27);
+        assert!((0..23).contains(&ox), "{region:?} gave {k:?}");
+        assert!((0..23).contains(&oz), "{region:?} gave {k:?}");
+        on_x[ox as usize] += 1;
+        on_z[oz as usize] += 1;
+        let origin = origin_of(&mut rng, k, TEST_SIZE, &ty, &no_ground);
+        let ex = origin.x + 155 - rx * 27 * CHUNK_WIDTH;
+        let ez = origin.z + 155 - rz * 27 * CHUNK_WIDTH;
+        assert!((0..=363).contains(&ex), "start at {ex} in {region:?}");
+        assert!((0..=363).contains(&ez), "start at {ez} in {region:?}");
+      }
+    }
+    for &count in on_x.iter().chain(on_z.iter()) {
+      assert!((900..=1100).contains(&count), "an offset drew {count}");
+    }
+  }
+
+  #[test]
+  fn f3_the_fortress_takes_two_fifths_of_four_biomes_and_all_deltas() {
+    let members: Vec<&StructureType> = STRUCTURE_TYPES
+      .iter()
+      .filter(|t| t.set == SetKind::NetherComplexes && t.is_built())
+      .collect();
+    let mut rng = Rng::new(SEED as u64);
+    let biomes = [
+      Biome::NetherWastes,
+      Biome::SoulSandValley,
+      Biome::CrimsonForest,
+      Biome::WarpedForest,
+    ];
+    let mut fortresses = 0_u32;
+    let mut total = 0_u32;
+    for biome in biomes {
+      for _ in 0..5000 {
+        let ty = pick(&members, biome, &mut rng).expect("a member fits");
+        total += 1;
+        if ty.name == "Nether Fortress" {
+          fortresses += 1;
+        }
+      }
+    }
+    let share = f64::from(fortresses) / f64::from(total);
+    assert!((share - 0.4).abs() <= 0.02, "the fortress share is {share}");
+    for _ in 0..2000 {
+      let deltas = Biome::BasaltDeltas;
+      let ty = pick(&members, deltas, &mut rng).expect("a member fits");
+      assert_eq!(ty.name, "Nether Fortress", "a bastion in basalt deltas");
+    }
+    // Spec 3.4: only the fortress group holds basalt deltas, so every site
+    // there is a fortress.
+  }
+
+  /// The origin and the plan of one bastion start, or `None` for no start.
+  type GoldenStart = Option<([i32; 3], u64)>;
+
+  /// The bastion starts of sixty seeds, as the build's capture recorded
+  /// them. Each entry gives the origin and the plan of the one bastion
+  /// that its seed places, or `None` where the seed places none (R356).
+  const BASTION_GOLDEN: [(i64, GoldenStart); 60] = [
+    (0, Some(([259, 33, 146], 3843536868050631082))),
+    (1, Some(([277, 33, 71], 12182882733237059637))),
+    (2, None),
+    (3, Some(([336, 33, 242], 9499694428867665714))),
+    (4, Some(([272, 33, 68], 11486528728102990433))),
+    (5, Some(([294, 33, 274], 4479247179861891608))),
+    (6, None),
+    (7, Some(([225, 33, 308], 6435833634014578088))),
+    (8, None),
+    (9, None),
+    (10, Some(([210, 33, 34], 8371625064340815124))),
+    (11, Some(([227, 33, 117], 15161192001981644957))),
+    (12, Some(([291, 33, 36], 748699707071767569))),
+    (13, None),
+    (14, Some(([2, 33, 5], 1867530147224188958))),
+    (15, None),
+    (16, Some(([213, 33, 86], 7203629189364394817))),
+    (17, None),
+    (18, Some(([324, 33, 114], 15013619260684386544))),
+    (19, Some(([195, 33, 199], 1680154357898379629))),
+    (20, Some(([304, 33, 176], 13745326167959595673))),
+    (21, None),
+    (22, Some(([244, 33, -10], 7738105979977391021))),
+    (23, None),
+    (24, Some(([242, 33, 305], 11434914837553170426))),
+    (25, Some(([228, 33, 208], 8815434222382507178))),
+    (26, Some(([278, 33, 35], 3039191629408279275))),
+    (27, Some(([3, 33, 146], 12776606502115973175))),
+    (28, None),
+    (29, None),
+    (30, Some(([182, 33, 295], 9767337733631945129))),
+    (31, None),
+    (32, None),
+    (33, Some(([-15, 33, 210], 11949845409872620787))),
+    (34, None),
+    (35, None),
+    (36, Some(([243, 33, 337], 6458640653662527979))),
+    (37, None),
+    (38, None),
+    (39, Some(([-14, 33, -12], 810530622410513010))),
+    (40, Some(([134, 33, 208], 9172888111338215363))),
+    (41, Some(([277, 33, 213], 3237318939286762142))),
+    (42, None),
+    (43, None),
+    (44, Some(([211, 33, 48], 17166561238566028844))),
+    (45, Some(([102, 33, 198], 14659646867901358876))),
+    (46, Some(([19, 33, 50], 15416200939971293675))),
+    (47, None),
+    (48, Some(([196, 33, 164], 13943512244132684641))),
+    (49, None),
+    (50, None),
+    (51, Some(([85, 33, 148], 10939418824385198539))),
+    (52, Some(([322, 33, 98], 11847728798481234284))),
+    (53, None),
+    (54, Some(([307, 33, 214], 7286702687376806985))),
+    (55, None),
+    (56, None),
+    (57, None),
+    (58, None),
+    (59, Some(([195, 33, 326], 7813893915497070909))),
+  ];
+
+  #[test]
+  fn u2_the_bastion_keeps_its_plan_and_its_band_origin() {
+    let types: Vec<StructureType> = STRUCTURE_TYPES
+      .iter()
+      .copied()
+      .filter(|t| t.set == SetKind::NetherComplexes)
+      .collect();
+    for (seed, golden) in BASTION_GOLDEN {
+      let k = candidate_of(SetKind::NetherComplexes, seed);
+      let region = nether_region(k, Biome::NetherWastes);
+      let starts = collect_from(&region, seed, &no_ground, &types);
+      // The name is the filter: only the bastion's starts are kept.
+      let bastions: Vec<_> = starts
+        .iter()
+        .filter(|s| s.ty.name == "Bastion Remnant")
+        .collect();
+      let Some(([x, y, z], plan)) = golden else {
+        assert!(bastions.is_empty(), "seed {seed} places no bastion");
+        continue;
+      };
+      assert_eq!(bastions.len(), 1, "seed {seed}");
+      let start = bastions[0];
+      let origin = (start.origin.x, start.origin.y, start.origin.z);
+      assert_eq!(origin, (x, y, z), "seed {seed}");
+      assert_eq!(start.plan, plan, "seed {seed}");
+      let Vertical::Absolute(floor) = start.ty.vertical else {
+        panic!("a bastion has an absolute floor");
+      };
+      assert_eq!(start.origin.y, floor, "seed {seed}");
+      let c = start.candidate;
+      let (x0, z0) = (c.min_block_x(), c.min_block_z());
+      assert!((x0 - 16..x0 - 8).contains(&start.origin.x), "seed {seed}");
+      assert!((z0 - 16..z0 - 8).contains(&start.origin.z), "seed {seed}");
+    }
   }
 
   #[test]

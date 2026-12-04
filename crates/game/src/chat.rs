@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use crate::chat_line::ChatLine;
 use crate::key::Key;
+use crate::text_edit::{Modifiers, TextEdit};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -40,16 +41,14 @@ const SECTION_SIGN: char = '\u{a7}';
 pub struct Chat {
   /// Chat lines, oldest first, at most MAX_LINES.
   lines: VecDeque<ChatLine>,
-  /// The input line, one entry per character.
-  input: Vec<char>,
-  /// The edit position in `input`, from 0 to its length.
-  cursor: usize,
-  /// Sent lines, oldest first, at most MAX_HISTORY.
+  /// The input line: its text, caret, and selection (CUA; issue cua).
+  edit: TextEdit,
+  /// Sent lines, oldest first, each once, at most MAX_HISTORY.
   history: VecDeque<String>,
   /// The recalled entry, counted back from the newest, if recalling.
   browse: Option<usize>,
   /// The input line as it was before history recall began.
-  draft: Vec<char>,
+  draft: String,
   /// The highlighted suggestion, if one is highlighted.
   highlight: Option<usize>,
   /// Lines scrolled back from the newest line.
@@ -71,11 +70,10 @@ impl Chat {
   pub fn new() -> Chat {
     Chat {
       lines: VecDeque::new(),
-      input: Vec::new(),
-      cursor: 0,
+      edit: TextEdit::new("", MAX_INPUT_CHARS),
       history: VecDeque::new(),
       browse: None,
-      draft: Vec::new(),
+      draft: String::new(),
       highlight: None,
       scroll: 0,
     }
@@ -90,14 +88,12 @@ impl Chat {
   ///
   /// When `prefill` holds more than 256 characters.
   pub fn open(&mut self, prefill: &str) {
-    let chars: Vec<char> = prefill.chars().collect();
+    let chars = prefill.chars().count();
     assert!(
-      chars.len() <= MAX_INPUT_CHARS,
-      "prefill of {} characters exceeds the edit box",
-      chars.len()
+      chars <= MAX_INPUT_CHARS,
+      "prefill of {chars} characters exceeds the edit box"
     );
-    self.input = chars;
-    self.cursor = self.input.len();
+    self.edit = TextEdit::new(prefill, MAX_INPUT_CHARS);
     self.browse = None;
     self.highlight = None;
     self.scroll = 0;
@@ -105,58 +101,45 @@ impl Chat {
 
   /// Closes the input line and discards the unsent text (L5656).
   pub fn close(&mut self) {
-    self.input.clear();
-    self.cursor = 0;
+    self.edit.set_text("");
     self.browse = None;
     self.draft.clear();
     self.highlight = None;
   }
 
-  /// Inserts a typed character at the cursor.
+  /// Inserts a typed character over the selection, at the caret.
   ///
   /// Returns false, and inserts nothing, when the box holds 256
   /// characters or when the character is a control character or the
   /// section sign (L5655, L5659).
   pub fn insert_char(&mut self, c: char) -> bool {
-    if self.input.len() >= MAX_INPUT_CHARS
-      || c.is_control()
-      || c == SECTION_SIGN
-    {
+    if c == SECTION_SIGN {
       return false;
     }
-    self.input.insert(self.cursor, c);
-    self.cursor += 1;
-    self.edited();
-    true
+    let typed = self.edit.type_char(c);
+    if typed {
+      self.edited();
+    }
+    typed
   }
 
-  /// Applies an editing, navigation, or completion key to the input.
+  /// Applies an editing, navigation, or completion key to the input, with
+  /// the modifiers held.
   ///
   /// `suggestions` are the valid continuations of the current input,
   /// computed by the caller (L5658). Up and Down move the highlight
   /// through them, or recall sent lines when there are none. Tab moves
-  /// the highlight forward and accepts that suggestion. Backspace,
-  /// Delete, the arrow keys, Home, and End edit or move the cursor.
-  /// Other keys do nothing.
-  pub fn key(&mut self, key: Key, suggestions: &[String]) {
+  /// the highlight forward and accepts that suggestion. The editing keys
+  /// of `TextEdit` (the arrows, Home and End with Shift and Control,
+  /// Backspace and Delete, Ctrl+A, Ctrl+Z, and redo) act on the input.
+  /// Copy, cut and paste are the game's, and other keys do nothing.
+  pub fn key_with(
+    &mut self,
+    key: Key,
+    mods: Modifiers,
+    suggestions: &[String],
+  ) {
     match key {
-      Key::Backspace => {
-        if self.cursor > 0 {
-          self.cursor -= 1;
-          self.input.remove(self.cursor);
-          self.edited();
-        }
-      }
-      Key::Delete => {
-        if self.cursor < self.input.len() {
-          self.input.remove(self.cursor);
-          self.edited();
-        }
-      }
-      Key::Left => self.cursor = self.cursor.saturating_sub(1),
-      Key::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
-      Key::Home => self.cursor = 0,
-      Key::End => self.cursor = self.input.len(),
       Key::Up => {
         if suggestions.is_empty() {
           self.recall_older();
@@ -175,8 +158,46 @@ impl Chat {
         let index = self.step_highlight(suggestions.len(), true);
         self.set_input(&suggestions[index]);
       }
-      _ => {}
+      _ => {
+        let before = self.edit.text().to_string();
+        if self.edit.key(key, mods) && self.edit.text() != before {
+          self.edited();
+        }
+      }
     }
+  }
+
+  /// The selected characters of the input, as a start and an end.
+  pub fn selection(&self) -> Option<(usize, usize)> {
+    self.edit.selection()
+  }
+
+  /// The selected input, or `None` when nothing is selected (CUA copy).
+  pub fn copy(&self) -> Option<String> {
+    self.edit.copy()
+  }
+
+  /// Cuts the selected input and returns it, or `None` when nothing is
+  /// selected (CUA cut).
+  pub fn cut(&mut self) -> Option<String> {
+    let text = self.edit.cut();
+    if text.is_some() {
+      self.edited();
+    }
+    text
+  }
+
+  /// Pastes the first line of `text` over the selection. The section sign
+  /// is left out, as it is when typed (L5659). Returns false when nothing
+  /// was pasted.
+  pub fn paste(&mut self, text: &str) -> bool {
+    let clean: String =
+      text.chars().filter(|c| *c != SECTION_SIGN).collect();
+    let pasted = self.edit.paste(&clean);
+    if pasted {
+      self.edited();
+    }
+    pasted
   }
 
   /// Sends the input as a command when it starts with a slash (L5655).
@@ -251,22 +272,24 @@ impl Chat {
 
   /// The input line as text.
   pub fn input(&self) -> String {
-    self.input.iter().collect()
+    self.edit.text().to_string()
   }
 
   /// The cursor position in characters, from 0 to the input length.
   pub fn cursor(&self) -> usize {
-    self.cursor
+    self.edit.caret()
   }
 
-  /// The highlighted suggestion index, if one is highlighted.
-  pub fn highlight(&self) -> Option<usize> {
-    self.highlight
+  /// The highlight, when it names one of `count` suggestions. After Tab
+  /// accepts a command, the input ends in a space, so no suggestion is
+  /// left and the kept index names none (issue chat_tab_crash).
+  pub fn highlight_in(&self, count: usize) -> Option<usize> {
+    self.highlight.filter(|&index| index < count)
   }
 
   /// The input without surrounding whitespace.
   fn trimmed(&self) -> String {
-    self.input.iter().collect::<String>().trim().to_string()
+    self.edit.text().trim().to_string()
   }
 
   /// Sends the trimmed input, records it, and clears the input line.
@@ -280,8 +303,11 @@ impl Chat {
     Some(text)
   }
 
-  /// Appends a sent line to the history, dropping the oldest past 50.
+  /// Appends a sent line to the history, after dropping any earlier copy
+  /// of it, so each line is kept once at its newest use (issue
+  /// chat_history). Drops the oldest past 50 (L5657).
   fn push_history(&mut self, line: String) {
+    self.history.retain(|entry| *entry != line);
     self.history.push_back(line);
     while self.history.len() > MAX_HISTORY {
       self.history.pop_front();
@@ -296,8 +322,7 @@ impl Chat {
 
   /// Replaces the input with `text` and moves the cursor to its end.
   fn set_input(&mut self, text: &str) {
-    self.input = text.chars().collect();
-    self.cursor = self.input.len();
+    self.edit.set_text(text);
   }
 
   /// Moves the highlight among `count` suggestions and returns it.
@@ -322,7 +347,7 @@ impl Chat {
     }
     let next = match self.browse {
       None => {
-        self.draft = self.input.clone();
+        self.draft = self.edit.text().to_string();
         0
       }
       Some(i) => (i + 1).min(self.history.len() - 1),
@@ -336,8 +361,8 @@ impl Chat {
       None => {}
       Some(0) => {
         self.browse = None;
-        self.input = self.draft.clone();
-        self.cursor = self.input.len();
+        let draft = self.draft.clone();
+        self.set_input(&draft);
         self.highlight = None;
       }
       Some(i) => self.show_history(i - 1),
@@ -362,11 +387,48 @@ impl Chat {
 mod tests {
   use super::*;
 
+  impl Chat {
+    /// A key with no modifier held, for the tests (see `key_with`).
+    fn key(&mut self, key: Key, suggestions: &[String]) {
+      self.key_with(key, Modifiers::NONE, suggestions);
+    }
+
+    /// The highlighted suggestion index, if one is highlighted. The game
+    /// reads the highlight through `highlight_in`, so only tests need it.
+    fn highlight(&self) -> Option<usize> {
+      self.highlight
+    }
+  }
+
   /// Types `text` into an open chat, one character at a time.
   fn type_text(chat: &mut Chat, text: &str) {
     for c in text.chars() {
       assert!(chat.insert_char(c), "character {c:?} was refused");
     }
+  }
+
+  /// Sends `text` the way Enter does: a command when it starts with a
+  /// slash, and a chat message otherwise (L5655).
+  fn send(chat: &mut Chat, text: &str) {
+    chat.open("");
+    type_text(chat, text);
+    let sent = chat.submit_command().or_else(|| chat.submit_message());
+    assert!(sent.is_some(), "{text:?} was not sent");
+  }
+
+  /// Presses Up `count` times and returns the input after each press.
+  fn up_presses(chat: &mut Chat, count: usize) -> Vec<String> {
+    (0..count)
+      .map(|_| {
+        chat.key(Key::Up, &[]);
+        chat.input()
+      })
+      .collect()
+  }
+
+  /// The strings of `items` as owned lines.
+  fn owned(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
   }
 
   #[test]
@@ -393,6 +455,62 @@ mod tests {
     assert_eq!(history.len(), 50);
     assert_eq!(history[0], "m10");
     assert_eq!(history[49], "m59");
+  }
+
+  #[test]
+  fn issue_chat_history_a_command_sent_twice_is_kept_once() {
+    let mut chat = Chat::new();
+    send(&mut chat, "/tp 1 2 3");
+    send(&mut chat, "/tp 1 2 3");
+    let history: Vec<String> = chat.history.iter().cloned().collect();
+    assert_eq!(history, owned(&["/tp 1 2 3"]));
+    assert_eq!(
+      up_presses(&mut chat, 2),
+      owned(&["/tp 1 2 3", "/tp 1 2 3"])
+    );
+  }
+
+  #[test]
+  fn issue_chat_history_a_command_sent_three_times_is_kept_once() {
+    let mut chat = Chat::new();
+    for _ in 0..3 {
+      send(&mut chat, "/time set day");
+    }
+    let history: Vec<String> = chat.history.iter().cloned().collect();
+    assert_eq!(history, owned(&["/time set day"]));
+    assert_eq!(
+      up_presses(&mut chat, 2),
+      owned(&["/time set day", "/time set day"])
+    );
+  }
+
+  #[test]
+  fn issue_chat_history_recall_follows_the_order_of_last_use() {
+    let mut chat = Chat::new();
+    // Sent oldest first: /a, /b, /a, hi, /b, /a, hi. The last uses are
+    // /b (5th), /a (6th), and hi (7th), so the history is /b, /a, hi.
+    for text in ["/a", "/b", "/a", "hi", "/b", "/a", "hi"] {
+      send(&mut chat, text);
+    }
+    let history: Vec<String> = chat.history.iter().cloned().collect();
+    assert_eq!(history, owned(&["/b", "/a", "hi"]));
+    assert_eq!(
+      up_presses(&mut chat, 4),
+      owned(&["hi", "/a", "/b", "/b"])
+    );
+  }
+
+  #[test]
+  fn issue_chat_history_a_repeat_still_keeps_the_newest_50() {
+    let mut chat = Chat::new();
+    for i in 0..50 {
+      send(&mut chat, &format!("m{i}"));
+    }
+    send(&mut chat, "m0");
+    let history: Vec<String> = chat.history.iter().cloned().collect();
+    assert_eq!(history.len(), 50);
+    assert_eq!(history[0], "m1");
+    assert_eq!(history[49], "m0");
   }
 
   #[test]
@@ -476,6 +594,21 @@ mod tests {
   }
 
   #[test]
+  fn issue_chat_tab_crash_accepted_command_names_no_suggestion() {
+    // Tab accepts "/time " (the game's suggestions end in a space), which
+    // leaves no suggestion. The kept index must name none, or the chat
+    // screen asserts when it is drawn.
+    let mut chat = Chat::new();
+    chat.open("/");
+    let suggestions = vec!["/time ".to_string()];
+    chat.key(Key::Tab, &suggestions);
+    assert_eq!(chat.input(), "/time ");
+    assert_eq!(chat.highlight(), Some(0), "the index is kept");
+    assert_eq!(chat.highlight_in(0), None, "no suggestion is left");
+    assert_eq!(chat.highlight_in(1), Some(0), "a suggestion still is");
+  }
+
+  #[test]
   fn spec_12_7_1_up_and_down_move_the_highlight() {
     let mut chat = Chat::new();
     chat.open("/t");
@@ -510,6 +643,36 @@ mod tests {
     assert!(!chat.insert_char('\u{a7}'));
     assert!(chat.insert_char('\u{e9}'));
     assert_eq!(chat.input(), "\u{e9}");
+  }
+
+  #[test]
+  fn issue_cua_chat_selects_copies_cuts_and_pastes_the_input() {
+    let mut chat = Chat::new();
+    chat.open("hello world");
+    chat.key_with(Key::Left, Modifiers::new(true, true), &[]);
+    assert_eq!(chat.selection(), Some((6, 11)));
+    assert_eq!(chat.copy().as_deref(), Some("world"));
+    assert_eq!(chat.cut().as_deref(), Some("world"));
+    assert_eq!(chat.input(), "hello ");
+    assert!(chat.paste("there\nagain"));
+    assert_eq!(chat.input(), "hello there");
+  }
+
+  #[test]
+  fn issue_cua_chat_paste_leaves_out_the_section_sign() {
+    let mut chat = Chat::new();
+    chat.open("");
+    assert!(chat.paste("a\u{a7}b"));
+    assert_eq!(chat.input(), "ab");
+  }
+
+  #[test]
+  fn issue_cua_chat_undo_takes_back_an_edit() {
+    let mut chat = Chat::new();
+    chat.open("");
+    type_text(&mut chat, "abc");
+    chat.key_with(Key::Z, Modifiers::new(false, true), &[]);
+    assert_eq!(chat.input(), "");
   }
 
   #[test]

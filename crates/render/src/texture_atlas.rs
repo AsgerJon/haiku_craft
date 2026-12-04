@@ -33,8 +33,11 @@ use crate::ui_sprite::UiSprite;
 /// Side of one tile in texels (architecture section 8).
 pub const TILE_SIDE: u32 = 16;
 
-/// Tiles in one row of the sheet (own layout value, R122).
-const TILES_PER_ROW: usize = 32;
+/// Tiles in one row of the sheet (own layout value, R122). Common GPUs
+/// refuse a texture side of 8192 texels or more, and 32 tiles per row
+/// made the sheet with the resource packs 9664 texels tall. At 64 tiles
+/// the sheet is 1024 texels wide and under 5000 texels tall (R450).
+const TILES_PER_ROW: usize = 64;
 
 /// Pattern code of a plain tile with speckle (structural, R123).
 pub const PAT_PLAIN: u8 = 0;
@@ -181,8 +184,9 @@ pub type Look = (u32, u32, u8, bool);
 /// The procedural texture sheet, one tile per block and face role.
 ///
 /// Tiles are laid out in rows of `TILES_PER_ROW`, tile `i` at column
-/// `i % 32` and row `i / 32`. Each texel is 0xAARRGGBB, where alpha 0
-/// marks a hole that cutout drawing discards (Spec 13.1.6).
+/// `i % TILES_PER_ROW` and row `i / TILES_PER_ROW`. Each texel is
+/// 0xAARRGGBB, where alpha 0 marks a hole that cutout drawing discards
+/// (Spec 13.1.6).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextureAtlas {
   width: u32,
@@ -195,6 +199,8 @@ pub struct TextureAtlas {
   item_models: Vec<Option<ItemModel>>,
   /// The index of the first destroy stage tile (R155).
   destroy_base: usize,
+  /// The index of the first crop stage tile (R468).
+  crop_base: usize,
   /// The interface pictures of the pack, by `UiSprite` index (R195).
   ui: Vec<Option<PackImage>>,
   /// The tiles the Nether Portal's swirl repaints each frame, by index
@@ -229,7 +235,8 @@ impl TextureAtlas {
     let block_tiles = blocks.len() * ROLES_PER_BLOCK;
     let sprites = item_sprites(content, pack);
     let sprite_count = sprites.iter().flatten().count();
-    let tiles = block_tiles + DESTROY_STAGES + sprite_count;
+    let crop_count = crop_stage_count();
+    let tiles = block_tiles + DESTROY_STAGES + crop_count + sprite_count;
     let rows = tiles.div_ceil(TILES_PER_ROW);
     let width = TILES_PER_ROW as u32 * TILE_SIDE;
     let height = rows as u32 * TILE_SIDE;
@@ -282,9 +289,26 @@ impl TextureAtlas {
       );
       tinted.push(false);
     }
+    // A crop's stage tiles take the pack's picture of the stage (R468). A
+    // crop the pack has no picture for keeps its built-in colour.
+    for kind in CropKind::ALL {
+      for stage in 0..=kind.max_age() {
+        let index = block_tiles
+          + DESTROY_STAGES
+          + crop_stage_offset(kind)
+          + usize::from(stage);
+        let replaced = pack.and_then(|p| p.crop_stage(kind, stage));
+        let seed = mix64(index as u64 + 1);
+        put_tile(&mut pixels, width, index, |x, y| match replaced {
+          Some(texels) => texels[(y * TILE_SIDE + x) as usize],
+          None => texel(PAT_BLADE, crop(kind), 0x000000, seed, x, y),
+        });
+        tinted.push(false);
+      }
+    }
     let mut item_tiles = vec![None; sprites.len()];
     let mut item_models = vec![None; sprites.len()];
-    let mut next = block_tiles + DESTROY_STAGES;
+    let mut next = block_tiles + DESTROY_STAGES + crop_count;
     for (item, sprite) in sprites.iter().enumerate() {
       let Some(texels) = sprite else {
         continue;
@@ -309,6 +333,7 @@ impl TextureAtlas {
       item_tiles,
       item_models,
       destroy_base: block_tiles,
+      crop_base: block_tiles + DESTROY_STAGES,
       ui,
       portal_tiles,
     }
@@ -361,6 +386,20 @@ impl TextureAtlas {
     let stage = usize::from(stage);
     assert!(stage < DESTROY_STAGES, "destroy stage {stage} is not one");
     TextureId::from_index(self.destroy_base + stage)
+  }
+
+  /// The tile of `kind` at growth stage `stage`, from 0 to the crop's
+  /// `max_age`, which the crop's cross draws at that age (R468). The tile
+  /// shows the pack's picture of the stage, or the built-in colour when
+  /// the pack has none.
+  ///
+  /// # Panics
+  ///
+  /// When `stage` is past the last stage of `kind`.
+  pub fn crop_stage_tile(&self, kind: CropKind, stage: u8) -> TextureId {
+    assert!(stage <= kind.max_age(), "{kind:?} has no stage {stage}");
+    let offset = crop_stage_offset(kind) + usize::from(stage);
+    TextureId::from_index(self.crop_base + offset)
   }
 
   /// Number of tiles in the sheet.
@@ -999,6 +1038,19 @@ fn look(kind: BlockKind, role: usize) -> Look {
     // trapdoor takes its planks, and the Iron Trapdoor a grey, as the door.
     BlockKind::WoodTrapdoor(w) => wood_planks(w),
     BlockKind::IronTrapdoor => (0xC8C8C8, 0x6E6E6E, PAT_PLAIN, false),
+    // R420, APPROX: the pack's `copper_door_top` and `copper_door_bottom`
+    // bind by the face rule (texture_pack.rs) to the thin top and bottom of
+    // the panel only, so its large faces are the copper of their stage (gap:
+    // no per-half face picture). The copper trapdoor's picture is bound by
+    // name, so this shows only without it.
+    BlockKind::CopperDoor(s) => (copper(s), 0x000000, PAT_PLAIN, false),
+    BlockKind::CopperTrapdoor(s) => (copper(s), 0x000000, PAT_PLAIN, false),
+    // R423, APPROX: a waxed door or trapdoor is the copper of its stage, as
+    // its unwaxed kind is here (texture_pack.rs `texture_base`).
+    BlockKind::WaxedCopperDoor(s) => (copper(s), 0x000000, PAT_PLAIN, false),
+    BlockKind::WaxedCopperTrapdoor(s) => {
+      (copper(s), 0x000000, PAT_PLAIN, false)
+    }
     // R374, APPROX: the pack's sign pictures are the entity files, which
     // bind to no block face, so these are built-in tiles (gap). A sign
     // takes its wood's planks, as the wooden door does. Its item icon is
@@ -1691,17 +1743,36 @@ fn tall_flower(t: TallFlower) -> u32 {
   }
 }
 
-/// The colour of a crop at its ripe stage (Spec 4.4.7, R21).
+/// The built-in colour of a crop (Spec 4.4.7, R21), which its stage tiles
+/// take where the pack has no picture of the stage (R468).
 fn crop(c: CropKind) -> u32 {
   match c {
     CropKind::Wheat => 0xC9A94A,
     CropKind::Carrots => 0xE0802B,
     CropKind::Potatoes => 0xB48B44,
     CropKind::Beetroots => 0x8A2A3A,
-    // APPROX: own colour for Nether Wart (R256), a dark red stalk. The
-    // pack's stage pictures are not drawn, as for the other crops.
+    // APPROX: own colour for Nether Wart (R256), a dark red stalk.
     CropKind::NetherWart => 0x7A1E24,
   }
+}
+
+/// The number of crop stage tiles: one for each stage of each crop, from
+/// stage 0 to the crop's `max_age` (L1689, L1687, R468).
+fn crop_stage_count() -> usize {
+  CropKind::ALL
+    .iter()
+    .map(|kind| usize::from(kind.max_age()) + 1)
+    .sum()
+}
+
+/// The offset of the first stage tile of `kind` among the crop stage
+/// tiles, the crops taken in `CropKind::ALL` order (R468).
+fn crop_stage_offset(kind: CropKind) -> usize {
+  CropKind::ALL
+    .iter()
+    .take_while(|other| **other != kind)
+    .map(|other| usize::from(other.max_age()) + 1)
+    .sum()
 }
 
 /// The dye colour of a dyed block (Spec 4.4.9, R21).
@@ -1773,11 +1844,72 @@ mod tests {
     let content = Content::get();
     let atlas = TextureAtlas::build(content);
     let tiles = content.blocks.defs().len() * ROLES_PER_BLOCK;
-    assert_eq!(atlas.tile_count(), tiles + DESTROY_STAGES);
+    let sheet = tiles + DESTROY_STAGES + crop_stage_count();
+    assert_eq!(atlas.tile_count(), sheet);
     assert!(atlas.width() >= TILE_SIDE);
     assert!(atlas.height() >= TILE_SIDE);
     let len = atlas.pixels().len();
     assert_eq!(len, (atlas.width() * atlas.height()) as usize);
+  }
+
+  #[test]
+  fn issue_crop_textures_each_crop_stage_has_its_own_tile() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let blocks = content.blocks.defs().len() * ROLES_PER_BLOCK;
+    let first = blocks + DESTROY_STAGES;
+    let mut seen = std::collections::BTreeSet::new();
+    for kind in CropKind::ALL {
+      for stage in 0..=kind.max_age() {
+        let index = atlas.crop_stage_tile(kind, stage).index();
+        assert!(index >= first, "{kind:?} stage {stage} is a block tile");
+        assert!(index < atlas.tile_count(), "{kind:?} stage {stage}");
+        assert!(seen.insert(index), "{kind:?} stage {stage} is shared");
+      }
+    }
+    assert_eq!(seen.len(), crop_stage_count());
+  }
+
+  #[test]
+  fn issue_crop_textures_stage_count_is_the_age_range() {
+    let content = Content::get();
+    for kind in CropKind::ALL {
+      let id = content.blocks.id(BlockKind::Crop(kind));
+      let def = content.blocks.def(id);
+      let age = def
+        .properties
+        .iter()
+        .find(|spec| matches!(spec.key, haiku_content::PropertyKey::Age))
+        .expect("a crop has an age");
+      assert_eq!(age.max, kind.max_age(), "{kind:?} age range");
+    }
+  }
+
+  #[test]
+  fn r450_the_sheet_fits_the_texel_limit() {
+    const LIMIT: u32 = 8192;
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    assert!(
+      atlas.width() <= LIMIT,
+      "the sheet is {} texels wide, over {LIMIT}",
+      atlas.width()
+    );
+    assert!(
+      atlas.height() <= LIMIT,
+      "the sheet is {} texels tall, over {LIMIT}",
+      atlas.height()
+    );
+    let tiles = content.blocks.defs().len() * ROLES_PER_BLOCK;
+    let sheet = tiles + DESTROY_STAGES + crop_stage_count();
+    assert_eq!(atlas.tile_count(), sheet);
+    for index in 0..atlas.tile_count() {
+      let (x, y) = atlas.tile_origin(TextureId::from_index(index));
+      assert!(
+        x + TILE_SIDE <= atlas.width() && y + TILE_SIDE <= atlas.height(),
+        "tile {index} lies outside the sheet"
+      );
+    }
   }
 
   #[test]

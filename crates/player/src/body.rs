@@ -94,6 +94,18 @@ const POP_SPEED: f64 = 0.3;
 /// Horizontal speed of a hop out of lava (L1961).
 const LAVA_HOP_SPEED: f64 = 0.3;
 
+/// Upward velocity that a held jump adds in lava each tick, after the
+/// drag and the sinking. APPROX: the spec names no swim-up rate for
+/// lava (L1958 to L1961), so this is the Minecraft value; the same
+/// 0.04 is the upward nudge of a rideable float at L1954. Our own
+/// tunable, R469.
+const LAVA_SWIM_UP: f64 = 0.04;
+
+/// Ticks of burning that lava sets: entering lava sets it here, and the
+/// player's heat rule sets it again on every tick of contact (L1909;
+/// clean-room spec section 4).
+pub(crate) const LAVA_FIRE_TICKS: i32 = 300;
+
 /// Upward launch speed of a jump, before the block's jump factor
 /// (L3917).
 const JUMP_STRENGTH: f64 = 0.42;
@@ -182,6 +194,8 @@ pub struct Body {
   pub eyes_in_water: bool,
   /// Whether powder snow fills a cell the body touches (Spec 5.3.1).
   pub in_powder_snow: bool,
+  /// Whether a fire cell touches the body (clean-room spec section 4).
+  pub in_fire: bool,
   /// Ticks left on fire. Water puts the fire out (Spec 5.3.2).
   pub fire_ticks: i32,
   /// Ticks of freezing, kept by the owner.
@@ -251,6 +265,7 @@ impl Body {
       in_lava: false,
       eyes_in_water: false,
       in_powder_snow: false,
+      in_fire: false,
       fire_ticks: 0,
       frozen_ticks: 0,
       air: MAX_AIR,
@@ -333,9 +348,12 @@ impl Body {
     None
   }
 
-  /// Updates the fluid and powder snow flags, applies the fluid push,
-  /// and in water clears the fall distance and the fire (Spec 5.2.7,
-  /// 5.3.2, 9.5).
+  /// Updates the fluid, powder snow, and fire flags, applies the fluid
+  /// push, and clears the fall distance in water or lava (APPROX: spec
+  /// 5.2.6 and 9.5 name only water). In water the fire goes out, unless
+  /// lava touches the body. Entering lava clears freezing and sets the
+  /// body alight (Spec 5.2.5, 5.2.7, 5.3.2, 9.5; clean-room spec section
+  /// 5).
   ///
   /// The owner calls this once per tick, before `travel`. The push is
   /// skipped while the last `travel` flew (Spec 5.2.7).
@@ -350,14 +368,19 @@ impl Body {
     let mut water = false;
     let mut lava = false;
     let mut powder = false;
+    let mut fire = false;
     let mut water_flow = Vec3::ZERO;
     let mut lava_flow = Vec3::ZERO;
     for p in covered(body) {
       let Some(s) = w.block(p) else {
         continue;
       };
-      if w.content().blocks.kind_of(s) == BlockKind::PowderSnow {
+      let kind = w.content().blocks.kind_of(s);
+      if kind == BlockKind::PowderSnow {
         powder = true;
+      }
+      if kind == BlockKind::Fire {
+        fire = true;
       }
       let Some(f) = w.fluid(p) else {
         continue;
@@ -381,9 +404,11 @@ impl Body {
         + push(water_flow, WATER_PUSH)
         + push(lava_flow, LAVA_PUSH);
     }
+    let entered_lava = lava && !self.in_lava;
     self.in_water = water;
     self.in_lava = lava;
     self.in_powder_snow = powder;
+    self.in_fire = fire;
     let eye =
       Vec3::new(self.pos.x, self.pos.y + self.params.eye_height, self.pos.z);
     let eye_cell = BlockPos::containing(eye);
@@ -391,20 +416,31 @@ impl Body {
       f.kind == FluidKind::Water
         && f64::from(eye_cell.y) + f64::from(f.height()) > eye.y
     });
-    if water {
+    // APPROX: lava, like water, clears the fall distance. Spec 5.2.6 and
+    // 9.5 name only water; the user decided that lava stops fall damage.
+    if water || lava {
       self.fall_distance = 0.0;
+    }
+    // Water puts the fire out, but lava keeps it lit (clean-room spec
+    // section 5, V: "Lava wins").
+    if water && !lava {
       self.fire_ticks = 0;
+    }
+    if entered_lava {
+      // Entering lava clears freezing and sets the body alight (L1909).
+      self.frozen_ticks = 0;
+      self.fire_ticks = LAVA_FIRE_TICKS;
     }
   }
 
   /// Moves the body one tick under `input` and reports what happened.
   ///
   /// `input` holds the intent: `z` forward, `x` to the left (positive is
-  /// left), and `y` up, which only flight reads. Each part runs from -1
-  /// to 1, and an input longer than 1 is scaled to length 1. `speed` is
-  /// the walking speed, 0.1 for a player times the sprint and sneak
-  /// factors of Spec 9.6.1, or the flying speed in flight. Fluids ignore
-  /// `speed` (Spec 5.3.2, 5.3.3).
+  /// left), and `y` up, which flight reads and lava reads as a swim-up
+  /// (R469). Each part runs from -1 to 1, and an input longer than 1 is
+  /// scaled to length 1. `speed` is the walking speed, 0.1 for a player
+  /// times the sprint and sneak factors of Spec 9.6.1, or the flying
+  /// speed in flight. Fluids ignore `speed` (Spec 5.3.2, 5.3.3).
   ///
   /// The move resolves collisions with `World::move_aabb`, climbs ledges
   /// up to the step height on the ground, and updates velocity, fall
@@ -546,6 +582,8 @@ impl Body {
       if !self.sprinting {
         vel.y -= gravity / LAVA_SINK_DIVISOR;
       }
+      // A held jump lifts the body out of lava (APPROX, R469).
+      vel.y += LAVA_SWIM_UP * input.y.max(0.0);
       if self.horizontal_collision && self.step_out_free(w) {
         vel.y = POP_SPEED;
         let heading = Vec3::new(motion.x, 0.0, motion.z);
@@ -1035,6 +1073,28 @@ mod tests {
   }
 
   #[test]
+  fn issue_collision_walks_from_farmland_onto_a_full_block() {
+    // Farmland (15 high, Spec 4.3 L1560) at x 5 on the floor, a full
+    // block at x 6 with two blocks of air above it, and a ceiling at
+    // height 4. The body walks up the 0.6 step (Spec 9.6.1 L4054).
+    let mut w = stone_world();
+    put(&mut w, 5, 1, 8, BlockKind::Farmland);
+    put(&mut w, 6, 1, 8, BlockKind::Rock(RockKind::Stone));
+    put(&mut w, 6, 4, 8, BlockKind::Rock(RockKind::Stone));
+    let feet = Vec3::new(5.5, 1.0 + 15.0 / 16.0, 8.5);
+    let mut b = Body::new(feet, BodyParams::player());
+    b.yaw = -90.0;
+    for _ in 0..200 {
+      if b.pos.x > 6.5 {
+        break;
+      }
+      b.travel(&w, Vec3::new(0.0, 0.0, 1.0), 0.1, false);
+    }
+    assert!(b.pos.x > 6.5, "stopped at {}", b.pos.x);
+    assert!((b.pos.y - 2.0).abs() < EPS, "feet at {}", b.pos.y);
+  }
+
+  #[test]
   fn drowning_repeats_every_twenty_ticks_after_300() {
     let mut b = player_at(8.5, 8.5);
     b.eyes_in_water = true;
@@ -1101,5 +1161,80 @@ mod tests {
     b.prev_pos = Vec3::new(0.0, 1.0, 0.0);
     b.pos = Vec3::new(2.0, 1.0, 0.0);
     assert!(near(b.lerp_pos(0.5), Vec3::new(1.0, 1.0, 0.0)));
+  }
+
+  #[test]
+  fn issue_lava_entering_lava_sets_the_body_alight() {
+    // [L1909]: entering lava ignites for 300 ticks and clears freezing.
+    let mut w = stone_world();
+    fill_pool(&mut w, BlockKind::Lava);
+    let mut b = player_at(8.5, 8.5);
+    b.frozen_ticks = 7;
+    b.update_fluids(&w);
+    assert!(b.in_lava);
+    assert_eq!(b.fire_ticks, LAVA_FIRE_TICKS);
+    assert_eq!(b.frozen_ticks, 0);
+  }
+
+  #[test]
+  fn issue_lava_held_jump_lifts_the_body_out_of_lava() {
+    // [L1958] to [L1961]: the swim-up rate is APPROX (R469). The body
+    // starts on the floor of the pool and rises until it clears the
+    // surface, which lies at y 3.
+    let mut w = stone_world();
+    fill_pool(&mut w, BlockKind::Lava);
+    let mut b = player_at(8.5, 8.5);
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    for _ in 0..200 {
+      b.update_fluids(&w);
+      if !b.in_lava {
+        break;
+      }
+      b.travel(&w, up, 0.1, false);
+    }
+    assert!(!b.in_lava, "the held jump never left the lava");
+    assert!(b.pos.y >= 3.0 - EPS, "left the lava at y {}", b.pos.y);
+  }
+
+  #[test]
+  fn issue_lava_without_a_jump_the_body_stays_on_the_floor() {
+    // [L1960]: the body sinks at gravity divided by 4 and no lift acts
+    // without a held jump (R469).
+    let mut w = stone_world();
+    fill_pool(&mut w, BlockKind::Lava);
+    let mut b = player_at(8.5, 8.5);
+    for _ in 0..200 {
+      b.update_fluids(&w);
+      b.travel(&w, Vec3::ZERO, 0.1, false);
+    }
+    assert!(b.in_lava);
+    assert!((b.pos.y - 1.0).abs() < 1e-6, "the body is at y {}", b.pos.y);
+  }
+
+  #[test]
+  fn heat_fire_cell_touching_the_body_sets_in_fire() {
+    // Clean-room spec section 2 (Contact): a fire cell the body overlaps.
+    let mut w = stone_world();
+    put(&mut w, 8, 1, 8, BlockKind::Fire);
+    let mut b = player_at(8.5, 8.5);
+    b.update_fluids(&w);
+    assert!(b.in_fire, "the body touches the fire");
+    assert!(!b.in_lava && !b.in_water, "no fluid is involved");
+  }
+
+  #[test]
+  fn heat_water_does_not_clear_fire_while_lava_touches_the_body() {
+    // Clean-room spec section 5 ("Lava wins"): water beside lava in the
+    // same body leaves the fire alone. The lava pool is at x 6 to 10, so
+    // a body at x 6.0 reaches the cell at x 5 (water) and x 6 (lava).
+    let mut w = stone_world();
+    fill_pool(&mut w, BlockKind::Lava);
+    let mut b = Body::new(Vec3::new(6.0, 1.0, 8.5), BodyParams::player());
+    b.update_fluids(&w);
+    assert!(b.in_lava && !b.in_water, "lava alone touches the body");
+    put(&mut w, 5, 1, 8, BlockKind::Water);
+    b.update_fluids(&w);
+    assert!(b.in_water && b.in_lava, "water joins the lava");
+    assert_eq!(b.fire_ticks, LAVA_FIRE_TICKS, "the lava keeps the fire");
   }
 }

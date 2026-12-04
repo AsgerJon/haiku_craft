@@ -779,12 +779,13 @@ pub(crate) const MATERIALS: &[ItemRow] = &[
     ..ItemRow::BASE
   },
   // [L2367][L2696] Potion: stack 1. The potion type rides on the stack
-  // (R402). Drinking it (1.6 s, a Glass Bottle back) is a gap: no use.
+  // (R402). Drinking it takes 1.6 s and leaves a Glass Bottle (L2696).
   ItemRow {
     kind: ItemKind::Potion,
     name: "potion",
     display_name: "Potion",
     max_stack: 1,
+    use_kind: ItemUse::DrinkPotion,
     ..ItemRow::BASE
   },
   // [L2367][L2610] Splash Potion: stack 1, thrown (10.12.1). The throw is

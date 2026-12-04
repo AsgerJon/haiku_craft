@@ -83,6 +83,10 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1730] Soul Torch: light 10; washed away by fluids (L1862).
@@ -137,6 +141,10 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1718][L1726] Copper Torch: light 14; it does not weather.
@@ -191,6 +199,10 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1718][L1725] Exposed Copper Lantern 3.5 / 3.5, any tool; light 15.
@@ -208,6 +220,10 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1718][L1725] Weathered Copper Lantern 3.5 / 3.5, any tool; light 15.
@@ -225,6 +241,10 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1718][L1725] Oxidized Copper Lantern 3.5 / 3.5, any tool; light 15.
@@ -242,6 +262,10 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     opacity: 0,
     flags: StateFlags::NONE,
     render_layer: RenderLayer::Cutout,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
+    // CSV (textures/minecraft_mining_data.csv): min_tier any.
+    requires_tool: true,
     ..BlockRow::SOLID
   },
   // [L1725] Glowstone: light 15. APPROX: hardness 0.3 and resistance

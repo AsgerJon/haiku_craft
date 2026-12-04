@@ -113,12 +113,14 @@ The spec is silent on these details; each rule is ours.
   a `u32` slot count (at most 54) and its slots; a furnace is a
   station code, three slots, `burn_left`, `burn_total`, `progress`,
   and `xp_credit`; a block entity is a tag (0 chest, 1 furnace, 2
-  dispenser, 3 dropper, 4 crafter, 5 hopper, 6 brewing stand; R307,
-  R308, R402) and its record. The three R307 tags hold a chest's
+  dispenser, 3 dropper, 4 crafter, 5 hopper, 6 brewing stand, 7 sign;
+  R307, R308, R402, R424) and its record. The three R307 tags hold a chest's
   container layout. A brewing stand is three bottle slots, the
   ingredient, the fuel, `fuel_uses` as a `u8`, the running brew's
   reagent (a slot, or none), and `brew_left` as a `u32`; it is refused
-  when its brew time is above 400 or disagrees with its reagent.
+  when its brew time is above 400 or disagrees with its reagent. A sign
+  is its four front lines, then its four back lines, each a string of
+  at most 60 bytes; a line wider than 90 units is refused (R424).
 
 ## DEFER and absent items
 

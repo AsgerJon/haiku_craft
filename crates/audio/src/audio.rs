@@ -1,11 +1,12 @@
-//! Audio: the sound handle the game holds (architecture R379, R381, and
-//! R387).
+//! Audio: the sound handle the game holds (architecture R379, R381,
+//! R452, and R461).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
 use std::fmt;
+use std::path::Path;
 
 use haiku_core::Vec3;
 
@@ -13,8 +14,6 @@ use crate::audio_error::AudioError;
 use crate::device_output::DeviceOutput;
 use crate::footstep::Footstep;
 use crate::listener::Listener;
-use crate::sound::Sound;
-use crate::surroundings::Surroundings;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -24,17 +23,19 @@ use crate::surroundings::Surroundings;
 // Types
 // --------------------------------------------------------------------------
 
-/// The sound handle: it plays on the default output device, or it accepts
-/// every sound and plays none.
+/// The sound handle: it plays the footsteps on the default output device,
+/// or it accepts every footstep and plays none.
 ///
 /// The window builds one handle at start and keeps it for the whole run,
 /// because dropping a device-backed handle closes the device. Opening
 /// never falls back to the silent handle: `--no-audio` chooses that.
 pub enum Audio {
-  /// No output. Every sound is accepted and nothing plays (`--no-audio`).
+  /// No output. Every footstep is accepted and nothing plays
+  /// (`--no-audio`).
   Silent,
-  /// The default output device, open and ready to mix sounds. It is boxed
-  /// so the enum stays small next to `Silent` (clippy large_enum_variant).
+  /// The default output device, open and ready to mix the footsteps. It
+  /// is boxed so the enum stays small next to `Silent` (clippy
+  /// large_enum_variant).
   Device(Box<DeviceOutput>),
 }
 
@@ -43,18 +44,20 @@ pub enum Audio {
 // --------------------------------------------------------------------------
 
 impl Audio {
-  /// The silent handle, which accepts every sound and plays nothing.
+  /// The silent handle, which accepts every footstep and plays nothing.
   pub fn silent() -> Audio {
     Audio::Silent
   }
 
-  /// Opens the default output device.
+  /// Loads the footstep clips of the folder `steps`, then opens the
+  /// default output device (R452). The folder is the caller's choice.
   ///
   /// # Errors
   ///
+  /// `AudioError::StepPack` when a footstep clip does not load, and
   /// `AudioError::DeviceOpen` when the default device does not open.
-  pub fn open_default() -> Result<Audio, AudioError> {
-    Audio::open_with(DeviceOutput::open_default)
+  pub fn open_default(steps: &Path) -> Result<Audio, AudioError> {
+    Audio::open_with(|| DeviceOutput::open_default(steps))
   }
 
   /// Opens the output with `opener`, which is called exactly once. Its
@@ -75,28 +78,8 @@ impl Audio {
     matches!(self, Audio::Silent)
   }
 
-  /// Starts `sound` now, centred at full volume in both channels (R381).
-  /// The silent handle accepts it and does nothing.
-  pub fn play(&self, sound: Sound) {
-    match self {
-      Audio::Silent => {}
-      Audio::Device(output) => output.play(sound),
-    }
-  }
-
-  /// Starts `sound` at `source`, as heard by `listener`: panned by the
-  /// source's bearing and fading with its distance (R381). A source
-  /// beyond the audible range plays nothing. The silent handle ignores
-  /// the position and does nothing.
-  pub fn play_at(&self, sound: Sound, source: Vec3, listener: &Listener) {
-    match self {
-      Audio::Silent => {}
-      Audio::Device(output) => output.play_at(sound, source, listener),
-    }
-  }
-
   /// Starts the footstep `step` at `source`, as heard by `listener`: the
-  /// step's gain applies before the stereo levels of `play_at` (R385).
+  /// step's gain applies before the stereo levels of the source (R385).
   /// The silent handle accepts it and does nothing.
   pub fn play_footstep_at(
     &self,
@@ -109,26 +92,6 @@ impl Audio {
       Audio::Device(output) => {
         output.play_footstep_at(step, source, listener)
       }
-    }
-  }
-
-  /// Sets the ambient loop for `place`, the surroundings of the player
-  /// this tick (R387, R384). The loop plays until the choice changes, and
-  /// it fades between loops over 40 ticks (L6339). Call it once a tick.
-  /// The silent handle accepts the call and plays nothing.
-  pub fn set_ambient(&self, place: Surroundings) {
-    match self {
-      Audio::Silent => {}
-      Audio::Device(output) => output.set_ambient(place),
-    }
-  }
-
-  /// The number of ambient loops that play now (R387). The silent handle
-  /// plays none, so it returns 0.
-  pub fn ambient_loops(&self) -> usize {
-    match self {
-      Audio::Silent => 0,
-      Audio::Device(output) => output.ambient_loops(),
     }
   }
 }
@@ -151,16 +114,19 @@ impl fmt::Debug for Audio {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::footstep::Gait;
+  use crate::step_set::StepSet;
   use std::cell::Cell;
 
-  #[test]
-  fn r379_the_silent_handle_accepts_every_sound() {
-    let audio = Audio::silent();
-    for sound in Sound::ALL {
-      audio.play(sound);
+  /// A footstep of stone at step 1, at the given gain.
+  fn stone_step(gain: f32) -> Footstep {
+    Footstep {
+      family: StepSet::Stone,
+      gait: Gait::Walk,
+      step: 1,
+      gain,
+      pitch: 1.0,
     }
-    assert_eq!(Sound::ALL.len(), Sound::COUNT);
-    assert!(audio.is_silent());
   }
 
   #[test]
@@ -170,38 +136,13 @@ mod tests {
 
   #[test]
   fn r385_the_silent_handle_accepts_a_footstep() {
-    use crate::step_set::StepSet;
     let audio = Audio::silent();
-    let step = Footstep {
-      sound: StepSet::Stone.sound(0),
-      gain: 0.15,
-      pitch: 1.0,
-    };
     let listener = Listener::new(Vec3::ZERO, 0.0);
-    audio.play_footstep_at(step, Vec3::new(0.0, 0.0, 1.0), &listener);
-    assert!(audio.is_silent());
-  }
-
-  #[test]
-  fn r387_the_silent_handle_starts_no_loop() {
-    let audio = Audio::silent();
-    let rain = Surroundings {
-      desert: false,
-      depth: 0,
-      sky_light: 15,
-      rain: 1.0,
-    };
-    let cave = Surroundings {
-      desert: false,
-      depth: 10,
-      sky_light: 0,
-      rain: 0.0,
-    };
-    for _ in 0..3 {
-      audio.set_ambient(rain);
-    }
-    audio.set_ambient(cave);
-    assert_eq!(audio.ambient_loops(), 0);
+    audio.play_footstep_at(
+      stone_step(0.15),
+      Vec3::new(0.0, 0.0, 1.0),
+      &listener,
+    );
     assert!(audio.is_silent());
   }
 
@@ -209,10 +150,27 @@ mod tests {
   fn r381_the_silent_handle_ignores_positions() {
     let audio = Audio::silent();
     let listener = Listener::new(Vec3::ZERO, 0.0);
-    audio.play_at(Sound::Hurt, Vec3::new(0.0, 0.0, 4.0), &listener);
-    audio.play_at(Sound::Hurt, Vec3::new(-4.0, 0.0, 0.0), &listener);
-    audio.play_at(Sound::Hurt, Vec3::new(1.0e6, 0.0, 0.0), &listener);
+    let sources = [
+      Vec3::new(0.0, 0.0, 4.0),
+      Vec3::new(-4.0, 0.0, 0.0),
+      Vec3::new(1.0e6, 0.0, 0.0),
+    ];
+    for source in sources {
+      audio.play_footstep_at(stone_step(0.15), source, &listener);
+    }
     assert!(audio.is_silent());
+  }
+
+  #[test]
+  fn r452_a_missing_step_folder_fails_before_the_device() {
+    let missing = Path::new("no/such/footstep/folder");
+    match Audio::open_default(missing) {
+      Err(AudioError::StepPack { path, .. }) => {
+        assert!(path.starts_with(missing), "{}", path.display());
+      }
+      Err(e) => panic!("the wrong error: {e}"),
+      Ok(_) => panic!("a missing folder must not open"),
+    }
   }
 
   #[test]

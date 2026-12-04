@@ -92,20 +92,20 @@ fn hold_ticks(kind: BlockKind) -> Option<u32> {
 /// Takes a use on the switch at `pos` (L2134, L2135; R301). A lever
 /// toggles. A button that is not pressed is pressed, and its release is
 /// scheduled for its hold time; a pressed button takes the use and keeps
-/// its release. A wooden door toggles with both of its halves (L1655;
-/// R372), and the Iron Door takes no use. A wooden trapdoor toggles (L1657;
-/// R373), and the Iron Trapdoor takes no use. Returns `false` when `pos`
-/// holds none of these.
+/// its release. A wooden or copper door toggles with both of its halves
+/// (L1655; R372, R420), and the Iron Door takes no use. A wooden or copper
+/// trapdoor toggles (L1657; R373, R420), and the Iron Trapdoor takes no
+/// use. Returns `false` when `pos` holds none of these.
 pub(crate) fn use_at(w: &mut World, pos: BlockPos) -> bool {
   let Some(s) = w.block(pos) else {
     return false;
   };
   let kind = w.kind_of(s);
-  if kind.is_wood_door() {
+  if kind.is_hand_door() {
     door::toggle(w, pos, s);
     return true;
   }
-  if kind.is_wood_trapdoor() {
+  if kind.is_hand_trapdoor() {
     trapdoor::toggle(w, pos, s);
     return true;
   }
@@ -136,12 +136,22 @@ fn door_pair(w: &World, pos: BlockPos) -> Option<BlockPos> {
   door::partner(w, pos, s)
 }
 
+/// Whether the cell at `pos` holds a copper door or trapdoor, which a hand
+/// and power open, but a wind burst does not (R420).
+fn is_copper_hand_only(w: &World, pos: BlockPos) -> bool {
+  w.block(pos).is_some_and(|s| {
+    let kind = w.kind_of(s);
+    kind.is_copper_door() || kind.is_copper_trapdoor()
+  })
+}
+
 /// Takes a wind charge's burst at `centre` on every switch whose cell
 /// centre lies within `radius` (L2085, L2134; R367). Each switch takes
 /// the use a player's use would give it, so a wooden door takes the burst
-/// (R372), and so does a wooden trapdoor (R373). A door's two halves take
-/// it once, and the burst does not toggle a door twice. Returns how many
-/// took it.
+/// (R372), and so does a wooden trapdoor (R373). A copper door or trapdoor
+/// does not: the spec names only the wood door for wind charges (L1655,
+/// L2162; R420). A door's two halves take it once, and the burst does not
+/// toggle a door twice. Returns how many took it.
 pub(crate) fn burst_at(w: &mut World, centre: Vec3, radius: f64) -> u32 {
   let reach = Vec3::new(radius, radius, radius);
   let low = BlockPos::containing(centre - reach);
@@ -155,7 +165,7 @@ pub(crate) fn burst_at(w: &mut World, centre: Vec3, radius: f64) -> u32 {
         if (pos.center() - centre).length() > radius {
           continue;
         }
-        if done.contains(&pos) {
+        if done.contains(&pos) || is_copper_hand_only(w, pos) {
           continue;
         }
         let pair = door_pair(w, pos);
@@ -195,7 +205,7 @@ mod tests {
   use super::*;
   use crate::world::tests::{all_chunks, flat_world, put_kind};
   use crate::SetBlockFlags;
-  use haiku_content::WoodType;
+  use haiku_content::{CopperStage, WoodType};
 
   /// Places a lever on a wall: `facing` is the horizontal index that
   /// points away from the wall.
@@ -445,6 +455,42 @@ mod tests {
     assert_eq!(burst_at(&mut w, trap.center(), 1.2), 0, "no toggle");
     let s = w.block(trap).expect("loaded");
     assert_eq!(w.value(s, PropertyKey::Open), 0, "still shut");
+  }
+
+  #[test]
+  fn r420_a_wind_burst_leaves_a_copper_door_shut() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(0, 64, 0);
+    let kind = BlockKind::CopperDoor(CopperStage::Unaffected);
+    put_door_pair(&mut w, lower, kind);
+    assert_eq!(burst_at(&mut w, lower.center(), 1.2), 0, "no toggle");
+    let s = w.block(lower).expect("loaded");
+    assert_eq!(w.value(s, PropertyKey::Open), 0, "still shut");
+  }
+
+  #[test]
+  fn r423_a_wind_burst_leaves_a_waxed_copper_door_shut() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(0, 64, 0);
+    let kind = BlockKind::WaxedCopperDoor(CopperStage::Exposed);
+    put_door_pair(&mut w, lower, kind);
+    assert_eq!(burst_at(&mut w, lower.center(), 1.2), 0, "no toggle");
+    let s = w.block(lower).expect("loaded");
+    assert_eq!(w.value(s, PropertyKey::Open), 0, "still shut");
+  }
+
+  #[test]
+  fn r420_a_use_opens_a_copper_trapdoor_and_a_wind_burst_passes_it() {
+    let mut w = flat_world();
+    let trap = BlockPos::new(0, 64, 0);
+    let kind = BlockKind::CopperTrapdoor(CopperStage::Exposed);
+    put_kind(&mut w, trap, kind);
+    assert_eq!(burst_at(&mut w, trap.center(), 1.2), 0, "the burst passes");
+    let s = w.block(trap).expect("loaded");
+    assert_eq!(w.value(s, PropertyKey::Open), 0, "still shut");
+    assert!(use_at(&mut w, trap), "a use takes it");
+    let s = w.block(trap).expect("loaded");
+    assert_eq!(w.value(s, PropertyKey::Open), 1, "open");
   }
 
   #[test]

@@ -1,105 +1,43 @@
-//! NetherFortress: a fortress of bridges and castle halls in a Nether
-//! biome (Spec 3.11, L1338 to L1341) (R356).
+//! The layout of a Nether Fortress (Nether Fortress spec 4 to 7).
 //!
-//! The spec builds the fortress from pieces, each chosen by weight with a
-//! maximum count (L1340). The spec gives no template for a piece, and the
-//! clean-room rule forbids the template files, so each piece is painted
-//! here from a few rules (APPROX). The pieces are laid end to end along x,
-//! on the middle line of z, until the box is full. The spec's turns, its
-//! rails and its spawners are gaps (see `PIECES` and the row in
-//! `structure_types.rs`).
+//! `layout` grows one fortress from its plan seed: the pieces (`grow`),
+//! then the floor (`shift`), then the boxes and fills of every piece in
+//! layout-local coordinates. The framework writes the fills chunk by chunk
+//! (`structure_starts`), so every chunk derives the same layout (spec 7.5).
+//!
+//! The layout lies in an envelope of `ENVELOPE` cells. Its x and z run
+//! from 0 at the envelope's low corner, and its y runs from 0 at the bottom
+//! of the overall box. APPROX: the envelope size is ours, since the spec
+//! gives no limit beyond its distance rule (spec 4.3).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockKind, RockKind};
 use haiku_core::Rng;
-use haiku_world::ChestLoot;
 
-use crate::plan_grid::PlanGrid;
-use crate::planned_cell::PlannedCell;
+use crate::fortress_bridge::bridge_fills;
+use crate::fortress_box::Box3;
+use crate::fortress_corridor::corridor_fills;
+use crate::fortress_family::Family;
+use crate::fortress_growth::{grow, ENVELOPE_H, ENVELOPE_XZ};
+use crate::fortress_piece::FortressPiece;
+use crate::fortress_shift::shift;
+use crate::fortress_supports::support_fills;
+use crate::layout_fill::LayoutFill;
+use crate::planned_layout::PlannedLayout;
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The size of a fortress, as width, height and depth in blocks (R356).
+/// The envelope of a fortress layout: its width along x, its height and
+/// its depth along z, in cells.
 ///
-/// APPROX: the spec gives the pieces but no size. A width of 40 stays inside
-/// the origin band of the framework (`ORIGIN_SPAN`, R351).
-pub(crate) const SIZE: [i32; 3] = [40, 12, 40];
-
-/// The middle line of the fortress along z, where the pieces run (R356).
-const MIDDLE: i32 = 20;
-
-/// The index of the straight bridge piece in `PIECES` (L1340).
-const STRAIGHT_BRIDGE: usize = 0;
-
-/// The index of the bridge crossing piece in `PIECES` (L1340).
-const CROSSING_BRIDGE: usize = 1;
-
-/// The index of the room crossing piece in `PIECES` (L1340).
-const ROOM_CROSSING: usize = 2;
-
-/// The index of the stairs room piece in `PIECES` (L1340).
-const STAIRS_ROOM: usize = 3;
-
-/// The index of the monster throne piece in `PIECES` (L1340).
-const MONSTER_THRONE: usize = 4;
-
-/// The index of the castle entrance piece in `PIECES` (L1340).
-const CASTLE_ENTRANCE: usize = 5;
-
-/// The index of the small corridor piece in `PIECES` (L1340).
-const SMALL_CORRIDOR: usize = 6;
-
-/// The index of the small corridor crossing piece in `PIECES` (L1340).
-const CORRIDOR_CROSSING: usize = 7;
-
-/// The index of the right turn piece in `PIECES` (L1340).
-const RIGHT_TURN: usize = 8;
-
-/// The index of the left turn piece in `PIECES` (L1340).
-const LEFT_TURN: usize = 9;
-
-/// The index of the corridor stairs piece in `PIECES` (L1340).
-const CORRIDOR_STAIRS: usize = 10;
-
-/// The index of the corridor T balcony piece in `PIECES` (L1340).
-const CORRIDOR_BALCONY: usize = 11;
-
-/// The index of the stalk room piece in `PIECES` (L1340).
-const STALK_ROOM: usize = 12;
-
-/// The pieces of the fortress, as (weight, maximum count, length in blocks)
-/// (L1340). A maximum of `u32::MAX` is unlimited.
-///
-/// The lengths are ours (APPROX): the spec gives the pieces but not their
-/// sizes. The turns are drawn as straight corridors, since a turn is not
-/// built (a gap, R356).
-const PIECES: [(u32, u32, i32); 13] = [
-  (30, u32::MAX, 5),
-  (10, 4, 5),
-  (10, 4, 7),
-  (10, 3, 7),
-  (5, 2, 9),
-  (5, 1, 9),
-  (25, u32::MAX, 5),
-  (15, 5, 5),
-  (10, 5, 5),
-  (10, 5, 5),
-  (10, 3, 5),
-  (7, 2, 5),
-  (5, 2, 7),
-];
-
-/// The block of the fortress's bricks, the nether brick (L1340).
-const BRICKS: BlockKind = BlockKind::Rock(RockKind::NetherBricks);
-
-/// The block of the stalk room's floor, a Nether Wart Block (APPROX, for
-/// the stalk room of L1340).
-const WART: BlockKind = BlockKind::NetherWartBlock;
+/// APPROX: the spec gives no limit beyond its distance rule (spec 4.3), so
+/// the envelope is ours. The growth code checks its pieces against the
+/// same sizes (`fortress_growth::ENVELOPE_XZ` and `ENVELOPE_H`).
+pub(crate) const ENVELOPE: [i32; 3] = [ENVELOPE_XZ, ENVELOPE_H, ENVELOPE_XZ];
 
 // --------------------------------------------------------------------------
 // Types
@@ -109,158 +47,111 @@ const WART: BlockKind = BlockKind::NetherWartBlock;
 // Implementation
 // --------------------------------------------------------------------------
 
-/// The plan of a fortress from `seed`: pieces in a chain along x, each
-/// drawn by weight from those still under their maximum count (R356).
-pub(crate) fn grid(seed: u64) -> PlanGrid {
-  let mut rng = Rng::new(seed);
-  let mut grid = PlanGrid::new(SIZE);
-  let mut counts = [0_u32; PIECES.len()];
-  let mut x = 0;
-  loop {
-    let eligible: Vec<usize> = (0..PIECES.len())
-      .filter(|&i| counts[i] < PIECES[i].1 && PIECES[i].2 <= SIZE[0] - x)
-      .collect();
-    if eligible.is_empty() {
-      break;
-    }
-    let piece = weighted(&eligible, &mut rng);
-    paint(&mut grid, piece, x);
-    counts[piece] += 1;
-    x += PIECES[piece].2;
-  }
-  grid
-}
-
-/// One of `eligible`, chosen by the weight of `PIECES` (R356).
+/// The layout of the fortress whose plan seed is `plan` (spec 4).
+///
+/// Growth, the floor and every fill come from one sequence seeded by
+/// `plan`, so the layout is a pure function of `plan` (spec 7.5). The
+/// overall box is taken before the shift, and the floor is the absolute
+/// height of the layout's bottom.
 ///
 /// # Panics
 ///
-/// Never, since a roll below the total weight always lands on a piece.
-fn weighted(eligible: &[usize], rng: &mut Rng) -> usize {
-  let total: u32 = eligible.iter().map(|&i| PIECES[i].0).sum();
-  let mut roll = rng.below(total);
-  for &i in eligible {
-    if roll < PIECES[i].0 {
-      return i;
-    }
-    roll -= PIECES[i].0;
+/// When the overall box is taller than `ENVELOPE`, or when a box or fill
+/// lies outside the envelope (see `PlannedLayout::new`).
+pub(crate) fn layout(plan: u64) -> PlannedLayout {
+  let mut rng = Rng::new(plan);
+  let pieces = grow(&mut rng);
+  let overall = overall_of(&pieces);
+  let base = overall.bottom();
+  let height = overall.top() - base + 1;
+  assert!(
+    height <= ENVELOPE[1],
+    "a fortress of height {height} leaves the envelope {:?}",
+    ENVELOPE
+  );
+  let overall_local = local_box(&overall, base);
+  let floor = shift(&mut rng, overall);
+  let mut boxes = Vec::with_capacity(pieces.len());
+  let mut fills = Vec::new();
+  for piece in &pieces {
+    let origin = piece_origin(piece, base);
+    boxes.push(local_box(&piece.bounds(), base));
+    fills.extend(piece_fills(piece, origin));
   }
-  unreachable!("a roll below the total weight picks a piece")
+  PlannedLayout::new(ENVELOPE, floor, overall_local, boxes, fills)
 }
 
-/// Paints piece `piece` into the grid, starting at column `x0` (R356).
+/// The union of the boxes of `pieces`, in growth coordinates.
 ///
 /// # Panics
 ///
-/// When `piece` is not an index of `PIECES`.
-fn paint(grid: &mut PlanGrid, piece: usize, x0: i32) {
-  match piece {
-    STRAIGHT_BRIDGE => bridge(grid, x0, false),
-    CROSSING_BRIDGE => bridge(grid, x0, true),
-    ROOM_CROSSING => hall(grid, x0, 7, 3, 6, BRICKS, false),
-    STAIRS_ROOM => hall(grid, x0, 7, 3, 6, BRICKS, true),
-    MONSTER_THRONE => hall(grid, x0, 9, 4, 8, BRICKS, false),
-    CASTLE_ENTRANCE => hall(grid, x0, 9, 4, 10, BRICKS, false),
-    SMALL_CORRIDOR | RIGHT_TURN | LEFT_TURN => {
-      hall(grid, x0, 5, 2, 5, BRICKS, false);
-    }
-    CORRIDOR_CROSSING => {
-      hall(grid, x0, 5, 2, 5, BRICKS, false);
-      spur(grid, x0 + 2);
-    }
-    CORRIDOR_STAIRS => hall(grid, x0, 5, 2, 5, BRICKS, true),
-    CORRIDOR_BALCONY => {
-      hall(grid, x0, 5, 2, 5, BRICKS, false);
-      ledge(grid, x0);
-    }
-    STALK_ROOM => hall(grid, x0, 7, 3, 6, WART, false),
-    _ => panic!("the fortress has no piece {piece}"),
-  }
+/// When `pieces` is empty, which never happens since the start piece is
+/// always placed.
+fn overall_of(pieces: &[FortressPiece]) -> Box3 {
+  pieces
+    .iter()
+    .map(FortressPiece::bounds)
+    .reduce(|a, b| a.union(&b))
+    .expect("the start piece is always placed")
 }
 
-/// A bridge of `PIECES` length 5: a floor of bricks 3 wide, with air over
-/// it. A crossing also runs a floor of bricks across the whole fortress
-/// through its middle, and holds one chest there (L1340, R356).
-fn bridge(grid: &mut PlanGrid, x0: i32, crossing: bool) {
-  for x in x0..=x0 + 4 {
-    for z in MIDDLE - 1..=MIDDLE + 1 {
-      floor_and_air(grid, x, z);
-    }
-  }
-  if crossing {
-    let xc = x0 + 2;
-    for z in 0..SIZE[2] {
-      for x in xc - 1..=xc + 1 {
-        floor_and_air(grid, x, z);
-      }
-    }
-    let chest = PlannedCell::chest(ChestLoot::NetherBridge);
-    grid.set(xc, 1, MIDDLE, chest);
-  }
+/// The inclusive layout-local box of `b`, whose bottom lies at `base` in
+/// growth coordinates.
+fn local_box(b: &Box3, base: i32) -> [i32; 6] {
+  [b.lo[0], b.lo[1] - base, b.lo[2], b.hi[0], b.hi[1] - base, b.hi[2]]
 }
 
-/// Writes a floor of bricks at `y` 0 of column (`x`, `z`), with air above
-/// it up to `y` 3 (R356).
-fn floor_and_air(grid: &mut PlanGrid, x: i32, z: i32) {
-  grid.set(x, 0, z, PlannedCell::block(BRICKS));
-  for y in 1..=3 {
-    grid.set(x, y, z, PlannedCell::block(BlockKind::Air));
-  }
+/// The layout-local low corner of `piece`: its growth x and z, and its
+/// growth y less `base`.
+fn piece_origin(piece: &FortressPiece, base: i32) -> [i32; 3] {
+  [piece.lo[0], piece.lo[1] - base, piece.lo[2]]
 }
 
-/// A hall of `len` blocks along x and `2 * half + 1` across z, with walls,
-/// a roof of `height` and an opening at each end on the middle line.
+/// The fills of `piece`, moved to layout-local coordinates from `origin`.
 ///
-/// The floor is `floor` at `y` 0, and when `ramp` is set it rises by three
-/// steps over the length (APPROX: the stairs of L1340). The interior is air.
-fn hall(
-  grid: &mut PlanGrid,
-  x0: i32,
-  len: i32,
-  half: i32,
-  height: i32,
-  floor: BlockKind,
-  ramp: bool,
-) {
-  let x1 = x0 + len - 1;
-  for x in x0..=x1 {
-    let top = if ramp { (x - x0) * 3 / len } else { 0 };
-    let end = x == x0 || x == x1;
-    for z in MIDDLE - half..=MIDDLE + half {
-      let side = z == MIDDLE - half || z == MIDDLE + half;
-      let gap = (z - MIDDLE).abs() <= 1;
-      for y in 0..height {
-        let wall = side || y == height - 1 || (end && !gap);
-        let kind = if y <= top {
-          floor
-        } else if wall {
-          BRICKS
-        } else {
-          BlockKind::Air
-        };
-        grid.set(x, y, z, PlannedCell::block(kind));
-      }
+/// The recipe of its family comes first, then its supports, which are
+/// empty unless the piece is a span (spec 7.4). A stub has no family, and
+/// is built with the bridge recipes (spec 5.3).
+fn piece_fills(piece: &FortressPiece, origin: [i32; 3]) -> Vec<LayoutFill> {
+  let recipe = match piece.kind.family() {
+    Some(Family::Corridor) => {
+      corridor_fills(piece.kind, piece.facing, piece.chest)
     }
+    Some(Family::Bridge) | None => {
+      bridge_fills(piece.kind, piece.facing, piece.rows)
+    }
+  };
+  let supports = support_fills(piece.kind, piece.facing);
+  recipe
+    .into_iter()
+    .chain(supports)
+    .map(|fill| place(fill, origin))
+    .collect()
+}
+
+/// The fill `fill`, whose offsets run from a piece's low corner, moved by
+/// `origin` into layout-local coordinates.
+///
+/// A support's `top` is an offset in y from the piece's box bottom, so it
+/// moves by the y of `origin` as well (spec 7.4).
+fn place(fill: LayoutFill, origin: [i32; 3]) -> LayoutFill {
+  match fill {
+    LayoutFill::Block { lo, hi, cell } => LayoutFill::Block {
+      lo: add(lo, origin),
+      hi: add(hi, origin),
+      cell,
+    },
+    LayoutFill::Support { x, z, top } => LayoutFill::Support {
+      x: x + origin[0],
+      z: z + origin[2],
+      top: top + origin[1],
+    },
   }
 }
 
-/// A floor of bricks across the fortress at the columns `xc - 1` to
-/// `xc + 1`, for the crossing of a corridor (R356).
-fn spur(grid: &mut PlanGrid, xc: i32) {
-  for z in 0..SIZE[2] {
-    for x in xc - 1..=xc + 1 {
-      grid.set(x, 0, z, PlannedCell::block(BRICKS));
-    }
-  }
-}
-
-/// A balcony of bricks across the middle of a corridor, at `y` 3 (R356).
-fn ledge(grid: &mut PlanGrid, x0: i32) {
-  for x in x0 + 1..=x0 + 3 {
-    for z in MIDDLE - 1..=MIDDLE + 1 {
-      grid.set(x, 3, z, PlannedCell::block(BRICKS));
-    }
-  }
+/// The componentwise sum of two cells.
+fn add(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
+  [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 // --------------------------------------------------------------------------
@@ -269,70 +160,391 @@ fn ledge(grid: &mut PlanGrid, x0: i32) {
 
 #[cfg(test)]
 mod tests {
-  use super::{grid, PIECES, SIZE};
-  use haiku_content::BlockKind;
-  use haiku_world::ChestLoot;
+  use super::{layout, ENVELOPE};
+  use crate::feature_step::FeatureStep;
+  use crate::fortress_growth::grow;
+  use crate::fortress_kind::FortressKind;
+  use crate::fortress_piece::FortressPiece;
+  use crate::fortress_shift::{FORTRESS_HIGH, FORTRESS_LOW};
+  use crate::layout_fill::LayoutFill;
+  use crate::placement::Placement;
+  use crate::planned_layout::PlannedLayout;
+  use crate::set_kind::SetKind;
+  use crate::structure_starts::{collect_with, write_step};
+  use crate::structure_type::StructureType;
+  use crate::structure_types::STRUCTURE_TYPES;
+  use haiku_content::{Biome, BlockKind, Content, RockKind};
+  use haiku_core::{
+    BlockPos, ChunkPos, DimensionHeights, DimensionType, Rng, CHUNK_WIDTH,
+  };
+  use haiku_world::{ChestLoot, Chunk, ChunkRegion, World};
+  use std::collections::BTreeSet;
+  use std::ops::Range;
 
-  use crate::plan_grid::PlanGrid;
+  /// The seed of the end-to-end tests, as the framework's tests use.
+  const SEED: i64 = 7;
 
-  /// The loot of every chest of `grid`, in cell order (R356).
-  fn chests(grid: &PlanGrid) -> Vec<ChestLoot> {
-    let [w, h, d] = SIZE;
-    let mut found = Vec::new();
-    for y in 0..h {
-      for z in 0..d {
-        for x in 0..w {
-          if let Some(cell) = grid.get(x, y, z) {
-            if cell.kind == BlockKind::Chest {
-              found.push(cell.loot.expect("a chest names its loot"));
-            }
+  /// The most chests that one layout may hold: 10 right turns and 10 left
+  /// turns (spec 5 and 6.2).
+  const MOST_CHESTS: i32 = 20;
+
+  /// Whether the inclusive layout-local box `b` lies inside the envelope.
+  fn inside_envelope(b: [i32; 6]) -> bool {
+    (0..3).all(|a| b[a] >= 0 && b[a] <= b[a + 3] && b[a + 3] < ENVELOPE[a])
+  }
+
+  /// Whether the inclusive box `b` holds both corners `lo` and `hi`, and
+  /// so every cell between them.
+  fn holds_both(b: [i32; 6], lo: [i32; 3], hi: [i32; 3]) -> bool {
+    (0..3).all(|a| b[a] <= lo[a] && hi[a] <= b[a + 3])
+  }
+
+  /// The number of cells of the inclusive box from `lo` to `hi`.
+  fn volume(lo: [i32; 3], hi: [i32; 3]) -> i32 {
+    (0..3).map(|a| hi[a] - lo[a] + 1).product()
+  }
+
+  /// The number of cells that the block fills of `planned` set to `want`.
+  fn cells_of(planned: &PlannedLayout, want: BlockKind) -> i32 {
+    planned
+      .fills()
+      .iter()
+      .map(|fill| match *fill {
+        LayoutFill::Block { lo, hi, cell } if cell.kind == want => {
+          volume(lo, hi)
+        }
+        _ => 0,
+      })
+      .sum()
+  }
+
+  /// The number of pieces of `pieces` of `kind`.
+  fn count_kind(pieces: &[FortressPiece], kind: FortressKind) -> usize {
+    pieces.iter().filter(|p| p.kind == kind).count()
+  }
+
+  /// Whether the world column (`x`, `z`) lies in the chunk `centre`.
+  fn in_centre(x: i32, z: i32, centre: ChunkPos) -> bool {
+    let (x0, z0) = (centre.min_block_x(), centre.min_block_z());
+    (x0..x0 + CHUNK_WIDTH).contains(&x)
+      && (z0..z0 + CHUNK_WIDTH).contains(&z)
+  }
+
+  /// The candidate chunk of region (0, 0) of a spread set for `seed`.
+  fn candidate_of(set: SetKind, seed: i64) -> ChunkPos {
+    match set.placement() {
+      Placement::Spread(spread) => {
+        spread.candidate(seed, ChunkPos::new(0, 0))
+      }
+      Placement::Rings(_) => panic!("{set:?} is not a spread set"),
+    }
+  }
+
+  /// The table row of the Nether Fortress, the one type these tests place.
+  fn fortress_types() -> Vec<StructureType> {
+    let types: Vec<StructureType> = STRUCTURE_TYPES
+      .iter()
+      .copied()
+      .filter(|t| t.name == "Nether Fortress")
+      .collect();
+    assert_eq!(types.len(), 1, "the table has one fortress row");
+    types
+  }
+
+  /// A region of empty Nether chunks, every cell of one biome, around
+  /// `centre`.
+  fn nether_region(centre: ChunkPos, biome: Biome) -> ChunkRegion {
+    let content = Content::get();
+    let mut world = World::new_in(
+      DimensionType::NETHER,
+      SEED,
+      Rng::new(SEED as u64),
+      content,
+    );
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        let pos = ChunkPos::new(centre.x + dx, centre.z + dz);
+        let mut chunk = Chunk::new(pos, DimensionHeights::NETHER);
+        for cz in 0..4 {
+          for cx in 0..4 {
+            chunk.set_biome(cx, cz, biome);
+          }
+        }
+        world.insert_chunk(chunk);
+      }
+    }
+    world
+      .take_region(centre)
+      .expect("the nine chunks were inserted")
+  }
+
+  /// Sets every cell of the column (`x`, `z`) within `ys` to `kind`.
+  fn fill(
+    region: &mut ChunkRegion,
+    x: i32,
+    z: i32,
+    ys: Range<i32>,
+    kind: BlockKind,
+  ) {
+    let state = region.content().blocks.default_state(kind);
+    for y in ys {
+      let pos = BlockPos::new(x, y, z);
+      if region.contains(pos) {
+        region.set_block(pos, state);
+      }
+    }
+  }
+
+  /// The kind of the cell at `pos`.
+  fn kind(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
+    region.content().blocks.kind_of(region.block(pos))
+  }
+
+  /// The biome of every column, for the tests whose candidates are all
+  /// nether wastes.
+  fn nether_biome(_: BlockPos) -> Option<Biome> {
+    Some(Biome::NetherWastes)
+  }
+
+  /// The ground of a Nether start, which never reads it (spec 3).
+  fn no_ground(_: i32, _: i32) -> i32 {
+    panic!("a Nether start read the overworld ground")
+  }
+
+  #[test]
+  fn f1_the_same_plan_gives_the_same_layout() {
+    for plan in 0..50_u64 {
+      assert_eq!(layout(plan), layout(plan), "plan {plan}");
+    }
+  }
+
+  #[test]
+  fn f4_the_start_piece_is_a_plain_crossing_at_local_146_to_164() {
+    for plan in 0..50_u64 {
+      let pieces = grow(&mut Rng::new(plan));
+      let start = &pieces[0];
+      assert_eq!(start.kind, FortressKind::PlainCrossing, "plan {plan}");
+      let b = start.bounds();
+      assert_eq!((b.lo[0], b.hi[0]), (146, 164), "plan {plan} x");
+      assert_eq!((b.lo[2], b.hi[2]), (146, 164), "plan {plan} z");
+      assert_eq!((b.lo[0] + b.hi[0]) / 2, 155, "plan {plan} centre");
+      let planned = layout(plan);
+      let first = planned.boxes()[0];
+      let flat = [first[0], first[2], first[3], first[5]];
+      assert_eq!(flat, [146, 146, 164, 164], "plan {plan} layout box");
+    }
+  }
+
+  #[test]
+  fn f5_the_floor_keeps_the_layout_in_the_band() {
+    for plan in 0..200_u64 {
+      let planned = layout(plan);
+      let overall = planned.overall();
+      assert_eq!(overall[1], 0, "plan {plan}: the bottom is local 0");
+      let height = overall[4] + 1;
+      let floor = planned.floor();
+      if height <= 23 {
+        assert!(
+          floor >= FORTRESS_LOW && floor + height - 1 < FORTRESS_HIGH,
+          "plan {plan}: floor {floor} of height {height}"
+        );
+      } else {
+        assert_eq!(floor, FORTRESS_LOW, "plan {plan}: height {height}");
+      }
+    }
+  }
+
+  #[test]
+  fn u7_the_boxes_lie_in_the_envelope_and_span_the_overall_box() {
+    for plan in 0..200_u64 {
+      let planned = layout(plan);
+      assert_eq!(planned.size(), ENVELOPE, "plan {plan}");
+      let boxes = planned.boxes();
+      for b in boxes {
+        assert!(inside_envelope(*b), "plan {plan}: box {b:?}");
+      }
+      let overall = planned.overall();
+      for a in 0..3 {
+        let low = boxes.iter().map(|b| b[a]).min();
+        let high = boxes.iter().map(|b| b[a + 3]).max();
+        assert_eq!(low, Some(overall[a]), "plan {plan} low {a}");
+        assert_eq!(high, Some(overall[a + 3]), "plan {plan} high {a}");
+      }
+    }
+  }
+
+  #[test]
+  fn u7_every_block_fill_lies_inside_one_box() {
+    for plan in 0..50_u64 {
+      let planned = layout(plan);
+      for fill in planned.fills() {
+        if let LayoutFill::Block { lo, hi, .. } = *fill {
+          let inside = planned
+            .boxes()
+            .iter()
+            .any(|b| holds_both(*b, lo, hi));
+          assert!(inside, "plan {plan}: fill {lo:?} to {hi:?}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn u7_supports_come_only_from_bridge_and_corridor_spans() {
+    for plan in 0..100_u64 {
+      let pieces = grow(&mut Rng::new(plan));
+      let want: usize = pieces
+        .iter()
+        .map(|p| match p.kind {
+          FortressKind::BridgeSpan => 30_usize,
+          FortressKind::CorridorSpan => 25_usize,
+          _ => 0_usize,
+        })
+        .sum();
+      let got = layout(plan)
+        .fills()
+        .iter()
+        .filter(|f| matches!(f, LayoutFill::Support { .. }))
+        .count();
+      assert_eq!(got, want, "plan {plan}");
+    }
+  }
+
+  #[test]
+  fn f16_lava_and_spawners_match_the_well_rooms_and_platforms() {
+    for plan in 0..300_u64 {
+      let pieces = grow(&mut Rng::new(plan));
+      let wells = count_kind(&pieces, FortressKind::WellRoom);
+      let platforms = count_kind(&pieces, FortressKind::BlazePlatform);
+      let planned = layout(plan);
+      let lava = cells_of(&planned, BlockKind::Lava);
+      let spawners = cells_of(&planned, BlockKind::Spawner);
+      assert_eq!(lava, wells as i32, "plan {plan}: lava cells");
+      assert_eq!(spawners, platforms as i32, "plan {plan}: spawners");
+    }
+  }
+
+  #[test]
+  fn f11_the_layouts_hold_chests_inside_their_boxes() {
+    let mut total = 0;
+    for plan in 0..64_u64 {
+      let planned = layout(plan);
+      let mut chests = 0;
+      for fill in planned.fills() {
+        if let LayoutFill::Block { lo, hi, cell } = *fill {
+          if cell.kind == BlockKind::Chest {
+            chests += 1;
+            assert_eq!(cell.loot, Some(ChestLoot::NetherBridge), "{plan}");
+            let inside = planned
+              .boxes()
+              .iter()
+              .any(|b| holds_both(*b, lo, hi));
+            assert!(inside, "plan {plan}: chest at {lo:?}");
+          }
+        }
+      }
+      assert!(chests <= MOST_CHESTS, "plan {plan} holds {chests} chests");
+      total += chests;
+    }
+    assert!(total > 0, "no chest in 64 layouts");
+  }
+
+  #[test]
+  fn f13_a_buried_fortress_clears_its_boxes_and_keeps_the_rock() {
+    let k = candidate_of(SetKind::NetherComplexes, SEED);
+    let types = fortress_types();
+    let mut region = nether_region(k, Biome::NetherWastes);
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let (x0, z0) = (k.min_block_x(), k.min_block_z());
+    for z in z0..z0 + CHUNK_WIDTH {
+      for x in x0..x0 + CHUNK_WIDTH {
+        fill(&mut region, x, z, 0..200, stone);
+      }
+    }
+    let starts =
+      collect_with(&region, SEED, &no_ground, &nether_biome, &types);
+    let start = starts
+      .iter()
+      .find(|s| s.candidate == k)
+      .expect("the candidate's start reaches its own centre");
+    let planned = layout(start.plan);
+    let step = FeatureStep::UndergroundDecoration;
+    write_step(&mut region, &starts, step, &no_ground);
+    let supports: BTreeSet<(i32, i32)> = planned
+      .fills()
+      .iter()
+      .filter_map(|fill| match *fill {
+        LayoutFill::Support { x, z, .. } => Some((x, z)),
+        LayoutFill::Block { .. } => None,
+      })
+      .collect();
+    let b = planned.boxes()[0];
+    for lz in b[2]..=b[5] {
+      for lx in b[0]..=b[3] {
+        for ly in b[1]..=b[4] {
+          let (x, z) = (start.origin.x + lx, start.origin.z + lz);
+          let pos = BlockPos::new(x, start.origin.y + ly, z);
+          if in_centre(x, z, k) && region.contains(pos) {
+            let at = (pos.x, pos.y, pos.z);
+            assert_ne!(kind(&region, pos), stone, "box cell {at:?}");
           }
         }
       }
     }
-    found
-  }
-
-  #[test]
-  fn r356_the_piece_table_has_the_spec_weights_and_maxima() {
-    let weights: Vec<u32> = PIECES.iter().map(|p| p.0).collect();
-    assert_eq!(weights, [30, 10, 10, 10, 5, 5, 25, 15, 10, 10, 10, 7, 5]);
-    let maxima: Vec<u32> = PIECES.iter().map(|p| p.1).collect();
-    let inf = u32::MAX;
-    let want = [inf, 4, 4, 3, 2, 1, inf, 5, 5, 5, 3, 2, 2];
-    assert_eq!(maxima, want, "L1340");
-  }
-
-  #[test]
-  fn r356_the_same_seed_gives_the_same_fortress() {
-    assert_eq!(grid(7), grid(7));
-    assert_eq!(grid(120), grid(120));
-  }
-
-  #[test]
-  fn r356_a_fortress_is_of_the_fortress_box() {
-    // The chain stops at the box's end, so every grid is of SIZE and each
-    // piece fits, since a piece is only drawn while it fits (R356).
-    assert_eq!(grid(3).size(), SIZE);
-  }
-
-  #[test]
-  fn r356_every_chest_of_a_fortress_holds_the_nether_bridge_table() {
-    let mut total = 0;
-    for seed in 0..40_u64 {
-      for loot in chests(&grid(seed)) {
-        assert_eq!(loot, ChestLoot::NetherBridge, "seed {seed}");
-        total += 1;
+    let height = ENVELOPE[1];
+    for z in z0..z0 + CHUNK_WIDTH {
+      for x in x0..x0 + CHUNK_WIDTH {
+        let (lx, lz) = (x - start.origin.x, z - start.origin.z);
+        if supports.contains(&(lx, lz)) {
+          continue;
+        }
+        for ly in 0..height {
+          let pos = BlockPos::new(x, start.origin.y + ly, z);
+          if region.contains(pos) && !planned.covers(lx, ly, lz) {
+            let at = (pos.x, pos.y, pos.z);
+            assert_eq!(kind(&region, pos), stone, "rock at {at:?}");
+          }
+        }
       }
     }
-    assert!(total > 0, "no fortress chest in 40 seeds");
   }
 
   #[test]
-  fn r356_a_fortress_has_at_most_four_chests() {
-    for seed in 0..40_u64 {
-      let n = chests(&grid(seed)).len();
-      assert!(n <= 4, "seed {seed} has {n} chests");
+  fn f14_a_span_support_runs_down_through_lava_to_stone() {
+    let k = candidate_of(SetKind::NetherComplexes, SEED);
+    let types = fortress_types();
+    let mut region = nether_region(k, Biome::NetherWastes);
+    let starts =
+      collect_with(&region, SEED, &no_ground, &nether_biome, &types);
+    let start = starts
+      .iter()
+      .find(|s| s.candidate == k)
+      .expect("the candidate's start reaches its own centre");
+    let planned = layout(start.plan);
+    let found = planned.fills().iter().find_map(|fill| match *fill {
+      LayoutFill::Support { x, z, top }
+        if in_centre(start.origin.x + x, start.origin.z + z, k)
+          && (top - 10..=top).all(|y| !planned.covers(x, y, z)) =>
+      {
+        Some((x, z, top))
+      }
+      _ => None,
+    });
+    let (x, z, top) = found.expect("a support of the centre chunk");
+    let (wx, wz) = (start.origin.x + x, start.origin.z + z);
+    let top_y = start.origin.y + top;
+    let low = top_y - 10;
+    let stone = BlockKind::Rock(RockKind::Stone);
+    fill(&mut region, wx, wz, 1..low, stone);
+    fill(&mut region, wx, wz, low..top_y + 1, BlockKind::Lava);
+    let step = FeatureStep::UndergroundDecoration;
+    write_step(&mut region, &starts, step, &no_ground);
+    let bricks = BlockKind::Rock(RockKind::NetherBricks);
+    for y in low..=top_y {
+      let pos = BlockPos::new(wx, y, wz);
+      assert_eq!(kind(&region, pos), bricks, "lava at {y} was not walked");
     }
+    let stop = BlockPos::new(wx, low - 1, wz);
+    assert_eq!(kind(&region, stop), stone, "the stone was passed");
   }
 }

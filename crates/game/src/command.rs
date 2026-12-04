@@ -193,9 +193,14 @@ impl Command {
     if text.is_empty() {
       return Err(CommandError::Empty);
     }
-    let (name, rest) = split_name(text);
-    let args: Vec<&str> = rest.split_whitespace().collect();
-    match name {
+    let (raw_name, rest) = split_name(text);
+    // Names and keywords are case-insensitive (issue
+    // case_insensitive_commands): every word but the message of `say`
+    // is read in lowercase. No keyword or name in the parser has a capital.
+    let name = raw_name.to_ascii_lowercase();
+    let lowered = rest.to_ascii_lowercase();
+    let args: Vec<&str> = lowered.split_whitespace().collect();
+    match name.as_str() {
       "seed" => match args.as_slice() {
         [] => Ok(Command::Seed),
         _ => Err(CommandError::Syntax { usage: "seed" }),
@@ -1292,6 +1297,27 @@ mod tests {
     assert_eq!(
       parse("time set day"),
       Ok(Command::TimeSet(TimeMarker::Day.ticks()))
+    );
+  }
+
+  #[test]
+  fn issue_case_insensitive_commands_names_and_keywords_ignore_case() {
+    assert_eq!(parse("Seed"), Ok(Command::Seed));
+    assert_eq!(
+      parse("TIME SET DAY"),
+      Ok(Command::TimeSet(TimeMarker::Day.ticks()))
+    );
+    assert_eq!(
+      parse("GameMode Creative"),
+      Ok(Command::SetGameMode(GameMode::Creative))
+    );
+  }
+
+  #[test]
+  fn issue_case_insensitive_commands_say_keeps_its_message() {
+    assert_eq!(
+      parse("Say Hello There"),
+      Ok(Command::Say("Hello There".to_string()))
     );
   }
 

@@ -21,7 +21,7 @@ use haiku_world::ChunkStatus;
 
 use crate::app_error::AppError;
 use crate::hud_bridge::hud_state;
-use crate::texture_setup::texture_sheet;
+use crate::texture_setup::{apply_mob_skins, load_textures};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -260,7 +260,7 @@ fn open_or_create(
 ///
 /// A seed of None gives a blank seed text, which the game turns into a
 /// random seed.
-fn new_world_options(
+pub(crate) fn new_world_options(
   folder: &str,
   seed: Option<&str>,
 ) -> CreateWorldOptions {
@@ -311,9 +311,15 @@ fn shoot(
   if let Some(total) = time {
     session.world.clock.set(total);
   }
-  let sheet = texture_sheet(Content::get(), layers)?;
-  let mut renderer =
-    Renderer::with_atlas(Content::get(), settings, width, height, sheet);
+  let textures = load_textures(Content::get(), layers)?;
+  let mut renderer = Renderer::with_atlas(
+    Content::get(),
+    settings,
+    width,
+    height,
+    textures.sheet,
+  );
+  apply_mob_skins(&mut renderer, &textures.mob_skins);
   if gpu {
     renderer.use_gpu().map_err(|err| AppError::Window {
       reason: format!("starting the GPU renderer failed: {err}"),
@@ -339,13 +345,15 @@ fn shoot(
     let seconds = started.elapsed().as_secs_f64();
     let scene = scene_of(session, seconds);
     renderer.draw_world(&scene);
-    let (fb_w, fb_h) = {
-      let frame = renderer.framebuffer();
-      (frame.width, frame.height)
-    };
+    let (fb_w, fb_h) = renderer.frame_size();
     let gui = game.gui_scale(fb_w, fb_h);
     let hud = hud_state(&game, 0.0);
     renderer.draw_hud(&scene, &hud, gui);
+    // The HUD is laid over each frame, the last one included, before it
+    // is read. On the GPU path the composite reads the frame back, which
+    // waits for the GPU, so this loop never submits frames faster than
+    // the GPU draws them.
+    renderer.compose();
     let stats = renderer.stats();
     if stats.sections_drawn > 0 && stats.sections_meshing == 0 {
       break;
@@ -364,7 +372,7 @@ fn shoot(
 
 /// The render settings of a screenshot: the game's settings, with the
 /// chunk fade off so that the frame is drawn at once (architecture 9).
-fn shot_settings(game: &Game) -> RenderSettings {
+pub(crate) fn shot_settings(game: &Game) -> RenderSettings {
   let s = &game.settings;
   RenderSettings {
     fov_degrees: s.fov_degrees,
@@ -396,7 +404,7 @@ fn spawn_chunks_full(session: &Session) -> bool {
 }
 
 /// The scene of one frame of `session`, at `seconds` since the start.
-fn scene_of(session: &Session, seconds: f64) -> Scene<'_> {
+pub(crate) fn scene_of(session: &Session, seconds: f64) -> Scene<'_> {
   Scene {
     world: &session.world,
     player: &session.player,

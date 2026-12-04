@@ -2,7 +2,8 @@
 //!
 //! APPROX: mobs steer straight at their goal, since the spec gives no
 //! path finding, so a wall stops a mob until its goal moves (R100).
-//! Noticing and shooting check no line of sight (R102).
+//! APPROX: a hostile mob notices, hunts and shoots only with a clear
+//! line of sight to the player (see `sees_player`).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -21,11 +22,11 @@ use haiku_player::{
   ActiveEffects, Body, BodyParams, DamageWindow, EffectInstance, HurtOutcome,
 };
 use haiku_world::{
-  Difficulty, Explosion, ExplosionInteraction, GameRuleKey, GameRuleValue,
-  World,
+  Difficulty, Explosion, ExplosionInteraction, FluidMode, GameRuleKey,
+  GameRuleValue, World,
 };
 
-use crate::ambient_timer::AmbientTimer;
+use crate::arrow::ARROW_RULES;
 use crate::entity::{decode_index, encode_index};
 use crate::entity_event::EntityEvent;
 use crate::kill_context::KillContext;
@@ -42,14 +43,32 @@ const MOB_GRAVITY: f64 = 0.08;
 /// Step height of a mob, in blocks (L3313).
 const MOB_STEP_HEIGHT: f64 = 0.6;
 
-/// Chance a new zombie is a leader (R41).
-const LEADER_CHANCE: f64 = 0.05;
+/// The retired R41 leader flag. `Mob::encode` writes it as false in every
+/// save, so that the save layout does not change, and `Mob::decode` reads
+/// the byte and ignores it.
+const RETIRED_LEADER_FLAG: bool = false;
 
-/// Health factor of a leader zombie (R41).
-const LEADER_HEALTH_FACTOR: f32 = 1.5;
+/// Chance a zombie is a baby, which is 1 in 20 (Spec 5.1).
+const ZOMBIE_BABY_CHANCE: f64 = 0.05;
 
-/// Chance a leader calls reinforcements for one hit (R41).
-const REINFORCE_CHANCE: f64 = 0.25;
+/// Width of a zombie baby, in blocks (Spec 5.1).
+const ZOMBIE_BABY_WIDTH: f64 = 0.3;
+
+/// Height of a zombie baby, in blocks (Spec 5.1).
+const ZOMBIE_BABY_HEIGHT: f64 = 0.975;
+
+/// Speed factor of a zombie baby over the adult speed. APPROX: the spec
+/// says only "much faster", so 1.5 times is ours (Spec 5.1).
+const ZOMBIE_BABY_SPEED: f64 = 1.5;
+
+/// Experience a zombie baby gives on a player's kill (Spec 5.1). An adult
+/// gives 5, from its roster row.
+const ZOMBIE_BABY_XP: u32 = 12;
+
+/// APPROX: the chance that a zombie hit by the player on Hard calls one
+/// reinforcement (Spec 5.6). The spec gives 0 to 10 percent by regional
+/// difficulty, which is out of scope, so 5 percent is ours.
+const REINFORCE_CHANCE: f64 = 0.05;
 
 /// Ticks a player's hit keeps the kill credited to the player
 /// (architecture section 3.7).
@@ -93,8 +112,33 @@ const MELEE_REACH: f64 = 2.0;
 /// Ticks between melee hits (R101).
 const MELEE_COOLDOWN: i32 = 20;
 
+/// Speed of a wither skeleton while it hunts, in blocks per tick, against
+/// its roster speed of 0.25 at rest (four-creatures spec 8.1). APPROX: the
+/// spec says "when attacking" and gives no separate attack state, so the
+/// hunt is the attack.
+const WITHER_HUNT_SPEED: f64 = 0.3125;
+
 /// Distance inside which a mob's idle timer resets, in blocks (L3458).
 const IDLE_RANGE: f64 = 32.0;
+
+/// What a creature's speed value is multiplied by before `Body::travel`
+/// takes it, on the scale where a walking player is 0.1 (Spec 9.6.1,
+/// about 4.3 blocks per second).
+///
+/// APPROX, after the owner's report of 2026-12-03 that the creatures
+/// "run much too fast" (R509). The spec gives creature speeds as
+/// attribute values (zombie 0.23, skeleton 0.25) and says the value "is a
+/// per-tick attribute value, not blocks per second" (Spec 8.1.3), and
+/// the four-creatures spec says "only the ratios between creatures
+/// matter" (3.3). Neither says how fast a value of 0.25 is. Until R509
+/// the value went into `travel` as it was, on the player's scale, so a
+/// skeleton walked 2.5 times as fast as a walking player. With this
+/// factor the "typical zombie-like walk" of 0.25 (Spec 8.1.3) is 0.0625
+/// on the player's scale: about 2.7 blocks per second, 62 percent of a
+/// walking player, so a player who walks away leaves it behind and one
+/// who stands still is reached. Every creature takes the same factor, so
+/// the ratios between creatures are the spec's.
+const CREATURE_PACE: f64 = 0.25;
 
 /// Ticks a peaceful animal runs when hurt (R100).
 const PANIC_TICKS: u32 = 100;
@@ -102,18 +146,83 @@ const PANIC_TICKS: u32 = 100;
 /// Speed factor of a running animal (R100).
 const PANIC_SPEED: f64 = 1.25;
 
-/// Distance a creeper swells within, in blocks (L3576).
+/// Distance within which a creeper's fuse starts, in blocks (Spec 7.2).
 const SWELL_RANGE: f64 = 3.0;
 
-/// Distance beyond which a creeper's swell is cancelled, in blocks
-/// (L3576). APPROX: the spec's "6 blocks" is read as the cancel range.
-const CANCEL_RANGE: f64 = 6.0;
+/// Distance beyond which a lit creeper's fuse is cancelled, in blocks
+/// (Spec 7.2).
+const CANCEL_RANGE: f64 = 7.0;
 
-/// Ticks between skeleton shots on Easy and Normal (L3531).
+/// Ticks a creeper's fuse gains for each block it falls (Spec 7.2).
+const FALL_TICKS_PER_BLOCK: f64 = 1.5;
+
+/// Ticks short of its full length that a fall leaves a creeper's fuse
+/// (Spec 7.2).
+const FALL_SHORT: i32 = 5;
+
+/// Distance within which a cat sends a creeper fleeing, in blocks (Spec
+/// 7.4).
+const CAT_SCARE_RANGE: f64 = 6.0;
+
+/// APPROX: the factor of a creeper's speed in flight from a cat, over its
+/// speed in pursuit. Spec 7.4 says flight is faster but gives no factor,
+/// so 1.5 is ours.
+const FLIGHT_SPEED: f64 = 1.5;
+
+/// Ticks in one skeleton shot cycle on Easy and Normal, from one release
+/// to the next: one shot every 2 seconds (Spec 6.3).
 const SHOT_INTERVAL: i32 = 40;
 
-/// Ticks between skeleton shots on Hard (L3531).
+/// Ticks in one skeleton shot cycle on Hard: one shot every second
+/// (Spec 6.3).
 const HARD_SHOT_INTERVAL: i32 = 20;
+
+/// Ticks a skeleton draws its bow before each shot, one second (Spec 6.3).
+/// The arrow is released when the draw ends.
+const DRAW_TICKS: i32 = 20;
+
+// The shot cycle must hold its draw, so that the cooldown after a release
+// is never negative (Spec 6.3).
+const _: () = assert!(
+  DRAW_TICKS <= HARD_SHOT_INTERVAL,
+  "a skeleton draws within the Hard shot cycle"
+);
+
+/// Distance within which a skeleton draws and shoots, in blocks (Spec 6.3).
+const SHOOT_RANGE: f64 = 15.0;
+
+/// APPROX: the distance within which a sneaking player is noticed, in
+/// blocks. Spec 3.2 gives 14 cells for the creeper and no figure for the
+/// others, so 14 is used for all four hostile creatures.
+const SNEAK_NOTICE_RANGE: f64 = 14.0;
+
+/// APPROX: the half-angle of the aim scatter of a skeleton on Easy, in
+/// degrees. Spec 6.3 says the scatter is widest on Easy but gives no
+/// angle, so 6 is ours.
+const SCATTER_EASY: f64 = 6.0;
+
+/// APPROX: the half-angle of the aim scatter of a skeleton on Normal, in
+/// degrees. Spec 6.3 gives no angle, so 4 is ours.
+const SCATTER_NORMAL: f64 = 4.0;
+
+/// APPROX: the half-angle of the aim scatter of a skeleton on Hard, in
+/// degrees. Spec 6.3 says the scatter is least on Hard but gives no
+/// angle, so 1 is ours.
+const SCATTER_HARD: f64 = 1.0;
+
+/// Damage of a skeleton arrow on Easy, the lowest and highest whole
+/// points, both included (Spec 6.3).
+const ARROW_DAMAGE_EASY: (i32, i32) = (2, 4);
+
+/// Damage of a skeleton arrow on Normal, the lowest and highest whole
+/// points, both included (Spec 6.3).
+const ARROW_DAMAGE_NORMAL: (i32, i32) = (3, 5);
+
+/// Damage of a skeleton arrow on Hard, the lowest and highest whole
+/// points, both included (Spec 6.3). APPROX for all three damage ranges:
+/// the spec gives the ranges but not how a point is drawn, so each point
+/// in a range is equally likely.
+const ARROW_DAMAGE_HARD: (i32, i32) = (4, 8);
 
 /// Distance a skeleton backs off within, in blocks (R102).
 const BACKOFF_RANGE: f64 = 3.0;
@@ -129,12 +238,6 @@ const ARROW_SPEED: f64 = 1.6;
 
 /// Chance per tick that a skeleton changes its strafing side (R102).
 const STRAFE_FLIP: f64 = 0.05;
-
-/// Upward speed of a spider climbing a wall, in blocks per tick (R103).
-const CLIMB_SPEED: f64 = 0.2;
-
-/// Light level at which a spider turns neutral (R103).
-const SPIDER_NEUTRAL_LIGHT: u8 = 12;
 
 /// Shortest chicken egg timer, in ticks (R103).
 const EGG_MIN: i32 = 6000;
@@ -167,6 +270,11 @@ const RIDE_TEMPER: i32 = 5;
 /// the spec gives no follow rule, so this is ours (R433).
 const OWNER_STOP: f64 = 2.0;
 
+/// The share of the follow range that an invisible player keeps when a
+/// mob notices it. APPROX: Spec 10.9.2 says Invisibility reduces the
+/// detection range and gives no amount, so half is ours (R91).
+const INVISIBLE_NOTICE_SHARE: f64 = 0.5;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -187,8 +295,15 @@ pub struct Mob {
   pub damage_window: DamageWindow,
   /// The goal the mob pursues.
   pub brain: MobBrain,
-  /// Whether despawn never removes it (Spec 8.2.9). v1 has no name
-  /// tags, leashes, or item pickups, so no mob sets this.
+  /// Whether despawn never removes it (Spec 8.2.9; four-creatures spec
+  /// 3.1). A persistent mob is never removed for distance, for leaving
+  /// the simulation square (`EntityStore::sweep_frozen`), or by the
+  /// random idle rule. It still dies, and is removed once its death
+  /// ticks have run, as any dead mob is. The spec's sources of the flag
+  /// are a name tag, a picked-up item, and a leash (Spec 8.2.9). v1 has
+  /// none of them, so no spawn, summon, reinforcement, or chunk load
+  /// sets it. `despawns` checks it first, so Peaceful removal skips it
+  /// too. It is saved as one bool.
   pub persistent: bool,
   /// Ticks since a player was last within 32 blocks (L3458).
   pub idle_ticks: u32,
@@ -196,11 +311,21 @@ pub struct Mob {
   pub wool: Option<DyeColor>,
   /// Whether a sheep has been sheared.
   pub sheared: bool,
-  /// Creeper fuse progress, from 0 up to the fuse (L3535).
+  /// Creeper fuse progress, from 0 up to the fuse (Spec 7.2).
   pub swell: i32,
-  /// Whether a creeper was struck by lightning (doubles its power).
+  /// Whether a creeper was struck by lightning, which gives it power 6
+  /// (Spec 7.5).
   pub charged: bool,
-  /// Ticks until the next melee hit or shot.
+  /// Whether a flint and steel or a fire charge lit the creeper, so that
+  /// its fuse runs whatever its target does (Spec 7.2). Runtime only: it
+  /// is not saved, so a reloaded creeper is not forced.
+  pub forced: bool,
+  /// Whether the creeper's fuse is lit, so that it holds while the player
+  /// stands between `SWELL_RANGE` and `CANCEL_RANGE` (Spec 7.2). Runtime
+  /// only: it is not saved.
+  lit: bool,
+  /// Ticks until the next melee hit, or until a skeleton's next draw may
+  /// start (Spec 6.3).
   pub attack_cooldown: i32,
   /// Ticks until a chicken lays its next egg.
   pub egg_timer: i32,
@@ -208,45 +333,47 @@ pub struct Mob {
   pub last_player_hit: i32,
   /// Ticks spent dead.
   pub death_ticks: u32,
-  /// Whether a zombie leads reinforcements (R41).
-  pub leader: bool,
-  /// Health of a full mob: the spec value, times 1.5 for a leader.
+  /// Health of a full mob, from its roster row (Spec 4).
   max_health: f32,
   /// Where the last attacker stood, for a panicking animal.
   threat: Option<Vec3>,
   /// Self-inflicted damage waiting for `take_harm`.
   harm: Vec<(DamageType, f32)>,
-  /// The arrow shot this tick, waiting for `take_arrow`.
-  arrow: Option<(Vec3, Vec3)>,
+  /// The arrow shot this tick, as its start, its velocity and the damage
+  /// rolled for it (Spec 6.3), waiting for `take_arrow`.
+  arrow: Option<(Vec3, Vec3, u8)>,
   /// Whether an egg was laid this tick, waiting for `take_egg`.
   egg: bool,
+  /// Whether a hit from the player landed on this zombie, so that it may
+  /// call a reinforcement (Spec 5.6), waiting for `take_reinforcement`.
+  /// Runtime only: it is not saved, so a loaded zombie starts with none.
+  reinforce_call: bool,
   /// The current strafing side of a skeleton, true for left.
   strafe_left: bool,
-  /// Ticks until the next ambient voice (APPROX, R386). Runtime state:
-  /// the save does not hold it, so a loaded mob starts a fresh interval.
-  ambient: AmbientTimer,
+  /// Ticks of the bow draw under way, from 0 up to `DRAW_TICKS` (Spec
+  /// 6.3). Runtime only: it is not saved, so a loaded skeleton draws from
+  /// 0 (`encode` and `decode` do not touch it).
+  draw_ticks: i32,
   /// The trades of a villager, once its trading screen has opened (R431).
   /// `None` for other mobs, and for a villager that has not traded yet.
   /// APPROX: not saved, so a reload draws the trades again (a gap).
   pub trades: Option<TradeList>,
   /// Ticks left of Love mode, `LOVE_TICKS` after a breeding food, and 0
-  /// when the animal is not in love [L3611]. Not saved (a gap, R432).
+  /// when the animal is not in love [L3611]. Saved from R447.
   pub love_ticks: i32,
   /// Ticks left before this animal can breed again, 0 when it is ready
-  /// [L3611]. Not saved (a gap, R432).
+  /// [L3611]. Saved from R447.
   pub breed_cooldown: i32,
   /// The age of a baby, from `-BABY_TICKS` up to 0 when it grows up
-  /// [L3611]. 0 for an adult. Not saved (a gap, R432).
+  /// [L3611]. 0 for an adult. Saved from R447.
   pub growth: i32,
   /// Whether a player has tamed this animal, so it follows the player
-  /// (Spec 8.5.2; R433). The one player is the owner. Not saved (a gap,
-  /// R433), so a reload makes it wild again.
+  /// (Spec 8.5.2; R433). The one player is the owner. Saved from R447.
   pub tamed: bool,
   /// The temper of a horse, 0 to `HORSE_TEMPER_MAX` (Spec 8.5.2; R433).
-  /// 0 for other mobs. Not saved (a gap, R433).
+  /// 0 for other mobs. Saved from R447.
   pub temper: i32,
-  /// Whether a horse wears a saddle (Spec 8.5.4; R433). Not saved (a gap,
-  /// R433).
+  /// Whether a horse wears a saddle (Spec 8.5.4; R433). Saved from R447.
   pub saddled: bool,
 }
 
@@ -257,17 +384,14 @@ pub struct Mob {
 impl Mob {
   /// A new creature of `kind` at full health (Spec 8.1.3, 8.3).
   ///
-  /// A zombie rolls leadership (R41), a sheep a wool colour, and a
+  /// A zombie rolls to be a baby (Spec 5.1), a sheep a wool colour, and a
   /// chicken its first egg timer. APPROX: the colour is uniform over the
   /// 16 dye colours, since the spec's biome odds are unverified (L3602).
   pub fn new(kind: MobKind, content: &Content, rng: &mut Rng) -> Mob {
     let def = content.mob(kind);
-    let leader = kind == MobKind::Zombie && rng.chance(LEADER_CHANCE);
-    let max_health = if leader {
-      def.max_health * LEADER_HEALTH_FACTOR
-    } else {
-      def.max_health
-    };
+    let baby = kind == MobKind::Zombie && rng.chance(ZOMBIE_BABY_CHANCE);
+    let growth = if baby { -BABY_TICKS } else { 0 };
+    let max_health = def.max_health;
     let wool = if kind == MobKind::Sheep {
       let n = DyeColor::ALL.len() as u32;
       Some(DyeColor::ALL[rng.below(n) as usize])
@@ -291,29 +415,31 @@ impl Mob {
       sheared: false,
       swell: 0,
       charged: false,
+      forced: false,
+      lit: false,
       attack_cooldown: 0,
       egg_timer,
       last_player_hit: 0,
       death_ticks: 0,
-      leader,
       max_health,
       threat: None,
       harm: Vec::new(),
       arrow: None,
       egg: false,
+      reinforce_call: false,
       strafe_left: false,
-      ambient: AmbientTimer::new(),
+      draw_ticks: 0,
       trades: None,
       love_ticks: 0,
       breed_cooldown: 0,
-      growth: 0,
+      growth,
       tamed: false,
       temper: 0,
       saddled: false,
     }
   }
 
-  /// The health of a full mob, with the leader bonus applied.
+  /// The health of a full mob.
   pub fn max_health(&self) -> f32 {
     self.max_health
   }
@@ -323,30 +449,42 @@ impl Mob {
     self.health <= 0.0 && self.death_ticks >= DEATH_TICKS
   }
 
-  /// The body parameters of a mob of kind `def` (L3313).
+  /// The body parameters of a mob of kind `def` (L3313), with `baby` set
+  /// for a baby.
   ///
-  /// Mobs have no fire immunity in v1 (Spec 8.3).
-  pub fn body_params(def: &MobDef) -> BodyParams {
+  /// Only a zombie baby has a size of its own, 0.3 by 0.975 (Spec 5.1).
+  /// Other babies keep the adult size, as in v1. APPROX: a zombie baby's
+  /// eye height is scaled with its height, since the spec gives none.
+  /// Only the wither skeleton is fire immune (four-creatures spec 8.4).
+  pub fn body_params(def: &MobDef, baby: bool) -> BodyParams {
+    let zombie_baby = baby && def.kind == MobKind::Zombie;
+    let (width, height, eye_height) = if zombie_baby {
+      let scale = ZOMBIE_BABY_HEIGHT / def.height;
+      (ZOMBIE_BABY_WIDTH, ZOMBIE_BABY_HEIGHT, def.eye_height * scale)
+    } else {
+      (def.width, def.height, def.eye_height)
+    };
     BodyParams {
-      width: def.width,
-      height: def.height,
-      eye_height: def.eye_height,
+      width,
+      height,
+      eye_height,
       gravity: MOB_GRAVITY,
       step_height: MOB_STEP_HEIGHT,
       fall_immune: def.fall_immune,
-      fire_immune: false,
+      fire_immune: is_fire_immune(def.kind),
     }
   }
 
-  /// Lights a creeper's fuse, as flint and steel does (APPROX, R105).
+  /// Lights a creeper's fuse, as flint and steel or a fire charge does
+  /// (Spec 7.2).
   ///
-  /// The fuse is set to its full length, so the creeper detonates on its
-  /// next tick while the player is in swell range. Returns false for a
-  /// mob with no explosion, which is then unaffected.
+  /// The fuse then runs its full length whatever the target does, so
+  /// `forced` is set and no cancel rule applies. Returns false for a mob
+  /// with no explosion, which is then unaffected.
   pub(crate) fn ignite(&mut self, def: &MobDef) -> bool {
     match def.attack {
-      MobAttack::Explode { fuse, .. } => {
-        self.swell = fuse;
+      MobAttack::Explode { .. } => {
+        self.forced = true;
         true
       }
       _ => false,
@@ -356,9 +494,13 @@ impl Mob {
   /// Writes the mob's saved state into a chunk blob (architecture 7).
   ///
   /// The harm, arrow, and egg queues are empty at save time, since the
-  /// store takes them after every tick, so they are not written.
+  /// store takes them after every tick, so they are not written. The
+  /// state of R447 is not here: `encode_state` writes it after these.
+  ///
+  /// The retired R41 leader flag is written as false (see
+  /// `RETIRED_LEADER_FLAG`), so that the save layout does not change.
   pub(crate) fn encode(&self, w: &mut BinWriter) {
-    w.u8(encode_index(&MobKind::ALL, &self.kind));
+    w.u8(encode_index(&MobKind::SAVE_SLOTS, &Some(self.kind)));
     w.f32(self.health);
     w.f32(self.max_health);
     encode_effects(&self.effects, w);
@@ -382,7 +524,8 @@ impl Mob {
     w.i32(self.egg_timer);
     w.i32(self.last_player_hit);
     w.u32(self.death_ticks);
-    w.bool(self.leader);
+    // The retired R41 leader flag, kept so the save layout does not change.
+    w.bool(RETIRED_LEADER_FLAG);
     match self.threat {
       Some(point) => {
         w.bool(true);
@@ -395,12 +538,24 @@ impl Mob {
 
   /// Reads a mob's saved state from a chunk blob.
   ///
+  /// A record whose slot is retired (see `MobKind::SAVE_SLOTS`) is read
+  /// in full, so the blob stays aligned, and `Ok(None)` is returned.
+  /// That mob is dropped when its chunk loads. The Spider held such a
+  /// slot until it was removed (Cleanroom spec four hostile creatures,
+  /// section 1).
+  ///
+  /// The retired R41 leader byte is read and ignored, so an older save
+  /// still loads. The saved max health is read as written, so a zombie
+  /// saved with the old leader roll keeps the 30 points it was saved with.
+  ///
   /// # Errors
   ///
   /// `CodecError` for truncated data, an unknown family index, or a
   /// value out of its domain.
-  pub(crate) fn decode(r: &mut BinReader<'_>) -> Result<Mob, CodecError> {
-    let kind = decode_index(&MobKind::ALL, r.u8()?)?;
+  pub(crate) fn decode(
+    r: &mut BinReader<'_>,
+  ) -> Result<Option<Mob>, CodecError> {
+    let slot = decode_index(&MobKind::SAVE_SLOTS, r.u8()?)?;
     let health = r.f32()?;
     let max_health = r.f32()?;
     let effects = decode_effects(r)?;
@@ -424,14 +579,18 @@ impl Mob {
     let egg_timer = r.i32()?;
     let last_player_hit = r.i32()?;
     let death_ticks = r.u32()?;
-    let leader = r.bool()?;
+    // The retired R41 leader flag: read to keep the layout, then ignored.
+    let _retired_leader = r.bool()?;
     let threat = if r.bool()? {
       Some(Vec3::decode(r)?)
     } else {
       None
     };
     let strafe_left = r.bool()?;
-    Ok(Mob {
+    let Some(kind) = slot else {
+      return Ok(None);
+    };
+    Ok(Some(Mob {
       kind,
       health,
       effects,
@@ -443,18 +602,20 @@ impl Mob {
       sheared,
       swell,
       charged,
+      forced: false,
+      lit: false,
       attack_cooldown,
       egg_timer,
       last_player_hit,
       death_ticks,
-      leader,
       max_health,
       threat,
       harm: Vec::new(),
       arrow: None,
       egg: false,
+      reinforce_call: false,
       strafe_left,
-      ambient: AmbientTimer::new(),
+      draw_ticks: 0,
       trades: None,
       love_ticks: 0,
       breed_cooldown: 0,
@@ -462,7 +623,73 @@ impl Mob {
       tamed: false,
       temper: 0,
       saddled: false,
-    })
+    }))
+  }
+
+  /// Writes the breeding, taming, and saddle state (R447). It follows
+  /// `encode` in a `TAG_MOB_STATE` record, and `decode` alone leaves it
+  /// at the defaults, which is how the older `TAG_MOB` record reads.
+  pub(crate) fn encode_state(&self, w: &mut BinWriter) {
+    w.i32(self.love_ticks);
+    w.i32(self.breed_cooldown);
+    w.i32(self.growth);
+    w.bool(self.tamed);
+    w.i32(self.temper);
+    w.bool(self.saddled);
+  }
+
+  /// Reads the state that `encode_state` wrote, onto this mob (R447).
+  ///
+  /// Nothing is changed when an error is returned.
+  ///
+  /// # Errors
+  ///
+  /// `CodecError` for truncated data, a value outside its range (Love
+  /// mode and cooldown run from 0 to their ticks, a baby's age from
+  /// `-BABY_TICKS` to 0, and temper from 0 to `HORSE_TEMPER_MAX`), or a
+  /// temper or saddle on a mob that is not a horse.
+  pub(crate) fn decode_state(
+    &mut self,
+    r: &mut BinReader<'_>,
+  ) -> Result<(), CodecError> {
+    let (love_ticks, breed_cooldown, growth, tamed, temper, saddled) =
+      read_state_fields(r)?;
+    if self.kind != MobKind::Horse {
+      if temper != 0 {
+        return Err(CodecError::InvalidValue {
+          what: "temper of a mob that is not a horse",
+          value: u64::from(temper as u32),
+        });
+      }
+      if saddled {
+        return Err(CodecError::InvalidValue {
+          what: "saddle on a mob that is not a horse",
+          value: u64::from(saddled),
+        });
+      }
+    }
+    self.love_ticks = love_ticks;
+    self.breed_cooldown = breed_cooldown;
+    self.growth = growth;
+    self.tamed = tamed;
+    self.temper = temper;
+    self.saddled = saddled;
+    Ok(())
+  }
+
+  /// Reads and drops the state of a retired mob (see `decode`).
+  ///
+  /// The horse-only checks of `decode_state` are not made, since the
+  /// mob is not kept. The range of each field is still checked.
+  ///
+  /// # Errors
+  ///
+  /// `CodecError` for truncated data or a value out of its range.
+  pub(crate) fn skip_state(
+    r: &mut BinReader<'_>,
+  ) -> Result<(), CodecError> {
+    read_state_fields(r)?;
+    Ok(())
   }
 
   /// Writes the trades back from the trading screen (R431). Each level the
@@ -483,24 +710,59 @@ impl Mob {
     self.growth < 0
   }
 
+  /// Whether the mob is a zombie baby (Spec 5.1).
+  fn is_zombie_baby(&self) -> bool {
+    self.kind == MobKind::Zombie && self.is_baby()
+  }
+
+  /// Whether a baby of this kind grows up (Spec 5.1). A zombie baby never
+  /// does, so its age stays at `-BABY_TICKS`.
+  fn grows_up(&self) -> bool {
+    self.kind != MobKind::Zombie
+  }
+
+  /// The walking speed of the mob: its roster speed, times the factor of
+  /// a zombie baby (Spec 5.1). APPROX: the factor is ours, see
+  /// `ZOMBIE_BABY_SPEED`. A wither skeleton walks at `WITHER_HUNT_SPEED`
+  /// while it hunts the player (four-creatures spec 8.1).
+  fn speed(&self, def: &MobDef) -> f64 {
+    if self.is_zombie_baby() {
+      def.movement_speed * ZOMBIE_BABY_SPEED
+    } else if self.kind == MobKind::WitherSkeleton
+      && matches!(self.brain, MobBrain::Hunt { .. })
+    {
+      WITHER_HUNT_SPEED
+    } else {
+      def.movement_speed
+    }
+  }
+
   /// Whether the mob is in Love mode [L3611].
   pub fn in_love(&self) -> bool {
     self.love_ticks > 0
   }
 
   /// Feeds the mob `food`, which it takes only when `foods` lists it
-  /// [L3611; R432]. A baby takes `FEED_GROWTH` ticks off its childhood.
-  /// An adult that is not on cooldown enters Love mode for `LOVE_TICKS`.
-  /// Returns false, and the food is kept, when nothing happens.
+  /// [L3611; R432]. A baby takes `FEED_GROWTH` ticks off its childhood,
+  /// except a horse, whose baby grows by its own table in `feed_horse`
+  /// (L3654 to L3660; R434). An adult that is not on cooldown enters Love
+  /// mode for `LOVE_TICKS`. Returns false, and the food is kept, when
+  /// nothing happens.
   ///
   /// APPROX: an animal already in love keeps its timer, and the food is
   /// kept, since the spec gives no rule for a second feeding. A baby takes
   /// the same foods as its parents, since the spec gives one list per kind.
+  /// A baby of the horse family takes no breeding food, such as Enchanted
+  /// Golden Apple, that its table lacks, since the spec gives it no growth
+  /// (R434).
   pub(crate) fn feed(&mut self, food: ItemKind, foods: &[ItemKind]) -> bool {
     if !foods.contains(&food) {
       return false;
     }
     if self.is_baby() {
+      if self.kind.is_horse_family() {
+        return false;
+      }
       self.growth = (self.growth + FEED_GROWTH).min(0);
       return true;
     }
@@ -524,11 +786,12 @@ impl Mob {
   }
 
   /// Runs the breeding timers for one tick: Love mode, the cooldown, and
-  /// a baby's growth up to adulthood [L3611; R432].
+  /// a baby's growth up to adulthood [L3611; R432]. A zombie baby does
+  /// not grow (Spec 5.1).
   fn tick_breeding(&mut self) {
     self.love_ticks = (self.love_ticks - 1).max(0);
     self.breed_cooldown = (self.breed_cooldown - 1).max(0);
-    if self.growth < 0 {
+    if self.growth < 0 && self.grows_up() {
       self.growth += 1;
     }
   }
@@ -554,12 +817,12 @@ impl Mob {
   /// One attempt to ride an untamed horse (Spec 8.5.2; R433). The temper
   /// rises by `RIDE_TEMPER`, and the horse is tamed when the temper passes
   /// `roll`, a random number below `HORSE_TEMPER_MAX`. Returns false, and
-  /// changes nothing, for another mob or a horse that is tamed.
+  /// changes nothing, for another mob or a tamed one.
   ///
   /// APPROX: the rise per attempt is ours, and the spec's riding seat and
   /// movement are a gap (Spec 8.5.4).
   pub(crate) fn ride_attempt(&mut self, roll: u32) -> bool {
-    if self.kind != MobKind::Horse || self.tamed {
+    if !self.kind.is_horse_family() || self.tamed {
       return false;
     }
     self.temper = (self.temper + RIDE_TEMPER).min(HORSE_TEMPER_MAX);
@@ -570,12 +833,12 @@ impl Mob {
   }
 
   /// Puts a saddle on a horse that has none (Spec 8.5.4; R433). Returns
-  /// false for another mob or a horse that is saddled already.
+  /// false for another mob or a saddled one.
   ///
   /// APPROX: the spec gives no taming requirement for a saddle, so any
   /// horse takes one.
   pub(crate) fn saddle(&mut self) -> bool {
-    if self.kind != MobKind::Horse || self.saddled {
+    if !self.kind.is_horse_family() || self.saddled {
       return false;
     }
     self.saddled = true;
@@ -583,10 +846,12 @@ impl Mob {
   }
 
   /// Feeds a horse `food` from the horse table (Spec 8.5.3; R433): it
-  /// restores health and adds temper, up to the maximum. Returns false,
-  /// and changes nothing, for another mob or a food the table lacks.
+  /// restores health and adds temper, up to the maximum,
+  /// and a baby's childhood is cut by the table's growth (R434). Returns
+  /// false, and changes nothing, for another mob or a food the table
+  /// lacks.
   pub(crate) fn feed_horse(&mut self, food: ItemKind) -> bool {
-    if self.kind != MobKind::Horse {
+    if !self.kind.is_horse_family() {
       return false;
     }
     let Some(effect) = horse_food(food) else {
@@ -594,14 +859,18 @@ impl Mob {
     };
     self.health = (self.health + effect.heal).min(self.max_health);
     self.temper = (self.temper + effect.temper).min(HORSE_TEMPER_MAX);
+    if self.is_baby() {
+      self.growth = (self.growth + effect.growth).min(0);
+    }
     true
   }
 
-  /// The arrow a skeleton loosed this tick, as (start, velocity).
+  /// The arrow a skeleton loosed this tick, as (start, velocity, damage),
+  /// where the damage is rolled for the shot (Spec 6.3).
   ///
-  /// The store shoots it with `EntityStore::shoot_arrow`, owned by the
+  /// The store shoots it with `EntityStore::shoot_mob_arrow`, owned by the
   /// mob. Call this once after each `tick`.
-  pub fn take_arrow(&mut self) -> Option<(Vec3, Vec3)> {
+  pub fn take_arrow(&mut self) -> Option<(Vec3, Vec3, u8)> {
     self.arrow.take()
   }
 
@@ -622,20 +891,28 @@ impl Mob {
     std::mem::take(&mut self.harm)
   }
 
-  /// Whether a leader zombie calls reinforcements for one hit (R41).
+  /// Whether a hit from the player calls a reinforcement, and clears the
+  /// call (Spec 5.6).
   ///
-  /// Only a leader rolls. A non-leader never calls.
-  pub fn rolls_reinforcement(&self, rng: &mut Rng) -> bool {
-    self.leader && rng.chance(REINFORCE_CHANCE)
+  /// Only Hard calls, and a call is made with `REINFORCE_CHANCE`, so Easy
+  /// and Normal draw nothing. The store spawns the newcomer (Spec 5.6).
+  pub(crate) fn take_reinforcement(
+    &mut self,
+    difficulty: Difficulty,
+    rng: &mut Rng,
+  ) -> bool {
+    let called = std::mem::take(&mut self.reinforce_call);
+    called && difficulty == Difficulty::Hard && rng.chance(REINFORCE_CHANCE)
   }
 
   /// Runs one tick of the mob's timers, AI, physics, and self harm.
   ///
-  /// `id` is the mob's entity id and `body` its physics body. The
-  /// result holds the events for the store to route, which is one
-  /// `Exploded` when a creeper detonates. A detonated creeper dies
-  /// without a loot roll, since only a `hurt` kill rolls loot (APPROX:
-  /// the spec does not say whether a detonation drops anything).
+  /// `id` is the mob's entity id and `body` its physics body, and `cat`
+  /// is the feet of the nearest living cat, if the store found one (Spec
+  /// 7.4). The result holds the events for the store to route, which is
+  /// one `Exploded` when a creeper detonates. A detonated creeper dies
+  /// without a loot roll, since only a `hurt` kill rolls loot, and the
+  /// spec says it drops nothing (Spec 7.3, 7.6).
   ///
   /// # Panics
   ///
@@ -647,6 +924,7 @@ impl Mob {
     id: EntityId,
     body: &mut Body,
     ctx: &mut MobTickContext<'_>,
+    cat: Option<Vec3>,
   ) -> Vec<EntityEvent> {
     let content = ctx.world.content();
     let def = content.mob(self.kind);
@@ -673,13 +951,6 @@ impl Mob {
       }
     }
     let mut events = Vec::new();
-    // R386: a living mob makes its ambient voice when its timer is due.
-    if self.ambient.tick() {
-      events.push(EntityEvent::MobAmbient {
-        kind: self.kind,
-        pos: body.pos,
-      });
-    }
     let (input, speed) = if def.category.is_friendly() {
       if self.tamed {
         self.follow(body, ctx, def.movement_speed)
@@ -687,12 +958,13 @@ impl Mob {
         self.roam(body, ctx.rng, def.movement_speed)
       }
     } else {
-      self.hostile(id, body, ctx, def, &mut events)
+      self.hostile(id, body, ctx, def, cat, &mut events)
     };
     if self.health <= 0.0 {
       return events;
     }
-    let outcome = body.travel(ctx.world, input, speed, false);
+    let pace = speed * CREATURE_PACE;
+    let outcome = body.travel(ctx.world, input, pace, false);
     if let Some(distance) = outcome.landed {
       if !def.fall_immune {
         self.land(distance, outcome.landed_on, content);
@@ -706,9 +978,13 @@ impl Mob {
   /// The window, natural armor (L2556), and Resistance apply first. A
   /// hit that lands on a passive animal makes it run when the damage
   /// kind is one of those in L4643, and a hit by the player makes a
-  /// hostile mob hunt that player. When the outcome says `killed`, the
+  /// hostile mob hunt that player. A zombie hit by the player may then
+  /// call a reinforcement (Spec 5.6), which the store rolls later. When
+  /// the outcome says `killed`, the
   /// caller builds a `KillContext` and asks for the loot and experience.
-  /// A dead mob takes nothing and returns None.
+  /// A dead mob takes nothing and returns None. A fire-immune mob takes
+  /// no fire or lava damage, and returns None for it (four-creatures spec
+  /// 8.4).
   ///
   /// # Panics
   ///
@@ -720,6 +996,10 @@ impl Mob {
     content: &Content,
   ) -> Option<HurtOutcome> {
     if self.health <= 0.0 {
+      return None;
+    }
+    let fire = src.kind.is_fire() || src.kind == DamageType::Lava;
+    if is_fire_immune(self.kind) && fire {
       return None;
     }
     let def = content.mob(self.kind);
@@ -739,6 +1019,9 @@ impl Mob {
       self.react(src, def);
       if src.attacker_is_player {
         self.last_player_hit = PLAYER_CREDIT_TICKS;
+        if self.kind == MobKind::Zombie {
+          self.reinforce_call = true;
+        }
       }
     }
     let killed = self.health <= 0.0;
@@ -810,7 +1093,8 @@ impl Mob {
   /// The experience a kill drops (Spec 8.6.3).
   ///
   /// Only a kill credited to a player drops experience (L3734). A
-  /// `Between` reward is rolled inclusively.
+  /// `Between` reward is rolled inclusively. A zombie baby gives 12 where
+  /// an adult gives 5 (Spec 5.1).
   ///
   /// # Panics
   ///
@@ -823,6 +1107,9 @@ impl Mob {
   ) -> u32 {
     if !kill.by_player {
       return 0;
+    }
+    if self.is_zombie_baby() {
+      return ZOMBIE_BABY_XP;
     }
     match content.mob(self.kind).xp {
       XpReward::None => 0,
@@ -847,8 +1134,14 @@ impl Mob {
   /// Sets or clears the burn counter and queues the burning damage.
   ///
   /// Rain and water clear burning. A burning-daylight mob ignites under
-  /// open sky while the monsters-burn condition holds (L208, L2056).
+  /// open sky while the monsters-burn condition holds (L208, L2056). A
+  /// fire-immune mob never burns, so lava and fire set no counter for it
+  /// (four-creatures spec 8.4).
   fn tick_fire(&mut self, body: &mut Body, world: &World, burns: bool) {
+    if is_fire_immune(self.kind) {
+      body.fire_ticks = 0;
+      return;
+    }
     let pos = BlockPos::containing(body.pos);
     if body.in_water || world.is_raining_at(pos) {
       body.fire_ticks = 0;
@@ -867,7 +1160,8 @@ impl Mob {
     }
   }
 
-  /// Queues the fall damage of a landing (L1939).
+  /// Queues the fall damage of a landing (L1939), and adds the fall to a
+  /// creeper's fuse (Spec 7.2).
   ///
   /// The caller skips fall-immune kinds (L4583).
   fn land(
@@ -886,6 +1180,9 @@ impl Mob {
     let points = fall_points(distance, factor);
     if points > 0.0 {
       self.harm.push((DamageType::Fall, points));
+    }
+    if let MobAttack::Explode { fuse, .. } = content.mob(self.kind).attack {
+      self.swell = fall_swell(self.swell, distance, fuse);
     }
   }
 
@@ -970,25 +1267,31 @@ impl Mob {
     walk(body, to.x, to.z, speed)
   }
 
-  /// The goal step of a hostile mob, which may hunt the player.
+  /// The goal step of a hostile mob, which may hunt the player. A
+  /// creeper has its own step, for its fuse and its flight (Spec 7.2).
   fn hostile(
     &mut self,
     id: EntityId,
     body: &mut Body,
     ctx: &mut MobTickContext<'_>,
     def: &MobDef,
+    cat: Option<Vec3>,
     events: &mut Vec<EntityEvent>,
   ) -> (Vec3, f64) {
+    if let MobAttack::Explode { .. } = def.attack {
+      return self.creeper_step(id, body, ctx, def, cat, events);
+    }
     let dist = gap(body, ctx).length();
     if !self.notices(body, ctx, def, dist) {
-      self.swell = 0;
+      self.draw_ticks = 0;
       if matches!(
         self.brain,
         MobBrain::Hunt { .. } | MobBrain::Retreat { .. }
       ) {
         self.brain = MobBrain::idle(ctx.rng);
       }
-      return self.roam(body, ctx.rng, def.movement_speed);
+      let speed = self.speed(def);
+      return self.roam(body, ctx.rng, speed);
     }
     if let MobBrain::Retreat { from, ticks } = self.brain {
       if ticks > 0 {
@@ -997,19 +1300,24 @@ impl Mob {
           ticks: ticks - 1,
         };
         let away = body.pos - from;
+        // A backing skeleton keeps drawing (Spec 6.3).
+        let to = gap(body, ctx);
+        self.draw_bow(body, ctx, def, to);
         return walk(body, away.x, away.z, def.movement_speed);
       }
     }
     self.brain = MobBrain::Hunt {
       target: EntityId::PLAYER,
     };
-    self.hunt(id, body, ctx, def, events)
+    self.hunt(id, body, ctx, def)
   }
 
   /// Whether the player is a target this tick (L343, L3536).
   ///
-  /// A creative or spectator player, or a dead one, is never a target,
-  /// and a spider keeps neutral in bright light (R103).
+  /// Nothing is a target on Peaceful (Spec 2). A creative or spectator
+  /// player, or a dead one, is never a target. A sneaking player is
+  /// noticed at a shorter distance (Spec 3.2). APPROX: a mob also needs a
+  /// clear line of sight to the player (see `sees_player`).
   fn notices(
     &self,
     body: &Body,
@@ -1017,24 +1325,35 @@ impl Mob {
     def: &MobDef,
     dist: f64,
   ) -> bool {
+    if ctx.world.difficulty == Difficulty::Peaceful {
+      return false;
+    }
     let player = &*ctx.player;
     if player.dead || player.abilities.invulnerable {
       return false;
     }
-    if dist > def.follow_range {
+    let invisible = player.effects.get(StatusEffect::Invisibility).is_some();
+    let range = notice_range(def.follow_range, invisible, player.sneaking);
+    if dist > range {
       return false;
     }
-    if self.kind == MobKind::Spider {
-      let pos = BlockPos::containing(body.pos);
-      let light = ctx
-        .world
-        .brightness(pos)
-        .expect("a mob stands in a loaded chunk");
-      if light >= SPIDER_NEUTRAL_LIGHT {
-        return false;
-      }
-    }
-    true
+    self.sees_player(body, ctx, def)
+  }
+
+  /// Whether a clear line of sight joins the mob's eye and the player's.
+  ///
+  /// APPROX: the spec gives no line-of-sight rule; the user asked for no
+  /// wall hacks. The ray ignores fluids, so any block outline on it hides
+  /// the player.
+  fn sees_player(
+    &self,
+    body: &Body,
+    ctx: &MobTickContext<'_>,
+    def: &MobDef,
+  ) -> bool {
+    let eye = body.pos + Vec3::new(0.0, def.eye_height, 0.0);
+    let target = ctx.player.eye_pos();
+    ctx.world.raycast(eye, target, FluidMode::Ignore).is_none()
   }
 
   /// One tick of the hunt, by kind (Spec 8.3.3, 8.3.5).
@@ -1044,18 +1363,20 @@ impl Mob {
     body: &mut Body,
     ctx: &mut MobTickContext<'_>,
     def: &MobDef,
-    events: &mut Vec<EntityEvent>,
   ) -> (Vec3, f64) {
     let to = gap(body, ctx);
     match self.kind {
-      MobKind::Zombie | MobKind::Spider => {
+      MobKind::Zombie | MobKind::WitherSkeleton => {
         self.melee(id, body, ctx, def, to)
       }
       MobKind::Skeleton => self.shoot_or_hold(body, ctx, def, to),
-      MobKind::Creeper => self.swell_toward(id, body, ctx, def, to, events),
+      // A creeper never reaches `hunt`, since `hostile` hands it to
+      // `creeper_step` first, so this arm stands.
+      MobKind::Creeper => stand(),
       // Friendly mobs roam or follow in `tick` and never reach `hunt`, so
-      // these arms stand. A Villager (R430) and the Wolf, Cat, and Horse
-      // (R433) are friendly Creatures.
+      // these arms stand. A Villager (R430), the Wolf, Cat, and Horse
+      // (R433), the Rabbit (R440), the Fox (R441), the Armadillo (R442),
+      // the Llama (R444), and the Camel (R445) are friendly Creatures.
       MobKind::Pig
       | MobKind::Cow
       | MobKind::Sheep
@@ -1063,7 +1384,12 @@ impl Mob {
       | MobKind::Villager
       | MobKind::Wolf
       | MobKind::Cat
-      | MobKind::Horse => stand(),
+      | MobKind::Horse
+      | MobKind::Rabbit
+      | MobKind::Fox
+      | MobKind::Armadillo
+      | MobKind::Llama
+      | MobKind::Camel => stand(),
     }
   }
 
@@ -1084,25 +1410,26 @@ impl Mob {
       face(body, to.x, to.z);
       stand()
     } else {
-      if self.kind == MobKind::Spider && body.horizontal_collision {
-        body.velocity.y = CLIMB_SPEED;
-      }
-      walk(body, to.x, to.z, def.movement_speed)
+      walk(body, to.x, to.z, self.speed(def))
     };
     if in_reach && self.attack_cooldown == 0 {
       let src = DamageSource::new(DamageType::MobAttack)
         .by(id, false)
         .at(body.pos);
-      ctx.player.hurt(&src, damage, ctx.world, ctx.rng);
+      let outcome = ctx.player.hurt(&src, damage, ctx.world, ctx.rng);
+      // A blow that lands withers the player (four-creatures spec 8.3).
+      if outcome.dealt > 0.0 && self.kind == MobKind::WitherSkeleton {
+        ctx.player.wither();
+      }
       self.attack_cooldown = MELEE_COOLDOWN;
     }
     motion
   }
 
-  /// Holds range, strafes, and shoots an arrow (Spec 8.3.5).
+  /// Holds range, strafes, and draws the bow (Spec 6.3, 8.3.5).
   ///
-  /// A skeleton closer than `BACKOFF_RANGE` retreats instead. The shot
-  /// interval is 40 ticks, or 20 on Hard (L3531).
+  /// A skeleton closer than `BACKOFF_RANGE` retreats instead. It draws
+  /// and shoots while it moves (Spec 6.3).
   fn shoot_or_hold(
     &mut self,
     body: &mut Body,
@@ -1111,14 +1438,13 @@ impl Mob {
     to: Vec3,
   ) -> (Vec3, f64) {
     let dist = to.length();
-    if dist < BACKOFF_RANGE {
+    let motion = if dist < BACKOFF_RANGE {
       self.brain = MobBrain::Retreat {
         from: ctx.player.body.pos,
         ticks: RETREAT_TICKS,
       };
-      return walk(body, -to.x, -to.z, def.movement_speed);
-    }
-    let motion = if dist > HOLD_RANGE {
+      walk(body, -to.x, -to.z, def.movement_speed)
+    } else if dist > HOLD_RANGE {
       walk(body, to.x, to.z, def.movement_speed)
     } else {
       if ctx.rng.chance(STRAFE_FLIP) {
@@ -1128,54 +1454,149 @@ impl Mob {
       let side = if self.strafe_left { -1.0 } else { 1.0 };
       (Vec3::new(side, 0.0, 0.0), def.movement_speed)
     };
-    if self.attack_cooldown == 0 {
-      let hard = matches!(ctx.world.difficulty, Difficulty::Hard);
-      self.attack_cooldown = if hard {
-        HARD_SHOT_INTERVAL
-      } else {
-        SHOT_INTERVAL
-      };
-      let eye = body.pos + Vec3::new(0.0, def.eye_height, 0.0);
-      let aim = ctx.player.eye_pos() - eye;
-      if aim.length_sq() > 0.0 {
-        self.arrow = Some((eye, aim.normalized() * ARROW_SPEED));
-      }
-    }
+    self.draw_bow(body, ctx, def, to);
     motion
   }
 
-  /// Swells within 3 blocks and detonates at the fuse (L3576, L3535).
-  fn swell_toward(
+  /// Advances the bow draw by one tick, and looses the arrow when the draw
+  /// ends (Spec 6.3).
+  ///
+  /// The draw runs only while the target is within `SHOOT_RANGE`, and a
+  /// draw that leaves the range starts again from 0. `notices` has already
+  /// checked the line of sight on this tick, and `hostile` resets the draw
+  /// when the mob loses it. `attack_cooldown` keeps counting through a
+  /// cancelled draw, so the pace of the shots holds.
+  fn draw_bow(
+    &mut self,
+    body: &Body,
+    ctx: &mut MobTickContext<'_>,
+    def: &MobDef,
+    to: Vec3,
+  ) {
+    if to.length() > SHOOT_RANGE {
+      self.draw_ticks = 0;
+      return;
+    }
+    if self.draw_ticks >= DRAW_TICKS {
+      self.loose(body, ctx, def);
+      self.draw_ticks = 0;
+      // The next draw starts when this cooldown ends. The cooldown is the
+      // cycle less the draw, so a cycle is one draw and one cooldown
+      // (Spec 6.3). On Hard it is 0, so the next draw starts at once.
+      self.attack_cooldown = shot_cycle(ctx.world.difficulty) - DRAW_TICKS;
+    }
+    if self.attack_cooldown == 0 {
+      self.draw_ticks += 1;
+    }
+  }
+
+  /// Looses an arrow from the drawn bow at the player's eyes (Spec 6.3).
+  ///
+  /// The aim rises to meet the drop of the flight, then scatters inside
+  /// the cone of the difficulty. The damage is rolled for the difficulty.
+  /// Nothing is loosed when the eyes coincide.
+  fn loose(
+    &mut self,
+    body: &Body,
+    ctx: &mut MobTickContext<'_>,
+    def: &MobDef,
+  ) {
+    let difficulty = ctx.world.difficulty;
+    let eye = body.pos + Vec3::new(0.0, def.eye_height, 0.0);
+    let target = ctx.player.eye_pos();
+    let Some(aim) =
+      aim_direction(eye, target, ARROW_SPEED, ARROW_RULES.gravity)
+    else {
+      return;
+    };
+    let dir = scatter(aim, scatter_degrees(difficulty), ctx.rng);
+    let (lo, hi) = arrow_damage(difficulty);
+    let points = u8::try_from(ctx.rng.range_i32(lo, hi))
+      .expect("a skeleton arrow damage fits in a byte");
+    self.arrow = Some((eye, dir * ARROW_SPEED, points));
+  }
+
+  /// One tick of a creeper: its fuse, its flight from a cat, and its walk
+  /// (Spec 7.2, 7.4).
+  ///
+  /// The fuse runs while it is forced, or while the player is noticed
+  /// within `SWELL_RANGE`, or while a lit fuse is held within
+  /// `CANCEL_RANGE`. Otherwise the fuse is cancelled and unwinds by one
+  /// tick each tick, and it can start again (Spec 7.2). A cat within
+  /// `CAT_SCARE_RANGE` sends the creeper fleeing, and its fuse does not
+  /// run that tick (APPROX, see `CAT_SCARE_RANGE`).
+  ///
+  /// # Panics
+  ///
+  /// When the roster row of the creeper has no explosion.
+  fn creeper_step(
     &mut self,
     id: EntityId,
     body: &mut Body,
     ctx: &mut MobTickContext<'_>,
     def: &MobDef,
-    to: Vec3,
+    cat: Option<Vec3>,
     events: &mut Vec<EntityEvent>,
   ) -> (Vec3, f64) {
     let MobAttack::Explode { fuse, .. } = def.attack else {
       panic!("{:?} has no explosion in the roster", self.kind);
     };
+    let to = gap(body, ctx);
     let dist = to.length();
-    if dist <= SWELL_RANGE {
-      self.swell = self.swell.saturating_add(1);
-      face(body, to.x, to.z);
-      if self.swell >= fuse {
-        self.detonate(id, body, ctx, def, events);
-      }
-      return stand();
+    let noticed = self.notices(body, ctx, def, dist);
+    if noticed {
+      self.brain = MobBrain::Hunt {
+        target: EntityId::PLAYER,
+      };
+    } else if matches!(
+      self.brain,
+      MobBrain::Hunt { .. } | MobBrain::Retreat { .. }
+    ) {
+      self.brain = MobBrain::idle(ctx.rng);
     }
-    if dist > CANCEL_RANGE {
-      self.swell = 0;
+    let scare = cat.filter(|feet| {
+      (*feet - body.pos).length() <= CAT_SCARE_RANGE
+    });
+    let holds = noticed
+      && (dist <= SWELL_RANGE || (self.lit && dist <= CANCEL_RANGE));
+    let running = self.forced || (scare.is_none() && holds);
+    self.lit = running;
+    if running {
+      self.swell = self.swell.saturating_add(1);
+      if self.swell >= fuse {
+        if noticed {
+          face(body, to.x, to.z);
+        }
+        self.detonate(id, body, ctx, def, events);
+        return stand();
+      }
+    } else {
+      self.swell = (self.swell - 1).max(0);
+    }
+    if let Some(feet) = scare {
+      let away = body.pos - feet;
+      return walk(body, away.x, away.z, def.movement_speed * FLIGHT_SPEED);
+    }
+    if !noticed {
+      if self.forced {
+        return stand();
+      }
+      let speed = self.speed(def);
+      return self.roam(body, ctx.rng, speed);
+    }
+    if dist <= SWELL_RANGE {
+      face(body, to.x, to.z);
+      return stand();
     }
     walk(body, to.x, to.z, def.movement_speed)
   }
 
   /// Emits the blast of a detonating creeper and ends the creeper.
   ///
-  /// The power is doubled when charged (L3535). Blocks break only when
-  /// `mob_griefing` is on, and decay when `mob_explosion_decay` is on.
+  /// A charged creeper has power 6, twice the power 3 of an ordinary one
+  /// (Spec 7.3, 7.5). Blocks break only when `mob_griefing` is on, which
+  /// is the world setting of Spec 7.3, and decay when
+  /// `mob_explosion_decay` is on.
   fn detonate(
     &mut self,
     id: EntityId,
@@ -1218,6 +1639,13 @@ impl Mob {
   }
 }
 
+/// Whether fire and lava never hurt a mob of `kind` (four-creatures spec
+/// 8.4). Only the wither skeleton is immune in v1. The roster row has no
+/// field for it, since the spec names no other fire-immune creature.
+fn is_fire_immune(kind: MobKind) -> bool {
+  kind == MobKind::WitherSkeleton
+}
+
 /// Stands still: no walk, no input.
 fn stand() -> (Vec3, f64) {
   (Vec3::ZERO, 0.0)
@@ -1243,6 +1671,132 @@ fn gap(body: &Body, ctx: &MobTickContext<'_>) -> Vec3 {
   ctx.player.body.pos - body.pos
 }
 
+/// The distance at which a mob notices the player: the follow range, cut
+/// to `SNEAK_NOTICE_RANGE` while the player sneaks (Spec 3.2), and then
+/// to `INVISIBLE_NOTICE_SHARE` of that while the player is invisible
+/// (Spec 10.9.2).
+fn notice_range(follow_range: f64, invisible: bool, sneaking: bool) -> f64 {
+  let range = if sneaking {
+    follow_range.min(SNEAK_NOTICE_RANGE)
+  } else {
+    follow_range
+  };
+  if invisible {
+    range * INVISIBLE_NOTICE_SHARE
+  } else {
+    range
+  }
+}
+
+/// The fuse of a creeper after a fall of `distance` blocks (Spec 7.2).
+///
+/// The fall adds `FALL_TICKS_PER_BLOCK` ticks for each block, but the fuse
+/// stops `FALL_SHORT` ticks short of its full length, `fuse`. A fuse
+/// already at or past that point keeps its value. APPROX: the spec gives
+/// the rate and no rounding, so a part of a tick is dropped.
+fn fall_swell(swell: i32, distance: f64, fuse: i32) -> i32 {
+  let cap = fuse - FALL_SHORT;
+  if swell >= cap {
+    return swell;
+  }
+  let added = (FALL_TICKS_PER_BLOCK * distance).floor() as i32;
+  swell.saturating_add(added).min(cap)
+}
+
+/// The skeleton shot cycle on `difficulty`, in ticks (Spec 6.3).
+///
+/// # Panics
+///
+/// On Peaceful, where no mob takes a target (Spec 2), so no shot is made.
+fn shot_cycle(difficulty: Difficulty) -> i32 {
+  match difficulty {
+    Difficulty::Easy | Difficulty::Normal => SHOT_INTERVAL,
+    Difficulty::Hard => HARD_SHOT_INTERVAL,
+    Difficulty::Peaceful => {
+      panic!("a skeleton takes no target on Peaceful, so no shot is made")
+    }
+  }
+}
+
+/// The half-angle of the aim scatter on `difficulty`, in degrees
+/// (Spec 6.3).
+///
+/// # Panics
+///
+/// On Peaceful, where no mob takes a target (Spec 2), so no shot is made.
+fn scatter_degrees(difficulty: Difficulty) -> f64 {
+  match difficulty {
+    Difficulty::Easy => SCATTER_EASY,
+    Difficulty::Normal => SCATTER_NORMAL,
+    Difficulty::Hard => SCATTER_HARD,
+    Difficulty::Peaceful => {
+      panic!("a skeleton takes no target on Peaceful, so no shot is made")
+    }
+  }
+}
+
+/// The lowest and highest whole damage of a skeleton arrow on
+/// `difficulty`, both included (Spec 6.3).
+///
+/// # Panics
+///
+/// On Peaceful, where no mob takes a target (Spec 2), so no shot is made.
+fn arrow_damage(difficulty: Difficulty) -> (i32, i32) {
+  match difficulty {
+    Difficulty::Easy => ARROW_DAMAGE_EASY,
+    Difficulty::Normal => ARROW_DAMAGE_NORMAL,
+    Difficulty::Hard => ARROW_DAMAGE_HARD,
+    Difficulty::Peaceful => {
+      panic!("a skeleton takes no target on Peaceful, so no shot is made")
+    }
+  }
+}
+
+/// The direction an arrow of `speed` blocks per tick must take from `eye`
+/// to reach `target`, raised to meet the drop of its flight (Spec 6.3).
+///
+/// APPROX: the flight time is the distance over the speed, the drop is
+/// `0.5 * gravity * t * t` with no drag, and the aim point rises by it.
+/// Returns None when the two points coincide.
+fn aim_direction(
+  eye: Vec3,
+  target: Vec3,
+  speed: f64,
+  gravity: f64,
+) -> Option<Vec3> {
+  let to = target - eye;
+  if to.length_sq() <= 0.0 {
+    return None;
+  }
+  let flight = to.length() / speed;
+  let drop = 0.5 * gravity * flight * flight;
+  let aim = to + Vec3::new(0.0, drop, 0.0);
+  if aim.length_sq() <= 0.0 {
+    return None;
+  }
+  Some(aim.normalized())
+}
+
+/// A direction drawn uniformly inside the cone of half-angle `half_deg`
+/// degrees around the unit vector `axis` (Spec 6.3).
+///
+/// APPROX: the spec says the aim scatters but gives no distribution, so
+/// the cosine of the angle from the axis is uniform over the cone.
+fn scatter(axis: Vec3, half_deg: f64, rng: &mut Rng) -> Vec3 {
+  let cos_min = half_deg.to_radians().cos();
+  let cos_t = 1.0 - rng.next_f64() * (1.0 - cos_min);
+  let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+  let turn = rng.next_f64() * std::f64::consts::TAU;
+  let helper = if axis.x.abs() < 0.9 {
+    Vec3::new(1.0, 0.0, 0.0)
+  } else {
+    Vec3::new(0.0, 1.0, 0.0)
+  };
+  let u = axis.cross(helper).normalized();
+  let v = axis.cross(u);
+  axis * cos_t + (u * turn.cos() + v * turn.sin()) * sin_t
+}
+
 /// Damage left after natural armor (L2556, toughness 0 for mobs).
 fn armored(amount: f32, armor: f32) -> f32 {
   let effective = (armor - amount / DIVISOR_BASE)
@@ -1259,6 +1813,45 @@ fn fall_points(distance: f64, factor: f32) -> f32 {
     0.0
   } else {
     excess.ceil() as f32 * factor
+  }
+}
+
+/// Reads the R447 fields of a state record, each within its range.
+///
+/// # Errors
+///
+/// `CodecError` for truncated data or a value out of its range.
+fn read_state_fields(
+  r: &mut BinReader<'_>,
+) -> Result<(i32, i32, i32, bool, i32, bool), CodecError> {
+  let love_ticks = in_range(r.i32()?, "love ticks", 0, LOVE_TICKS)?;
+  let breed_cooldown =
+    in_range(r.i32()?, "breed cooldown", 0, BREED_COOLDOWN)?;
+  let growth = in_range(r.i32()?, "baby growth", -BABY_TICKS, 0)?;
+  let tamed = r.bool()?;
+  let temper = in_range(r.i32()?, "temper", 0, HORSE_TEMPER_MAX)?;
+  let saddled = r.bool()?;
+  Ok((love_ticks, breed_cooldown, growth, tamed, temper, saddled))
+}
+
+/// Checks a value read from a save against its range (R447).
+///
+/// # Errors
+///
+/// `CodecError::InvalidValue` when `value` lies outside `min..=max`.
+fn in_range(
+  value: i32,
+  what: &'static str,
+  min: i32,
+  max: i32,
+) -> Result<i32, CodecError> {
+  if (min..=max).contains(&value) {
+    Ok(value)
+  } else {
+    Err(CodecError::InvalidValue {
+      what,
+      value: u64::from(value as u32),
+    })
   }
 }
 
@@ -1373,6 +1966,14 @@ mod tests {
   use haiku_content::{Profession, StatusEffect as Effect};
   use haiku_items::{PlayerInventory, TradeList};
   use haiku_player::{BodyParams, GameMode, Player};
+  use haiku_content::RockKind;
+  use haiku_core::{ChunkPos, DimensionHeights, CHUNK_WIDTH};
+  use haiku_world::{Chunk, SetBlockFlags};
+  use haiku_content::Biome;
+  use crate::natural_spawner::tests::{floor_world, sealed_world};
+
+  /// A function that sets one field of a mob in a test case.
+  type Setter = fn(&mut Mob);
 
   fn sample(kind: MobKind, seed: u64) -> Mob {
     let mut rng = Rng::new(seed);
@@ -1381,6 +1982,36 @@ mod tests {
 
   fn kill(by_player: bool, on_fire: bool) -> KillContext {
     KillContext { by_player, on_fire }
+  }
+
+  /// An adult zombie from `seed`: the baby roll is undone, so that the
+  /// test sees the adult rules (Spec 5.1).
+  fn adult_zombie(seed: u64) -> Mob {
+    let mut zombie = sample(MobKind::Zombie, seed);
+    zombie.growth = 0;
+    zombie
+  }
+
+  /// The first zombie baby in 500 seeds, since 1 in 20 is one (Spec 5.1).
+  fn baby_zombie() -> Mob {
+    (0..500)
+      .map(|seed| sample(MobKind::Zombie, seed))
+      .find(Mob::is_baby)
+      .expect("a baby in 500 zombies (Spec 5.1)")
+  }
+
+  /// An effect of `effect` for 200 ticks, at amplifier 0.
+  fn timed(effect: Effect) -> EffectInstance {
+    EffectInstance {
+      effect,
+      amplifier: 0,
+      duration: Some(200),
+      ambient: false,
+      show_particles: true,
+      show_icon: true,
+      hidden: None,
+      elapsed: 0,
+    }
   }
 
   #[test]
@@ -1398,12 +2029,46 @@ mod tests {
   }
 
   #[test]
-  fn a_leader_zombie_has_one_and_a_half_health() {
-    let found = (0..500)
-      .map(|seed| sample(MobKind::Zombie, seed))
-      .find(|m| m.leader);
-    let leader = found.expect("a leader in 500 zombies (R41)");
-    assert_eq!(leader.max_health(), 30.0);
+  fn a_fresh_zombie_has_20_health_in_500_seeds() {
+    for seed in 0..500 {
+      let zombie = sample(MobKind::Zombie, seed);
+      assert_eq!(zombie.max_health(), 20.0, "seed {seed} (Spec 5.1)");
+      assert_eq!(zombie.health, 20.0, "seed {seed} (Spec 5.1)");
+    }
+  }
+
+  #[test]
+  fn a_retired_leader_byte_decodes_to_a_zombie_with_20_health() {
+    let zombie = sample(MobKind::Zombie, 9);
+    let mut w = BinWriter::new();
+    zombie.encode(&mut w);
+    let mut bytes = w.into_bytes();
+    // The record ends with the leader flag, the threat flag and the
+    // strafe flag. A fresh zombie has no threat, so its flag is false.
+    let leader_at = bytes.len() - 3;
+    assert_eq!(bytes[leader_at], 0, "encode writes the retired flag false");
+    assert_eq!(bytes[leader_at + 1], 0, "a fresh zombie has no threat");
+    bytes[leader_at] = 1;
+    let mut r = BinReader::new(&bytes);
+    let mob = Mob::decode(&mut r).expect("decodes").expect("a live kind");
+    r.finish().expect("the record is read in full");
+    assert_eq!(mob.kind, MobKind::Zombie);
+    assert_eq!(mob.max_health(), 20.0);
+  }
+
+  #[test]
+  fn s9_persistent_flag_round_trips_through_encode_and_decode() {
+    assert!(!sample(MobKind::Zombie, 12).persistent, "Mob::new sets it");
+    let mut zombie = adult_zombie(12);
+    zombie.persistent = true;
+    let mut w = BinWriter::new();
+    zombie.encode(&mut w);
+    let bytes = w.into_bytes();
+    let mut r = BinReader::new(&bytes);
+    let loaded = Mob::decode(&mut r).expect("decodes").expect("a live kind");
+    r.finish().expect("the record is read in full");
+    assert_eq!(loaded.kind, MobKind::Zombie);
+    assert!(loaded.persistent, "the saved flag was lost");
   }
 
   #[test]
@@ -1415,7 +2080,7 @@ mod tests {
   #[test]
   fn experience_needs_a_player_kill() {
     let mut rng = Rng::new(9);
-    let zombie = sample(MobKind::Zombie, 9);
+    let zombie = adult_zombie(9);
     let content = Content::get();
     assert_eq!(zombie.experience(kill(true, false), content, &mut rng), 5);
     assert_eq!(zombie.experience(kill(false, false), content, &mut rng), 0);
@@ -1432,15 +2097,25 @@ mod tests {
   }
 
   #[test]
-  fn spider_eyes_drop_only_for_a_player() {
-    let content = Content::get();
-    let eye = content.items.id(ItemKind::Food(FoodKind::SpiderEye));
-    let spider = sample(MobKind::Spider, 2);
-    for seed in 0..100 {
-      let mut rng = Rng::new(seed);
-      let loot = spider.loot(kill(false, false), content, &mut rng);
-      assert!(loot.iter().all(|s| s.item != eye));
-    }
+  fn spec_1_a_villager_is_saved_in_slot_eight() {
+    let villager = sample(MobKind::Villager, 3);
+    let mut w = BinWriter::new();
+    villager.encode(&mut w);
+    let bytes = w.into_bytes();
+    assert_eq!(bytes[0], 8, "the Villager keeps its old save slot");
+  }
+
+  #[test]
+  fn spec_1_a_mob_in_the_retired_slot_decodes_to_none() {
+    let creeper = sample(MobKind::Creeper, 3);
+    let mut w = BinWriter::new();
+    creeper.encode(&mut w);
+    let mut bytes = w.into_bytes();
+    assert_eq!(bytes[0], 6, "the Creeper keeps its old save slot");
+    bytes[0] = 7;
+    let mut r = BinReader::new(&bytes);
+    assert!(Mob::decode(&mut r).expect("decodes").is_none());
+    r.finish().expect("the retired record is read in full");
   }
 
   #[test]
@@ -1491,7 +2166,7 @@ mod tests {
       gravity: 0.08,
       step_height: 0.6,
       fall_immune: def.fall_immune,
-      fire_immune: false,
+      fire_immune: is_fire_immune(kind),
     };
     Body::new(feet, params)
   }
@@ -1514,9 +2189,10 @@ mod tests {
         world: &mut world,
         player: &mut player,
         ticking: &[],
+        live: &[],
         rng: &mut rng,
       };
-      for event in creeper.tick(EntityId(1), &mut body, &mut ctx) {
+      for event in creeper.tick(EntityId(1), &mut body, &mut ctx, None) {
         if matches!(event, EntityEvent::Exploded(_)) {
           blasts += 1;
         }
@@ -1526,6 +2202,245 @@ mod tests {
     assert_eq!(ticks, 30);
     assert!(creeper.is_removable());
     assert!(creeper.take_harm().is_empty());
+  }
+
+  /// One tick of `creeper` with its feet at `feet`, the player's feet at
+  /// `player_feet` and the nearest cat at `cat`, all in `world`. Returns
+  /// the events of the tick and the creeper's body after it (Spec 7.2,
+  /// 7.4). The creeper starts in the air, see `creeper_tick_at`.
+  fn creeper_tick(
+    creeper: &mut Mob,
+    world: &mut World,
+    feet: Vec3,
+    player_feet: Vec3,
+    cat: Option<Vec3>,
+  ) -> (Vec<EntityEvent>, Body) {
+    creeper_tick_at(creeper, world, feet, player_feet, cat, false)
+  }
+
+  /// As `creeper_tick`, but the creeper starts `grounded` or in the air.
+  ///
+  /// A body built by `Body::new` starts in the air, where the walk
+  /// accelerates at a fixed rate and ignores the speed (Spec 5.3.1). A
+  /// speed comparison is therefore only made from the ground.
+  fn creeper_tick_at(
+    creeper: &mut Mob,
+    world: &mut World,
+    feet: Vec3,
+    player_feet: Vec3,
+    cat: Option<Vec3>,
+    grounded: bool,
+  ) -> (Vec<EntityEvent>, Body) {
+    let content = Content::get();
+    let mut player = Player::new(player_feet, GameMode::Survival, content);
+    let mut rng = Rng::new(21);
+    let mut body = body_of(MobKind::Creeper, feet, content);
+    body.on_ground = grounded;
+    let mut ctx = MobTickContext {
+      world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    let events = creeper.tick(EntityId(1), &mut body, &mut ctx, cat);
+    (events, body)
+  }
+
+  /// How many blasts `events` hold (Spec 7.3).
+  fn blasts_in(events: &[EntityEvent]) -> usize {
+    events
+      .iter()
+      .filter(|event| matches!(event, EntityEvent::Exploded(_)))
+      .count()
+  }
+
+  #[test]
+  fn spec_7_2_a_lit_fuse_holds_at_6_5_and_is_cancelled_at_7_5() {
+    let mut world = room(false);
+    let mut creeper = sample(MobKind::Creeper, 22);
+    let feet = Vec3::new(0.5, 63.0, 0.5);
+    let near = Vec3::new(2.5, 63.0, 0.5);
+    for _ in 0..3 {
+      creeper_tick(&mut creeper, &mut world, feet, near, None);
+    }
+    assert_eq!(creeper.swell, 3, "three ticks within 3 blocks");
+    let held = Vec3::new(7.0, 63.0, 0.5);
+    creeper_tick(&mut creeper, &mut world, feet, held, None);
+    assert_eq!(creeper.swell, 4, "a lit fuse holds at 6.5 blocks");
+    let gone = Vec3::new(8.0, 63.0, 0.5);
+    creeper_tick(&mut creeper, &mut world, feet, gone, None);
+    assert_eq!(creeper.swell, 3, "a fuse cancelled at 7.5 unwinds");
+  }
+
+  #[test]
+  fn spec_7_2_a_wall_that_breaks_sight_cancels_the_fuse() {
+    let mut world = room(true);
+    let mut creeper = sample(MobKind::Creeper, 23);
+    let feet = Vec3::new(3.5, 63.0, 0.5);
+    let near = Vec3::new(4.5, 63.0, 0.5);
+    for _ in 0..5 {
+      creeper_tick(&mut creeper, &mut world, feet, near, None);
+    }
+    assert_eq!(creeper.swell, 5, "five ticks in sight");
+    let hidden = Vec3::new(6.5, 63.0, 0.5);
+    creeper_tick(&mut creeper, &mut world, feet, hidden, None);
+    assert_eq!(creeper.swell, 4, "the lost sight cancels the fuse");
+  }
+
+  #[test]
+  fn spec_7_2_an_unwinding_fuse_counts_down_and_can_restart() {
+    let mut world = room(false);
+    let mut creeper = sample(MobKind::Creeper, 24);
+    creeper.swell = 10;
+    let feet = Vec3::new(0.5, 63.0, 0.5);
+    let far = Vec3::new(10.5, 63.0, 0.5);
+    for want in (0..10).rev() {
+      creeper_tick(&mut creeper, &mut world, feet, far, None);
+      assert_eq!(creeper.swell, want, "one step down per tick");
+    }
+    creeper_tick(&mut creeper, &mut world, feet, far, None);
+    assert_eq!(creeper.swell, 0, "the fuse stops at 0");
+    creeper.swell = 5;
+    let near = Vec3::new(2.5, 63.0, 0.5);
+    creeper_tick(&mut creeper, &mut world, feet, near, None);
+    assert_eq!(creeper.swell, 6, "a cancelled fuse can start again");
+  }
+
+  #[test]
+  fn spec_7_2_a_fall_of_10_blocks_adds_15_ticks() {
+    assert_eq!(fall_swell(0, 10.0, 30), 15);
+    assert_eq!(fall_swell(4, 10.0, 30), 19, "the fall adds to the fuse");
+  }
+
+  #[test]
+  fn spec_7_2_a_fall_of_20_blocks_sets_the_fuse_to_25() {
+    assert_eq!(fall_swell(0, 20.0, 30), 25);
+    assert_eq!(fall_swell(27, 1.0, 30), 27, "a longer fuse is kept");
+  }
+
+  #[test]
+  fn spec_7_2_a_creeper_that_falls_20_blocks_blasts_5_ticks_later() {
+    let content = Content::get();
+    let mut world = room(false);
+    let mut creeper = sample(MobKind::Creeper, 25);
+    creeper.land(20.0, None, content);
+    assert_eq!(creeper.swell, 25, "a 20 block fall reaches fuse minus 5");
+    let feet = Vec3::new(0.5, 63.0, 0.5);
+    let near = Vec3::new(2.5, 63.0, 0.5);
+    let mut ticks = 0;
+    let mut blasts = 0;
+    while blasts == 0 && ticks < 60 {
+      ticks += 1;
+      let (events, _) =
+        creeper_tick(&mut creeper, &mut world, feet, near, None);
+      blasts += blasts_in(&events);
+    }
+    assert_eq!(ticks, 5, "the blast comes 5 ticks after landing");
+    assert_eq!(blasts, 1);
+  }
+
+  #[test]
+  fn spec_7_5_a_charged_creeper_blasts_with_power_6_and_no_kill() {
+    let content = Content::get();
+    let mut world = room(false);
+    let mut creeper = sample(MobKind::Creeper, 26);
+    creeper.charged = true;
+    let feet = Vec3::new(0.5, 63.0, 0.5);
+    let near = Vec3::new(2.5, 63.0, 0.5);
+    let mut radius = None;
+    for _ in 0..30 {
+      let (events, _) =
+        creeper_tick(&mut creeper, &mut world, feet, near, None);
+      for event in events {
+        if let EntityEvent::Exploded(blast) = event {
+          radius = Some(blast.radius);
+        }
+      }
+    }
+    assert_eq!(radius, Some(6.0), "a charged creeper has power 6");
+    let src =
+      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
+    assert!(
+      creeper.hurt(&src, 5.0, content).is_none(),
+      "a detonated creeper is no kill, so it drops nothing"
+    );
+  }
+
+  #[test]
+  fn spec_7_4_a_creeper_flees_a_near_cat_faster_than_it_chases() {
+    // The cat stands west of the creeper, so the flight and the chase
+    // both go east. A creeper at x 0.5 would flee into the chunk edge.
+    // Both stand on the floor, where the walk speed applies (Spec 5.3.1).
+    let mut world = room(false);
+    let feet = Vec3::new(6.5, 63.0, 0.5);
+    let player = Vec3::new(10.5, 63.0, 0.5);
+    let cat = Vec3::new(4.5, 63.0, 0.5);
+    let mut chaser = sample(MobKind::Creeper, 27);
+    let (_, chased) =
+      creeper_tick_at(&mut chaser, &mut world, feet, player, None, true);
+    let mut runner = sample(MobKind::Creeper, 27);
+    let (_, fled) = creeper_tick_at(
+      &mut runner,
+      &mut world,
+      feet,
+      player,
+      Some(cat),
+      true,
+    );
+    let chase = chased.pos.x - feet.x;
+    let flight = fled.pos.x - feet.x;
+    assert!(chase > 0.0, "the chase goes toward the player");
+    assert!(flight > 0.0, "the flight goes away from the cat");
+    assert!(flight > chase, "a flight is faster than a chase");
+  }
+
+  #[test]
+  fn spec_7_4_a_cat_at_6_5_blocks_does_not_scare_a_creeper() {
+    let mut world = room(false);
+    let feet = Vec3::new(0.5, 63.0, 0.5);
+    let player = Vec3::new(10.5, 63.0, 0.5);
+    let cat = Vec3::new(7.0, 63.0, 0.5);
+    let mut creeper = sample(MobKind::Creeper, 27);
+    let (_, moved) =
+      creeper_tick(&mut creeper, &mut world, feet, player, Some(cat));
+    assert!(moved.pos.x > feet.x, "the creeper still chases");
+  }
+
+  #[test]
+  fn spec_7_2_a_forced_creeper_blasts_whatever_its_target_does() {
+    let content = Content::get();
+    let mut world = room(true);
+    let mut creeper = sample(MobKind::Creeper, 28);
+    assert!(creeper.ignite(content.mob(MobKind::Creeper)));
+    let feet = Vec3::new(1.5, 63.0, 8.5);
+    let hidden = Vec3::new(10.5, 63.0, 8.5);
+    let mut ticks = 0;
+    let mut blasts = 0;
+    while blasts == 0 && ticks < 60 {
+      ticks += 1;
+      let (events, _) =
+        creeper_tick(&mut creeper, &mut world, feet, hidden, None);
+      blasts += blasts_in(&events);
+    }
+    assert_eq!(ticks, 30, "the forced fuse runs its full length");
+    assert_eq!(blasts, 1);
+  }
+
+  #[test]
+  fn spec_7_2_an_unforced_creeper_out_of_sight_never_blasts() {
+    let mut world = room(true);
+    let mut creeper = sample(MobKind::Creeper, 29);
+    let feet = Vec3::new(1.5, 63.0, 8.5);
+    let hidden = Vec3::new(10.5, 63.0, 8.5);
+    let mut blasts = 0;
+    for _ in 0..60 {
+      let (events, _) =
+        creeper_tick(&mut creeper, &mut world, feet, hidden, None);
+      blasts += blasts_in(&events);
+    }
+    assert_eq!(blasts, 0);
+    assert_eq!(creeper.swell, 0, "nothing lights its fuse");
   }
 
   #[test]
@@ -1543,9 +2458,10 @@ mod tests {
       world: &mut world,
       player: &mut player,
       ticking: &[],
+      live: &[],
       rng: &mut rng,
     };
-    zombie.tick(EntityId(1), &mut body, &mut ctx);
+    zombie.tick(EntityId(1), &mut body, &mut ctx, None);
     assert!(player.health < before);
   }
 
@@ -1832,6 +2748,7 @@ mod tests {
       world: &mut world,
       player: &mut player,
       ticking: &[],
+      live: &[],
       rng: &mut rng,
     };
     let (_, speed) = wolf.follow(&mut body, &ctx, 0.3);
@@ -1853,9 +2770,1245 @@ mod tests {
       world: &mut world,
       player: &mut player,
       ticking: &[],
+      live: &[],
       rng: &mut rng,
     };
     let (_, speed) = wolf.follow(&mut body, &ctx, 0.3);
     assert_eq!(speed, 0.0, "one block away, so it stands");
+  }
+
+  #[test]
+  fn r434_the_right_food_puts_a_wolf_in_love() {
+    // [L3625] Raw beef, cooked cod, and Rabbit Stew each take a wolf into
+    // Love mode for 600 ticks.
+    let foods = Content::get().mob(MobKind::Wolf).breed_foods;
+    let beef = ItemKind::Food(FoodKind::Beef);
+    let fish = ItemKind::Food(FoodKind::CookedCod);
+    let stew = ItemKind::Food(FoodKind::RabbitStew);
+    for (seed, food) in [(20, beef), (21, fish), (22, stew)] {
+      let mut wolf = sample(MobKind::Wolf, seed);
+      assert!(wolf.feed(food, foods), "a wolf takes {food:?}");
+      assert!(wolf.in_love());
+      assert_eq!(wolf.love_ticks, 600);
+    }
+  }
+
+  #[test]
+  fn r434_the_right_food_puts_a_cat_in_love() {
+    // [L3624] Raw cod puts a cat into Love mode for 600 ticks.
+    let foods = Content::get().mob(MobKind::Cat).breed_foods;
+    let mut cat = sample(MobKind::Cat, 23);
+    assert!(cat.feed(ItemKind::Food(FoodKind::Cod), foods));
+    assert!(cat.in_love());
+    assert_eq!(cat.love_ticks, 600);
+  }
+
+  #[test]
+  fn r434_a_golden_carrot_puts_a_horse_in_love_and_heals_it() {
+    // [L3621; L3659] A golden carrot puts an adult horse in Love mode, and
+    // it also heals the horse by 4 and adds 5 temper (the feeding table).
+    let foods = Content::get().mob(MobKind::Horse).breed_foods;
+    let carrot = ItemKind::Food(FoodKind::GoldenCarrot);
+    let mut horse = sample(MobKind::Horse, 24);
+    horse.health = 20.0;
+    assert!(horse.feed_horse(carrot));
+    assert!(horse.feed(carrot, foods));
+    assert!(horse.in_love());
+    assert_eq!(horse.love_ticks, 600);
+    assert_eq!(horse.health, 24.0);
+    assert_eq!(horse.temper, 5);
+  }
+
+  #[test]
+  fn r434_the_wrong_food_does_nothing_for_a_wolf_cat_or_horse() {
+    // [L3621; L3624; L3625] Wheat breeds none of them, and a bone is no
+    // horse food.
+    let wolf_foods = Content::get().mob(MobKind::Wolf).breed_foods;
+    let mut wolf = sample(MobKind::Wolf, 25);
+    assert!(!wolf.feed(ItemKind::Wheat, wolf_foods));
+    assert!(!wolf.in_love());
+    let cat_foods = Content::get().mob(MobKind::Cat).breed_foods;
+    let mut cat = sample(MobKind::Cat, 26);
+    assert!(!cat.feed(ItemKind::Wheat, cat_foods));
+    assert!(!cat.in_love());
+    let horse_foods = Content::get().mob(MobKind::Horse).breed_foods;
+    let mut horse = sample(MobKind::Horse, 27);
+    let wheat = ItemKind::Wheat;
+    assert!(!horse.feed(wheat, horse_foods), "wheat breeds no horse");
+    assert!(!horse.in_love());
+    assert!(!horse.feed(ItemKind::Bone, horse_foods));
+    assert!(
+      !horse.feed_horse(ItemKind::Bone),
+      "bone is not in the table"
+    );
+  }
+
+  #[test]
+  fn r434_a_baby_horse_grows_by_its_own_table() {
+    // [L3654; L3660] Wheat cuts 400 ticks off a baby horse's childhood
+    // (20 seconds) and a golden apple cuts 4,800 (240 seconds). The
+    // breeding food adds no growth on top.
+    let foods = Content::get().mob(MobKind::Horse).breed_foods;
+    let mut horse = sample(MobKind::Horse, 28);
+    horse.make_baby();
+    assert!(horse.feed_horse(ItemKind::Wheat));
+    assert_eq!(horse.growth, -23600);
+    let apple = ItemKind::Food(FoodKind::GoldenApple);
+    assert!(horse.feed_horse(apple));
+    assert_eq!(horse.growth, -18800);
+    assert!(
+      !horse.feed(apple, foods),
+      "the breeding food adds no growth"
+    );
+    assert_eq!(horse.growth, -18800);
+  }
+
+  #[test]
+  fn r444_a_llama_breeds_on_wheat_and_hay_bale_only() {
+    // [L3622] Wheat and Hay Bale put a llama in Love mode for 600 ticks.
+    // A golden carrot is no llama food.
+    let foods = Content::get().mob(MobKind::Llama).breed_foods;
+    let mut llama = sample(MobKind::Llama, 45);
+    assert!(llama.feed(ItemKind::Wheat, foods));
+    assert!(llama.in_love());
+    assert_eq!(llama.love_ticks, 600);
+    let mut by_hay = sample(MobKind::Llama, 46);
+    let hay = ItemKind::Block(BlockKind::HayBale);
+    assert!(by_hay.feed(hay, foods), "hay bale is a llama food");
+    assert!(by_hay.in_love());
+    let mut other = sample(MobKind::Llama, 47);
+    let carrot = ItemKind::Food(FoodKind::GoldenCarrot);
+    assert!(!other.feed(carrot, foods), "a golden carrot is not");
+    assert!(!other.in_love());
+  }
+
+  #[test]
+  fn r445_a_camel_breeds_on_cactus_and_no_other_food() {
+    // [L3623] Cactus puts a camel in Love mode for 600 ticks. Wheat is
+    // no camel food.
+    let foods = Content::get().mob(MobKind::Camel).breed_foods;
+    let cactus = ItemKind::Block(BlockKind::Cactus);
+    let mut camel = sample(MobKind::Camel, 48);
+    assert!(camel.feed(cactus, foods), "cactus is a camel food");
+    assert!(camel.in_love());
+    assert_eq!(camel.love_ticks, 600);
+    let mut other = sample(MobKind::Camel, 49);
+    assert!(
+      !other.feed(ItemKind::Wheat, foods),
+      "wheat is no camel food"
+    );
+    assert!(!other.in_love());
+  }
+
+  #[test]
+  fn r434_a_baby_wolf_or_cat_grows_by_the_flat_feeding() {
+    // APPROX: a feeding takes 2,400 ticks off the childhood of a baby
+    // wolf or cat, since the spec gives no amount for them.
+    let wolf_foods = Content::get().mob(MobKind::Wolf).breed_foods;
+    let mut wolf = sample(MobKind::Wolf, 29);
+    wolf.make_baby();
+    assert!(wolf.feed(ItemKind::Food(FoodKind::Beef), wolf_foods));
+    assert_eq!(wolf.growth, -21600);
+    let cat_foods = Content::get().mob(MobKind::Cat).breed_foods;
+    let mut cat = sample(MobKind::Cat, 30);
+    cat.make_baby();
+    assert!(cat.feed(ItemKind::Food(FoodKind::Cod), cat_foods));
+    assert_eq!(cat.growth, -21600);
+  }
+
+  #[test]
+  fn r440_each_rabbit_food_puts_a_rabbit_in_love() {
+    // [L3620] Carrot, Golden Carrot, and Dandelion each take an adult
+    // rabbit into Love mode for 600 ticks.
+    use haiku_content::{BlockKind, SmallFlower};
+    let foods = Content::get().mob(MobKind::Rabbit).breed_foods;
+    let flower = BlockKind::Flower(SmallFlower::Dandelion);
+    let dandelion = ItemKind::Block(flower);
+    let cases = [
+      (31, ItemKind::Food(FoodKind::Carrot)),
+      (32, ItemKind::Food(FoodKind::GoldenCarrot)),
+      (33, dandelion),
+    ];
+    for (seed, food) in cases {
+      let mut rabbit = sample(MobKind::Rabbit, seed);
+      assert!(rabbit.feed(food, foods), "a rabbit takes {food:?}");
+      assert!(rabbit.in_love());
+      assert_eq!(rabbit.love_ticks, 600);
+    }
+  }
+
+  #[test]
+  fn r440_wheat_and_seeds_do_not_feed_a_rabbit() {
+    // [L3620] Wheat is the cow's food, and no seed is a rabbit's food.
+    let foods = Content::get().mob(MobKind::Rabbit).breed_foods;
+    let mut rabbit = sample(MobKind::Rabbit, 34);
+    assert!(
+      !rabbit.feed(ItemKind::Wheat, foods),
+      "wheat is no rabbit food"
+    );
+    assert!(!rabbit.in_love());
+    let seeds = ItemKind::Seeds(haiku_content::SeedKind::Wheat);
+    assert!(!rabbit.feed(seeds, foods), "a seed is no rabbit food");
+    assert!(!rabbit.in_love());
+  }
+
+  #[test]
+  fn r441_sweet_berries_put_an_adult_fox_in_love() {
+    // [L3627] Sweet Berries take an adult fox into Love mode for 600
+    // ticks. Glow Berries are a gap (R441).
+    let foods = Content::get().mob(MobKind::Fox).breed_foods;
+    let berries = ItemKind::Food(FoodKind::SweetBerries);
+    let mut fox = sample(MobKind::Fox, 35);
+    assert!(fox.feed(berries, foods), "a fox takes sweet berries");
+    assert!(fox.in_love());
+    assert_eq!(fox.love_ticks, 600);
+  }
+
+  #[test]
+  fn r441_a_fox_does_not_take_wheat() {
+    // [L3627] Wheat is the cow's food, not a fox's.
+    let foods = Content::get().mob(MobKind::Fox).breed_foods;
+    let mut fox = sample(MobKind::Fox, 36);
+    assert!(!fox.feed(ItemKind::Wheat, foods), "wheat is no fox food");
+    assert!(!fox.in_love());
+  }
+
+  #[test]
+  fn r442_a_spider_eye_puts_an_adult_armadillo_in_love() {
+    // [L3631] A Spider Eye takes an adult armadillo into Love mode for
+    // 600 ticks (R442).
+    let foods = Content::get().mob(MobKind::Armadillo).breed_foods;
+    let eye = ItemKind::Food(FoodKind::SpiderEye);
+    let mut armadillo = sample(MobKind::Armadillo, 42);
+    assert!(
+      armadillo.feed(eye, foods),
+      "an armadillo takes a spider eye"
+    );
+    assert!(armadillo.in_love());
+    assert_eq!(armadillo.love_ticks, 600);
+  }
+
+  #[test]
+  fn r442_an_armadillo_does_not_take_wheat() {
+    // [L3631] The spider eye is the armadillo's food, not wheat.
+    let foods = Content::get().mob(MobKind::Armadillo).breed_foods;
+    let mut armadillo = sample(MobKind::Armadillo, 43);
+    assert!(!armadillo.feed(ItemKind::Wheat, foods), "wheat is no food");
+    assert!(!armadillo.in_love());
+  }
+
+  /// The six fields that R447 saves, in the order of the struct.
+  fn saved(mob: &Mob) -> (i32, i32, i32, bool, i32, bool) {
+    (
+      mob.love_ticks,
+      mob.breed_cooldown,
+      mob.growth,
+      mob.tamed,
+      mob.temper,
+      mob.saddled,
+    )
+  }
+
+  /// The bytes of `mob` as a `TAG_MOB_STATE` record holds them (R447).
+  fn state_bytes(mob: &Mob) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    mob.encode(&mut w);
+    mob.encode_state(&mut w);
+    w.into_bytes()
+  }
+
+  /// Reads the bytes of `state_bytes` back into a mob (R447).
+  fn read_state(bytes: &[u8]) -> Result<Mob, CodecError> {
+    let mut r = BinReader::new(bytes);
+    let mut mob = Mob::decode(&mut r)?.expect("a live kind");
+    mob.decode_state(&mut r)?;
+    r.finish()?;
+    Ok(mob)
+  }
+
+  #[test]
+  fn r447_the_state_round_trips_through_the_record() {
+    let mut horse = sample(MobKind::Horse, 40);
+    horse.love_ticks = 437;
+    horse.breed_cooldown = 4000;
+    horse.growth = -12_000;
+    horse.tamed = true;
+    horse.temper = 45;
+    horse.saddled = true;
+    let loaded = read_state(&state_bytes(&horse)).expect("decodes");
+    assert_eq!(saved(&loaded), saved(&horse));
+    assert_eq!(loaded.kind, MobKind::Horse);
+    assert_eq!(loaded.health, horse.health, "the base is unchanged");
+  }
+
+  #[test]
+  fn r447_each_field_round_trips_alone() {
+    let cases: [(MobKind, Setter); 6] = [
+      (MobKind::Cow, |m: &mut Mob| m.love_ticks = 600),
+      (MobKind::Cow, |m: &mut Mob| m.breed_cooldown = 6000),
+      (MobKind::Pig, |m: &mut Mob| m.growth = -24_000),
+      (MobKind::Wolf, |m: &mut Mob| m.tamed = true),
+      (MobKind::Horse, |m: &mut Mob| m.temper = 100),
+      (MobKind::Horse, |m: &mut Mob| m.saddled = true),
+    ];
+    for (index, (kind, set)) in cases.iter().enumerate() {
+      let mut mob = sample(*kind, 41 + index as u64);
+      let before = saved(&mob);
+      set(&mut mob);
+      assert_ne!(saved(&mob), before, "case {index} sets a field");
+      let loaded = read_state(&state_bytes(&mob)).expect("decodes");
+      assert_eq!(saved(&loaded), saved(&mob), "case {index}");
+    }
+  }
+
+  #[test]
+  fn r447_the_limits_of_the_fields_are_accepted() {
+    let mut horse = sample(MobKind::Horse, 47);
+    horse.love_ticks = LOVE_TICKS;
+    horse.breed_cooldown = BREED_COOLDOWN;
+    horse.growth = -BABY_TICKS;
+    horse.tamed = true;
+    horse.temper = HORSE_TEMPER_MAX;
+    horse.saddled = true;
+    let loaded = read_state(&state_bytes(&horse)).expect("decodes");
+    assert_eq!(saved(&loaded), saved(&horse));
+    let mut grown = sample(MobKind::Horse, 48);
+    grown.growth = 0;
+    let loaded = read_state(&state_bytes(&grown)).expect("decodes");
+    assert_eq!(saved(&loaded), saved(&grown));
+  }
+
+  #[test]
+  fn r447_a_value_outside_its_range_is_refused() {
+    // Each case is one field out of range, or a horse field on a cow.
+    let cases: [(&str, MobKind, Setter); 8] = [
+      ("love past 600", MobKind::Horse, |m: &mut Mob| {
+        m.love_ticks = LOVE_TICKS + 1
+      }),
+      ("love below 0", MobKind::Horse, |m: &mut Mob| {
+        m.love_ticks = -1
+      }),
+      ("cooldown past 6000", MobKind::Horse, |m: &mut Mob| {
+        m.breed_cooldown = BREED_COOLDOWN + 1
+      }),
+      ("growth above 0", MobKind::Horse, |m: &mut Mob| m.growth = 1),
+      ("growth below -24000", MobKind::Horse, |m: &mut Mob| {
+        m.growth = -BABY_TICKS - 1
+      }),
+      ("temper past 100", MobKind::Horse, |m: &mut Mob| {
+        m.temper = HORSE_TEMPER_MAX + 1
+      }),
+      ("temper on a cow", MobKind::Cow, |m: &mut Mob| m.temper = 5),
+      ("saddle on a cow", MobKind::Cow, |m: &mut Mob| {
+        m.saddled = true
+      }),
+    ];
+    for (label, kind, set) in cases {
+      let mut mob = sample(kind, 49);
+      set(&mut mob);
+      assert!(
+        read_state(&state_bytes(&mob)).is_err(),
+        "{label} is refused"
+      );
+    }
+  }
+
+  #[test]
+  fn r447_a_refused_state_changes_nothing() {
+    let mut source = sample(MobKind::Horse, 55);
+    source.love_ticks = 10;
+    source.temper = HORSE_TEMPER_MAX + 1;
+    let mut w = BinWriter::new();
+    source.encode_state(&mut w);
+    let bytes = w.into_bytes();
+    let mut target = sample(MobKind::Horse, 56);
+    let before = saved(&target);
+    let mut r = BinReader::new(&bytes);
+    assert!(target.decode_state(&mut r).is_err());
+    assert_eq!(saved(&target), before);
+  }
+
+  #[test]
+  fn r447_a_record_without_the_state_reads_the_defaults() {
+    // The `TAG_MOB` layout is `encode` alone, so every field is default.
+    let mut horse = sample(MobKind::Horse, 57);
+    horse.love_ticks = 300;
+    horse.breed_cooldown = 300;
+    horse.growth = -300;
+    horse.tamed = true;
+    horse.temper = 30;
+    horse.saddled = true;
+    let mut w = BinWriter::new();
+    horse.encode(&mut w);
+    let bytes = w.into_bytes();
+    let mut r = BinReader::new(&bytes);
+    let loaded = Mob::decode(&mut r)
+      .expect("decodes")
+      .expect("a live kind");
+    r.finish().expect("nothing follows the base");
+    assert_eq!(loaded.kind, MobKind::Horse);
+    assert_eq!(saved(&loaded), (0, 0, 0, false, 0, false));
+  }
+
+  #[test]
+  fn spec_10_9_2_invisibility_cuts_the_notice_range() {
+    // [L4927]: reduced detection range. APPROX: half of the follow range.
+    assert_eq!(notice_range(16.0, false, false), 16.0, "visible");
+    assert_eq!(notice_range(16.0, true, false), 8.0, "invisible");
+  }
+
+  #[test]
+  fn spec_3_2_a_sneaking_player_is_noticed_at_14_blocks() {
+    // The creeper's page gives 14 (Spec 3.2). APPROX: all four use 14.
+    assert_eq!(notice_range(16.0, false, true), 14.0, "sneaking");
+    assert_eq!(notice_range(35.0, false, true), 14.0, "a zombie");
+    assert_eq!(notice_range(16.0, true, true), 7.0, "both");
+    assert_eq!(notice_range(10.0, false, true), 10.0, "a short range");
+  }
+
+  /// Writes stone at `pos` of a loaded test world.
+  fn put(world: &mut World, pos: (i32, i32, i32), s: BlockStateId) {
+    let (x, y, z) = pos;
+    world
+      .set_block(BlockPos::new(x, y, z), s, SetBlockFlags::DEFAULT)
+      .expect("a loaded block takes stone");
+  }
+
+  /// A loaded chunk at the origin with a stone floor at y 62. When
+  /// `wall` is set, stone also fills x 5 from y 63 to y 65 across the
+  /// chunk (APPROX: the line-of-sight test world, R102).
+  fn room(wall: bool) -> World {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let chunk =
+      Chunk::new(ChunkPos::new(0, 0), DimensionHeights::OVERWORLD);
+    world.insert_chunk(chunk);
+    let rock = BlockKind::Rock(RockKind::Stone);
+    let stone = content.blocks.default_state(rock);
+    for z in 0..CHUNK_WIDTH {
+      for x in 0..CHUNK_WIDTH {
+        put(&mut world, (x, 62, z), stone);
+      }
+    }
+    if wall {
+      for z in 0..CHUNK_WIDTH {
+        for y in 63..66 {
+          put(&mut world, (5, y, z), stone);
+        }
+      }
+    }
+    world.finish_chunk(ChunkPos::new(0, 0));
+    world
+  }
+
+  /// Whether a `kind` mob at x 1.5 notices the player at x 10.5 in
+  /// `world`, 9 blocks off (APPROX: the wall of `room` may stand between).
+  fn notices_across(kind: MobKind, world: &mut World) -> bool {
+    let content = Content::get();
+    let mut player = Player::new(
+      Vec3::new(10.5, 63.0, 8.5),
+      GameMode::Survival,
+      content,
+    );
+    let mut rng = Rng::new(12);
+    let mob = sample(kind, 12);
+    let body = body_of(kind, Vec3::new(1.5, 63.0, 8.5), content);
+    let ctx = MobTickContext {
+      world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    let dist = gap(&body, &ctx).length();
+    mob.notices(&body, &ctx, content.mob(kind), dist)
+  }
+
+  /// Arrows a skeleton shoots over a shot cycle and a draw, 60 ticks, with
+  /// the player at x 10.5 and the skeleton at x 1.5 (APPROX: R102). The
+  /// first arrow comes on tick 21 (Spec 6.3). The skeleton stands still
+  /// while it roams, so it stays in the chunk.
+  fn skeleton_shots(world: &mut World) -> u32 {
+    let content = Content::get();
+    let mut player = Player::new(
+      Vec3::new(10.5, 63.0, 8.5),
+      GameMode::Survival,
+      content,
+    );
+    let mut rng = Rng::new(13);
+    let mut body = body_of(
+      MobKind::Skeleton,
+      Vec3::new(1.5, 63.0, 8.5),
+      content,
+    );
+    let mut skeleton = sample(MobKind::Skeleton, 13);
+    skeleton.brain = MobBrain::Idle { cooldown: 1000 };
+    let mut shots = 0;
+    for _ in 0..DRAW_TICKS + SHOT_INTERVAL {
+      let mut ctx = MobTickContext {
+        world: &mut *world,
+        player: &mut player,
+        ticking: &[],
+        live: &[],
+        rng: &mut rng,
+      };
+      skeleton.tick(EntityId(1), &mut body, &mut ctx, None);
+      if skeleton.take_arrow().is_some() {
+        shots += 1;
+      }
+    }
+    shots
+  }
+
+  /// The brain of a zombie that hunts the player after one tick in
+  /// `world`, with the player at x 10.5 and the zombie at x 1.5 (APPROX:
+  /// R102).
+  fn hunt_brain_after_a_tick(world: &mut World) -> MobBrain {
+    let content = Content::get();
+    let mut player = Player::new(
+      Vec3::new(10.5, 63.0, 8.5),
+      GameMode::Survival,
+      content,
+    );
+    let mut rng = Rng::new(14);
+    let mut body = body_of(
+      MobKind::Zombie,
+      Vec3::new(1.5, 63.0, 8.5),
+      content,
+    );
+    let mut zombie = sample(MobKind::Zombie, 14);
+    zombie.brain = MobBrain::Hunt {
+      target: EntityId::PLAYER,
+    };
+    let mut ctx = MobTickContext {
+      world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    zombie.tick(EntityId(1), &mut body, &mut ctx, None);
+    zombie.brain
+  }
+
+  #[test]
+  fn issue_mob_does_not_notice_through_a_wall() {
+    // APPROX: the user asked for no wall hacks (R102).
+    assert!(notices_across(MobKind::Zombie, &mut room(false)));
+    assert!(!notices_across(MobKind::Zombie, &mut room(true)));
+    assert!(!notices_across(MobKind::Skeleton, &mut room(true)));
+  }
+
+  #[test]
+  fn issue_skeleton_does_not_shoot_through_a_wall() {
+    // APPROX: the user asked for no wall hacks (R102).
+    assert!(skeleton_shots(&mut room(false)) >= 1);
+    assert_eq!(skeleton_shots(&mut room(true)), 0);
+  }
+
+  #[test]
+  fn issue_mob_loses_the_player_behind_a_wall() {
+    // APPROX: a hunting mob that loses sight roams again (R102).
+    let open = hunt_brain_after_a_tick(&mut room(false));
+    assert_eq!(
+      open,
+      MobBrain::Hunt {
+        target: EntityId::PLAYER
+      }
+    );
+    let walled = hunt_brain_after_a_tick(&mut room(true));
+    assert!(!matches!(walled, MobBrain::Hunt { .. }));
+  }
+
+  /// The skeleton's feet in the test room, and the player's 9 blocks east.
+  const SKELETON_AT: Vec3 = Vec3::new(1.5, 63.0, 8.5);
+  const PLAYER_AT: Vec3 = Vec3::new(10.5, 63.0, 8.5);
+
+  /// The arrows a skeleton shoots over `ticks` ticks in `world`, as (tick,
+  /// velocity, damage). Tick 1 is the first tick of hunting. The player's
+  /// feet are at `player_at(tick)`. APPROX: both bodies are put back
+  /// between ticks, so the distance holds and a strafing skeleton stays in
+  /// the test chunk.
+  fn shots_over(
+    world: &mut World,
+    feet: Vec3,
+    player_at: &dyn Fn(u32) -> Vec3,
+    ticks: u32,
+  ) -> Vec<(u32, Vec3, u8)> {
+    let content = Content::get();
+    let mut player = Player::new(player_at(1), GameMode::Survival, content);
+    let mut rng = Rng::new(21);
+    let mut body = body_of(MobKind::Skeleton, feet, content);
+    let mut skeleton = sample(MobKind::Skeleton, 21);
+    skeleton.brain = MobBrain::Idle { cooldown: 1000 };
+    let mut shots = Vec::new();
+    for tick in 1..=ticks {
+      player.body.pos = player_at(tick);
+      body.pos = feet;
+      body.velocity = Vec3::ZERO;
+      let mut ctx = MobTickContext {
+        world: &mut *world,
+        player: &mut player,
+        ticking: &[],
+        live: &[],
+        rng: &mut rng,
+      };
+      skeleton.tick(EntityId(1), &mut body, &mut ctx, None);
+      if let Some((_, velocity, damage)) = skeleton.take_arrow() {
+        shots.push((tick, velocity, damage));
+      }
+    }
+    shots
+  }
+
+  #[test]
+  fn spec_6_3_no_arrow_in_the_first_19_ticks_after_noticing() {
+    let mut world = room(false);
+    let shots = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 40);
+    // Noticed on tick 1, the draw ends on tick 21: 20 ticks after it.
+    assert_eq!(shots.first().map(|shot| shot.0), Some(21));
+  }
+
+  #[test]
+  fn spec_6_3_on_normal_arrows_are_40_ticks_apart() {
+    let mut world = room(false);
+    let shots = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 200);
+    assert_eq!(shots.len(), 5, "ticks 21, 61, 101, 141 and 181");
+    for pair in shots.windows(2) {
+      assert_eq!(pair[1].0 - pair[0].0, 40);
+    }
+  }
+
+  #[test]
+  fn spec_6_3_on_hard_arrows_are_20_ticks_apart() {
+    let mut world = room(false);
+    world.difficulty = Difficulty::Hard;
+    let shots = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 200);
+    assert_eq!(shots.len(), 9, "ticks 21, 41, ..., 181");
+    for pair in shots.windows(2) {
+      assert_eq!(pair[1].0 - pair[0].0, 20);
+    }
+  }
+
+  #[test]
+  fn spec_6_3_no_arrow_from_15_5_blocks_but_the_skeleton_hunts() {
+    // The diagonal keeps both feet in the one test chunk (APPROX). The
+    // skeleton is put back at its feet each tick, so the target stays at
+    // 15.5 blocks for all 19 ticks, and the walk shows in the position
+    // that the tick leaves.
+    let mut world = room(false);
+    let content = Content::get();
+    let feet = Vec3::new(0.5, 63.0, 0.5);
+    let offset = 15.5 / 2f64.sqrt();
+    let far = Vec3::new(0.5 + offset, 63.0, 0.5 + offset);
+    let mut player = Player::new(far, GameMode::Survival, content);
+    let mut body = body_of(MobKind::Skeleton, feet, content);
+    let mut skeleton = sample(MobKind::Skeleton, 22);
+    skeleton.brain = MobBrain::Idle { cooldown: 1000 };
+    let mut rng = Rng::new(22);
+    for _ in 0..19 {
+      body.pos = feet;
+      body.velocity = Vec3::ZERO;
+      let mut ctx = MobTickContext {
+        world: &mut world,
+        player: &mut player,
+        ticking: &[],
+        live: &[],
+        rng: &mut rng,
+      };
+      skeleton.tick(EntityId(1), &mut body, &mut ctx, None);
+      assert!(skeleton.take_arrow().is_none(), "no arrow at 15.5 blocks");
+      assert!(body.pos.x > feet.x, "it walks toward the player");
+    }
+    assert_eq!(
+      skeleton.brain,
+      MobBrain::Hunt {
+        target: EntityId::PLAYER
+      },
+      "it still hunts"
+    );
+  }
+
+  #[test]
+  fn spec_6_3_a_draw_cancelled_by_range_starts_again_from_zero() {
+    // Drawn for 10 ticks at 9 blocks, then 1 tick at 15.5, then at 9
+    // again. The draw restarts on tick 12, its 20th draw tick is tick 31,
+    // and the arrow comes on tick 32 (APPROX: the diagonal of
+    // `no_arrow_from_15_5_blocks`).
+    let mut world = room(false);
+    let feet = Vec3::new(0.5, 63.0, 0.5);
+    let offset = 15.5 / 2f64.sqrt();
+    let far = Vec3::new(0.5 + offset, 63.0, 0.5 + offset);
+    let near = Vec3::new(9.5, 63.0, 0.5);
+    let plan = |tick: u32| if tick == 11 { far } else { near };
+    let shots = shots_over(&mut world, feet, &plan, 60);
+    assert_eq!(shots.first().map(|shot| shot.0), Some(32));
+  }
+
+  #[test]
+  fn spec_6_3_the_aimed_arrow_rises_at_10_blocks() {
+    // Hard has the narrowest scatter, so the rise holds on every shot.
+    let mut world = room(false);
+    world.difficulty = Difficulty::Hard;
+    let player = Vec3::new(11.5, 63.0, 8.5);
+    let shots = shots_over(&mut world, SKELETON_AT, &|_| player, 200);
+    assert!(!shots.is_empty());
+    for (_, velocity, _) in &shots {
+      assert!(velocity.y > 0.0, "the arrow rises: {velocity:?}");
+      assert!((velocity.length() - ARROW_SPEED).abs() < 1e-9);
+    }
+  }
+
+  #[test]
+  fn spec_6_3_the_aim_rises_by_the_drop_of_the_flight() {
+    let east = Vec3::new(10.0, 0.0, 0.0);
+    let straight =
+      aim_direction(Vec3::ZERO, east, 1.6, 0.0).expect("a distance");
+    assert!((straight.x - 1.0).abs() < 1e-12);
+    assert!(straight.y.abs() < 1e-12);
+    // The flight takes 10 / 1.6 ticks and falls 0.5 * g * t * t.
+    let t: f64 = 10.0 / 1.6;
+    let drop: f64 = 0.5 * 0.05 * t * t;
+    let raised =
+      aim_direction(Vec3::ZERO, east, 1.6, 0.05).expect("a distance");
+    let angle = raised.y.atan2(raised.x);
+    assert!((angle - (drop / 10.0).atan()).abs() < 1e-12);
+    assert!(aim_direction(Vec3::ZERO, Vec3::ZERO, 1.6, 0.05).is_none());
+  }
+
+  #[test]
+  fn spec_6_3_the_scatter_stays_inside_its_cone() {
+    let mut rng = Rng::new(31);
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let limit = 4.0f64.to_radians().cos();
+    let mut spread = false;
+    for _ in 0..2000 {
+      let dir = scatter(axis, 4.0, &mut rng);
+      assert!((dir.length() - 1.0).abs() < 1e-9, "a unit direction");
+      let cos = dir.dot(axis);
+      assert!(cos >= limit - 1e-12, "inside the cone: {cos}");
+      spread |= cos < 1.0 - 1e-6;
+    }
+    assert!(spread, "the scatter moves the aim");
+  }
+
+  #[test]
+  fn spec_6_3_arrow_damage_stays_in_the_range_of_each_difficulty() {
+    let cases = [
+      (Difficulty::Easy, 2, 4),
+      (Difficulty::Normal, 3, 5),
+      (Difficulty::Hard, 4, 8),
+    ];
+    for (difficulty, lo, hi) in cases {
+      let mut world = room(false);
+      world.difficulty = difficulty;
+      let shots = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 4000);
+      assert!(shots.len() >= 90, "{difficulty:?} shoots often enough");
+      for (_, _, damage) in &shots {
+        let points = i32::from(*damage);
+        assert!((lo..=hi).contains(&points), "{difficulty:?}: {points}");
+      }
+      for points in lo..=hi {
+        let rolled = shots.iter().any(|s| i32::from(s.2) == points);
+        assert!(rolled, "{difficulty:?} rolls {points} over many shots");
+      }
+    }
+  }
+
+  /// Whether a `kind` mob at x 1.5 notices a player `dist` blocks east of
+  /// it in `world`, the player sneaking when `sneaking` is set (APPROX: no
+  /// wall stands between them).
+  fn notices_at(
+    world: &mut World,
+    kind: MobKind,
+    dist: f64,
+    sneaking: bool,
+  ) -> bool {
+    let content = Content::get();
+    let feet = Vec3::new(1.5, 63.0, 8.5);
+    let at = Vec3::new(1.5 + dist, 63.0, 8.5);
+    let mut player = Player::new(at, GameMode::Survival, content);
+    player.sneaking = sneaking;
+    let mut rng = Rng::new(15);
+    let mob = sample(kind, 15);
+    let body = body_of(kind, feet, content);
+    let ctx = MobTickContext {
+      world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    let dist = gap(&body, &ctx).length();
+    mob.notices(&body, &ctx, content.mob(kind), dist)
+  }
+
+  #[test]
+  fn spec_3_2_a_sneaking_player_is_noticed_at_13_9_and_not_at_14_1() {
+    let mut world = room(false);
+    for kind in [MobKind::Zombie, MobKind::Skeleton, MobKind::Creeper] {
+      assert!(notices_at(&mut world, kind, 13.9, true), "{kind:?}");
+      assert!(!notices_at(&mut world, kind, 14.1, true), "{kind:?}");
+      assert!(notices_at(&mut world, kind, 14.1, false), "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn spec_2_on_peaceful_no_mob_takes_a_target() {
+    let mut world = room(false);
+    assert!(notices_at(&mut world, MobKind::Zombie, 5.0, false));
+    world.difficulty = Difficulty::Peaceful;
+    for kind in [MobKind::Zombie, MobKind::Skeleton, MobKind::Creeper] {
+      assert!(!notices_at(&mut world, kind, 5.0, false), "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn spec_6_3_a_draw_is_not_saved() {
+    let mut drawn = sample(MobKind::Skeleton, 50);
+    drawn.draw_ticks = 7;
+    let fresh = sample(MobKind::Skeleton, 50);
+    assert_eq!(state_bytes(&drawn), state_bytes(&fresh), "no draw bytes");
+    let loaded = read_state(&state_bytes(&drawn)).expect("decodes");
+    assert_eq!(loaded.draw_ticks, 0, "a loaded skeleton draws from zero");
+  }
+
+  #[test]
+  fn spec_5_1_one_zombie_in_twenty_is_a_baby() {
+    let babies = (0..2_000)
+      .filter(|&seed| sample(MobKind::Zombie, seed).is_baby())
+      .count();
+    assert!((60..=140).contains(&babies), "{babies} babies in 2000");
+  }
+
+  #[test]
+  fn spec_5_1_only_a_zombie_rolls_a_baby() {
+    for seed in 0..200 {
+      assert!(!sample(MobKind::Pig, seed).is_baby());
+      assert!(!sample(MobKind::Skeleton, seed).is_baby());
+    }
+  }
+
+  #[test]
+  fn spec_5_1_a_baby_zombie_is_0_3_by_0_975_and_an_adult_0_6_by_1_95() {
+    let def = Content::get().mob(MobKind::Zombie);
+    let baby = Mob::body_params(def, true);
+    assert!((baby.width - 0.3).abs() < 1e-9);
+    assert!((baby.height - 0.975).abs() < 1e-9);
+    assert!((baby.eye_height - 0.875).abs() < 1e-9);
+    let adult = Mob::body_params(def, false);
+    assert!((adult.width - 0.6).abs() < 1e-9);
+    assert!((adult.height - 1.95).abs() < 1e-9);
+  }
+
+  #[test]
+  fn spec_5_1_a_baby_zombie_keeps_20_health() {
+    let baby = baby_zombie();
+    assert_eq!(baby.max_health(), 20.0);
+  }
+
+  #[test]
+  fn spec_5_1_a_zombie_baby_gives_12_experience_and_an_adult_5() {
+    let content = Content::get();
+    let mut rng = Rng::new(12);
+    let baby = baby_zombie();
+    let adult = adult_zombie(12);
+    assert_eq!(baby.experience(kill(true, false), content, &mut rng), 12);
+    assert_eq!(adult.experience(kill(true, false), content, &mut rng), 5);
+    assert_eq!(baby.experience(kill(false, false), content, &mut rng), 0);
+  }
+
+  #[test]
+  fn spec_5_1_a_zombie_baby_never_grows_up() {
+    let mut baby = baby_zombie();
+    let age = baby.growth;
+    for _ in 0..(2 * BABY_TICKS) {
+      baby.tick_breeding();
+    }
+    assert_eq!(baby.growth, age);
+    assert!(baby.is_baby());
+  }
+
+  #[test]
+  fn spec_5_1_a_zombie_baby_walks_faster_than_an_adult() {
+    let def = Content::get().mob(MobKind::Zombie);
+    let baby = baby_zombie();
+    let adult = adult_zombie(3);
+    let fast = def.movement_speed * ZOMBIE_BABY_SPEED;
+    assert!((baby.speed(def) - fast).abs() < 1e-9);
+    assert!((adult.speed(def) - def.movement_speed).abs() < 1e-9);
+  }
+
+  /// The health that a zombie's hit of 3 takes off a player on
+  /// `difficulty`, through the player's hurt path (Spec 3.4, 5.3).
+  fn zombie_hit_on(difficulty: Difficulty) -> f32 {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    world.difficulty = difficulty;
+    let mut player =
+      Player::new(Vec3::new(1.5, 0.0, 0.5), GameMode::Survival, content);
+    let mut rng = Rng::new(3);
+    let mut zombie = adult_zombie(3);
+    let feet = Vec3::new(0.5, 0.0, 0.5);
+    let mut body = body_of(MobKind::Zombie, feet, content);
+    let before = player.health;
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    zombie.tick(EntityId(1), &mut body, &mut ctx, None);
+    before - player.health
+  }
+
+  #[test]
+  fn spec_3_4_a_zombie_hit_of_3_reads_2_5_on_easy_and_4_5_on_hard() {
+    assert!((zombie_hit_on(Difficulty::Easy) - 2.5).abs() < 1e-6);
+    assert!((zombie_hit_on(Difficulty::Normal) - 3.0).abs() < 1e-6);
+    assert!((zombie_hit_on(Difficulty::Hard) - 4.5).abs() < 1e-6);
+  }
+
+  #[test]
+  fn spec_3_5_a_zombie_takes_no_poison_and_no_regeneration() {
+    let mut zombie = adult_zombie(6);
+    zombie.health = 10.0;
+    zombie.effects.add(timed(Effect::Poison));
+    zombie.effects.add(timed(Effect::Regeneration));
+    for _ in 0..200 {
+      zombie.tick_effects(true);
+    }
+    assert!(zombie.take_harm().is_empty(), "no poison on the undead");
+    assert_eq!(zombie.health, 10.0, "no regeneration on the undead");
+  }
+
+  #[test]
+  fn spec_3_5_a_living_pig_takes_poison_and_regeneration() {
+    let mut pig = sample(MobKind::Pig, 6);
+    pig.health = 5.0;
+    pig.effects.add(timed(Effect::Poison));
+    pig.effects.add(timed(Effect::Regeneration));
+    for _ in 0..200 {
+      pig.tick_effects(false);
+    }
+    assert!(!pig.take_harm().is_empty(), "poison hurts the living");
+    assert!(pig.health > 5.0, "regeneration heals the living");
+  }
+
+  #[test]
+  fn spec_5_7_a_player_kill_can_drop_an_iron_ingot_carrot_or_potato() {
+    let content = Content::get();
+    let zombie = adult_zombie(57);
+    let mut rng = Rng::new(57);
+    let iron = content.items.id(ItemKind::IronIngot);
+    let carrot = content.items.id(ItemKind::Food(FoodKind::Carrot));
+    let potato = content.items.id(ItemKind::Food(FoodKind::Potato));
+    let (mut iron_n, mut carrot_n, mut potato_n) = (0, 0, 0);
+    for _ in 0..20_000 {
+      for stack in zombie.loot(kill(true, false), content, &mut rng) {
+        if stack.item == iron {
+          iron_n += 1;
+        } else if stack.item == carrot {
+          carrot_n += 1;
+        } else if stack.item == potato {
+          potato_n += 1;
+        }
+      }
+    }
+    let counts = [
+      ("iron", iron_n),
+      ("carrot", carrot_n),
+      ("potato", potato_n),
+    ];
+    for (name, n) in counts {
+      assert!((100..=240).contains(&n), "{name} dropped {n} in 20000");
+    }
+  }
+
+  #[test]
+  fn spec_3_6_without_a_player_only_rotten_flesh_drops() {
+    let content = Content::get();
+    let zombie = adult_zombie(36);
+    let mut rng = Rng::new(36);
+    let rotten = content.items.id(ItemKind::Food(FoodKind::RottenFlesh));
+    let mut drops = 0;
+    for _ in 0..5_000 {
+      for stack in zombie.loot(kill(false, false), content, &mut rng) {
+        assert_eq!(stack.item, rotten, "only rotten flesh without a player");
+        assert!(stack.count <= 2, "rotten flesh is 0 to 2");
+        drops += 1;
+      }
+    }
+    assert!(drops > 0, "rotten flesh falls to any killer");
+  }
+
+  /// The number of reinforcement calls in `trials` hits by the player on
+  /// fresh adult zombies, under `difficulty` (Spec 5.6).
+  fn calls_in(trials: u64, difficulty: Difficulty) -> u32 {
+    let content = Content::get();
+    let src =
+      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
+    let mut rng = Rng::new(56);
+    let mut calls = 0;
+    for seed in 0..trials {
+      let mut zombie = adult_zombie(seed);
+      zombie.hurt(&src, 1.0, content);
+      if zombie.take_reinforcement(difficulty, &mut rng) {
+        calls += 1;
+      }
+    }
+    calls
+  }
+
+  #[test]
+  fn spec_5_6_on_hard_about_one_hit_in_twenty_calls_a_reinforcement() {
+    let calls = calls_in(4_000, Difficulty::Hard);
+    assert!((120..=280).contains(&calls), "{calls} calls in 4000 hits");
+  }
+
+  #[test]
+  fn spec_5_6_easy_and_normal_never_call_a_reinforcement() {
+    assert_eq!(calls_in(1_000, Difficulty::Normal), 0);
+    assert_eq!(calls_in(1_000, Difficulty::Easy), 0);
+  }
+
+  #[test]
+  fn spec_5_6_only_a_zombie_hit_by_the_player_calls_and_once() {
+    let content = Content::get();
+    let mut rng = Rng::new(57);
+    let player_hit =
+      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
+    let fire = DamageSource::new(DamageType::OnFire);
+    let mut pig = sample(MobKind::Pig, 57);
+    pig.hurt(&player_hit, 1.0, content);
+    assert!(!pig.take_reinforcement(Difficulty::Hard, &mut rng));
+    let mut burnt = adult_zombie(57);
+    burnt.hurt(&fire, 1.0, content);
+    assert!(!burnt.take_reinforcement(Difficulty::Hard, &mut rng));
+    let mut zombie = adult_zombie(58);
+    zombie.hurt(&player_hit, 1.0, content);
+    zombie.take_reinforcement(Difficulty::Hard, &mut rng);
+    assert!(!zombie.take_reinforcement(Difficulty::Hard, &mut rng));
+  }
+
+  /// Ticks `zombie` once at (8.5, 64, 8.5) of `world`, with the player far
+  /// off, and returns the burn counter that it leaves (Spec 5.4).
+  fn burn_after_a_tick(
+    zombie: &mut Mob,
+    world: &mut World,
+    in_water: bool,
+  ) -> i32 {
+    let content = Content::get();
+    let far = Vec3::new(200.5, 64.0, 200.5);
+    let mut player = Player::new(far, GameMode::Survival, content);
+    let mut rng = Rng::new(54);
+    let feet = Vec3::new(8.5, 64.0, 8.5);
+    let mut body = body_of(zombie.kind, feet, content);
+    body.in_water = in_water;
+    let mut ctx = MobTickContext {
+      world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    zombie.tick(EntityId(1), &mut body, &mut ctx, None);
+    body.fire_ticks
+  }
+
+  #[test]
+  fn spec_5_4_a_zombie_burns_in_daylight_under_open_sky() {
+    let mut world = floor_world(Biome::Plains, BlockKind::GrassBlock, false);
+    world.clock.set(6_000);
+    let mut zombie = adult_zombie(54);
+    assert!(burn_after_a_tick(&mut zombie, &mut world, false) > 0);
+  }
+
+  #[test]
+  fn spec_5_4_a_zombie_baby_burns_like_an_adult() {
+    let mut world = floor_world(Biome::Plains, BlockKind::GrassBlock, false);
+    world.clock.set(6_000);
+    let mut baby = baby_zombie();
+    assert!(burn_after_a_tick(&mut baby, &mut world, false) > 0);
+  }
+
+  #[test]
+  fn spec_5_4_a_zombie_does_not_burn_at_night() {
+    let mut world = floor_world(Biome::Plains, BlockKind::GrassBlock, false);
+    world.clock.set(18_000);
+    let mut zombie = adult_zombie(54);
+    assert_eq!(burn_after_a_tick(&mut zombie, &mut world, false), 0);
+  }
+
+  #[test]
+  fn spec_5_4_a_zombie_under_a_roof_does_not_burn() {
+    let mut world = sealed_world(BlockKind::GrassBlock);
+    world.clock.set(6_000);
+    let mut zombie = adult_zombie(54);
+    assert_eq!(burn_after_a_tick(&mut zombie, &mut world, false), 0);
+  }
+
+  #[test]
+  fn spec_5_4_a_zombie_in_water_does_not_burn() {
+    let mut world = floor_world(Biome::Plains, BlockKind::GrassBlock, false);
+    world.clock.set(6_000);
+    let mut zombie = adult_zombie(54);
+    assert_eq!(burn_after_a_tick(&mut zombie, &mut world, true), 0);
+  }
+
+  /// One blow of `kind` at a survival player on `difficulty`, as the points
+  /// it took and whether the player is withered (four-creatures spec 3.4,
+  /// 8.3). The player stands in reach, with no armour.
+  fn blow_of(kind: MobKind, difficulty: Difficulty) -> (f32, bool) {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    world.difficulty = difficulty;
+    let mut player =
+      Player::new(Vec3::new(1.5, 0.0, 0.5), GameMode::Survival, content);
+    let mut rng = Rng::new(3);
+    let mut mob = sample(kind, 3);
+    let feet = Vec3::new(0.5, 0.0, 0.5);
+    let mut body = body_of(kind, feet, content);
+    let before = player.health;
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    mob.tick(EntityId(1), &mut body, &mut ctx, None);
+    (before - player.health, player.is_withered())
+  }
+
+  #[test]
+  fn four_creatures_a_wither_blow_is_8_on_normal_5_easy_12_hard() {
+    let hit = |difficulty: Difficulty| {
+      blow_of(MobKind::WitherSkeleton, difficulty).0
+    };
+    assert!((hit(Difficulty::Normal) - 8.0).abs() < 1e-6);
+    assert!((hit(Difficulty::Easy) - 5.0).abs() < 1e-6);
+    assert!((hit(Difficulty::Hard) - 12.0).abs() < 1e-6);
+  }
+
+  #[test]
+  fn four_creatures_a_wither_blow_withers_and_a_zombie_blow_does_not() {
+    let (_, wither) = blow_of(MobKind::WitherSkeleton, Difficulty::Normal);
+    let (_, zombie) = blow_of(MobKind::Zombie, Difficulty::Normal);
+    assert!(wither, "a blow withers the player (section 8.3)");
+    assert!(!zombie, "a zombie blow does not wither");
+  }
+
+  #[test]
+  fn four_creatures_a_wither_skeleton_walks_faster_only_while_hunting() {
+    let content = Content::get();
+    let def = content.mob(MobKind::WitherSkeleton);
+    let mut wither = sample(MobKind::WitherSkeleton, 4);
+    assert_eq!(wither.speed(def), 0.25, "at rest (section 8.1)");
+    wither.brain = MobBrain::Hunt {
+      target: EntityId::PLAYER,
+    };
+    assert_eq!(wither.speed(def), 0.3125, "while it hunts (section 8.1)");
+  }
+
+  #[test]
+  fn four_creatures_a_wither_skeleton_does_not_burn_in_daylight() {
+    let mut world = floor_world(Biome::Plains, BlockKind::GrassBlock, false);
+    world.clock.set(6_000);
+    let mut zombie = adult_zombie(54);
+    assert!(burn_after_a_tick(&mut zombie, &mut world, false) > 0);
+    let mut wither = sample(MobKind::WitherSkeleton, 54);
+    assert_eq!(burn_after_a_tick(&mut wither, &mut world, false), 0);
+  }
+
+  /// One tick of a mob of `kind` that lava has just set alight, with the
+  /// player far off. Returns the burn counter it leaves and the harm it
+  /// takes (four-creatures spec 8.4).
+  fn lava_tick(kind: MobKind) -> (i32, Vec<(DamageType, f32)>) {
+    let content = Content::get();
+    // A floor, so that the body lands and takes no fall damage.
+    let mut world = floor_world(Biome::Plains, BlockKind::GrassBlock, false);
+    let far = Vec3::new(200.5, 64.0, 200.5);
+    let mut player = Player::new(far, GameMode::Survival, content);
+    let mut rng = Rng::new(5);
+    let mut mob = sample(kind, 5);
+    let feet = Vec3::new(8.5, 64.0, 8.5);
+    let mut body = body_of(kind, feet, content);
+    body.in_lava = true;
+    // The burn that lava sets on entry (L1909).
+    body.fire_ticks = 300;
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    mob.tick(EntityId(1), &mut body, &mut ctx, None);
+    (body.fire_ticks, mob.take_harm())
+  }
+
+  #[test]
+  fn four_creatures_lava_sets_no_burn_on_a_wither_skeleton() {
+    let (burn, harm) = lava_tick(MobKind::WitherSkeleton);
+    assert_eq!(burn, 0, "no burn counter runs");
+    assert!(harm.is_empty(), "no burning harm");
+    let (_, zombie_harm) = lava_tick(MobKind::Zombie);
+    assert!(!zombie_harm.is_empty(), "lava burns a zombie");
+  }
+
+  #[test]
+  fn four_creatures_a_fire_or_lava_hit_does_not_hurt_a_wither_skeleton() {
+    let content = Content::get();
+    let mut wither = sample(MobKind::WitherSkeleton, 6);
+    for kind in [DamageType::Lava, DamageType::InFire, DamageType::OnFire] {
+      let src = DamageSource::new(kind);
+      assert!(wither.hurt(&src, 4.0, content).is_none(), "{kind:?}");
+    }
+    assert_eq!(wither.health, 20.0, "fire and lava do nothing to it");
+    let mut zombie = sample(MobKind::Zombie, 6);
+    let lava = DamageSource::new(DamageType::Lava);
+    assert!(zombie.hurt(&lava, 4.0, content).is_some(), "a zombie burns");
+  }
+
+  #[test]
+  fn four_creatures_the_wither_skeleton_is_undead() {
+    let content = Content::get();
+    assert!(content.mob(MobKind::WitherSkeleton).undead, "section 3.5");
+    let mut wither = sample(MobKind::WitherSkeleton, 7);
+    wither.health = 10.0;
+    wither.effects.add(timed(Effect::Poison));
+    wither.effects.add(timed(Effect::Regeneration));
+    for _ in 0..200 {
+      wither.tick_effects(true);
+    }
+    assert!(wither.take_harm().is_empty(), "no poison on the undead");
+    assert_eq!(wither.health, 10.0, "no regeneration on the undead");
+  }
+
+  #[test]
+  fn four_creatures_a_wither_skeleton_drops_coal_a_third_of_the_time() {
+    // Section 8.5: coal 0 or 1 on average 1 time in 3; bone 0 to 2.
+    let content = Content::get();
+    let coal = content.items.id(ItemKind::Coal);
+    let bone = content.items.id(ItemKind::Bone);
+    let mut coal_total = 0_u32;
+    let mut bone_total = 0_u32;
+    for seed in 0..600 {
+      let wither = sample(MobKind::WitherSkeleton, seed);
+      let mut rng = Rng::new(seed);
+      for stack in wither.loot(kill(false, false), content, &mut rng) {
+        if stack.item == coal {
+          assert!(stack.count <= 1, "coal is 0 or 1");
+          coal_total += u32::from(stack.count);
+        } else if stack.item == bone {
+          assert!(stack.count <= 2, "bone is 0 to 2");
+          bone_total += u32::from(stack.count);
+        }
+      }
+    }
+    assert!((160..=240).contains(&coal_total), "{coal_total} in 600");
+    assert!(bone_total > 0, "bone falls");
   }
 }

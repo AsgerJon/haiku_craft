@@ -88,8 +88,10 @@ fn paint_prim(
       hint,
       focused,
       cursor,
+      selection,
     } => {
-      gui.text_field(tuple(*rect), text, hint, *focused, *cursor);
+      let field = tuple(*rect);
+      gui.text_field(field, text, hint, *focused, *cursor, *selection);
     }
     UiPrim::ListRow {
       rect,

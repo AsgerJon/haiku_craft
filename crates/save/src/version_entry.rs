@@ -90,7 +90,7 @@ mod tests {
     assert_eq!(row.id, "26.3");
     assert_eq!(row.series, "main");
     assert!(row.stable);
-    assert_eq!(row.data_version, 5023);
+    assert_eq!(row.data_version, 5024);
   }
 
   #[test]

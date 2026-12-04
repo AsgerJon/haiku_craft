@@ -31,7 +31,7 @@ Supporting data for rows other crates own (labels from coverage):
 | 1.10.1 | MUST | `WorldSeed::from_text` | haiku_game |
 | 2.2 | MUST (APPROX) | `GradientNoise`, `OctaveNoise` | haiku_gen |
 | 2.8.1 | MUST | `Rng::triangular` (inclusive, peaks at the midpoint) | haiku_gen |
-| 11.1 | MUST | `VersionInfo::CURRENT` (26.3, main, stable, 5023) | haiku_save, haiku_game |
+| 11.1 | MUST | `VersionInfo::CURRENT` (26.3, main, stable, 5024) | haiku_save, haiku_game |
 | 11.2.2 | MUST | `TICKS_PER_SECOND`, `TICK_MILLIS`, `TICKS_PER_MINUTE` | haiku_game |
 | 12.8.3 | MUST | `GLYPH_ADVANCE`, `text_width` | haiku_render |
 

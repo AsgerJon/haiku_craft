@@ -34,9 +34,11 @@ pub enum BlockTag {
   NeedsDiamondTool,
   /// Swords mine these at 1.5 (L1784)(L2485).
   SwordEfficient,
-  /// Shears mine these at 5: wool and carpets (L1784)(L2446)
-  /// (leaves, at 15, use `Leaves`).
+  /// Shears mine these at 5: wool, carpets, wool slabs, and wool stairs
+  /// (L1784)(L2446) (leaves, at 15, use `Leaves`).
   ShearsEfficient,
+  /// Shears mine these at 2: Vine and Glow Lichen (L1784)(L2446).
+  ShearsMinor,
   /// Derived: rows with the `REPLACEABLE` flag (L1792).
   Replaceable,
   /// Every log, wood, and stripped form; prevents leaf decay (L1796).
@@ -103,7 +105,7 @@ pub enum BlockTag {
 
 impl BlockTag {
   /// Every member in declaration order.
-  pub const ALL: [BlockTag; 38] = [
+  pub const ALL: [BlockTag; 39] = [
     BlockTag::MineablePickaxe,
     BlockTag::MineableAxe,
     BlockTag::MineableShovel,
@@ -113,6 +115,7 @@ impl BlockTag {
     BlockTag::NeedsDiamondTool,
     BlockTag::SwordEfficient,
     BlockTag::ShearsEfficient,
+    BlockTag::ShearsMinor,
     BlockTag::Replaceable,
     BlockTag::Logs,
     BlockTag::Leaves,

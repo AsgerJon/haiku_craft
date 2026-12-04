@@ -321,4 +321,29 @@ mod tests {
       })
     ));
   }
+
+  #[test]
+  fn r424_a_sign_keeps_its_four_lines_through_a_save() {
+    use haiku_items::SignSide;
+    let c = content();
+    let chunk = stone_chunk(c);
+    let mut text = haiku_items::SignText::default();
+    for (i, line) in ["Home", "", "x=12", "z=-4"].iter().enumerate() {
+      text.set_line(SignSide::Front, i, line);
+    }
+    text.set_line(SignSide::Back, 0, "back");
+    let sign = BlockEntity::Sign(Box::new(text));
+    let at = BlockPos::new(4, 61, 5);
+    let record = ChunkRecord::capture(
+      &chunk,
+      &[(at, &sign)],
+      &[],
+      0,
+      Vec::new(),
+      c,
+    );
+    let loaded = record.decode(0, c).expect("decodes");
+    assert_eq!(loaded.block_entities, vec![(at, sign)]);
+    assert!(loaded.unknown.is_empty());
+  }
 }

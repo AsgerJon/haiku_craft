@@ -902,18 +902,17 @@ const RUINED_PORTAL_LODESTONE: [LootEntry; 2] = [
   },
 ];
 
-/// The Nether Fortress chest, from the Nether Bridge table: 2 to 4 picks,
-/// then a roll of nothing [L1340] (R356). The Saddle, the horse armours
-/// and the Rib Armor Trim are gaps, so they are dropped. The spec gives a
-/// weight only for Diamond, Iron Ingot and Gold Ingot (15). The other picks
-/// take weight 5, which is ours (APPROX).
+/// The Nether Fortress chest, from spec 8.2: pool A gives 2 to 4 picks by
+/// weight out of 78, then pool B gives one draw, nothing (14) or the
+/// template (1). Each substitute for an item the game lacks is named at
+/// its row and labelled APPROX (spec 8.2 lets the game use its own items).
 pub const NETHER_BRIDGE_CHEST: LootTable = LootTable {
   pools: &NETHER_BRIDGE_POOLS,
   guaranteed: &[],
 };
 
-/// The Nether Bridge pools: the picks, then the trim's roll of nothing
-/// (R356).
+/// The Nether Fortress pools (spec 8.2): pool A, the picks, then pool B,
+/// the template roll.
 const NETHER_BRIDGE_POOLS: [LootPool; 2] = [
   LootPool {
     picks: (2, 4),
@@ -921,30 +920,42 @@ const NETHER_BRIDGE_POOLS: [LootPool; 2] = [
   },
   LootPool {
     picks: (1, 1),
-    entries: &NETHER_BRIDGE_TRIM_ROLL,
+    entries: &NETHER_BRIDGE_TEMPLATE_ROLL,
   },
 ];
 
-/// The Nether Bridge picks (R356). Nether Wart counts 3 to 7 [L1340].
-const NETHER_BRIDGE_PICKS: [LootEntry; 8] = [
-  pick(ItemKind::Diamond, 15),
-  pick(ItemKind::IronIngot, 15),
-  pick(ItemKind::GoldIngot, 15),
+/// Pool A of spec 8.2, in the spec's row order. Every row has a count of
+/// at least one, so each pick gives one stack. The Saddle keeps its row.
+/// The four horse armours have no game item, so each takes the helmet of
+/// its metal (APPROX). The weights sum to 78.
+const NETHER_BRIDGE_PICKS: [LootEntry; 13] = [
+  ranged(ItemKind::GoldIngot, 15, 1, 3),
+  pick(ItemKind::Saddle, 10),
+  // APPROX: substitute for Golden horse armor, a Golden Helmet.
+  pick(ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Golden), 8),
+  ranged(ItemKind::NetherWart, 5, 3, 7),
+  ranged(ItemKind::IronIngot, 5, 1, 5),
+  ranged(ItemKind::Diamond, 5, 1, 3),
+  pick(ItemKind::FlintAndSteel, 5),
+  // APPROX: substitute for Copper horse armor, a Copper Helmet.
+  pick(ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Copper), 5),
+  // APPROX: substitute for Iron horse armor, an Iron Helmet.
+  pick(ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron), 5),
   pick(ItemKind::Tool(ToolKind::Sword, ToolMaterial::Gold), 5),
   pick(ItemKind::Armor(ArmorPiece::Chestplate, ArmorMaterial::Golden), 5),
-  pick(ItemKind::FlintAndSteel, 5),
-  LootEntry {
-    item: Some(ItemKind::NetherWart),
-    weight: 5,
-    min: 3,
-    max: 7,
-  },
-  pick(ItemKind::Block(BlockKind::Obsidian), 5),
+  // APPROX: substitute for Diamond horse armor, a Diamond Helmet.
+  pick(ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Diamond), 3),
+  ranged(ItemKind::Block(BlockKind::Obsidian), 2, 2, 4),
 ];
 
-/// The Nether Bridge's trim roll: nothing (14) only, since the Rib Armor
-/// Trim (1) is a gap (R356).
-const NETHER_BRIDGE_TRIM_ROLL: [LootEntry; 1] = [LootEntry::nothing(14)];
+/// Pool B of spec 8.2: one draw, nothing (14) or the template (1), so the
+/// template comes up 1 time in 15. The Rib Armor Trim smithing template
+/// has no game item, so the Netherite Upgrade Smithing Template takes its
+/// row (APPROX).
+const NETHER_BRIDGE_TEMPLATE_ROLL: [LootEntry; 2] = [
+  LootEntry::nothing(14),
+  pick(ItemKind::NetheriteUpgradeSmithingTemplate, 1),
+];
 
 /// The Bastion Remnant chest of the housing layout, from the Other table:
 /// one pick, then two picks, then 3 to 4 picks, then two rolls of nothing
@@ -2156,12 +2167,138 @@ mod tests {
   }
 
   #[test]
-  fn r356_the_nether_bridge_chest_gives_two_to_four_stacks() {
+  fn nether_fortress_chest_gives_two_to_five_stacks() {
+    // Pool A gives 2 to 4 stacks and pool B adds at most one template.
     let (low, high) = stack_span(&NETHER_BRIDGE_CHEST);
-    assert!(low >= 2 && high <= 4, "stacks {low} to {high}");
-    assert_eq!(picks_of(&NETHER_BRIDGE_CHEST), [(2, 4), (1, 1)], "L1340");
-    let trim = nothing_weight(&NETHER_BRIDGE_CHEST.pools[1]);
-    assert_eq!(trim, Some(14), "the nothing roll (14) of L1340");
+    assert!(low >= 2 && high <= 5, "stacks {low} to {high}");
+    assert_eq!(picks_of(&NETHER_BRIDGE_CHEST), [(2, 4), (1, 1)], "spec 8.2");
+    let nothing = nothing_weight(&NETHER_BRIDGE_CHEST.pools[1]);
+    assert_eq!(nothing, Some(14), "the nothing draw (14) of spec 8.2");
+  }
+
+  /// The pool A rows of spec 8.2 as (weight, min, max), in spec order.
+  const NETHER_SPEC_A_COUNTS: [(u32, u8, u8); 13] = [
+    (15, 1, 3),
+    (10, 1, 1),
+    (8, 1, 1),
+    (5, 3, 7),
+    (5, 1, 5),
+    (5, 1, 3),
+    (5, 1, 1),
+    (5, 1, 1),
+    (5, 1, 1),
+    (5, 1, 1),
+    (5, 1, 1),
+    (3, 1, 1),
+    (2, 2, 4),
+  ];
+
+  #[test]
+  fn nether_fortress_pool_a_has_thirteen_rows_of_weight_78() {
+    assert_eq!(NETHER_BRIDGE_PICKS.len(), 13, "spec 8.2 lists 13 items");
+    let total: u32 = NETHER_BRIDGE_PICKS.iter().map(|e| e.weight).sum();
+    assert_eq!(total, 78, "the pool A weight of spec 8.2");
+  }
+
+  #[test]
+  fn nether_fortress_pool_a_rows_have_the_spec_weights_and_counts() {
+    for (i, (entry, spec)) in
+      NETHER_BRIDGE_PICKS.iter().zip(NETHER_SPEC_A_COUNTS).enumerate()
+    {
+      let got = (entry.weight, entry.min, entry.max);
+      assert_eq!(got, spec, "pool A row {i} of spec 8.2");
+    }
+  }
+
+  #[test]
+  fn nether_fortress_pool_a_keeps_the_saddle_row() {
+    let saddle = NETHER_BRIDGE_PICKS
+      .iter()
+      .find(|e| e.item == Some(ItemKind::Saddle));
+    let saddle = saddle.expect("the Saddle row of spec 8.2");
+    assert_eq!((saddle.weight, saddle.min, saddle.max), (10, 1, 1));
+  }
+
+  #[test]
+  fn nether_fortress_pool_a_rows_hold_distinct_items() {
+    // Each row must have its own item, so the shares of F12 are per row.
+    let items: Vec<Option<ItemKind>> =
+      NETHER_BRIDGE_PICKS.iter().map(|e| e.item).collect();
+    for (i, a) in items.iter().enumerate() {
+      assert!(a.is_some(), "pool A row {i} has no item");
+      for b in &items[i + 1..] {
+        assert_ne!(a, b, "pool A row {i} repeats an item");
+      }
+    }
+  }
+
+  #[test]
+  fn nether_fortress_pool_b_is_nothing_fourteen_and_template_one() {
+    let pool = &NETHER_BRIDGE_CHEST.pools[1];
+    assert_eq!(pool.picks, (1, 1), "pool B is one draw (spec 8.2)");
+    assert_eq!(nothing_weight(pool), Some(14), "nothing (14) of spec 8.2");
+    let template = pool.entries.iter().find(|e| e.item.is_some());
+    let template = template.expect("the template row of spec 8.2");
+    assert_eq!(template.weight, 1, "the template weight (spec 8.2)");
+    assert_eq!((template.min, template.max), (1, 1), "one template");
+  }
+
+  #[test]
+  fn nether_fortress_pool_a_always_gives_two_to_four_stacks() {
+    let c = Content::get();
+    for seed in 0..300_u64 {
+      let n = NETHER_BRIDGE_CHEST.pools[0]
+        .roll(&mut Rng::new(seed), c)
+        .len();
+      assert!((2..=4).contains(&n), "seed {seed} gave {n} stacks");
+    }
+  }
+
+  #[test]
+  fn nether_fortress_pool_a_shares_follow_the_weights() {
+    // F12: 50000 seeded draws, each share within 0.02 of weight over 78.
+    let c = Content::get();
+    let mut rng = Rng::new(82);
+    let mut counts = [0_u32; 13];
+    let mut stacks = 0_u32;
+    for _ in 0..50_000 {
+      for stack in NETHER_BRIDGE_CHEST.pools[0].roll(&mut rng, c) {
+        let kind = stack.def(c).kind;
+        let row = NETHER_BRIDGE_PICKS
+          .iter()
+          .position(|e| e.item == Some(kind))
+          .expect("every stack is a pool A row");
+        counts[row] += 1;
+        stacks += 1;
+      }
+    }
+    for (row, entry) in NETHER_BRIDGE_PICKS.iter().enumerate() {
+      let share = f64::from(counts[row]) / f64::from(stacks);
+      let want = f64::from(entry.weight) / 78.0;
+      assert!(
+        (share - want).abs() <= 0.02,
+        "pool A row {row}: share {share}, want {want}"
+      );
+    }
+  }
+
+  #[test]
+  fn nether_fortress_pool_b_template_share_is_one_in_fifteen() {
+    // F12: 50000 seeded draws, the template share within 0.02 of 1/15.
+    let c = Content::get();
+    let mut rng = Rng::new(83);
+    let mut template = 0_u32;
+    for _ in 0..50_000 {
+      let stacks = NETHER_BRIDGE_CHEST.pools[1].roll(&mut rng, c);
+      assert!(stacks.len() <= 1, "pool B gave {} stacks", stacks.len());
+      if let Some(stack) = stacks.first() {
+        let kind = stack.def(c).kind;
+        assert_eq!(kind, ItemKind::NetheriteUpgradeSmithingTemplate);
+        template += 1;
+      }
+    }
+    let share = f64::from(template) / 50_000.0;
+    assert!((share - 1.0 / 15.0).abs() <= 0.02, "template share {share}");
   }
 
   #[test]

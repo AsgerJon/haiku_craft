@@ -411,12 +411,30 @@ pub(crate) fn wake_wire_beside(w: &mut World, pos: BlockPos) {
   }
 }
 
-/// Queues the power-driven blocks beside the full cube at `pos` (R305): a
-/// carrying cube powers them, so a source that changes beside the cube must
-/// reach them, as it reaches the wires beside it (`wake_wire_beside`).
-pub(crate) fn wake_consumers_beside(w: &mut World, pos: BlockPos) {
+/// Queues the power-driven blocks beside each full cube that is `pos` or
+/// one of its six neighbours (R305). A full cube that a source touches
+/// carries the power to the consumers beside it (Spec 5.7.1, L2124), so a
+/// change at `pos` must reach them. The wake is queued with the change
+/// (Spec 5.7.1, L2127: neighbours are updated when a block changes), not
+/// by the cube's own update. A consumer that is itself a full cube thus
+/// never wakes the consumer that woke it, and two TNT blocks side by side
+/// do not queue each other without end (R305).
+pub(crate) fn queue_consumers_beside_cubes(w: &mut World, pos: BlockPos) {
+  if is_cube(w, pos) {
+    queue_consumers_around(w, pos);
+  }
   for d in Direction::ALL {
     let n = pos.offset(d);
+    if is_cube(w, n) {
+      queue_consumers_around(w, n);
+    }
+  }
+}
+
+/// Queues the power-driven blocks among the six neighbours of `cube` (R305).
+fn queue_consumers_around(w: &mut World, cube: BlockPos) {
+  for d in Direction::ALL {
+    let n = cube.offset(d);
     if w.kind_at(n).is_some_and(BlockKind::is_power_consumer) {
       w.queue_update(n);
     }

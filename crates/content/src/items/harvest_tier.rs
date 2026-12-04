@@ -23,6 +23,8 @@ pub enum HarvestTier {
   Iron,
   /// Diamond tier: diamond and netherite tools (L1459).
   Diamond,
+  /// No tool drops the block (CSV min_tier never). No tool reaches it.
+  Never,
 }
 
 // --------------------------------------------------------------------------
@@ -30,13 +32,15 @@ pub enum HarvestTier {
 // --------------------------------------------------------------------------
 
 impl HarvestTier {
-  /// The tier's position, 0 for `None` up to 3 for `Diamond`.
+  /// The tier's position, 0 for `None` up to 3 for `Diamond`, and 4 for
+  /// `Never`, which no tool reaches.
   pub fn rank(self) -> u8 {
     match self {
       HarvestTier::None => 0,
       HarvestTier::Stone => 1,
       HarvestTier::Iron => 2,
       HarvestTier::Diamond => 3,
+      HarvestTier::Never => 4,
     }
   }
 

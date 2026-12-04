@@ -53,6 +53,15 @@ impl CropKind {
       CropKind::NetherWart => "nether_wart",
     }
   }
+
+  /// The largest age of the crop: 7 for Wheat, Carrots, and Potatoes
+  /// (L1689), and 3 for Beetroots (L1689) and Nether Wart (L1687).
+  pub fn max_age(self) -> u8 {
+    match self {
+      CropKind::Wheat | CropKind::Carrots | CropKind::Potatoes => 7,
+      CropKind::Beetroots | CropKind::NetherWart => 3,
+    }
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -68,5 +77,14 @@ mod tests {
     assert_eq!(CropKind::ALL.len(), 5);
     assert_eq!(CropKind::ALL[4], CropKind::NetherWart);
     assert_eq!(CropKind::NetherWart.name(), "nether_wart");
+  }
+
+  #[test]
+  fn issue_crop_textures_max_age_is_the_last_stage_of_each_crop() {
+    assert_eq!(CropKind::Wheat.max_age(), 7);
+    assert_eq!(CropKind::Carrots.max_age(), 7);
+    assert_eq!(CropKind::Potatoes.max_age(), 7);
+    assert_eq!(CropKind::Beetroots.max_age(), 3);
+    assert_eq!(CropKind::NetherWart.max_age(), 3);
   }
 }

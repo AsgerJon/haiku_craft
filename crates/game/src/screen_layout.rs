@@ -9,7 +9,7 @@ use haiku_core::{text_width, Rgb};
 use haiku_items::{
   level_name, BlockEntities, BlockEntity, BrewingStand, Furnace, ItemStack,
   Menu, MenuKind, PlayerInventory, SlotRef, TradeList, BREW_TICKS,
-  FUEL_USES_PER_POWDER,
+  FUEL_USES_PER_POWDER, SIGN_LINES, SIGN_LINE_UNITS,
 };
 use haiku_player::{GameMode, MainHand};
 use haiku_world::Difficulty;
@@ -19,9 +19,11 @@ use crate::create_world_options::CreateWorldOptions;
 use crate::key::Key;
 use crate::key_bindings::KeyBindings;
 use crate::settings::{
-  Settings, MAX_FOV, MAX_RENDER_DISTANCE, MIN_FOV, MIN_RENDER_DISTANCE,
-  SENSITIVITY_PERCENT,
+  fov_effects_fraction, Settings, MAX_FOV, MAX_RENDER_DISTANCE,
+  MAX_SIMULATION_DISTANCE, MIN_FOV, MIN_RENDER_DISTANCE,
+  MIN_SIMULATION_DISTANCE, SENSITIVITY_PERCENT,
 };
+use crate::text_edit::TextEdit;
 use crate::ui_frame::UiFrame;
 use crate::ui_prim::UiPrim;
 use crate::ui_rect::UiRect;
@@ -302,6 +304,41 @@ const TRADE_PITCH: i32 = 19;
 /// Distance between two payment icons of one offer.
 const TRADE_PAY_STEP: i32 = 18;
 
+/// Left edge of the sign board, which holds the 90 unit line with a
+/// margin of 8 on each side (L5639; R424).
+const SIGN_BOARD_W: i32 = SIGN_LINE_UNITS + 2 * SIGN_TEXT_LEFT;
+
+/// Top edge of the sign board, under the heading (APPROX, R424).
+const SIGN_BOARD_Y: i32 = 40;
+
+/// Height of the sign board: four lines of 10 units and a margin of 8
+/// above and below (L5639; R424).
+const SIGN_BOARD_H: i32 =
+  SIGN_LINE_H * SIGN_LINES as i32 + 2 * SIGN_TEXT_TOP;
+
+/// Height of one sign line (L5639).
+const SIGN_LINE_H: i32 = 10;
+
+/// Offset of the first sign line from the top of the board (R424).
+const SIGN_TEXT_TOP: i32 = 8;
+
+/// Offset of the sign lines from the left of the board (R424).
+const SIGN_TEXT_LEFT: i32 = 8;
+
+/// Top edge of the Done button under the sign board (APPROX, R424).
+const SIGN_DONE_Y: i32 = SIGN_BOARD_Y + SIGN_BOARD_H + 12;
+
+/// Fill of the sign board: a plain wood colour, since the sign's real
+/// texture is not drawn on this screen (R424).
+const SIGN_BOARD_ARGB: u32 = 0xFF9C_7442;
+
+/// Colour of the sign text, black as on a sign (APPROX, R424).
+const SIGN_TEXT: Rgb = Rgb::from_hex(0x0000_0000);
+
+/// Times per second the caret changes state: on for one step, off for
+/// the next, so it flashes once a second (APPROX, R424).
+const CARET_STEPS_PER_SECOND: f32 = 2.0;
+
 /// The top of the player's rows in a Trading window, under the offer grid.
 const TRADE_MAIN_TOP: i32 =
   GRID_TOP + TRADE_PITCH * TRADE_ROWS as i32 + CHEST_GAP;
@@ -533,7 +570,7 @@ impl ScreenLayout {
   /// `search`; `selected` and `scroll` index that filtered list.
   pub fn select_world(
     &self,
-    search: &str,
+    search: &TextEdit,
     selected: Option<usize>,
     scroll: usize,
     rows: &[Vec<String>],
@@ -579,6 +616,8 @@ impl ScreenLayout {
     &self,
     options: &CreateWorldOptions,
     tab: usize,
+    name: &TextEdit,
+    seed: &TextEdit,
   ) -> UiFrame {
     assert!(
       tab < CREATE_TABS.len(),
@@ -592,9 +631,9 @@ impl ScreenLayout {
       self.button(&mut frame, *rect, name, index != tab);
     }
     if tab == 0 {
-      self.create_game_tab(&mut frame, options);
+      self.create_game_tab(&mut frame, options, name);
     } else {
-      self.create_seed_tab(&mut frame, options);
+      self.create_seed_tab(&mut frame, seed);
     }
     let footer = self.button_row(self.canvas_h - FOOTER_Y, WIDE_W, 2);
     self.button(&mut frame, footer[0], "Create New World", true);
@@ -603,7 +642,7 @@ impl ScreenLayout {
   }
 
   /// The Edit World screen, which renames a world (12.2.3).
-  pub fn edit_world(&self, name: &str) -> UiFrame {
+  pub fn edit_world(&self, name: &TextEdit) -> UiFrame {
     let mut frame = UiFrame::new();
     self.background(&mut frame);
     self.centered(&mut frame, HEADING_Y, "Edit World", TEXT, 1);
@@ -641,6 +680,46 @@ impl ScreenLayout {
   /// The question before leaving for the title screen (12.3.2).
   pub fn confirm_quit(&self) -> UiFrame {
     self.dialog(&["Are you sure you want to quit?"], &["Yes", "No"])
+  }
+
+  /// The sign edit screen (12.6.2; R424): a board with the four lines of
+  /// the side being edited, a flashing caret after the active line, and a
+  /// Done button. The title "Edit Sign" is ours (APPROX): the spec gives
+  /// no title.
+  ///
+  /// # Panics
+  ///
+  /// When `lines` does not hold `SIGN_LINES` lines (L5638).
+  pub fn sign_edit(&self, lines: &[String], active: usize) -> UiFrame {
+    assert_eq!(lines.len(), SIGN_LINES, "a sign has {SIGN_LINES} lines");
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "Edit Sign", TEXT, 1);
+    let left = self.column_x(SIGN_BOARD_W);
+    frame.push(UiPrim::Fill {
+      rect: UiRect::new(left, SIGN_BOARD_Y, SIGN_BOARD_W, SIGN_BOARD_H),
+      argb: SIGN_BOARD_ARGB,
+    });
+    let ticks = (self.seconds * CARET_STEPS_PER_SECOND) as u32;
+    let caret_on = ticks.is_multiple_of(2);
+    for (index, text) in lines.iter().enumerate() {
+      let shown = if index == active && caret_on {
+        format!("{text}_")
+      } else {
+        text.clone()
+      };
+      let x = left + SIGN_TEXT_LEFT;
+      let y = SIGN_BOARD_Y + SIGN_TEXT_TOP + index as i32 * SIGN_LINE_H;
+      self.label(&mut frame, x, y, &shown, SIGN_TEXT, 1);
+    }
+    let done = UiRect::new(
+      self.column_x(BUTTON_W),
+      SIGN_DONE_Y,
+      BUTTON_W,
+      BUTTON_H,
+    );
+    self.button(&mut frame, done, "Done", true);
+    frame
   }
 
   /// The loading overlay with its status line (12.2.6) and the bar of the
@@ -743,6 +822,15 @@ impl ScreenLayout {
     let fov_label = format!("FOV: {}", fov.round());
     self.slider(&mut frame, fov_rect, fov_label, fov_fraction);
     row += 1;
+    // The FOV effects slider is logarithmic, with 100 percent at the
+    // right end (issue fov_effects).
+    let effects = settings.fov_effects;
+    let effects_rect = self.column_rect(OPTIONS_TOP, row);
+    let percent = (effects * 100.0).round();
+    let effects_label = format!("FOV Effects: {percent}%");
+    let effects_fraction = fov_effects_fraction(effects);
+    self.slider(&mut frame, effects_rect, effects_label, effects_fraction);
+    row += 1;
     if let Some(difficulty) = difficulty {
       let text = format!("Difficulty: {}", difficulty_label(difficulty));
       let rect = self.column_rect(OPTIONS_TOP, row);
@@ -762,6 +850,21 @@ impl ScreenLayout {
       distance_rect,
       distance_label,
       distance_fraction,
+    );
+    row += 1;
+    let simulation = settings.simulation_distance as f32;
+    let simulation_fraction = fraction(
+      simulation - MIN_SIMULATION_DISTANCE as f32,
+      (MAX_SIMULATION_DISTANCE - MIN_SIMULATION_DISTANCE) as f32,
+    );
+    let simulation_rect = self.column_rect(OPTIONS_TOP, row);
+    let simulation_label =
+      format!("Simulation Distance: {}", settings.simulation_distance);
+    self.slider(
+      &mut frame,
+      simulation_rect,
+      simulation_label,
+      simulation_fraction,
     );
     row += 1;
     let (gui_fraction, gui_label) = if settings.gui_scale == 0 {
@@ -899,6 +1002,7 @@ impl ScreenLayout {
     &self,
     input: &str,
     cursor: usize,
+    selection: Option<(usize, usize)>,
     history: &[(String, bool)],
     suggestions: &[(String, Rgb)],
     highlight: Option<usize>,
@@ -960,6 +1064,7 @@ impl ScreenLayout {
       hint: String::new(),
       focused: true,
       cursor,
+      selection,
     });
     frame
   }
@@ -1292,15 +1397,16 @@ impl ScreenLayout {
     &self,
     frame: &mut UiFrame,
     rect: UiRect,
-    text: &str,
+    edit: &TextEdit,
     hint: &str,
   ) {
     frame.push(UiPrim::TextField {
       rect,
-      text: text.to_string(),
+      text: edit.text().to_string(),
       hint: hint.to_string(),
       focused: true,
-      cursor: text.chars().count(),
+      cursor: edit.caret(),
+      selection: edit.selection(),
     });
   }
 
@@ -1309,11 +1415,12 @@ impl ScreenLayout {
     &self,
     frame: &mut UiFrame,
     options: &CreateWorldOptions,
+    name: &TextEdit,
   ) {
     let left = self.column_x(BUTTON_W);
     self.label(frame, left, 56, "World Name", TEXT, 1);
     let rect = UiRect::new(left, 66, BUTTON_W, BUTTON_H);
-    self.text_box(frame, rect, &options.name, "New World");
+    self.text_box(frame, rect, name, "New World");
     let mode = format!("Game Mode: {}", mode_label(options.game_mode));
     let mode_rect = self.column_rect(96, 0);
     self.button(frame, mode_rect, &mode, true);
@@ -1328,16 +1435,12 @@ impl ScreenLayout {
   }
 
   /// The World tab of Create World: the seed (blank means random).
-  fn create_seed_tab(
-    &self,
-    frame: &mut UiFrame,
-    options: &CreateWorldOptions,
-  ) {
+  fn create_seed_tab(&self, frame: &mut UiFrame, seed: &TextEdit) {
     let left = self.column_x(BUTTON_W);
     let label = "Seed for the world generator";
     self.label(frame, left, 56, label, TEXT, 1);
     let rect = UiRect::new(left, 66, BUTTON_W, BUTTON_H);
-    self.text_box(frame, rect, &options.seed_text, "Random");
+    self.text_box(frame, rect, seed, "Random");
   }
 
   /// A dialog: a panel with lines of text, then a stack of buttons.
@@ -1738,6 +1841,21 @@ fn on_off(flag: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::text_edit::MAX_FIELD_CHARS;
+
+  /// An empty edit box.
+  fn blank() -> TextEdit {
+    TextEdit::new("", MAX_FIELD_CHARS)
+  }
+
+  /// The name and seed boxes of `options`, as the Create World screen
+  /// builds them.
+  fn boxes(options: &CreateWorldOptions) -> (TextEdit, TextEdit) {
+    (
+      TextEdit::new(&options.name, MAX_FIELD_CHARS),
+      TextEdit::new(&options.seed_text, MAX_FIELD_CHARS),
+    )
+  }
   use haiku_content::Profession;
   use haiku_core::EntityId;
   use haiku_content::{BlockKind, ItemKind, RockKind, ToolKind, ToolMaterial};
@@ -1827,11 +1945,11 @@ mod tests {
   #[test]
   fn spec_12_2_3_edit_and_delete_need_a_selection() {
     let rows = vec![vec!["World".to_string()]];
-    let none = layout().select_world("", None, 0, &rows);
+    let none = layout().select_world(&blank(), None, 0, &rows);
     assert!(!enabled(&none, "Edit"));
     assert!(!enabled(&none, "Delete"));
     assert!(enabled(&none, "Create New World"));
-    let picked = layout().select_world("", Some(0), 0, &rows);
+    let picked = layout().select_world(&blank(), Some(0), 0, &rows);
     assert!(enabled(&picked, "Edit"));
     assert!(enabled(&picked, "Play Selected World"));
   }
@@ -1841,7 +1959,7 @@ mod tests {
     let rows: Vec<Vec<String>> =
       (0..10).map(|n| vec![format!("row {n}")]).collect();
     let screen = layout();
-    let frame = screen.select_world("", None, 4, &rows);
+    let frame = screen.select_world(&blank(), None, 4, &rows);
     let shown: Vec<String> = frame
       .prims
       .iter()
@@ -1857,7 +1975,8 @@ mod tests {
   #[test]
   fn spec_12_2_4_create_world_shows_the_game_tab_fields() {
     let options = CreateWorldOptions::defaults();
-    let frame = layout().create_world(&options, 0);
+    let (name, seed) = boxes(&options);
+    let frame = layout().create_world(&options, 0, &name, &seed);
     let names: Vec<String> =
       buttons(&frame).into_iter().map(|(name, _)| name).collect();
     assert!(names.contains(&"Game Mode: Survival".to_string()));
@@ -1869,7 +1988,8 @@ mod tests {
   #[should_panic(expected = "tabs 0 and 1")]
   fn spec_12_2_4_create_world_has_no_third_tab() {
     let options = CreateWorldOptions::defaults();
-    layout().create_world(&options, 2);
+    let (name, seed) = boxes(&options);
+    layout().create_world(&options, 2, &name, &seed);
   }
 
   #[test]
@@ -1882,6 +2002,51 @@ mod tests {
       _ => None,
     });
     assert_eq!(found, Some(0.5));
+  }
+
+  #[test]
+  fn issue_fov_effects_slider_at_default_sits_at_the_right_end() {
+    let frame = layout().options(&Settings::defaults(), None, 4);
+    let found = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::Slider {
+        label, fraction, ..
+      } if label == "FOV Effects: 100%" => Some(*fraction),
+      _ => None,
+    });
+    assert_eq!(found, Some(1.0));
+  }
+
+  #[test]
+  fn issue_simulation_distance_slider_sits_at_the_default() {
+    let frame = layout().options(&Settings::defaults(), None, 4);
+    let found = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::Slider {
+        label, fraction, ..
+      } if label == "Simulation Distance: 12" => Some(*fraction),
+      _ => None,
+    });
+    // (12 - 2) / (32 - 2) is a third of the width.
+    let expected = 10.0_f32 / 30.0;
+    let sits = found.is_some_and(|f| (f - expected).abs() < 1e-6);
+    assert!(sits, "the slider sits at a third: {found:?}");
+  }
+
+  #[test]
+  fn issue_simulation_distance_slider_is_the_fourth_slider() {
+    // The slider index picks the handler in game.rs, so the order of the
+    // sliders is part of the contract: GUI scale stays on the last arm.
+    let frame = layout().options(&Settings::defaults(), None, 4);
+    let labels: Vec<String> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Slider { label, .. } => Some(label.clone()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(labels[2], "Render Distance: 12");
+    assert_eq!(labels[3], "Simulation Distance: 12");
+    assert_eq!(labels[4], "GUI Scale: Auto");
   }
 
   #[test]
@@ -1920,7 +2085,7 @@ mod tests {
   #[test]
   #[should_panic(expected = "past the suggestions")]
   fn spec_12_7_chat_highlight_must_be_a_suggestion() {
-    layout().chat("/t", 2, &[], &[], Some(0));
+    layout().chat("/t", 2, None, &[], &[], Some(0));
   }
 
   #[test]

@@ -21,10 +21,12 @@ use crate::{
 
 /// Block tag members, one row per tag (Spec 4.6, L1773-L1805).
 pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
-  // [L1784][L2485] Sword efficient: leaves, vine, pumpkins, melon, and
-  // cocoa (v1). R252 adds the dripleaf blocks and the chorus plant and
-  // flower (L1784). L2485 names only Big Dripleaf and its stem at 1.5, so
-  // the Small Dripleaf is in the tag by L1784 alone (APPROX, a conflict).
+  // [L1784][L2485] Sword efficient at 1.5: leaves, vine, glow lichen,
+  // pumpkins, melon, cocoa, the big dripleaf and its stem, and the chorus
+  // plant and flower (v1). R252 added the dripleaves. L1784 also lists
+  // dripleaf blocks in general, but L2485 names only Big Dripleaf and its
+  // stem, so the Small Dripleaf is left out (R462, a spec conflict; the
+  // detailed section wins).
   BlockTagRow {
     tag: BlockTag::SwordEfficient,
     members: &[
@@ -47,15 +49,16 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::JackOLantern,
       BlockKind::Melon,
       BlockKind::Vine,
+      BlockKind::GlowLichen,
       BlockKind::Cocoa,
-      BlockKind::SmallDripleaf,
       BlockKind::BigDripleaf,
       BlockKind::BigDripleafStem,
       BlockKind::ChorusPlant,
       BlockKind::ChorusFlower,
     ],
   },
-  // [L1784][L2446] Shears at 5: wool and carpets (v1 part).
+  // [L1784][L2446] Shears at 5: wool, carpets, wool slabs, and wool stairs
+  // (v1 part; 16 colours each).
   BlockTagRow {
     tag: BlockTag::ShearsEfficient,
     members: &[
@@ -91,7 +94,45 @@ pub(crate) const BLOCK_TAGS: &[BlockTagRow] = &[
       BlockKind::Carpet(DyeColor::Green),
       BlockKind::Carpet(DyeColor::Red),
       BlockKind::Carpet(DyeColor::Black),
+      BlockKind::WoolSlab(DyeColor::White),
+      BlockKind::WoolSlab(DyeColor::Orange),
+      BlockKind::WoolSlab(DyeColor::Magenta),
+      BlockKind::WoolSlab(DyeColor::LightBlue),
+      BlockKind::WoolSlab(DyeColor::Yellow),
+      BlockKind::WoolSlab(DyeColor::Lime),
+      BlockKind::WoolSlab(DyeColor::Pink),
+      BlockKind::WoolSlab(DyeColor::Gray),
+      BlockKind::WoolSlab(DyeColor::LightGray),
+      BlockKind::WoolSlab(DyeColor::Cyan),
+      BlockKind::WoolSlab(DyeColor::Purple),
+      BlockKind::WoolSlab(DyeColor::Blue),
+      BlockKind::WoolSlab(DyeColor::Brown),
+      BlockKind::WoolSlab(DyeColor::Green),
+      BlockKind::WoolSlab(DyeColor::Red),
+      BlockKind::WoolSlab(DyeColor::Black),
+      BlockKind::WoolStairs(DyeColor::White),
+      BlockKind::WoolStairs(DyeColor::Orange),
+      BlockKind::WoolStairs(DyeColor::Magenta),
+      BlockKind::WoolStairs(DyeColor::LightBlue),
+      BlockKind::WoolStairs(DyeColor::Yellow),
+      BlockKind::WoolStairs(DyeColor::Lime),
+      BlockKind::WoolStairs(DyeColor::Pink),
+      BlockKind::WoolStairs(DyeColor::Gray),
+      BlockKind::WoolStairs(DyeColor::LightGray),
+      BlockKind::WoolStairs(DyeColor::Cyan),
+      BlockKind::WoolStairs(DyeColor::Purple),
+      BlockKind::WoolStairs(DyeColor::Blue),
+      BlockKind::WoolStairs(DyeColor::Brown),
+      BlockKind::WoolStairs(DyeColor::Green),
+      BlockKind::WoolStairs(DyeColor::Red),
+      BlockKind::WoolStairs(DyeColor::Black),
     ],
+  },
+  // [L1784][L2446] Shears at 2: Vine and Glow Lichen (v1). Leaves at 15
+  // use the Leaves tag and wool at 5 uses ShearsEfficient.
+  BlockTagRow {
+    tag: BlockTag::ShearsMinor,
+    members: &[BlockKind::Vine, BlockKind::GlowLichen],
   },
   // [L1646][L1788] Logs 48 in the spec: the 40 v1 forms of 10 woods and
   // the 8 Crimson and Warped forms (APPROX split, count-derived). Bamboo

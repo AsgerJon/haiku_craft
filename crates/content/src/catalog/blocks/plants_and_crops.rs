@@ -618,12 +618,15 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     kind: BlockKind::Cactus,
     name: "cactus",
     display_name: "Cactus",
-    hardness: 0.0,
+    // CSV (textures/minecraft_mining_data.csv): hardness 0.4.
+    hardness: 0.4,
     resistance: 0.0,
     model: BlockModel::Cactus,
     properties: PropertySpec::AGE_15,
     opacity: 0,
     flags: StateFlags::RANDOM_TICKS,
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },
   // [L1687][L1683][L1492] Cactus Flower: 0 hardness, burns 60 / 100;
@@ -678,15 +681,19 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       burn: 100,
     }),
     flags: StateFlags::REPLACEABLE.union(StateFlags::WASHABLE),
+    // CSV (textures/minecraft_mining_data.csv): tool axe.
+    mineable: Some(ToolKind::Axe),
     ..BlockRow::PLANT
   },
   // [L1588][L1792] Resin Clump: a multi-face bit that drops itself (L1588),
-  // replaceable (L1792). Hardness and resistance 0.2 are APPROX (R225).
+  // replaceable (L1792). Resistance 0.2 is APPROX (R225).
+  // CSV (textures/minecraft_mining_data.csv): hardness 0.0.
   BlockRow {
     kind: BlockKind::ResinClump,
     name: "resin_clump",
     display_name: "Resin Clump",
-    hardness: 0.2,
+    // CSV (textures/minecraft_mining_data.csv): hardness 0.0.
+    hardness: 0.0,
     resistance: 0.2,
     model: BlockModel::Vine,
     properties: PropertySpec::VINE,
@@ -730,12 +737,14 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
   },
   // [L1687][L1491][L1779] Vine: climbable, shears only, burns
   // 15 / 100, axe; replaceable (L1792); grows (L1769). APPROX:
-  // hardness 0 and resistance 0 (L1683), foliage tint.
+  // resistance 0 (L1683), foliage tint.
+  // CSV (textures/minecraft_mining_data.csv): hardness 0.2.
   BlockRow {
     kind: BlockKind::Vine,
     name: "vine",
     display_name: "Vine",
-    hardness: 0.0,
+    // CSV (textures/minecraft_mining_data.csv): hardness 0.2.
+    hardness: 0.2,
     resistance: 0.0,
     mineable: Some(ToolKind::Axe),
     model: BlockModel::Vine,
@@ -1040,14 +1049,15 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     ..BlockRow::PLANT
   },
   // [L1687][L1779][L808] Cocoa: age 0 to 2 on a jungle log, 3 Cocoa
-  // Beans when ripe; axe. APPROX: hardness 0 and resistance 0
-  // (L1683), pod sizes, one bean before ripe. No item: Cocoa Beans
-  // place it.
+  // Beans when ripe; axe. APPROX: resistance 0 (L1683), pod sizes, one
+  // bean before ripe. No item: Cocoa Beans place it.
+  // CSV (textures/minecraft_mining_data.csv): hardness 0.2.
   BlockRow {
     kind: BlockKind::Cocoa,
     name: "cocoa",
     display_name: "Cocoa",
-    hardness: 0.0,
+    // CSV (textures/minecraft_mining_data.csv): hardness 0.2.
+    hardness: 0.2,
     resistance: 0.0,
     mineable: Some(ToolKind::Axe),
     model: BlockModel::Cocoa,
@@ -1175,7 +1185,8 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
   // Its tilting platform is a gap (L1687, and the tilt values of L1537):
   // it has no tilt key and no collision. Model Cross is APPROX. Burns
   // 60 / 100 (L1492). Axe (L1779). Sword efficient at 1.5 (L1784, L2485).
-  // Hardness 0 and resistance 0 are APPROX (L1683). requires_tool false
+  // Resistance 0 is APPROX (L1683). requires_tool false
+  // CSV (textures/minecraft_mining_data.csv): hardness 0.1.
   // is APPROX (the axe tag names no required tool). It stands on a stem,
   // on vegetation ground, or on Clay (APPROX: L1793 names the tag with no
   // members; L1683 gives the azalea's Clay rule). Drops itself (APPROX).
@@ -1186,7 +1197,8 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     kind: BlockKind::BigDripleaf,
     name: "big_dripleaf",
     display_name: "Big Dripleaf",
-    hardness: 0.0,
+    // CSV (textures/minecraft_mining_data.csv): hardness 0.1.
+    hardness: 0.1,
     resistance: 0.0,
     mineable: Some(ToolKind::Axe),
     model: BlockModel::Cross,

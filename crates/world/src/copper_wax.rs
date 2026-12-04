@@ -1,12 +1,15 @@
 //! Copper waxing and scraping (Spec 4.4.10 (L1718, L1719), 6.2.5,
-//! L4454; R421). Oxidation itself is in random_ticks.rs; this module
-//! holds the wax flag, honeycomb waxing, and the axe's scrape.
+//! L4454, L2849; R421, R423). Oxidation itself is in random_ticks.rs; this
+//! module holds the wax, honeycomb waxing, and the axe's scrape.
 //!
-//! The wax is the `Waxed` flag of each copper kind (R421). A waxed block
-//! keeps its stage and never weathers. Honeycomb sets the flag. An axe
-//! clears the flag when it is set, and otherwise steps the block back one
-//! stage. APPROX: the spec gives the wax removal (L1719) and the scrape
-//! (L1719, L2440) but no order between them, so one use does one of them.
+//! The wax is the `Waxed` flag of each copper kind (R421), except for the
+//! copper doors and trapdoors, whose waxed forms are kinds of their own
+//! (R423). A waxed block keeps its stage and never weathers. Honeycomb sets
+//! the flag, or turns an unwaxed door or trapdoor into its waxed kind of the
+//! same stage. An axe clears the wax when there is some, and otherwise steps
+//! the block back one stage. APPROX: the spec gives the wax removal (L1719)
+//! and the scrape (L1719, L2440) but no order between them, so one use does
+//! one of them. Both halves of a door change together (R420, R423).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -37,14 +40,23 @@ const WAXED_OFF: u8 = 0;
 // Implementation
 // --------------------------------------------------------------------------
 
-/// Whether `s` is waxed copper. False for a kind with no wax flag (R421).
+/// Whether `s` is waxed copper: a Waxed Copper Door or Trapdoor kind (R423),
+/// or a kind whose `Waxed` flag is set (R421). False for other kinds.
 pub fn is_waxed(c: &Content, s: BlockStateId) -> bool {
-  c.blocks.value(s, PropertyKey::Waxed) == Some(WAXED_ON)
+  let kind = c.blocks.kind_of(s);
+  kind.is_waxed_copper_door()
+    || kind.is_waxed_copper_trapdoor()
+    || c.blocks.value(s, PropertyKey::Waxed) == Some(WAXED_ON)
 }
 
-/// The state `s` has once honeycomb waxes it, or `None` when `s` has no
-/// wax flag or is already waxed (R421).
+/// The state `s` has once honeycomb waxes it, or `None` when `s` cannot be
+/// waxed or is already waxed. An unwaxed copper door or trapdoor becomes its
+/// waxed kind of the same stage, keeping the state the two kinds share
+/// (L2849; R423). A kind with a `Waxed` flag gets the flag (R421).
 pub fn wax(c: &Content, s: BlockStateId) -> Option<BlockStateId> {
+  if let Some(waxed) = waxed_family(c.blocks.kind_of(s)) {
+    return Some(carry(c, s, waxed));
+  }
   match c.blocks.value(s, PropertyKey::Waxed) {
     Some(WAXED_OFF) => {
       Some(c.blocks.with_value(s, PropertyKey::Waxed, WAXED_ON))
@@ -53,17 +65,41 @@ pub fn wax(c: &Content, s: BlockStateId) -> Option<BlockStateId> {
   }
 }
 
-/// The state an axe leaves on `s` (R421). Waxed copper loses its wax and
-/// keeps its stage. Unwaxed copper steps back one stage. `None` for a
-/// kind with no wax flag, and for unwaxed unaffected copper.
+/// The state an axe leaves on `s` (R421). A waxed door or trapdoor becomes
+/// its unwaxed kind of the same stage (R423). Other waxed copper loses its
+/// wax and keeps its stage. Unwaxed copper, with or without a wax flag,
+/// steps back one stage (R420). `None` for a kind that does not weather, and
+/// for unwaxed unaffected copper.
 pub fn scrape(c: &Content, s: BlockStateId) -> Option<BlockStateId> {
-  match c.blocks.value(s, PropertyKey::Waxed)? {
-    WAXED_ON => Some(c.blocks.with_value(s, PropertyKey::Waxed, WAXED_OFF)),
-    _ => {
-      let previous = previous_stage(c.blocks.kind_of(s))?;
-      Some(carry(c, s, previous))
-    }
+  let kind = c.blocks.kind_of(s);
+  if let Some(unwaxed) = unwaxed_family(kind) {
+    return Some(carry(c, s, unwaxed));
   }
+  if c.blocks.value(s, PropertyKey::Waxed) == Some(WAXED_ON) {
+    return Some(c.blocks.with_value(s, PropertyKey::Waxed, WAXED_OFF));
+  }
+  let previous = previous_stage(kind)?;
+  Some(carry(c, s, previous))
+}
+
+/// The waxed kind of the unwaxed copper door or trapdoor `k`, at the same
+/// stage (L2849; R423). `None` for every other kind.
+pub(crate) fn waxed_family(k: BlockKind) -> Option<BlockKind> {
+  Some(match k {
+    BlockKind::CopperDoor(s) => BlockKind::WaxedCopperDoor(s),
+    BlockKind::CopperTrapdoor(s) => BlockKind::WaxedCopperTrapdoor(s),
+    _ => return None,
+  })
+}
+
+/// The unwaxed copper door or trapdoor of the waxed kind `k`, at the same
+/// stage (L2849; R423). `None` for every other kind.
+pub(crate) fn unwaxed_family(k: BlockKind) -> Option<BlockKind> {
+  Some(match k {
+    BlockKind::WaxedCopperDoor(s) => BlockKind::CopperDoor(s),
+    BlockKind::WaxedCopperTrapdoor(s) => BlockKind::CopperTrapdoor(s),
+    _ => return None,
+  })
 }
 
 /// The kind one stage less weathered than `k` (R421). `None` for
@@ -92,6 +128,10 @@ pub(crate) fn with_stage(k: BlockKind, s: CopperStage) -> Option<BlockKind> {
     BlockKind::CopperLantern(_) => BlockKind::CopperLantern(s),
     BlockKind::CopperBulb(_) => BlockKind::CopperBulb(s),
     BlockKind::CopperChest(_) => BlockKind::CopperChest(s),
+    BlockKind::CopperDoor(_) => BlockKind::CopperDoor(s),
+    BlockKind::CopperTrapdoor(_) => BlockKind::CopperTrapdoor(s),
+    BlockKind::WaxedCopperDoor(_) => BlockKind::WaxedCopperDoor(s),
+    BlockKind::WaxedCopperTrapdoor(_) => BlockKind::WaxedCopperTrapdoor(s),
     _ => return None,
   })
 }
@@ -113,7 +153,8 @@ fn carry(c: &Content, old: BlockStateId, to: BlockKind) -> BlockStateId {
 }
 
 impl World {
-  /// Waxes the copper block at `pos` with honeycomb (R421). Returns false
+  /// Waxes the copper block at `pos` with honeycomb (R421). A copper door
+  /// turns both halves into its waxed kind together (R423). Returns false
   /// when the block is not copper or is already waxed.
   pub fn apply_wax(&mut self, pos: BlockPos) -> bool {
     let Some(s) = self.block(pos) else {
@@ -122,12 +163,14 @@ impl World {
     let Some(next) = wax(self.content(), s) else {
       return false;
     };
-    self.put(pos, next);
+    crate::door::put_stage(self, pos, s, next);
     true
   }
 
-  /// Scrapes the copper block at `pos` with an axe (R421). Returns false
-  /// when the block is not copper or the scrape changes nothing.
+  /// Scrapes the copper block at `pos` with an axe (R421). A copper door
+  /// steps both halves back together (R420), and a waxed one loses its
+  /// wax on both (R423). Returns false when the block is not copper or the
+  /// scrape changes nothing.
   pub fn scrape_copper(&mut self, pos: BlockPos) -> bool {
     let Some(s) = self.block(pos) else {
       return false;
@@ -135,7 +178,7 @@ impl World {
     let Some(next) = scrape(self.content(), s) else {
       return false;
     };
-    self.put(pos, next);
+    crate::door::put_stage(self, pos, s, next);
     true
   }
 }
@@ -149,6 +192,7 @@ mod tests {
   use super::*;
   use crate::random_ticks::{random_tick, ticks_randomly, weathered};
   use crate::world::tests::{flat_world, put_kind, SURFACE};
+  use haiku_content::DoubleBlockHalf;
   use haiku_core::Direction;
 
   fn ground() -> BlockPos {
@@ -294,5 +338,170 @@ mod tests {
     assert_eq!(w.kind_at(p), Some(exposed));
     put_kind(&mut w, p, BlockKind::CopperBlock(CopperStage::Unaffected));
     assert!(!w.scrape_copper(p), "unaffected copper has no stage to lose");
+  }
+
+  /// Places a copper door of `kind` with its lower cell at `lower` and its
+  /// upper cell above it, both written before any update runs (R420).
+  fn put_copper_door(w: &mut World, lower: BlockPos, kind: BlockKind) {
+    let s = w.state_of(kind);
+    let upper = lower.offset(Direction::Up);
+    let up = w.with(
+      s,
+      PropertyKey::DoubleBlockHalf,
+      DoubleBlockHalf::Upper.index(),
+    );
+    w.put_quiet(lower, s);
+    w.put_quiet(upper, up);
+    w.notify(&[lower, upper]);
+    w.process_light(usize::MAX);
+  }
+
+  #[test]
+  fn r423_honeycomb_waxes_an_unwaxed_door_and_trapdoor() {
+    let c = Content::get();
+    for stage in CopperStage::ALL {
+      let door = c.blocks.default_state(BlockKind::CopperDoor(stage));
+      let waxed = wax(c, door).expect("an unwaxed door takes wax (L2849)");
+      let kind = BlockKind::WaxedCopperDoor(stage);
+      assert_eq!(c.blocks.kind_of(waxed), kind, "{stage:?}: same stage");
+      assert!(is_waxed(c, waxed), "{stage:?} door is waxed");
+      assert_eq!(wax(c, waxed), None, "{stage:?} door takes wax once");
+      let trap = c.blocks.default_state(BlockKind::CopperTrapdoor(stage));
+      let waxed = wax(c, trap).expect("an unwaxed trapdoor takes wax");
+      let kind = BlockKind::WaxedCopperTrapdoor(stage);
+      assert_eq!(c.blocks.kind_of(waxed), kind, "{stage:?}: same stage");
+      assert!(is_waxed(c, waxed), "{stage:?} trapdoor is waxed");
+      assert_eq!(wax(c, waxed), None, "{stage:?} trapdoor takes wax once");
+    }
+  }
+
+  #[test]
+  fn r423_a_waxed_door_keeps_the_state_it_shares_with_the_unwaxed_one() {
+    let c = Content::get();
+    let open = c.blocks.with_value(
+      c.blocks.default_state(BlockKind::CopperDoor(CopperStage::Exposed)),
+      PropertyKey::Open,
+      1,
+    );
+    let waxed = wax(c, open).expect("waxable");
+    assert_eq!(c.blocks.value(waxed, PropertyKey::Open), Some(1), "open");
+    assert_eq!(c.blocks.value(waxed, PropertyKey::DoubleBlockHalf), Some(0));
+    let back = scrape(c, waxed).expect("the wax comes off");
+    let plain = BlockKind::CopperDoor(CopperStage::Exposed);
+    assert_eq!(c.blocks.kind_of(back), plain, "the wax comes off");
+    assert_eq!(c.blocks.value(back, PropertyKey::Open), Some(1), "open");
+  }
+
+  #[test]
+  fn r423_a_waxed_door_or_trapdoor_is_not_a_random_ticker() {
+    let c = Content::get();
+    for kind in [
+      BlockKind::WaxedCopperDoor(CopperStage::Exposed),
+      BlockKind::WaxedCopperTrapdoor(CopperStage::Exposed),
+    ] {
+      let s = c.blocks.default_state(kind);
+      assert!(!ticks_randomly(c, s), "{kind:?} never ticks to weather");
+    }
+    let plain = c
+      .blocks
+      .default_state(BlockKind::CopperTrapdoor(CopperStage::Exposed));
+    assert!(ticks_randomly(c, plain), "the unwaxed trapdoor still weathers");
+  }
+
+  #[test]
+  fn r423_honeycomb_waxes_both_halves_of_a_copper_door() {
+    let mut w = flat_world();
+    let lower = ground().offset(Direction::Up);
+    let upper = lower.offset(Direction::Up);
+    let exposed = BlockKind::CopperDoor(CopperStage::Exposed);
+    put_copper_door(&mut w, lower, exposed);
+    assert!(w.apply_wax(upper), "the top takes the honeycomb");
+    let waxed = BlockKind::WaxedCopperDoor(CopperStage::Exposed);
+    assert_eq!(w.kind_at(lower), Some(waxed), "the lower half waxed");
+    assert_eq!(w.kind_at(upper), Some(waxed), "the upper half waxed");
+    let s = w.block(upper).expect("loaded");
+    assert_eq!(w.value(s, PropertyKey::DoubleBlockHalf), 1, "still upper");
+    assert!(!w.apply_wax(lower), "a waxed door takes no more wax");
+  }
+
+  #[test]
+  fn r423_honeycomb_waxes_a_copper_trapdoor_and_the_axe_takes_the_wax() {
+    let mut w = flat_world();
+    let trap = ground().offset(Direction::Up);
+    let kind = BlockKind::CopperTrapdoor(CopperStage::Weathered);
+    put_kind(&mut w, trap, kind);
+    assert!(w.apply_wax(trap), "the trapdoor takes the honeycomb");
+    let waxed = BlockKind::WaxedCopperTrapdoor(CopperStage::Weathered);
+    assert_eq!(w.kind_at(trap), Some(waxed), "waxed at its stage");
+    assert!(w.scrape_copper(trap), "the axe takes the wax");
+    let plain = BlockKind::CopperTrapdoor(CopperStage::Weathered);
+    assert_eq!(w.kind_at(trap), Some(plain), "the stage is kept");
+    assert!(w.scrape_copper(trap), "the next axe use scrapes a stage");
+    let exposed = BlockKind::CopperTrapdoor(CopperStage::Exposed);
+    assert_eq!(w.kind_at(trap), Some(exposed), "one stage back");
+  }
+
+  #[test]
+  fn r423_an_axe_takes_the_wax_off_both_halves_of_a_waxed_door() {
+    let mut w = flat_world();
+    let lower = ground().offset(Direction::Up);
+    let upper = lower.offset(Direction::Up);
+    let waxed = BlockKind::WaxedCopperDoor(CopperStage::Oxidized);
+    put_copper_door(&mut w, lower, waxed);
+    assert!(w.scrape_copper(lower), "the bottom takes the scrape");
+    let plain = BlockKind::CopperDoor(CopperStage::Oxidized);
+    assert_eq!(w.kind_at(lower), Some(plain), "lower: wax off, stage kept");
+    assert_eq!(w.kind_at(upper), Some(plain), "upper: wax off too");
+  }
+
+  #[test]
+  fn r423_waxed_copper_doors_and_trapdoors_never_oxidise() {
+    let mut w = flat_world();
+    let lower = ground().offset(Direction::Up);
+    let upper = lower.offset(Direction::Up);
+    let door = BlockKind::WaxedCopperDoor(CopperStage::Unaffected);
+    put_copper_door(&mut w, lower, door);
+    let trap_at = BlockPos::new(3, SURFACE + 1, 1);
+    let trap = BlockKind::WaxedCopperTrapdoor(CopperStage::Unaffected);
+    put_kind(&mut w, trap_at, trap);
+    for _ in 0..10_000 {
+      for pos in [lower, trap_at] {
+        let s = w.block(pos).expect("loaded");
+        random_tick(&mut w, pos, s, &[]);
+      }
+    }
+    assert_eq!(w.kind_at(lower), Some(door), "the lower half: its stage");
+    assert_eq!(w.kind_at(upper), Some(door), "the upper half: its stage");
+    assert_eq!(w.kind_at(trap_at), Some(trap), "the trapdoor: its stage");
+  }
+
+  #[test]
+  fn r420_an_axe_steps_both_halves_of_a_copper_door_back_one_stage() {
+    let mut w = flat_world();
+    let lower = ground().offset(Direction::Up);
+    let upper = lower.offset(Direction::Up);
+    let weathered = BlockKind::CopperDoor(CopperStage::Weathered);
+    put_copper_door(&mut w, lower, weathered);
+    assert!(w.scrape_copper(upper), "the top takes the scrape");
+    let exposed = BlockKind::CopperDoor(CopperStage::Exposed);
+    assert_eq!(w.kind_at(lower), Some(exposed), "the lower half steps");
+    assert_eq!(w.kind_at(upper), Some(exposed), "the upper half steps");
+    let s = w.block(upper).expect("loaded");
+    assert_eq!(w.value(s, PropertyKey::DoubleBlockHalf), 1, "still upper");
+    let unaffected = BlockKind::CopperDoor(CopperStage::Unaffected);
+    assert!(w.scrape_copper(lower), "the bottom takes the next scrape");
+    assert_eq!(w.kind_at(upper), Some(unaffected), "upper unaffected");
+    assert!(!w.scrape_copper(lower), "unaffected copper has no stage");
+  }
+
+  #[test]
+  fn r420_an_axe_steps_a_copper_trapdoor_back_one_stage() {
+    let mut w = flat_world();
+    let trap = ground().offset(Direction::Up);
+    let kind = BlockKind::CopperTrapdoor(CopperStage::Oxidized);
+    put_kind(&mut w, trap, kind);
+    assert!(w.scrape_copper(trap), "an oxidized trapdoor scrapes");
+    let weathered = BlockKind::CopperTrapdoor(CopperStage::Weathered);
+    assert_eq!(w.kind_at(trap), Some(weathered), "one stage back");
   }
 }

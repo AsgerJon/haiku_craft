@@ -7,12 +7,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use haiku_audio::{Audio, BlockSound, Listener};
+use haiku_audio::{Audio, BlockSound, Gait, Listener};
 use haiku_content::{
   BlockKind, Content, ItemDrop, ItemKind, Job, MobKind, Profession,
-  PropertyKey, JOB_SITE_RANGE,
+  PropertyKey, SpawnCategory, JOB_SITE_RANGE,
 };
 use haiku_core::{
   mix64, Aabb, BlockPos, ChunkPos, DimensionId, EntityId, Rng, Vec3,
@@ -55,19 +55,23 @@ use haiku_save::{
   ChunkLoad, ChunkRecord, LevelData, LoadedChunk, SaveError, WorldSave,
 };
 use haiku_world::{
-  ArrowFill, BlockHit, ChestLoot, ChunkRegion, ChunkStatus, Explosion,
-  FluidMode, SetBlockFlags, World, WorldEvent,
+  ArrowFill, BlockHit, ChestLoot, Chunk, ChunkRegion, ChunkStatus,
+  Explosion, FluidMode, SetBlockFlags, World, WorldEvent,
 };
 
-use crate::ambient::surroundings_at;
 use crate::arrival::Arrival;
+use crate::chunk_budget::ChunkBudget;
 use crate::chunk_loader::ChunkLoader;
 use crate::container_readings::ContainerReadings;
 use crate::footsteps::plan_footsteps;
 use crate::game_error::GameError;
 use crate::hopper;
+use crate::perf_counter::Counter;
+use crate::perf_counters::PerfCounters;
+use crate::perf_counts::Counts;
+use crate::perf_interval::Interval;
+use crate::perf_phase::Phase;
 use crate::portal_timer::PortalTimer;
-use crate::sound_event::SoundEvent;
 use crate::tick_stats::TickStats;
 use crate::triggered;
 
@@ -87,7 +91,7 @@ const RESPAWN_READY_RING: i32 = 1;
 const RESPAWN_KEEP_RING: i32 = 3;
 
 /// The simulation distance default, in chunks (L5969).
-pub const SIMULATION_DISTANCE: i32 = 12;
+pub const SIMULATION_DISTANCE: u32 = 12;
 
 /// The mob spawning radius, in chunks, Chebyshev (L3323, R49).
 pub const MOB_SPAWN_CHUNK_RADIUS: i32 = 8;
@@ -95,10 +99,38 @@ pub const MOB_SPAWN_CHUNK_RADIUS: i32 = 8;
 /// The render distance default, in chunks (L5968).
 pub const DEFAULT_RENDER_DISTANCE: u32 = 12;
 
-/// Chunks requested beyond the render distance, so that the ring at the
-/// render distance can decorate and reach `Full` (architecture section
-/// 5, step 2). Chunks beyond render distance plus this margin unload.
+/// Chunks requested beyond the larger of the render and simulation
+/// distances, so that the ring at that distance can decorate and reach
+/// `Full` (architecture section 5, step 2). Chunks beyond that distance
+/// plus this margin and `UNLOAD_SLACK` unload.
 pub const CHUNK_MARGIN: i32 = 2;
+
+/// Chunks beyond the load radius that stay loaded once they are loaded
+/// (lag stage 24). A chunk is requested and loaded only within the load
+/// radius, and unloaded only beyond the load radius plus this slack, so a
+/// player who steps back and forth over one chunk border does not unload
+/// and reload a row of chunks each time. APPROX: our own tunable, since
+/// the game rules give no unload distance. 1 chunk covers a walk over one
+/// border and back, at the cost of at most one more ring of chunks in
+/// memory.
+pub const UNLOAD_SLACK: i32 = 1;
+
+/// The ticks over which a backlog of far chunks is unloaded at the
+/// least (lag stage 24). A tick whose budget is spent still unloads the
+/// backlog divided by this, rounded up, so the chunks that wait to
+/// unload cannot pile up while the player keeps crossing chunk borders,
+/// and no later tick has to unload them all at once. APPROX: the owner's
+/// logs give no value; 8 keeps a row of 29 chunks to 4 unloads a tick.
+const UNLOAD_SPREAD: usize = 8;
+
+/// The chunk ring around the player that must be `Full` before the chunk
+/// budget of a tick applies (lag stage 24): 1 gives the player's own chunk
+/// and its eight neighbours. While one of them is missing or not `Full`,
+/// the chunk work of the tick has no limit, so the ground near the player
+/// is never held back. APPROX: our own tunable, since the game rules give
+/// no such ring. 1 is the ring that a respawn needs `Full` too
+/// (`RESPAWN_READY_RING`).
+const CATCH_UP_RING: i32 = 1;
 
 /// Queued unload records written per tick once this many wait (L5266).
 pub const UNLOAD_WRITE_BATCH: usize = 200;
@@ -219,8 +251,18 @@ pub struct Session {
   pub autosave_in: u32,
   /// The block under the crosshair after the last tick.
   pub target: Option<BlockHit>,
-  /// The render distance in chunks, from the settings.
+  /// The render distance in chunks, from the settings. It only decides
+  /// which chunks are drawn.
   pub render_distance: u32,
+  /// The simulation distance in chunks, from the settings. The chunks
+  /// within it are live, and their blocks and entities tick. It is not
+  /// capped by the render distance.
+  pub simulation_distance: u32,
+  /// The wall time that the main-thread chunk work of one tick may take
+  /// once its first items are done, or `None` for no limit (lag stage 24).
+  /// `None` is the default, with which every tick does all the chunk work
+  /// that is ready, as a headless run needs. `Game` sets it for play.
+  pub chunk_budget: Option<Duration>,
   /// The terrain workers.
   loader: ChunkLoader,
   /// Positions requested from the workers and not yet inserted.
@@ -259,12 +301,14 @@ pub struct Session {
   /// The Tripwire strings that an entity touched at the last tick, which
   /// `tick_tripwires` settles again (R311).
   tripwire_touched: HashSet<BlockPos>,
-  /// The sound handle the game events play through (R380). The game
-  /// keeps the same handle for the whole run.
+  /// The sound handle the footsteps play through (R385). The game keeps
+  /// the same handle for the whole run.
   audio: Rc<Audio>,
   /// The walked distance that the footsteps were last planned up to
   /// (R385), so each tick plans only the walk since the last one.
   footstep_mark: f64,
+  /// The timers and counters of the tick, for the lag log (stage 10a).
+  perf: PerfCounters,
 }
 
 /// Chests waiting for their chunks to finish, by the chunk that holds
@@ -281,8 +325,8 @@ impl Session {
   /// The world, its clock, weather, rules, and difficulty come from
   /// `level`. The player is read from the save, or placed at the world
   /// spawn when the save has none. Unknown names and save notices are
-  /// queued as chat lines for the first tick. The game events of the
-  /// session play through `audio` (R380).
+  /// queued as chat lines for the first tick. The footsteps of the
+  /// session play through `audio` (R385).
   ///
   /// # Errors
   ///
@@ -351,6 +395,8 @@ impl Session {
       autosave_in: autosave_interval(),
       target: None,
       render_distance: DEFAULT_RENDER_DISTANCE,
+      simulation_distance: SIMULATION_DISTANCE,
+      chunk_budget: None,
       loader,
       pending: HashSet::new(),
       pending_respawn: false,
@@ -370,11 +416,13 @@ impl Session {
       tripwire_touched: HashSet::new(),
       audio,
       footstep_mark,
+      perf: PerfCounters::new(),
     })
   }
 
   /// Runs one tick (architecture section 5) and returns the chat lines
-  /// it produced.
+  /// it produced. The `Input` phase of the lag log reads zero here, since
+  /// the caller built the input (stage 10a).
   ///
   /// # Errors
   ///
@@ -387,8 +435,32 @@ impl Session {
     &mut self,
     input: &PlayerInput,
   ) -> Result<Vec<String>, GameError> {
+    self.tick_with_input_time(input, Duration::ZERO)
+  }
+
+  /// Runs one tick like `tick`, and records `input_time`, the time the
+  /// caller spent building `input`, as the `Input` phase (stage 10a).
+  ///
+  /// `tick` passes zero, since it is given the input already built.
+  ///
+  /// # Errors
+  ///
+  /// `GameError::Save` when a write or a chunk read fails.
+  ///
+  /// # Panics
+  ///
+  /// When a world invariant breaks, or a terrain worker has stopped.
+  pub(crate) fn tick_with_input_time(
+    &mut self,
+    input: &PlayerInput,
+    input_time: Duration,
+  ) -> Result<Vec<String>, GameError> {
     let started = Instant::now();
+    self.perf.begin_tick();
+    self.perf.record(Phase::Input, input_time);
+    let mark = Instant::now();
     self.update_chunks()?;
+    self.perf.record(Phase::ChunkLoad, mark.elapsed());
     self.world.tick_clock();
     self.night_skip();
     self.world.tick_weather();
@@ -401,54 +473,62 @@ impl Session {
     self.world.queue_container_readers(&container_cells);
     let content = self.world.content();
     let readings = ContainerReadings::new(&self.block_entities, content);
+    let mark = Instant::now();
     self.world.tick_blocks_with(&ticking, &players, &readings);
+    self.perf.record(Phase::BlockTicks, mark.elapsed());
     let spawnable = self.spawnable_chunks();
-    self.spawner.tick(
+    let mark = Instant::now();
+    let spawned = self.spawner.tick(
       &mut self.entities,
       &self.world,
       &self.player,
       &spawnable,
       &mut self.rng,
     );
+    self.perf.record(Phase::Spawner, mark.elapsed());
+    self.perf.add(Counter::MobsSpawned, u64::from(spawned));
+    let mark = Instant::now();
     self.tick_furnaces(&ticking);
     self.tick_brewing_stands(&ticking);
     self.tick_containers();
     self.tick_hoppers(&ticking);
+    self.perf.record(Phase::BlockEntities, mark.elapsed());
     // The player waits, frozen, while a portal trip's chunks load (R249).
     let events = if self.arrival.is_some() {
       Vec::new()
     } else {
-      self.tick_player(input, &ticking)
+      let mark = Instant::now();
+      let events = self.tick_player(input, &ticking);
+      self.perf.record(Phase::PlayerTick, mark.elapsed());
+      events
     };
     for event in events {
       self.route_player_event(event, &ticking);
     }
-    for explosion in self.tick_entities(&ticking) {
+    let mark = Instant::now();
+    let entity_events = self.tick_entities(&ticking);
+    self.perf.record(Phase::EntityTick, mark.elapsed());
+    let mark = Instant::now();
+    let explosions = self.route_entity_events(entity_events);
+    for explosion in explosions {
       self.explode(explosion, &ticking);
     }
+    self.perf.record(Phase::EntityRoute, mark.elapsed());
+    let mark = Instant::now();
     self.tick_pressure_plates();
     self.tick_tripwires();
+    self.perf.record(Phase::Redstone, mark.elapsed());
     for event in self.world.drain_events() {
       self.route_world_event(event, &ticking);
     }
-    // R380: the hits that landed during this tick, from the player's own
-    // tick, the mobs, the explosions, and the world, play the hurt sound
-    // once.
-    if self.player.take_landed_hit() {
-      self.play(SoundEvent::PlayerHurt);
-    }
-    // R386: a mob hit or death that a later step raised, such as an
-    // explosion's, plays its voice in this tick.
-    let late = self.entities.take_events();
-    self.play_entity_sounds(&late);
-    // R387: the ambient loop follows the surroundings of the player's
-    // cell, once this tick, after the player and the weather have moved.
-    self.update_ambient();
     self.world.process_light(LIGHT_STEPS_PER_TICK);
     self.tick_portal()?;
+    let mark = Instant::now();
     self.save_schedule()?;
-    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-    self.stats.record(elapsed);
+    self.perf.record(Phase::Save, mark.elapsed());
+    let elapsed = started.elapsed();
+    self.stats.record(elapsed.as_secs_f64() * 1000.0);
+    self.perf.end_tick(input_time + elapsed);
     Ok(std::mem::take(&mut self.chat))
   }
 
@@ -493,7 +573,9 @@ impl Session {
         content,
       ));
     }
+    let saved = records.len();
     self.save.save_chunks(records).map_err(GameError::Save)?;
+    self.perf.add(Counter::ChunksSaved, saved as u64);
     for pos in dirty {
       if let Some(chunk) = self.world.chunk_mut(pos) {
         chunk.dirty = false;
@@ -612,25 +694,63 @@ impl Session {
     &mut self.stats
   }
 
-  /// The render distance in chunks, as an integer.
-  ///
-  /// # Panics
-  ///
-  /// When the render distance does not fit an `i32`.
-  fn radius(&self) -> i32 {
-    i32::try_from(self.render_distance)
-      .expect("the render distance fits an i32")
+  /// The timers and counters of the tick, for the lag log (stage 10a).
+  pub(crate) fn perf(&self) -> &PerfCounters {
+    &self.perf
   }
 
-  /// The chunk radius the simulation runs in (L5969): the simulation
-  /// distance, capped at the render distance.
+  /// The span of the tick timers and counters since the last call, which
+  /// starts the next span (stage 10a).
+  pub(crate) fn take_perf_interval(&mut self) -> Interval {
+    self.perf.take_interval()
+  }
+
+  /// The sizes of the open world, read for a lag log summary (stage 10a).
+  ///
+  /// This is called when a summary is written, never on a tick.
+  pub(crate) fn count_snapshot(&self) -> Counts {
+    let loaded = self.world.chunk_positions();
+    let full = loaded.iter().copied().filter(|p| self.is_full(*p)).count();
+    let mut mobs = 0;
+    let mut items = 0;
+    let mut arrows = 0;
+    for id in self.entities.ids() {
+      let Some(entity) = self.entities.get(id) else {
+        continue;
+      };
+      match &entity.kind {
+        EntityKind::Mob(_) => mobs += 1,
+        EntityKind::Item(_) => items += 1,
+        EntityKind::Arrow(_) => arrows += 1,
+        _ => {}
+      }
+    }
+    let hostile = self.entities.count(SpawnCategory::Monster);
+    Counts {
+      loaded: loaded.len(),
+      full,
+      ticking: self.ticking_chunks().len(),
+      live: self.live_chunks().len(),
+      entities: self.entities.len(),
+      mobs,
+      hostile: usize::try_from(hostile).expect("a u32 fits a usize"),
+      items,
+      arrows,
+      dirty: self.dirty_chunks().len(),
+    }
+  }
+
+  /// The chunk radius the simulation runs in (L5969): the chunks within
+  /// it are live, and the others do not tick.
   fn simulation_distance(&self) -> i32 {
-    SIMULATION_DISTANCE.min(self.radius())
+    live_radius(self.simulation_distance)
   }
 
-  /// The chunk radius that stays loaded and requested.
+  /// The chunk radius that is requested and loaded: every live chunk and
+  /// every drawn chunk, plus the margin. A loaded chunk stays loaded up to
+  /// `UNLOAD_SLACK` chunks beyond it (lag stage 24).
   fn load_radius(&self) -> i32 {
-    self.radius() + CHUNK_MARGIN
+    load_radius_for(self.render_distance, self.simulation_distance)
   }
 
   /// The chunk the player stands in.
@@ -646,14 +766,23 @@ impl Session {
       .is_some_and(|c| c.status == ChunkStatus::Full)
   }
 
-  /// The loaded `Full` chunks within `limit` of the player, sorted.
-  fn full_within(&self, limit: i32) -> Vec<ChunkPos> {
+  /// The loaded chunks within `limit` of the player, full or not, sorted.
+  fn within(&self, limit: i32) -> Vec<ChunkPos> {
     let centre = self.player_chunk();
     self
       .world
       .chunk_positions()
       .into_iter()
-      .filter(|p| p.chebyshev(centre) <= limit && self.is_full(*p))
+      .filter(|p| p.chebyshev(centre) <= limit)
+      .collect()
+  }
+
+  /// The loaded `Full` chunks within `limit` of the player, sorted.
+  fn full_within(&self, limit: i32) -> Vec<ChunkPos> {
+    self
+      .within(limit)
+      .into_iter()
+      .filter(|p| self.is_full(*p))
       .collect()
   }
 
@@ -662,9 +791,17 @@ impl Session {
     self.full_within(self.simulation_distance())
   }
 
+  /// The chunks within simulation distance, full or not. Read at the same
+  /// moment, it holds every chunk of `ticking_chunks`. A hostile mob
+  /// outside it is removed (owner, 2026-12-03; L5969).
+  fn live_chunks(&self) -> Vec<ChunkPos> {
+    self.within(self.simulation_distance())
+  }
+
   /// The chunks that natural spawning covers (L3323, step 7).
   fn spawnable_chunks(&self) -> Vec<ChunkPos> {
-    let limit = MOB_SPAWN_CHUNK_RADIUS.min(self.simulation_distance());
+    let live = self.simulation_distance();
+    let limit = MOB_SPAWN_CHUNK_RADIUS.min(live);
     self.full_within(limit)
   }
 
@@ -696,41 +833,102 @@ impl Session {
       .expect("the time in milliseconds fits a u64");
   }
 
-  /// Step 2: takes finished terrain, loads or requests what is missing,
-  /// decorates and finishes chunks, and unloads what is too far.
+  /// Step 2: takes finished terrain, decorates and finishes chunks, loads
+  /// or requests what is missing, and unloads what is too far.
+  ///
+  /// The decorating, the finishing, the reads from the save, and the
+  /// unloads share one `ChunkBudget` for the tick (lag stage 24). Each of
+  /// the five steps is timed as a phase inside `ChunkLoad`. A step that
+  /// the budget cuts short keeps no list: the next tick finds what is
+  /// left again.
   fn update_chunks(&mut self) -> Result<(), GameError> {
     if self.pending_respawn && self.dimension != DimensionId::Overworld {
       self.switch_dimension(DimensionId::Overworld)?;
     }
     let centre = self.player_chunk();
     let reach = self.load_radius();
+    let mut budget = self.tick_budget();
+    let mark = Instant::now();
     self.take_finished(centre, reach);
-    self.decorate_ready();
-    self.finish_ready();
-    self.fill_missing(centre, reach)?;
+    self.perf.record(Phase::ChunkPoll, mark.elapsed());
+    let mark = Instant::now();
+    self.decorate_ready(centre, &mut budget);
+    self.perf.record(Phase::ChunkDecorate, mark.elapsed());
+    let mark = Instant::now();
+    self.finish_ready(centre, &mut budget);
+    self.perf.record(Phase::ChunkFinish, mark.elapsed());
+    let mark = Instant::now();
+    self.fill_missing(centre, reach, &mut budget)?;
+    self.perf.record(Phase::ChunkRead, mark.elapsed());
     self.finish_respawn();
     self.finish_arrival();
-    self.unload_far(centre, reach);
+    let mark = Instant::now();
+    self.unload_far(centre, reach, &mut budget);
+    self.perf.record(Phase::ChunkUnload, mark.elapsed());
     Ok(())
   }
 
-  /// Inserts the terrain the workers finished inside the load radius.
-  /// Results outside it are dropped.
+  /// The budget of this tick's chunk work (lag stage 24): the limit of
+  /// `chunk_budget`, counted from now, or no limit when none is set or
+  /// the tick is catching up.
+  fn tick_budget(&self) -> ChunkBudget {
+    let Some(limit) = self.chunk_budget else {
+      return ChunkBudget::unlimited();
+    };
+    if self.catching_up() {
+      return ChunkBudget::unlimited();
+    }
+    ChunkBudget::timed(limit)
+  }
+
+  /// Whether the chunk work of this tick must not be held back (lag stage
+  /// 24): a respawn or a portal trip waits for its chunks, or a chunk
+  /// within `CATCH_UP_RING` of the player is not loaded or not `Full`. A
+  /// new world, a respawn, a portal trip, and a player who outruns the
+  /// budget all get the ground near them without a limit.
+  fn catching_up(&self) -> bool {
+    self.pending_respawn
+      || self.arrival.is_some()
+      || !self.ring_full(self.player_chunk(), CATCH_UP_RING)
+  }
+
+  /// Takes the terrain the workers finished and inserts what lies inside
+  /// the load radius.
   fn take_finished(&mut self, centre: ChunkPos, reach: i32) {
-    for (pos, chunk) in self.loader.poll() {
+    let finished = self.loader.poll();
+    self.insert_finished(finished, centre, reach);
+  }
+
+  /// Inserts the worker results `finished` that lie inside the load
+  /// radius or are kept for a waiting respawn. The others are dropped,
+  /// also those within `UNLOAD_SLACK` of the load radius: the slack keeps
+  /// chunks, and never loads one (lag stage 24).
+  fn insert_finished(
+    &mut self,
+    finished: Vec<(ChunkPos, Chunk)>,
+    centre: ChunkPos,
+    reach: i32,
+  ) {
+    for (pos, chunk) in finished {
       self.pending.remove(&pos);
       if pos.chebyshev(centre) <= reach || self.kept_for_respawn(pos) {
         self.world.insert_chunk(chunk);
+        self.perf.add(Counter::ChunksLoaded, 1);
       }
     }
   }
 
   /// Loads each missing chunk in the load radius from the save, or asks
-  /// a worker for it, nearest first.
+  /// a worker for it, nearest first, as far as `budget` allows.
+  ///
+  /// Each read of the save is one item of the budget, whether it finds
+  /// the chunk or not. A position that is not reached stays missing, and
+  /// the next tick finds it again (lag stage 24).
   fn fill_missing(
     &mut self,
     centre: ChunkPos,
     reach: i32,
+    budget: &mut ChunkBudget,
   ) -> Result<(), GameError> {
     let mut missing = Vec::new();
     for dz in -reach..=reach {
@@ -750,8 +948,12 @@ impl Session {
         }
       }
     }
-    missing.sort_by_key(|p| (p.chebyshev(centre), p.x, p.z));
+    nearest_first(&mut missing, centre);
+    budget.begin_step();
     for pos in missing {
+      if !budget.allows() {
+        break;
+      }
       let game_time = self.world.game_time;
       let loaded = self
         .save
@@ -793,6 +995,7 @@ impl Session {
       unknown,
     } = loaded;
     self.world.insert_chunk(chunk);
+    self.perf.add(Counter::ChunksLoaded, 1);
     self.world.restore_scheduled(ticks);
     for (at, entity) in block_entities {
       self.block_entities.insert(at, entity);
@@ -815,26 +1018,61 @@ impl Session {
     Ok(())
   }
 
-  /// Decorates each `Terrain` chunk whose 3 by 3 neighbourhood is loaded
-  /// (architecture section 5, step 2).
-  fn decorate_ready(&mut self) {
-    let candidates: Vec<ChunkPos> = self
+  /// Whether `pos` is `Terrain` and its 3 by 3 neighbourhood is loaded,
+  /// so that it can be decorated.
+  fn ready_to_decorate(&self, pos: ChunkPos) -> bool {
+    let terrain = self
+      .world
+      .chunk(pos)
+      .is_some_and(|c| c.status == ChunkStatus::Terrain);
+    if !terrain {
+      return false;
+    }
+    for dz in -NEIGHBOUR_RADIUS..=NEIGHBOUR_RADIUS {
+      for dx in -NEIGHBOUR_RADIUS..=NEIGHBOUR_RADIUS {
+        let neighbour = ChunkPos::new(pos.x + dx, pos.z + dz);
+        if self.world.chunk(neighbour).is_none() {
+          return false;
+        }
+      }
+    }
+    true
+  }
+
+  /// Decorates the `Terrain` chunks whose 3 by 3 neighbourhood is loaded
+  /// (architecture section 5, step 2), as far as `budget` allows.
+  ///
+  /// With a limit the chunks nearest to `centre` go first, and the next
+  /// tick finds the rest again (lag stage 24). With no limit every one is
+  /// decorated, in the order of `World::chunk_positions`.
+  ///
+  /// # Panics
+  ///
+  /// When the region of a chunk that is ready cannot be taken, which
+  /// `ready_to_decorate` rules out.
+  fn decorate_ready(&mut self, centre: ChunkPos, budget: &mut ChunkBudget) {
+    let mut candidates: Vec<ChunkPos> = self
       .world
       .chunk_positions()
       .into_iter()
-      .filter(|p| {
-        self
-          .world
-          .chunk(*p)
-          .is_some_and(|c| c.status == ChunkStatus::Terrain)
-      })
+      .filter(|p| self.ready_to_decorate(*p))
       .collect();
+    if budget.is_limited() {
+      nearest_first(&mut candidates, centre);
+    }
+    budget.begin_step();
     for pos in candidates {
-      if let Some(mut region) = self.world.take_region(pos) {
-        self.generator.decorate(&mut region);
-        self.stash_pending_chests(&mut region);
-        self.world.put_region(region);
+      if !budget.allows() {
+        break;
       }
+      let mut region = self
+        .world
+        .take_region(pos)
+        .expect("a chunk ready to decorate has its nine chunks loaded");
+      self.generator.decorate(&mut region);
+      self.stash_pending_chests(&mut region);
+      self.world.put_region(region);
+      self.perf.add(Counter::ChunksDecorated, 1);
     }
   }
 
@@ -902,15 +1140,27 @@ impl Session {
     true
   }
 
-  /// Marks ready chunks `Full` and populates them with animals.
-  fn finish_ready(&mut self) {
-    let ready: Vec<ChunkPos> = self
+  /// Marks ready chunks `Full` and populates them with animals, as far
+  /// as `budget` allows.
+  ///
+  /// With a limit the chunks nearest to `centre` go first, and the next
+  /// tick finds the rest again (lag stage 24). With no limit every one is
+  /// finished, in the order of `World::chunk_positions`.
+  fn finish_ready(&mut self, centre: ChunkPos, budget: &mut ChunkBudget) {
+    let mut ready: Vec<ChunkPos> = self
       .world
       .chunk_positions()
       .into_iter()
       .filter(|p| self.ready_to_finish(*p))
       .collect();
+    if budget.is_limited() {
+      nearest_first(&mut ready, centre);
+    }
+    budget.begin_step();
     for pos in ready {
+      if !budget.allows() {
+        break;
+      }
       self.fill_pending_chests(pos);
       self.world.finish_chunk(pos);
       self.spawner.populate_chunk(
@@ -919,6 +1169,7 @@ impl Session {
         pos,
         &mut self.rng,
       );
+      self.perf.add(Counter::ChunksFinished, 1);
     }
   }
 
@@ -948,20 +1199,47 @@ impl Session {
     }
   }
 
-  /// Captures every chunk beyond the load radius into the save queue.
-  fn unload_far(&mut self, centre: ChunkPos, reach: i32) {
-    let far: Vec<ChunkPos> = self
+  /// Captures the chunks beyond the load radius plus `UNLOAD_SLACK` into
+  /// the save queue, as far as `budget` allows. A chunk kept for a waiting
+  /// respawn stays.
+  ///
+  /// With a limit the chunks nearest to `centre` go first, and the next
+  /// tick finds the rest again (lag stage 24). A spent limit still
+  /// unloads one chunk in every `UNLOAD_SPREAD` that wait, rounded up, so
+  /// the waiting chunks stay bounded. With no limit every one is
+  /// unloaded, in the order of `World::chunk_positions`.
+  fn unload_far(
+    &mut self,
+    centre: ChunkPos,
+    reach: i32,
+    budget: &mut ChunkBudget,
+  ) {
+    let kept = reach + UNLOAD_SLACK;
+    let mut far: Vec<ChunkPos> = self
       .world
       .chunk_positions()
       .into_iter()
-      .filter(|p| p.chebyshev(centre) > reach && !self.kept_for_respawn(*p))
+      .filter(|p| p.chebyshev(centre) > kept && !self.kept_for_respawn(*p))
       .collect();
-    let records = self.capture_unloads(far);
+    if budget.is_limited() {
+      nearest_first(&mut far, centre);
+    }
+    let floor = far.len().div_ceil(UNLOAD_SPREAD);
+    budget.begin_step();
+    let mut records = Vec::new();
+    for (done, pos) in far.into_iter().enumerate() {
+      let allowed = budget.allows();
+      if !allowed && done >= floor {
+        break;
+      }
+      records.push(self.capture_unload(pos));
+    }
     self.save.queue_unloaded(records);
   }
 
   /// Removes the chunks at `positions` with their scheduled ticks, block
-  /// entities, and entities, and returns their save records.
+  /// entities, and entities, and returns their save records. A dimension
+  /// change unloads every chunk through here, with no budget.
   ///
   /// # Panics
   ///
@@ -972,26 +1250,38 @@ impl Session {
   ) -> Vec<ChunkRecord> {
     let mut records = Vec::with_capacity(positions.len());
     for pos in positions {
-      let ticks = self.world.take_scheduled(pos);
-      let owned = self.block_entities.take_chunk(pos);
-      let blocks: Vec<(BlockPos, &BlockEntity)> =
-        owned.iter().map(|(at, e)| (*at, e)).collect();
-      let blob = self.entities.take_chunk(pos);
-      let chunk = self
-        .world
-        .remove_chunk(pos)
-        .expect("a chunk listed as loaded is loaded");
-      records.push(ChunkRecord::capture(
-        &chunk,
-        &blocks,
-        &ticks,
-        self.world.game_time,
-        blob,
-        self.world.content(),
-      ));
-      self.unloaded.push(pos);
+      records.push(self.capture_unload(pos));
     }
     records
+  }
+
+  /// Removes the chunk at `pos` with its scheduled ticks, block entities,
+  /// and entities, and returns its save record.
+  ///
+  /// # Panics
+  ///
+  /// When the position is not loaded.
+  fn capture_unload(&mut self, pos: ChunkPos) -> ChunkRecord {
+    let ticks = self.world.take_scheduled(pos);
+    let owned = self.block_entities.take_chunk(pos);
+    let blocks: Vec<(BlockPos, &BlockEntity)> =
+      owned.iter().map(|(at, e)| (*at, e)).collect();
+    let blob = self.entities.take_chunk(pos);
+    let chunk = self
+      .world
+      .remove_chunk(pos)
+      .expect("a chunk listed as loaded is loaded");
+    let record = ChunkRecord::capture(
+      &chunk,
+      &blocks,
+      &ticks,
+      self.world.game_time,
+      blob,
+      self.world.content(),
+    );
+    self.unloaded.push(pos);
+    self.perf.add(Counter::ChunksUnloaded, 1);
+    record
   }
 
 
@@ -1185,6 +1475,11 @@ impl Session {
         let fed = !traded && self.feed_animal(hit.id, ticking);
         let used = !traded && !fed && self.use_on_animal(hit.id, ticking);
         input.use_item = !(traded || fed || used);
+        // A taken use also drops the hold, so no meal starts on the food
+        // the animal took.
+        if traded || fed || used {
+          input.use_held = false;
+        }
       }
     }
     let area = self.player.body.aabb().inflate(1.0, 1.0, 1.0);
@@ -1213,9 +1508,10 @@ impl Session {
   /// The walk is the walked distance that passed since `footstep_mark`.
   /// Steps play only while the body stands on the ground, is not
   /// sneaking, and is not flying (L6298). Sprinting plays steps at the
-  /// same stride, since the spec gives no faster stride (a choice). A
-  /// block under the feet in an unloaded chunk plays no step, since its
-  /// group is unknown (APPROX; the spec gives no rule).
+  /// same stride, since the spec gives no faster stride (a choice), and
+  /// plays run clips where the family has them (R452, APPROX). A block
+  /// under the feet in an unloaded chunk plays no step, since its group
+  /// is unknown (APPROX; the spec gives no rule).
   fn play_footsteps(&mut self) {
     let from = self.footstep_mark;
     let to = self.player.walked;
@@ -1223,6 +1519,11 @@ impl Session {
     let stepping = self.player.body.on_ground
       && !self.player.sneaking
       && !self.player.abilities.flying;
+    let gait = if self.player.sprinting {
+      Gait::Run
+    } else {
+      Gait::Walk
+    };
     let Some(kind) = self.player.body.ground_kind(&self.world) else {
       return;
     };
@@ -1230,55 +1531,8 @@ impl Session {
     let feet = self.player.body.pos;
     let listener =
       Listener::new(self.player.eye_pos(), self.player.body.yaw);
-    for (step, at) in plan_footsteps(group, from, to, stepping, feet) {
+    for (step, at) in plan_footsteps(group, from, to, stepping, gait, feet) {
       self.audio.play_footstep_at(step, at, &listener);
-    }
-  }
-
-  /// Sets the ambient loop from the surroundings of the player's cell,
-  /// once a tick (R387, R384).
-  ///
-  /// A cell in an unloaded chunk has no surroundings, so the loops keep
-  /// their state for that tick (APPROX: the spec gives no rule for a cell
-  /// that is not loaded, so the fade waits for the chunk).
-  fn update_ambient(&self) {
-    let cell = BlockPos::containing(self.player.body.pos);
-    if let Some(place) = surroundings_at(&self.world, cell) {
-      self.audio.set_ambient(place);
-    }
-  }
-
-  /// Plays the sound of `event` through the session's handle (R380),
-  /// centred at full volume (R381).
-  fn play(&self, event: SoundEvent) {
-    self.audio.play(event.sound());
-  }
-
-  /// Plays the sound of `event` at `source`, heard by the player (R381).
-  ///
-  /// The listener is the player's eye at the player's yaw, the pose the
-  /// camera is built from. The session has no camera, so a third-person
-  /// view does not move the listener (a gap).
-  fn play_at(&self, event: SoundEvent, source: Vec3) {
-    let listener =
-      Listener::new(self.player.eye_pos(), self.player.body.yaw);
-    self.audio.play_at(event.sound(), source, &listener);
-  }
-
-  /// Plays the voice or sound of each entity event that has one (R380,
-  /// R386). A mob voice plays at the mob's feet, heard from the eye (R381).
-  /// The pickups play centred, as the player's own sounds do.
-  fn play_entity_sounds(&self, events: &[EntityEvent]) {
-    for event in events {
-      let Some(sound) = SoundEvent::from_entity_event(event) else {
-        continue;
-      };
-      match event {
-        EntityEvent::MobAmbient { pos, .. }
-        | EntityEvent::MobHurt { pos, .. }
-        | EntityEvent::MobDied { pos, .. } => self.play_at(sound, *pos),
-        _ => self.play(sound),
-      }
     }
   }
 
@@ -1297,10 +1551,12 @@ impl Session {
   /// Returns whether the animal took it, so that the use is taken and the
   /// food is not eaten.
   fn feed_animal(&mut self, id: EntityId, ticking: &[ChunkPos]) -> bool {
+    let live = self.live_chunks();
     let mut ctx = mob_context(
       &mut self.world,
       &mut self.player,
       ticking,
+      &live,
       &mut self.rng,
     );
     self.entities.feed(id, Hand::Main, &mut ctx)
@@ -1310,8 +1566,14 @@ impl Session {
   /// taming food, a saddle, or a ride (Spec 8.5.2, 8.5.4; R433). Returns
   /// whether the animal took the use.
   fn use_on_animal(&mut self, id: EntityId, ticking: &[ChunkPos]) -> bool {
-    let mut ctx =
-      mob_context(&mut self.world, &mut self.player, ticking, &mut self.rng);
+    let live = self.live_chunks();
+    let mut ctx = mob_context(
+      &mut self.world,
+      &mut self.player,
+      ticking,
+      &live,
+      &mut self.rng,
+    );
     self.entities.tame(id, Hand::Main, &mut ctx)
       || self.entities.saddle(id, Hand::Main, &mut ctx)
       || self.entities.ride(id, Hand::Main, &mut ctx)
@@ -1389,23 +1651,18 @@ impl Session {
   }
 
   /// Step 10: routes one player event to the crate that handles it.
+  ///
+  /// A block break, a block place, and an item pickup (step 11) are silent
+  /// for now (R461): the sound folder holds footstep clips only, so none
+  /// of them has a clip to play. Their events stay routed here, so that a
+  /// clip can be played where each one is handled once its clip exists.
   fn route_player_event(
     &mut self,
     event: PlayerEvent,
     ticking: &[ChunkPos],
   ) {
-    if let Some(sound) = SoundEvent::from_player_event(&event) {
-      // R381: a block's sound comes from the centre of that block.
-      match &event {
-        PlayerEvent::BlockBroken { pos, .. }
-        | PlayerEvent::BlockPlaced { pos, .. } => {
-          self.play_at(sound, block_centre(*pos));
-        }
-        _ => self.play(sound),
-      }
-    }
     match event {
-      PlayerEvent::BlockBroken { pos, drops, xp } => {
+      PlayerEvent::BlockBroken { pos, drops, xp, .. } => {
         let at = block_centre(pos);
         self.entities.drop_stacks(at, drops, &mut self.rng);
         self.entities.drop_xp(at, xp);
@@ -1418,19 +1675,23 @@ impl Session {
         self.entities.shoot_thrown(kind, pos, velocity);
       }
       PlayerEvent::Attacked { target, hit } => {
+        let live = self.live_chunks();
         let mut ctx = mob_context(
           &mut self.world,
           &mut self.player,
           ticking,
+          &live,
           &mut self.rng,
         );
         self.entities.melee(target, &hit, &mut ctx);
       }
       PlayerEvent::UsedOnEntity { target, hand } => {
+        let live = self.live_chunks();
         let mut ctx = mob_context(
           &mut self.world,
           &mut self.player,
           ticking,
+          &live,
           &mut self.rng,
         );
         self.entities.use_on(target, hand, &mut ctx);
@@ -1534,28 +1795,42 @@ impl Session {
   }
 
   /// Step 11: ticks the entities of the ticking set and despawns the
-  /// ones that are done. Returns the explosions for step 12.
-  fn tick_entities(&mut self, ticking: &[ChunkPos]) -> Vec<Explosion> {
-    let events = {
-      let mut ctx = mob_context(
-        &mut self.world,
-        &mut self.player,
-        ticking,
-        &mut self.rng,
-      );
-      self.entities.tick(&mut ctx)
-    };
-    self.play_entity_sounds(&events);
+  /// ones that are done. Returns their events, which
+  /// `route_entity_events` routes.
+  fn tick_entities(&mut self, ticking: &[ChunkPos]) -> Vec<EntityEvent> {
+    // Read after the player has moved this tick, so that a teleport
+    // counts for the removal of hostile mobs (owner, 2026-12-03).
+    let live = self.live_chunks();
+    let mut ctx = mob_context(
+      &mut self.world,
+      &mut self.player,
+      ticking,
+      &live,
+      &mut self.rng,
+    );
+    let events = self.entities.tick(&mut ctx);
+    // The parts of the tick are timed inside the store (stage 10b).
+    let timing = self.entities.last_tick();
+    self.perf.record(Phase::MobTicks, timing.mob_ticks);
+    self.perf.record(Phase::ItemTicks, timing.item_ticks);
+    self.perf.record(Phase::EntitySweep, timing.sweep);
+    self.perf.record(Phase::Breeding, timing.breeding);
+    events
+  }
+
+  /// Step 11, the routing half: applies the chat lines of the entity tick
+  /// and returns its explosions for step 12.
+  fn route_entity_events(
+    &mut self,
+    events: Vec<EntityEvent>,
+  ) -> Vec<Explosion> {
     let mut explosions = Vec::new();
     for event in events {
       match event {
         EntityEvent::Message(text) => self.chat.push(text),
         EntityEvent::Exploded(explosion) => explosions.push(explosion),
-        EntityEvent::ItemPickedUp
-        | EntityEvent::ExperiencePickedUp { .. }
-        | EntityEvent::MobAmbient { .. }
-        | EntityEvent::MobHurt { .. }
-        | EntityEvent::MobDied { .. } => {}
+        // An item pickup is silent for now (R461).
+        EntityEvent::ItemPickedUp => {}
       }
     }
     explosions
@@ -1639,10 +1914,12 @@ impl Session {
   fn explode(&mut self, explosion: Explosion, ticking: &[ChunkPos]) {
     let plan = self.world.plan_explosion(explosion);
     {
+      let live = self.live_chunks();
       let mut ctx = mob_context(
         &mut self.world,
         &mut self.player,
         ticking,
+        &live,
         &mut self.rng,
       );
       self.entities.explode_entities(&plan, &mut ctx);
@@ -1671,19 +1948,23 @@ impl Session {
         self.entities.drop_stacks(pos, stacks, &mut self.rng);
       }
       WorldEvent::BlockFalling { pos, state } => {
+        let live = self.live_chunks();
         let mut ctx = mob_context(
           &mut self.world,
           &mut self.player,
           ticking,
+          &live,
           &mut self.rng,
         );
         self.entities.on_falling_block(pos, state, &mut ctx);
       }
       WorldEvent::LightningCandidate { pos } => {
+        let live = self.live_chunks();
         let mut ctx = mob_context(
           &mut self.world,
           &mut self.player,
           ticking,
+          &live,
           &mut self.rng,
         );
         self.entities.on_lightning_candidate(pos, &mut ctx);
@@ -1757,6 +2038,8 @@ impl Session {
           .chain(stand.fuel)
           .collect()
       }
+      // R424: a sign's text is lost with its block; it holds no stacks.
+      BlockEntity::Sign(_) => Vec::new(),
     };
     self
       .entities
@@ -1771,6 +2054,9 @@ impl Session {
         .save
         .write_queued(UNLOAD_WRITE_BATCH)
         .map_err(GameError::Save)?;
+      self
+        .perf
+        .add(Counter::ChunksSaved, UNLOAD_WRITE_BATCH as u64);
     }
     self.autosave_in = self.autosave_in.saturating_sub(1);
     if self.autosave_in == 0 {
@@ -1786,12 +2072,14 @@ fn mob_context<'a>(
   world: &'a mut World,
   player: &'a mut Player,
   ticking: &'a [ChunkPos],
+  live: &'a [ChunkPos],
   rng: &'a mut Rng,
 ) -> MobTickContext<'a> {
   MobTickContext {
     world,
     player,
     ticking,
+    live,
     rng,
   }
 }
@@ -1893,6 +2181,39 @@ fn autosave_interval() -> u32 {
 fn sleepers_needed(total: i64, percent: i32) -> i64 {
   let scaled = total * i64::from(percent);
   ((scaled + 99).div_euclid(100)).max(1)
+}
+
+/// The chunk radius of the live chunks for a simulation distance of
+/// `simulation` chunks (L5969). A chunk within it ticks, and a chunk
+/// beyond it does not (issue simulation_distance).
+///
+/// # Panics
+///
+/// When `simulation` does not fit an `i32`.
+fn live_radius(simulation: u32) -> i32 {
+  i32::try_from(simulation)
+    .expect("the simulation distance fits an i32")
+}
+
+/// The chunk radius that stays loaded for a render distance of `render`
+/// and a simulation distance of `simulation` chunks: the larger of the
+/// two, plus `CHUNK_MARGIN`, so that every live chunk is loaded (issue
+/// simulation_distance).
+///
+/// # Panics
+///
+/// When `render` does not fit an `i32`, or `simulation` does not.
+fn load_radius_for(render: u32, simulation: u32) -> i32 {
+  let drawn = i32::try_from(render)
+    .expect("the render distance fits an i32");
+  drawn.max(live_radius(simulation)) + CHUNK_MARGIN
+}
+
+/// Sorts `positions` nearest to `centre` first: by Chebyshev distance,
+/// then by x, then by z, so that the order is the same on every run. A
+/// step under a chunk budget works in this order (lag stage 24).
+fn nearest_first(positions: &mut [ChunkPos], centre: ChunkPos) {
+  positions.sort_by_key(|p| (p.chebyshev(centre), p.x, p.z));
 }
 
 /// The stacks one explosion drop becomes. A shulker box's contents ride on
@@ -2077,9 +2398,10 @@ fn arrow_dispenser(fill: ArrowFill, c: &Content) -> BlockEntity {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::arrival::Landing;
   use crate::command::Command;
   use haiku_content::{BlockKind, FoodKind, ItemKind, RockKind};
-  use haiku_core::DimensionHeights;
+  use haiku_core::{Axis, DimensionHeights};
   use haiku_items::Hopper;
   use haiku_save::SaveLayout;
   use haiku_world::{
@@ -2123,6 +2445,13 @@ mod tests {
       .expect("the world folder is new");
     let audio = Rc::new(Audio::silent());
     Session::create(save, level, c, 1, audio).expect("the session opens")
+  }
+
+  /// Finishes every chunk of `session` that is ready, with no chunk
+  /// budget.
+  fn finish_all(session: &mut Session) {
+    let centre = session.player_chunk();
+    session.finish_ready(centre, &mut ChunkBudget::unlimited());
   }
 
   /// Loads the nine chunks around `centre`, each `Decorated`.
@@ -2219,7 +2548,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::ShipwreckTreasure)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::ShipwreckTreasure, 7, at, c);
@@ -2238,7 +2567,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::OceanRuinSmall)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::OceanRuinSmall, 7, at, c);
@@ -2257,7 +2586,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::Mineshaft)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::Mineshaft, 7, at, c);
@@ -2276,7 +2605,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::StrongholdLibrary)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::StrongholdLibrary, 7, at, c);
@@ -2295,7 +2624,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::VillagePlainsHouse)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::VillagePlainsHouse, 7, at, c);
@@ -2314,7 +2643,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::AbandonedCampBarrel)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::AbandonedCampBarrel, 7, at, c);
@@ -2333,7 +2662,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::TrialChamberSupply)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::TrialChamberSupply, 7, at, c);
@@ -2378,7 +2707,7 @@ mod tests {
       .expect("a loaded block takes a dispenser");
     let loot = ChestLoot::TrialChamberCorridorDispenser;
     session.pending_chests.insert(centre, vec![(at, loot)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let expected = BlockEntity::Dispenser(fill_container(
       loot,
@@ -2407,7 +2736,7 @@ mod tests {
       .expect("a loaded block takes a dispenser");
     let fill = ArrowFill::new(2, 4);
     session.pending_arrows.insert(centre, vec![(at, fill)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let Some(BlockEntity::Dispenser(grid)) = session.block_entities.get(at)
     else {
       panic!("the arrow fill places a dispenser at {at:?}");
@@ -2444,7 +2773,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::RuinedPortal)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::RuinedPortal, 7, at, c);
@@ -2463,7 +2792,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::BastionTreasure)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::BastionTreasure, 7, at, c);
@@ -2487,7 +2816,7 @@ mod tests {
         (crossing, ChestLoot::StrongholdCrossing),
       ],
     );
-    session.finish_ready();
+    finish_all(&mut session);
     let c = Content::get();
     let want = fill_chest(ChestLoot::StrongholdCorridor, 7, corridor, c);
     let got = session.block_entities.get(corridor);
@@ -2509,7 +2838,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::DesertPyramid)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::DesertPyramid, 7, at, c);
@@ -2528,7 +2857,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::JungleTemple)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::JungleTemple, 7, at, c);
@@ -2547,7 +2876,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::MonsterRoom)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let empty = Container::new(CHEST_SLOTS);
     assert_eq!(entity, Some(&BlockEntity::Chest(empty)));
@@ -2565,7 +2894,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::BuriedTreasure)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
     let expected = fill_chest(ChestLoot::BuriedTreasure, 7, at, c);
@@ -2620,7 +2949,7 @@ mod tests {
     session
       .pending_chests
       .insert(centre, vec![(at, ChestLoot::Igloo)]);
-    session.finish_ready();
+    finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let expected = fill_chest(ChestLoot::Igloo, 7, at, Content::get());
     assert_eq!(entity, Some(&BlockEntity::Chest(expected)));
@@ -3490,6 +3819,234 @@ mod tests {
   }
 
   #[test]
+  fn regression_a_held_apple_is_eaten_while_hunger_is_below_full() {
+    // The owner reported on 2026-12-03 that food could not be eaten while
+    // the hunger bar was not full. The press starts the meal, and the held
+    // button carries it through its eating time (Spec 9.3.5).
+    let dir = scratch("regression_eat");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let apple = haiku_content::FoodKind::Apple;
+    let held = ItemStack::of(ItemKind::Food(apple), 2, Content::get());
+    *session.player.inventory.hand_mut(Hand::Main) = Some(held);
+    session.player.food.level = 10;
+    let press = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    let hold = PlayerInput {
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    session.tick(&press).expect("the tick runs");
+    for _ in 1..60 {
+      session.tick(&hold).expect("the tick runs");
+    }
+    let level = session.player.food.level;
+    assert!(level > 10, "hunger stayed at {level} after a held meal");
+    let left = session
+      .player
+      .inventory
+      .hand(Hand::Main)
+      .map_or(0, |s| s.count);
+    assert_eq!(left, 1, "one apple is eaten");
+  }
+
+  #[test]
+  fn releasing_the_use_button_cancels_the_meal() {
+    // Releasing the button ends the meal at once, so no food is eaten after
+    // the release. The press and three held ticks run first.
+    let dir = scratch("release_cancels");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let apple = haiku_content::FoodKind::Apple;
+    let held = ItemStack::of(ItemKind::Food(apple), 2, Content::get());
+    *session.player.inventory.hand_mut(Hand::Main) = Some(held);
+    session.player.food.level = 10;
+    let press = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    let hold = PlayerInput {
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    session.tick(&press).expect("the tick runs");
+    for _ in 1..4 {
+      session.tick(&hold).expect("the tick runs");
+    }
+    for _ in 4..60 {
+      session.tick(&PlayerInput::default()).expect("the tick runs");
+    }
+    let level = session.player.food.level;
+    assert_eq!(level, 10, "a released meal raised hunger to {level}");
+    let left = session
+      .player
+      .inventory
+      .hand(Hand::Main)
+      .map_or(0, |s| s.count);
+    assert_eq!(left, 2, "a released meal used an apple");
+  }
+
+  #[test]
+  fn a_press_on_a_block_places_it_and_starts_no_meal() {
+    // The press edge places the held stone on the wall in view (R168).
+    // Stone is not food, so the press starts no meal either.
+    let dir = scratch("press_places");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let stone = BlockKind::Rock(RockKind::Stone);
+    for x in 0..=1 {
+      for z in 0..=3 {
+        put_block(&mut session, BlockPos::new(x, 63, z), stone);
+      }
+    }
+    put_block(&mut session, BlockPos::new(0, 65, 3), stone);
+    session.player.body.pos = Vec3::new(0.5, 64.0, 0.5);
+    let c = Content::get();
+    let held = ItemStack::of(ItemKind::Block(stone), 2, c);
+    *session.player.inventory.hand_mut(Hand::Main) = Some(held);
+    let press = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    session.tick(&press).expect("the tick runs");
+    let state = session
+      .world
+      .block(BlockPos::new(0, 65, 2))
+      .expect("the cell lies in a loaded chunk");
+    assert_eq!(c.blocks.kind_of(state), stone, "the press placed no stone");
+    let left = session
+      .player
+      .inventory
+      .hand(Hand::Main)
+      .map_or(0, |s| s.count);
+    assert_eq!(left, 1, "one stone is used");
+    assert!(session.player.using.is_none(), "the press started a meal");
+  }
+
+  /// A session with a stone wall in view of the player, as in
+  /// `a_press_on_a_block_places_it_and_starts_no_meal`: a press on the
+  /// wall places a block at (0, 65, 2).
+  fn r503_session_before_a_wall(tag: &str) -> Session {
+    let dir = scratch(tag);
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let stone = BlockKind::Rock(RockKind::Stone);
+    for x in 0..=1 {
+      for z in 0..=3 {
+        put_block(&mut session, BlockPos::new(x, 63, z), stone);
+      }
+    }
+    put_block(&mut session, BlockPos::new(0, 65, 3), stone);
+    session.player.body.pos = Vec3::new(0.5, 64.0, 0.5);
+    session
+  }
+
+  /// Whether the cell that a press on the wall of
+  /// `r503_session_before_a_wall` fills holds stone.
+  fn r503_wall_cell_is_stone(session: &Session) -> bool {
+    let state = session
+      .world
+      .block(BlockPos::new(0, 65, 2))
+      .expect("the cell lies in a loaded chunk");
+    let stone = BlockKind::Rock(RockKind::Stone);
+    Content::get().blocks.kind_of(state) == stone
+  }
+
+  /// The number of items in `hand` of the player of `session`.
+  fn r503_count(session: &Session, hand: Hand) -> u8 {
+    session.player.inventory.hand(hand).map_or(0, |s| s.count)
+  }
+
+  /// Presses the use button and holds it for 60 ticks in all.
+  fn r503_press_and_hold(session: &mut Session) {
+    let press = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    let hold = PlayerInput {
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    session.tick(&press).expect("the tick runs");
+    for _ in 1..60 {
+      session.tick(&hold).expect("the tick runs");
+    }
+  }
+
+  #[test]
+  fn r503_main_hand_food_is_eaten_before_an_off_hand_block_is_placed() {
+    // The owner tried to eat cooked beef with a block at hand and saw no
+    // effect. Before R503 the press placed the off-hand block first.
+    let c = Content::get();
+    let mut session = r503_session_before_a_wall("r503_eat_first");
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let beef = ItemKind::Food(FoodKind::CookedBeef);
+    *session.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(beef, 2, c));
+    *session.player.inventory.hand_mut(Hand::Off) =
+      Some(ItemStack::of(ItemKind::Block(stone), 2, c));
+    session.player.food.level = 10;
+    r503_press_and_hold(&mut session);
+    let level = session.player.food.level;
+    assert!(level > 10, "hunger stayed at {level}");
+    assert_eq!(r503_count(&session, Hand::Main), 1, "one beef is eaten");
+    assert_eq!(r503_count(&session, Hand::Off), 2, "a stone was placed");
+    assert!(!r503_wall_cell_is_stone(&session), "the block was placed");
+  }
+
+  #[test]
+  fn r503_a_full_player_places_the_off_hand_block() {
+    // Food that cannot be eaten begins no use, so the off hand gets its
+    // turn and its block is placed.
+    let c = Content::get();
+    let mut session = r503_session_before_a_wall("r503_full");
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let beef = ItemKind::Food(FoodKind::CookedBeef);
+    *session.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(beef, 2, c));
+    *session.player.inventory.hand_mut(Hand::Off) =
+      Some(ItemStack::of(ItemKind::Block(stone), 2, c));
+    session.player.food.level = 20;
+    r503_press_and_hold(&mut session);
+    assert!(r503_wall_cell_is_stone(&session), "no block was placed");
+    assert_eq!(r503_count(&session, Hand::Off), 1, "one stone is used");
+    assert_eq!(r503_count(&session, Hand::Main), 2, "the beef was eaten");
+  }
+
+  #[test]
+  fn r503_a_placed_block_spends_the_hold_so_off_hand_food_waits() {
+    // The press places the main hand's only block. The same hold then
+    // begins no meal. A new press does, since the main hand is now empty
+    // and the off hand gets its turn.
+    let c = Content::get();
+    let mut session = r503_session_before_a_wall("r503_spent");
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let beef = ItemKind::Food(FoodKind::CookedBeef);
+    *session.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(ItemKind::Block(stone), 1, c));
+    *session.player.inventory.hand_mut(Hand::Off) =
+      Some(ItemStack::of(beef, 2, c));
+    session.player.food.level = 10;
+    r503_press_and_hold(&mut session);
+    assert!(r503_wall_cell_is_stone(&session), "no block was placed");
+    assert_eq!(session.player.food.level, 10, "the hold began a meal");
+    assert_eq!(r503_count(&session, Hand::Off), 2, "beef was eaten");
+    session
+      .tick(&PlayerInput::default())
+      .expect("the tick runs");
+    r503_press_and_hold(&mut session);
+    let level = session.player.food.level;
+    assert!(level > 10, "the new press began no meal: {level}");
+    assert_eq!(r503_count(&session, Hand::Off), 1, "one beef is eaten");
+  }
+
+  #[test]
   fn r433_a_cod_use_on_a_cat_tames_it_and_uses_the_cod() {
     // [L3643] Raw fish tames a cat (APPROX: every use, as the spec gives
     // no chance), and one fish is used.
@@ -3526,5 +4083,713 @@ mod tests {
       _ => false,
     };
     assert!(tamed, "the cat is tamed");
+  }
+
+  #[test]
+  fn r434_a_feed_use_on_a_wild_cat_is_refused_so_the_cod_tames_it() {
+    // [L3643] The cod is a taming use on a wild cat, so the feeding use is
+    // refused and the same use then tames it (R434).
+    let dir = scratch("r434_feed_tame");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let feet = Vec3::new(8.5, 64.0, 8.5);
+    let cat = session
+      .entities
+      .summon(
+        MobKind::Cat,
+        feet,
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    let cod = ItemKind::Food(haiku_content::FoodKind::Cod);
+    let held = ItemStack::of(cod, 2, Content::get());
+    *session.player.inventory.hand_mut(Hand::Main) = Some(held);
+    let ticking = [ChunkPos::new(0, 0)];
+    assert!(
+      !session.feed_animal(cat, &ticking),
+      "the wild cat does not take the cod as food"
+    );
+    let love = match session.entities.get(cat).map(|e| &e.kind) {
+      Some(EntityKind::Mob(mob)) => mob.love_ticks,
+      _ => -1,
+    };
+    assert_eq!(love, 0, "the cat is not in love");
+    assert!(
+      session.use_on_animal(cat, &ticking),
+      "the same use tames it"
+    );
+    let tamed = match session.entities.get(cat).map(|e| &e.kind) {
+      Some(EntityKind::Mob(mob)) => mob.tamed,
+      _ => false,
+    };
+    assert!(tamed, "the cat is tamed");
+  }
+
+  #[test]
+  fn issue_simulation_distance_render_4_sim_12_is_live_12_load_14() {
+    assert_eq!(live_radius(12), 12);
+    assert_eq!(load_radius_for(4, 12), 14);
+  }
+
+  #[test]
+  fn issue_simulation_distance_render_12_sim_4_is_live_4_load_14() {
+    assert_eq!(live_radius(4), 4);
+    assert_eq!(load_radius_for(12, 4), 14);
+  }
+
+  #[test]
+  fn issue_simulation_distance_load_radius_adds_the_chunk_margin() {
+    assert_eq!(load_radius_for(12, 12), 12 + CHUNK_MARGIN);
+    assert_eq!(load_radius_for(4, 12), 12 + CHUNK_MARGIN);
+    assert_eq!(load_radius_for(12, 4), 12 + CHUNK_MARGIN);
+  }
+
+  #[test]
+  fn issue_simulation_distance_every_live_chunk_is_loaded() {
+    for render in 2..=32_u32 {
+      for simulation in 2..=32_u32 {
+        let live = live_radius(simulation);
+        let load = load_radius_for(render, simulation);
+        assert!(
+          load >= live + CHUNK_MARGIN,
+          "render {render} sim {simulation}"
+        );
+        assert!(
+          load >= render as i32 + CHUNK_MARGIN,
+          "render {render} sim {simulation}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn issue_simulation_distance_live_keeps_the_chunks_that_are_not_full() {
+    let dir = scratch("live_not_full");
+    let mut session = empty_session(&dir);
+    session.player.body.pos = Vec3::new(0.5, 64.0, 0.5);
+    let heights = DimensionHeights::OVERWORLD;
+    session.world.insert_chunk(Chunk::new(ChunkPos::new(0, 0), heights));
+    session.world.finish_chunk(ChunkPos::new(0, 0));
+    session.world.insert_chunk(Chunk::new(ChunkPos::new(1, 0), heights));
+    session.world.insert_chunk(Chunk::new(ChunkPos::new(5, 0), heights));
+    let near = vec![ChunkPos::new(0, 0), ChunkPos::new(1, 0)];
+    assert_eq!(session.within(2), near, "loaded, full or not");
+    assert_eq!(session.full_within(2), vec![ChunkPos::new(0, 0)]);
+  }
+
+  #[test]
+  fn owner_2026_12_03_a_hostile_outside_the_square_is_removed_in_a_tick() {
+    let dir = scratch("owner_live");
+    let mut session = empty_session(&dir);
+    session.simulation_distance = 5;
+    session.player.body.pos = Vec3::new(0.5, 64.0, 0.5);
+    let heights = DimensionHeights::OVERWORLD;
+    for cx in [0, 6] {
+      let pos = ChunkPos::new(cx, 0);
+      session.world.insert_chunk(Chunk::new(pos, heights));
+      session.world.finish_chunk(pos);
+    }
+    // Both zombies are within 128 blocks, so only the square can remove
+    // the one in chunk 6, which is 6 chunks out and beyond the 5 chunk
+    // simulation distance set above.
+    let near = session
+      .entities
+      .summon(
+        MobKind::Zombie,
+        Vec3::new(8.5, 64.0, 0.5),
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    let far = session
+      .entities
+      .summon(
+        MobKind::Zombie,
+        Vec3::new(96.5, 64.0, 0.5),
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    session.tick_entities(&[]);
+    assert!(session.entities.get(near).is_some(), "the near zombie went");
+    assert!(session.entities.get(far).is_none(), "the far zombie stayed");
+  }
+
+  #[test]
+  fn one_tick_records_one_entity_tick_and_one_tick_total() {
+    let dir = scratch("perf_one_tick");
+    let mut session = empty_session(&dir);
+    session
+      .tick(&PlayerInput::default())
+      .expect("the tick runs");
+    let interval = session.perf.take_interval();
+    assert_eq!(interval.count(Phase::EntityTick), 1);
+    assert_eq!(interval.count(Phase::TickTotal), 1);
+    assert_eq!(interval.count(Phase::Input), 1);
+    assert_eq!(interval.count(Phase::Other), 1);
+    assert_eq!(interval.count(Phase::MobTicks), 1);
+    assert_eq!(interval.count(Phase::ItemTicks), 1);
+    assert_eq!(interval.count(Phase::EntitySweep), 1);
+    assert_eq!(interval.count(Phase::Breeding), 1);
+  }
+
+  #[test]
+  fn the_input_time_is_the_input_phase_and_part_of_the_total() {
+    let dir = scratch("perf_input");
+    let mut session = empty_session(&dir);
+    let input = PlayerInput::default();
+    session
+      .tick_with_input_time(&input, Duration::from_millis(3))
+      .expect("the tick runs");
+    let interval = session.perf.take_interval();
+    assert_eq!(interval.total(Phase::Input), Duration::from_millis(3));
+    assert!(interval.total(Phase::TickTotal) >= Duration::from_millis(3));
+  }
+
+  #[test]
+  fn a_new_session_counts_no_chunks_and_no_mobs() {
+    let dir = scratch("perf_counts_empty");
+    let session = empty_session(&dir);
+    assert_eq!(session.count_snapshot(), Counts::default());
+  }
+
+  #[test]
+  fn a_zombie_counts_as_a_mob_and_a_hostile_mob() {
+    let dir = scratch("perf_counts_zombie");
+    let mut session = empty_session(&dir);
+    let pos = ChunkPos::new(0, 0);
+    session
+      .world
+      .insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
+    session.world.finish_chunk(pos);
+    session
+      .entities
+      .summon(
+        MobKind::Zombie,
+        Vec3::new(0.5, 64.0, 0.5),
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    let counts = session.count_snapshot();
+    assert_eq!(counts.entities, 1);
+    assert_eq!(counts.mobs, 1);
+    assert_eq!(counts.hostile, 1);
+    assert_eq!(counts.items, 0);
+    assert_eq!(counts.loaded, 1);
+  }
+
+  /// Loads an empty chunk at (`x`, `z`) with `status`. A `Full` chunk is
+  /// finished as the world finishes one, so that it is lit.
+  fn put_chunk(session: &mut Session, x: i32, z: i32, status: ChunkStatus) {
+    let pos = ChunkPos::new(x, z);
+    let full = status == ChunkStatus::Full;
+    let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
+    if !full {
+      chunk.status = status;
+    }
+    session.world.insert_chunk(chunk);
+    if full {
+      session.world.finish_chunk(pos);
+    }
+  }
+
+  /// The loaded chunks of `session` with `status`, sorted by x, then z.
+  fn chunks_with(session: &Session, status: ChunkStatus) -> Vec<ChunkPos> {
+    session
+      .world
+      .chunk_positions()
+      .into_iter()
+      .filter(|p| {
+        session.world.chunk(*p).is_some_and(|c| c.status == status)
+      })
+      .collect()
+  }
+
+  /// Every loaded chunk of `session` with its status, sorted by x, then z.
+  fn statuses(session: &Session) -> Vec<(ChunkPos, ChunkStatus)> {
+    session
+      .world
+      .chunk_positions()
+      .into_iter()
+      .map(|p| {
+        let chunk = session.world.chunk(p).expect("the chunk is loaded");
+        (p, chunk.status)
+      })
+      .collect()
+  }
+
+  /// Marks every position inside the load radius that holds no chunk as
+  /// asked of a worker, so that `fill_missing` asks for none of them. No
+  /// worker then delivers a chunk, and the test world holds only the
+  /// chunks that the test loads itself.
+  fn hold_missing(session: &mut Session) {
+    let centre = session.player_chunk();
+    let reach = session.load_radius();
+    for dz in -reach..=reach {
+      for dx in -reach..=reach {
+        let pos = ChunkPos::new(centre.x + dx, centre.z + dz);
+        if session.world.chunk(pos).is_none() {
+          session.pending.insert(pos);
+        }
+      }
+    }
+  }
+
+  /// Unloads every chunk of `session` into the unload queue of its save,
+  /// from which `fill_missing` reads a chunk back.
+  fn unload_all(session: &mut Session) {
+    let all = session.world.chunk_positions();
+    let records = session.capture_unloads(all);
+    session.save.queue_unloaded(records);
+    session.unloaded.clear();
+  }
+
+  /// A chunk budget that is spent from the start: its limit is zero, and
+  /// no time is under zero, so each step gets its first item and no more,
+  /// however fast the test runs.
+  fn spent_budget() -> ChunkBudget {
+    ChunkBudget::timed(Duration::ZERO)
+  }
+
+  /// A session at distance 2 whose 3 by 3 chunks around the player are
+  /// `Full`, with two rings of `Decorated` chunks around them. The last
+  /// ring of the load radius is held back, so the 16 chunks of the first
+  /// ring are ready to finish and nothing else is.
+  fn ringed_session(dir: &std::path::Path) -> Session {
+    let mut session = empty_session(dir);
+    session.render_distance = 2;
+    session.simulation_distance = 2;
+    for x in -3..=3_i32 {
+      for z in -3..=3_i32 {
+        let status = if x.abs() <= 1 && z.abs() <= 1 {
+          ChunkStatus::Full
+        } else {
+          ChunkStatus::Decorated
+        };
+        put_chunk(&mut session, x, z, status);
+      }
+    }
+    hold_missing(&mut session);
+    session
+  }
+
+  #[test]
+  fn stage_24_a_new_session_has_no_chunk_budget() {
+    let dir = scratch("budget_default");
+    let session = empty_session(&dir);
+    assert_eq!(session.chunk_budget, None);
+    assert!(!session.tick_budget().is_limited());
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_nearest_first_sorts_by_distance_then_x_then_z() {
+    let centre = ChunkPos::new(10, -3);
+    let at = |dx: i32, dz: i32| ChunkPos::new(centre.x + dx, centre.z + dz);
+    let mut positions =
+      vec![at(3, 0), at(-1, 1), at(0, -2), at(-2, 0), at(1, -1), at(0, 0)];
+    nearest_first(&mut positions, centre);
+    let want =
+      vec![at(0, 0), at(-1, 1), at(1, -1), at(-2, 0), at(0, -2), at(3, 0)];
+    assert_eq!(positions, want);
+  }
+
+  #[test]
+  fn stage_24_the_budget_waits_until_the_chunks_near_the_player_are_full() {
+    let dir = scratch("budget_rule");
+    let mut session = empty_session(&dir);
+    session.chunk_budget = Some(Duration::from_millis(4));
+    assert!(session.catching_up(), "nothing is loaded");
+    assert!(!session.tick_budget().is_limited());
+    for x in -1..=1 {
+      for z in -1..=1 {
+        if (x, z) != (1, 1) {
+          put_chunk(&mut session, x, z, ChunkStatus::Full);
+        }
+      }
+    }
+    assert!(session.catching_up(), "a neighbour is not loaded");
+    put_chunk(&mut session, 1, 1, ChunkStatus::Decorated);
+    assert!(session.catching_up(), "a neighbour is not Full");
+    assert!(!session.tick_budget().is_limited());
+    session.world.finish_chunk(ChunkPos::new(1, 1));
+    assert!(!session.catching_up(), "the 3 by 3 is Full");
+    assert!(session.tick_budget().is_limited());
+    session.pending_respawn = true;
+    assert!(session.catching_up(), "a respawn waits");
+    assert!(!session.tick_budget().is_limited());
+    session.pending_respawn = false;
+    session.arrival = Some(Arrival {
+      target: BlockPos::new(0, 64, 0),
+      axis: Axis::X,
+      candidates: Vec::new(),
+      landing: Landing::Spawn,
+    });
+    assert!(session.catching_up(), "a portal trip waits");
+    assert!(!session.tick_budget().is_limited());
+    session.arrival = None;
+    assert!(session.tick_budget().is_limited());
+    session.chunk_budget = None;
+    assert!(!session.tick_budget().is_limited(), "no budget is set");
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_fresh_session_fills_the_ground_near_with_no_limit() {
+    let dir = scratch("budget_fresh");
+    let mut session = empty_session(&dir);
+    session.render_distance = 1;
+    session.simulation_distance = 1;
+    // The save holds 5 by 5 decorated chunks around the player, and the
+    // world holds none, as when a saved world opens.
+    for x in -2..=2 {
+      for z in -2..=2 {
+        put_chunk(&mut session, x, z, ChunkStatus::Decorated);
+      }
+    }
+    hold_missing(&mut session);
+    unload_all(&mut session);
+    assert!(session.world.chunk_positions().is_empty());
+    session.chunk_budget = Some(Duration::ZERO);
+    // Tick 1: no chunk is loaded, so the tick has no limit and reads all
+    // 25 chunks. Under the limit of zero it would read one.
+    assert!(session.catching_up());
+    session.update_chunks().expect("the chunk step runs");
+    assert_eq!(session.world.chunk_positions().len(), 25);
+    // Tick 2: the 3 by 3 is loaded and not Full, so the tick still has no
+    // limit and finishes all nine. Under the limit it would finish one.
+    assert!(session.catching_up());
+    session.update_chunks().expect("the chunk step runs");
+    assert!(session.ring_full(ChunkPos::new(0, 0), CATCH_UP_RING));
+    assert_eq!(chunks_with(&session, ChunkStatus::Full).len(), 9);
+    assert!(!session.catching_up(), "the limit applies from here on");
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_spent_budget_finishes_one_chunk_a_step_nearest_first() {
+    let dir = scratch("budget_finish_step");
+    let mut session = empty_session(&dir);
+    // A strip of decorated chunks, x -3 to 2 by z -1 to 1. The four chunks
+    // (-2, 0) to (1, 0) have all eight neighbours and are ready.
+    for x in -3..=2 {
+      for z in -1..=1 {
+        put_chunk(&mut session, x, z, ChunkStatus::Decorated);
+      }
+    }
+    let centre = ChunkPos::new(0, 0);
+    // By x and then z the first would be (-2, 0), which is the farthest.
+    let order = [(0, 0), (-1, 0), (1, 0), (-2, 0)];
+    for (done, (x, z)) in order.into_iter().enumerate() {
+      session.finish_ready(centre, &mut spent_budget());
+      let full = chunks_with(&session, ChunkStatus::Full);
+      assert_eq!(full.len(), done + 1, "one chunk a step");
+      assert!(full.contains(&ChunkPos::new(x, z)), "({x}, {z}) is next");
+    }
+    session.finish_ready(centre, &mut spent_budget());
+    assert_eq!(chunks_with(&session, ChunkStatus::Full).len(), 4);
+    let span = session.perf.take_interval();
+    assert_eq!(span.counter(Counter::ChunksFinished), 4);
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_spent_budget_finishes_one_chunk_a_tick() {
+    let dir = scratch("budget_finish_tick");
+    let free_dir = scratch("budget_finish_free");
+    let mut limited = ringed_session(&dir);
+    limited.chunk_budget = Some(Duration::ZERO);
+    assert!(!limited.catching_up(), "the 3 by 3 is Full");
+    for tick in 1..=16_usize {
+      limited.update_chunks().expect("the chunk step runs");
+      let span = limited.perf.take_interval();
+      assert_eq!(span.counter(Counter::ChunksFinished), 1, "tick {tick}");
+      let full = chunks_with(&limited, ChunkStatus::Full).len();
+      assert_eq!(full, 9 + tick, "tick {tick}");
+    }
+    limited.update_chunks().expect("the chunk step runs");
+    let span = limited.perf.take_interval();
+    assert_eq!(span.counter(Counter::ChunksFinished), 0, "nothing is left");
+    // The same world with no limit finishes all 16 in one tick, and ends
+    // with the same chunks Full.
+    let mut free = ringed_session(&free_dir);
+    free.update_chunks().expect("the chunk step runs");
+    let span = free.perf.take_interval();
+    assert_eq!(span.counter(Counter::ChunksFinished), 16);
+    let full = chunks_with(&limited, ChunkStatus::Full);
+    assert_eq!(full.len(), 25);
+    assert_eq!(full, chunks_with(&free, ChunkStatus::Full));
+    assert_eq!(statuses(&limited), statuses(&free));
+    drop(limited);
+    drop(free);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+    std::fs::remove_dir_all(&free_dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_spent_budget_decorates_one_chunk_a_tick_nearest_first() {
+    let dir = scratch("budget_decorate_tick");
+    let free_dir = scratch("budget_decorate_free");
+    let mut limited = empty_session(&dir);
+    let mut free = empty_session(&free_dir);
+    // Decoration reads the ground, so these chunks are real terrain: x -4
+    // to 1 by z -2 to 2, the same in both sessions, which share a seed.
+    let mut terrain = Vec::new();
+    for x in -4..=1 {
+      for z in -2..=2 {
+        let pos = ChunkPos::new(x, z);
+        terrain.push(limited.generator.generate_terrain(pos));
+      }
+    }
+    for session in [&mut limited, &mut free] {
+      session.render_distance = 2;
+      session.simulation_distance = 2;
+      for chunk in &terrain {
+        session.world.insert_chunk(chunk.clone());
+      }
+      // The 3 by 3 around the player is Full, so the limit applies.
+      for x in -1..=1 {
+        for z in -1..=1 {
+          session.world.finish_chunk(ChunkPos::new(x, z));
+        }
+      }
+      hold_missing(session);
+    }
+    // Six chunks are ready to decorate: (-3, z) and (-2, z) for z -1 to
+    // 1. By x and then z the first would be (-3, -1), 3 chunks away. The
+    // nearest is (-2, -1), 2 chunks away.
+    limited.chunk_budget = Some(Duration::ZERO);
+    assert!(!limited.catching_up(), "the 3 by 3 is Full");
+    limited.update_chunks().expect("the chunk step runs");
+    let span = limited.perf.take_interval();
+    assert_eq!(span.counter(Counter::ChunksDecorated), 1, "tick 1");
+    assert_eq!(
+      chunks_with(&limited, ChunkStatus::Decorated),
+      vec![ChunkPos::new(-2, -1)],
+      "the nearest ready chunk goes first"
+    );
+    for tick in 2..=6 {
+      limited.update_chunks().expect("the chunk step runs");
+      let span = limited.perf.take_interval();
+      assert_eq!(span.counter(Counter::ChunksDecorated), 1, "tick {tick}");
+      assert!(span.counter(Counter::ChunksFinished) <= 1, "tick {tick}");
+    }
+    limited.update_chunks().expect("the chunk step runs");
+    let span = limited.perf.take_interval();
+    assert_eq!(span.counter(Counter::ChunksDecorated), 0, "none is left");
+    assert_eq!(span.counter(Counter::ChunksFinished), 0, "none is left");
+    // The same world with no limit does it all in one tick, and ends with
+    // every chunk in the same status. (-2, 0) is the one chunk whose
+    // eight neighbours end up decorated or Full.
+    free.update_chunks().expect("the chunk step runs");
+    let span = free.perf.take_interval();
+    assert_eq!(span.counter(Counter::ChunksDecorated), 6);
+    assert_eq!(span.counter(Counter::ChunksFinished), 1);
+    assert_eq!(statuses(&limited), statuses(&free));
+    assert_eq!(chunks_with(&limited, ChunkStatus::Full).len(), 10);
+    assert!(limited.is_full(ChunkPos::new(-2, 0)));
+    drop(limited);
+    drop(free);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+    std::fs::remove_dir_all(&free_dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_spent_budget_reads_one_chunk_a_step_nearest_first() {
+    let dir = scratch("budget_read");
+    let mut session = empty_session(&dir);
+    for x in -1..=1 {
+      for z in -1..=1 {
+        put_chunk(&mut session, x, z, ChunkStatus::Terrain);
+      }
+    }
+    unload_all(&mut session);
+    assert_eq!(session.save.queued_len(), 9);
+    let centre = ChunkPos::new(0, 0);
+    session
+      .fill_missing(centre, 1, &mut spent_budget())
+      .expect("the read works");
+    assert_eq!(session.world.chunk_positions(), vec![centre]);
+    session
+      .fill_missing(centre, 1, &mut spent_budget())
+      .expect("the read works");
+    assert_eq!(
+      session.world.chunk_positions(),
+      vec![ChunkPos::new(-1, -1), centre],
+      "the next nearest, by x and then z"
+    );
+    session
+      .fill_missing(centre, 1, &mut ChunkBudget::unlimited())
+      .expect("the read works");
+    assert_eq!(session.world.chunk_positions().len(), 9, "no limit");
+    assert_eq!(session.save.queued_len(), 0);
+    assert!(session.pending.is_empty(), "no worker was asked");
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_spent_budget_unloads_one_chunk_a_step_nearest_first() {
+    let dir = scratch("budget_unload");
+    let mut session = empty_session(&dir);
+    let centre = ChunkPos::new(0, 0);
+    let reach = 3;
+    for x in [-7, 5, 6] {
+      put_chunk(&mut session, x, 0, ChunkStatus::Terrain);
+    }
+    // By x and then z the first would be (-7, 0), which is the farthest.
+    for x in [5, 6, -7] {
+      session.unload_far(centre, reach, &mut spent_budget());
+      assert_eq!(session.take_unloaded(), vec![ChunkPos::new(x, 0)]);
+    }
+    session.unload_far(centre, reach, &mut spent_budget());
+    assert!(session.take_unloaded().is_empty(), "nothing is left");
+    assert_eq!(session.save.queued_len(), 3);
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_spent_budget_unloads_a_share_of_a_long_backlog() {
+    // 20 far chunks wait. A spent budget unloads one in every eight of
+    // them each step, rounded up, so the backlog shrinks by itself:
+    // 20, 17, 14, 12, 10, 8, 7, 6, 5, 4, 3, 2, 1, 0.
+    let dir = scratch("budget_unload_share");
+    let mut session = empty_session(&dir);
+    let centre = ChunkPos::new(0, 0);
+    for x in 5..25 {
+      put_chunk(&mut session, x, 0, ChunkStatus::Terrain);
+    }
+    let mut left: usize = 20;
+    let mut steps = 0;
+    while left > 0 {
+      session.unload_far(centre, 3, &mut spent_budget());
+      let gone = session.take_unloaded().len();
+      assert_eq!(gone, left.div_ceil(UNLOAD_SPREAD), "with {left} left");
+      left -= gone;
+      steps += 1;
+    }
+    assert_eq!(steps, 13, "the backlog is gone in 13 steps");
+    assert!(session.world.chunk_positions().is_empty());
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_no_budget_unloads_every_far_chunk_in_position_order() {
+    let dir = scratch("budget_unload_free");
+    let mut session = empty_session(&dir);
+    let centre = ChunkPos::new(0, 0);
+    for x in [6, -7, 5] {
+      put_chunk(&mut session, x, 0, ChunkStatus::Terrain);
+    }
+    session.unload_far(centre, 3, &mut ChunkBudget::unlimited());
+    let want: Vec<ChunkPos> =
+      [-7, 5, 6].into_iter().map(|x| ChunkPos::new(x, 0)).collect();
+    assert_eq!(session.take_unloaded(), want, "by x, as before the budget");
+    assert!(session.world.chunk_positions().is_empty());
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_chunk_one_beyond_the_load_radius_stays_loaded() {
+    let dir = scratch("budget_slack");
+    let mut session = empty_session(&dir);
+    session.render_distance = 1;
+    session.simulation_distance = 1;
+    let reach = session.load_radius();
+    assert_eq!(reach, 3);
+    hold_missing(&mut session);
+    let kept = reach + UNLOAD_SLACK;
+    let gone = kept + 1;
+    put_chunk(&mut session, kept, 0, ChunkStatus::Terrain);
+    put_chunk(&mut session, -kept, kept, ChunkStatus::Terrain);
+    put_chunk(&mut session, gone, 0, ChunkStatus::Terrain);
+    put_chunk(&mut session, 0, -gone, ChunkStatus::Terrain);
+    session.update_chunks().expect("the chunk step runs");
+    assert_eq!(
+      session.take_unloaded(),
+      vec![ChunkPos::new(0, -gone), ChunkPos::new(gone, 0)],
+      "only the chunks at the load radius + 2 unload"
+    );
+    assert_eq!(
+      session.world.chunk_positions(),
+      vec![ChunkPos::new(-kept, kept), ChunkPos::new(kept, 0)],
+      "the chunks at the load radius + 1 stay"
+    );
+    assert_eq!(session.save.queued_len(), 2);
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_a_worker_result_beyond_the_load_radius_is_dropped() {
+    let dir = scratch("budget_results");
+    let mut session = empty_session(&dir);
+    let centre = ChunkPos::new(0, 0);
+    let reach = 3;
+    let heights = DimensionHeights::OVERWORLD;
+    let inside = ChunkPos::new(reach, 0);
+    let slack = ChunkPos::new(reach + UNLOAD_SLACK, 0);
+    session.pending.insert(inside);
+    session.pending.insert(slack);
+    let finished = vec![
+      (inside, Chunk::new(inside, heights)),
+      (slack, Chunk::new(slack, heights)),
+    ];
+    session.insert_finished(finished, centre, reach);
+    assert_eq!(
+      session.world.chunk_positions(),
+      vec![inside],
+      "the slack keeps chunks and loads none"
+    );
+    assert!(session.pending.is_empty(), "both results were taken");
+    let span = session.perf.take_interval();
+    assert_eq!(span.counter(Counter::ChunksLoaded), 1);
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn stage_24_one_tick_times_each_chunk_step_once_inside_chunk_load() {
+    let dir = scratch("budget_phases");
+    let mut session = empty_session(&dir);
+    session.render_distance = 1;
+    session.simulation_distance = 1;
+    hold_missing(&mut session);
+    session
+      .tick(&PlayerInput::default())
+      .expect("the tick runs");
+    let span = session.perf.take_interval();
+    assert_eq!(span.count(Phase::ChunkLoad), 1);
+    let steps = [
+      Phase::ChunkPoll,
+      Phase::ChunkDecorate,
+      Phase::ChunkFinish,
+      Phase::ChunkRead,
+      Phase::ChunkUnload,
+    ];
+    let mut inside = Duration::ZERO;
+    for step in steps {
+      assert_eq!(span.count(step), 1, "{}", step.name());
+      inside += span.total(step);
+    }
+    // The steps run one after another inside the span that `ChunkLoad`
+    // times, so their sum cannot be longer on a clock that never runs
+    // backwards.
+    assert!(inside <= span.total(Phase::ChunkLoad));
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
   }
 }

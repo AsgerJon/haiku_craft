@@ -4,10 +4,12 @@ The static catalogs of wave W1: 759 blocks (R206 to R208 add 144 since
 the W1 count of 615; the item total with block items is not recounted
 here), 180 non-block items, 558 crafting, 81 cooking (R400 count: 59
 smelting, 13 blasting, 9 smoking rows), and 282 stonecutting
-recipes, 19 fuel rows, 59 tool conversions, 12 mobs (the Villager of
+recipes, 19 fuel rows, 59 tool conversions, 17 mobs (the Villager of
 R430 is the ninth; the Wolf, Cat, and Horse of R433 are the tenth to
-twelfth), 14
-biomes, 23 damage types, 7 status effects, 27 block tags, 12 item tags.
+twelfth; the Rabbit of R440 is the thirteenth; the Fox of R441 is the
+fourteenth; the Armadillo of R442 is the fifteenth; the Llama of R444 is
+the sixteenth; the Camel of R445 is the seventeenth), 14 biomes, 23
+damage types, 7 status effects, 27 block tags, 12 item tags.
 Tests: 128 unit tests and 76 spec checks (`cargo test -p haiku_content`).
 Contract:
 `docs/architecture.md` section 3.2 (decisions R75 to R81).
@@ -339,8 +341,9 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
 
 ## DEFER here
 
-Copper doors and copper trapdoors (the copper family; R372, R373).
-Bamboo, Crimson, and Warped woods, the Azalea family, Rooted Dirt,
+The copper doors and trapdoors, unwaxed and waxed, one per stage, are
+built (R420, R423; the waxed forms are shapeless recipes, L2849). Bamboo,
+Crimson, and Warped woods, the Azalea family, Rooted Dirt,
 Bone Block, the Nether, End, and infested rock, and the other 4.4
 rows outside scope (R75, R76). R79 names the rest the spec checks
 found: Smooth Quartz, the Basalt and Prismarine families, Crying

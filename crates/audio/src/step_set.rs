@@ -1,34 +1,25 @@
-//! The footstep sets: the families of step sound that the block groups
-//! play (architecture R382).
+//! The footstep families: the sound families that the block groups step
+//! on, and the sound folders that make each family (architecture R382
+//! and R452).
 //!
 //! The spec gives a step rule for every block (L6293 to L6299) but no
-//! step sound for any group, so the sets, their variants, and the
-//! grouping of `BlockSound::step_set` are APPROX. Each set has
-//! `StepSet::VARIANTS` generated sounds, and a step takes them in turn.
+//! step sound for any group, and it names no sound files (L5960). So
+//! the families, the folder table, and the clip rules here are APPROX,
+//! our own choice. The clips themselves are loaded by `StepPack`.
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::sound::Sound;
-
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The sound of every variant of every set, indexed by
-/// `StepSet::index` and then by the variant.
-const STEP_SOUNDS: [[Sound; StepSet::VARIANTS]; StepSet::COUNT] = [
-  [Sound::StepStone1, Sound::StepStone2, Sound::StepStone3],
-  [Sound::StepWood1, Sound::StepWood2, Sound::StepWood3],
-  [Sound::StepGrass1, Sound::StepGrass2, Sound::StepGrass3],
-  [Sound::StepGravel1, Sound::StepGravel2, Sound::StepGravel3],
-  [Sound::StepSand1, Sound::StepSand2, Sound::StepSand3],
-  [Sound::StepSnow1, Sound::StepSnow2, Sound::StepSnow3],
-  [Sound::StepMetal1, Sound::StepMetal2, Sound::StepMetal3],
-  [Sound::StepGlass1, Sound::StepGlass2, Sound::StepGlass3],
-  [Sound::StepSoft1, Sound::StepSoft2, Sound::StepSoft3],
-];
+/// The kind of a walk clip, named `<folder>_walk<N>.ogg` (R452).
+pub(crate) const WALK_KIND: &str = "walk";
+
+/// The kind of a run clip, named `<folder>_run<N>.ogg` (R452).
+pub(crate) const RUN_KIND: &str = "run";
 
 // --------------------------------------------------------------------------
 // Types
@@ -65,17 +56,22 @@ pub enum StepSet {
 // Implementation
 // --------------------------------------------------------------------------
 
+/// The clip kinds that make the walk pool of `folder` (R452).
+///
+/// APPROX: the glass folder has no walk clips, so its hit and hard clips
+/// make its walk pool. Every other folder uses its walk clips.
+pub(crate) fn walk_kinds(folder: &str) -> &'static [&'static str] {
+  match folder {
+    "glass" => &["hit", "hard"],
+    _ => &[WALK_KIND],
+  }
+}
+
 impl StepSet {
-  /// Number of footstep sets, the length of `StepSet::ALL`.
+  /// Number of footstep families, the length of `StepSet::ALL`.
   pub const COUNT: usize = 9;
 
-  /// Footstep variants per set, taken in turn by successive steps.
-  ///
-  /// APPROX: the spec names no variants (L6295 gives only the sound
-  /// types). Three is our own choice.
-  pub const VARIANTS: usize = 3;
-
-  /// Every footstep set, in declaration order.
+  /// Every footstep family, in declaration order.
   pub const ALL: [StepSet; StepSet::COUNT] = [
     StepSet::Stone,
     StepSet::Wood,
@@ -88,23 +84,27 @@ impl StepSet {
     StepSet::Soft,
   ];
 
-  /// Position of this set in `ALL`.
+  /// Position of this family in `ALL`.
   pub fn index(self) -> usize {
     self as usize
   }
 
-  /// The sound of variant `variant` of this set.
+  /// The folders of the sound folder that make this family (R452).
   ///
-  /// # Panics
-  ///
-  /// Panics if `variant` is not below `StepSet::VARIANTS`.
-  pub fn sound(self, variant: usize) -> Sound {
-    assert!(
-      variant < StepSet::VARIANTS,
-      "{self:?} has {} variants, not {variant}",
-      StepSet::VARIANTS
-    );
-    STEP_SOUNDS[self.index()][variant]
+  /// APPROX: the spec names no sound files, so which folder sounds like
+  /// which family is our own table.
+  pub fn folders(self) -> &'static [&'static str] {
+    match self {
+      StepSet::Stone => &["stone", "concrete", "marble", "lino"],
+      StepSet::Wood => &["wood", "bluntwood", "squeakywood", "deckwood"],
+      StepSet::Grass => &["grass", "dirt", "mud"],
+      StepSet::Gravel => &["gravel"],
+      StepSet::Sand => &["sand", "quicksand"],
+      StepSet::Snow => &["snow", "muffledice"],
+      StepSet::Metal => &["metalbar", "metalbox"],
+      StepSet::Glass => &["glass", "weakice"],
+      StepSet::Soft => &["rug"],
+    }
   }
 }
 
@@ -115,13 +115,6 @@ impl StepSet {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::synth::generate;
-
-  /// Samples in the last millisecond of a sound at the bank rate.
-  const TAIL_SAMPLES: usize = 44;
-
-  /// Largest share of the body peak the final millisecond may reach.
-  const TAIL_SHARE: f32 = 0.1;
 
   #[test]
   fn r382_there_are_9_step_sets() {
@@ -137,48 +130,27 @@ mod tests {
   }
 
   #[test]
-  fn r382_three_variants_per_set() {
-    assert_eq!(StepSet::VARIANTS, 3);
-  }
-
-  #[test]
-  fn r382_every_set_variant_is_its_own_sound() {
-    let mut sounds = Vec::new();
+  fn r452_every_family_has_folders() {
     for set in StepSet::ALL {
-      for variant in 0..StepSet::VARIANTS {
-        let sound = set.sound(variant);
-        assert!(Sound::ALL.contains(&sound), "{sound:?}");
-        assert!(!sounds.contains(&sound), "{sound:?} is shared");
-        sounds.push(sound);
-      }
+      assert!(!set.folders().is_empty(), "{set:?}");
     }
-    assert_eq!(sounds.len(), StepSet::COUNT * StepSet::VARIANTS);
   }
 
   #[test]
-  #[should_panic(expected = "variants")]
-  fn r382_a_variant_past_the_last_is_refused() {
-    StepSet::Stone.sound(StepSet::VARIANTS);
+  fn r452_every_folder_is_in_one_family() {
+    let mut folders: Vec<&str> = StepSet::ALL
+      .iter()
+      .flat_map(|set| set.folders().iter().copied())
+      .collect();
+    assert_eq!(folders.len(), 21);
+    folders.sort_unstable();
+    folders.dedup();
+    assert_eq!(folders.len(), 21, "a folder is in two families");
   }
 
   #[test]
-  fn r382_every_step_sound_is_bounded_and_ends_in_silence() {
-    for set in StepSet::ALL {
-      for variant in 0..StepSet::VARIANTS {
-        let sound = set.sound(variant);
-        let buffer = generate(sound);
-        for sample in &buffer {
-          assert!((-1.0..=1.0).contains(sample), "{sound:?}: {sample}");
-        }
-        assert_eq!(buffer.last(), Some(&0.0), "{sound:?}");
-        let split = buffer.len() - TAIL_SAMPLES;
-        let peak = |part: &[f32]| {
-          part.iter().fold(0.0_f32, |m, x| m.max(x.abs()))
-        };
-        let body = peak(&buffer[..split]);
-        let tail = peak(&buffer[split..]);
-        assert!(tail <= TAIL_SHARE * body, "{sound:?}: {tail}");
-      }
-    }
+  fn r452_the_glass_walk_uses_the_hit_and_hard_clips() {
+    assert_eq!(walk_kinds("glass"), &["hit", "hard"]);
+    assert_eq!(walk_kinds("stone"), &["walk"]);
   }
 }

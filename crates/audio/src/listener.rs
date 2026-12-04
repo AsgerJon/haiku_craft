@@ -26,8 +26,8 @@ use crate::gains::Gains;
 ///
 /// APPROX: L6263 says the level falls linearly to zero at the audible
 /// range, and L6358 says the range formula was not confirmed. 16 blocks
-/// is our value for every sound, since the bank has no per-sound volume
-/// to scale it by (a gap, L6263).
+/// is our value for every footstep, since no sound has its own range (a
+/// gap, L6263).
 pub(crate) const AUDIBLE_RANGE_BLOCKS: f64 = 16.0;
 
 /// The up direction of the world, +Y.
@@ -103,17 +103,6 @@ impl Listener {
       left: (angle.cos() * level) as f32,
       right: (angle.sin() * level) as f32,
     })
-  }
-
-  /// The mono samples `mono` mixed to stereo as heard from `source`, or
-  /// `None` when the source is beyond the audible range.
-  pub(crate) fn mix_at(
-    &self,
-    mono: &[f32],
-    source: Vec3,
-  ) -> Option<Vec<f32>> {
-    let gains = self.gains_at(source)?;
-    Some(gains.interleave(mono))
   }
 
   /// The pan of `offset`, the vector from the listener to a source:
@@ -211,25 +200,6 @@ mod tests {
     assert!(l.gains_at(Vec3::new(0.0, 0.0, 16.0)).is_none());
     assert!(l.gains_at(Vec3::new(0.0, 0.0, 20.0)).is_none());
     assert!(l.gains_at(Vec3::new(0.0, 0.0, 15.9)).is_some());
-  }
-
-  #[test]
-  fn r381_a_beyond_range_mix_is_none() {
-    let mono = [0.5_f32; 4];
-    let far = listener().mix_at(&mono, Vec3::new(30.0, 0.0, 0.0));
-    assert!(far.is_none());
-  }
-
-  #[test]
-  fn r381_a_right_source_fills_the_right_channel_of_the_mix() {
-    let mono = [0.5_f32; 4];
-    let stereo = listener()
-      .mix_at(&mono, Vec3::new(-4.0, 0.0, 0.0))
-      .expect("source is audible");
-    assert_eq!(stereo.len(), 8);
-    let left: f32 = stereo.iter().step_by(2).map(|s| s.abs()).sum();
-    let right: f32 = stereo.iter().skip(1).step_by(2).map(|s| s.abs()).sum();
-    assert!(right > left, "left {left}, right {right}");
   }
 
   #[test]

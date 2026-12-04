@@ -8,6 +8,7 @@
 
 use crate::block_updates::vegetation_ground;
 use crate::copper_wax::is_waxed;
+use crate::door;
 use crate::{fluid_flow, World, WorldEvent};
 use haiku_content::{
   BlockKind, BlockStateId, BlockTag, Content, CopperStage, CropKind,
@@ -205,15 +206,25 @@ const FROSTED_AGES: u32 = 4;
 
 /// Whether state `s` receives random ticks: the row flag (Spec 4.1.8),
 /// lava (Spec 5.2.5 (L1907)), and copper that can still weather and is
-/// not waxed (Spec 4.4.10 (L1719); R421).
+/// not waxed (Spec 4.4.10 (L1719); R421). A copper door weathers once,
+/// from its lower half, which steps the upper half with it (R420).
 pub(crate) fn ticks_randomly(c: &Content, s: BlockStateId) -> bool {
   if c.blocks.info(s).flags.contains(StateFlags::RANDOM_TICKS) {
     return true;
   }
   match c.blocks.kind_of(s) {
     BlockKind::Lava => true,
+    _ if upper_copper_door(c, s) => false,
     k => weathered(k).is_some() && !is_waxed(c, s),
   }
+}
+
+/// Whether `s` is the upper half of a copper door (R420). Such a half
+/// takes no weathering tick of its own.
+fn upper_copper_door(c: &Content, s: BlockStateId) -> bool {
+  c.blocks.kind_of(s).is_copper_door()
+    && c.blocks.value(s, PropertyKey::DoubleBlockHalf)
+      == Some(DoubleBlockHalf::Upper.index())
 }
 
 /// The random tick of the block `s` at `pos`.
@@ -574,7 +585,8 @@ fn mushroom(w: &mut World, pos: BlockPos, kind: BlockKind) {
 }
 
 /// The next weathering stage of a copper block kind, `None` for
-/// oxidized and for blocks that do not weather (Spec 4.4.10 (L1718)).
+/// oxidized and for blocks that do not weather (Spec 4.4.10 (L1718)). A
+/// waxed door or trapdoor has no next stage, as it never weathers (R423).
 pub(crate) fn weathered(k: BlockKind) -> Option<BlockKind> {
   let next = |s: CopperStage| -> Option<CopperStage> {
     match s {
@@ -597,11 +609,15 @@ pub(crate) fn weathered(k: BlockKind) -> Option<BlockKind> {
     BlockKind::CopperLantern(s) => BlockKind::CopperLantern(next(s)?),
     BlockKind::CopperBulb(s) => BlockKind::CopperBulb(next(s)?),
     BlockKind::CopperChest(s) => BlockKind::CopperChest(next(s)?),
+    BlockKind::CopperDoor(s) => BlockKind::CopperDoor(next(s)?),
+    BlockKind::CopperTrapdoor(s) => BlockKind::CopperTrapdoor(next(s)?),
     _ => return None,
   })
 }
 
-/// The weathering stage of a copper kind (oxidized included).
+/// The stage of a copper kind (oxidized included). A waxed door or
+/// trapdoor keeps the stage it was waxed at (R423), though it never moves
+/// from it.
 pub(crate) fn copper_stage(k: BlockKind) -> Option<CopperStage> {
   match k {
     BlockKind::CopperBlock(s)
@@ -615,6 +631,10 @@ pub(crate) fn copper_stage(k: BlockKind) -> Option<CopperStage> {
     | BlockKind::LightningRod(s)
     | BlockKind::CopperBulb(s)
     | BlockKind::CopperChest(s)
+    | BlockKind::CopperDoor(s)
+    | BlockKind::WaxedCopperDoor(s)
+    | BlockKind::CopperTrapdoor(s)
+    | BlockKind::WaxedCopperTrapdoor(s)
     | BlockKind::CopperLantern(s) => Some(s),
     _ => None,
   }
@@ -642,6 +662,9 @@ fn weather_copper(
   }
   let own =
     stage_rank(copper_stage(w.kind_of(s)).expect("weathering copper"));
+  // The other half of a copper door is the same block, not a neighbour
+  // (R420).
+  let other = door::copper_other_half(w, pos, s);
   let (mut same, mut more) = (0_u32, 0_u32);
   let r = COPPER_RANGE;
   for dy in -r..=r {
@@ -651,7 +674,11 @@ fn weather_copper(
         if manhattan == 0 || manhattan > r {
           continue;
         }
-        let Some(n) = w.block(pos.add(dx, dy, dz)) else {
+        let at = pos.add(dx, dy, dz);
+        if other == Some(at) {
+          continue;
+        }
+        let Some(n) = w.block(at) else {
           continue;
         };
         // Waxed neighbours are not weathering blocks (APPROX; R421).
@@ -676,7 +703,7 @@ fn weather_copper(
   let ratio = f64::from(more + 1) / f64::from(same + more + 1);
   if w.rng().chance(ratio * ratio) {
     let new = convert(w, s, next);
-    w.put(pos, new);
+    door::put_stage(w, pos, s, new);
   }
 }
 

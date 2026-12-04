@@ -3,7 +3,8 @@
 //! A lake is a basin of lava in Stone. The lava fills the bottom of the
 //! basin up to one flat level, and the basin is enclosed by Stone on its
 //! sides and floor [L875]. A surface lake is open to the sky above the
-//! lava, in a basin dug below the surface. An underground lake is sealed
+//! lava, and its lava is level with the lowest ground of its basin and
+//! rim (the owner's rule, R505). An underground lake is sealed
 //! in Stone, with its ceiling 5 blocks or more under the surface [L875,
 //! L683].
 //!
@@ -16,11 +17,12 @@
 //! written.
 //!
 //! APPROX values, where the spec gives none: the basin radii (3 to 6
-//! blocks), the basin depth (lava 1 to 5 blocks), the clearance of the
-//! surface level under the ground (2 blocks), the headroom of the surface
-//! basin over the ground (4 blocks), and the air of an underground lake
-//! (3 blocks). The underground rule reads "below -5 relative to the
-//! surface" as a ceiling 5 blocks under the lowest ground of the basin.
+//! blocks), the basin depth (lava 1 to 5 blocks), the headroom of the
+//! surface basin over the ground (4 blocks), and the air of an
+//! underground lake (3 blocks). The level of a surface lake is the
+//! owner's rule (R505): the spec gives none. The underground rule reads
+//! "below -5 relative to the surface" as a ceiling 5 blocks under the
+//! lowest ground of the basin.
 //! The lower limit of the lake level keeps the floor above the unbreakable
 //! layer, which is gone at Y -59 and above [L426].
 //!
@@ -89,11 +91,16 @@ const LOWEST_FLOOR_Y: i32 = -59;
 /// or above (R369).
 const MIN_LEVEL: i32 = LOWEST_FLOOR_Y + FLOOR_REACH;
 
-/// Blocks the surface level lies under the lowest ground (APPROX).
+/// Blocks from the lowest ground of a surface lake up to its level: 1.
 ///
-/// The spec gives no level for a surface lake. Its lava then sits below
-/// every column of its basin, so the basin is dug below the surface.
-const SURFACE_CLEARANCE: i32 = 2;
+/// The level is the first block above the lava, so the top block of the
+/// lava takes the place of the lowest ground block of the basin and rim,
+/// and the lava surface is level with the terrain there (the owner's
+/// rule of 2026-12-03, R505; the spec gives no level for a surface
+/// lake). Until R505 the level lay 2 blocks under the lowest ground, so
+/// the lava sat in a pit. The rim is Stone up to the same block, so the
+/// lava is held on every side.
+const SURFACE_LEVEL_OVER_GROUND: i32 = 1;
 
 /// Blocks a surface basin is carved above the ground (APPROX).
 ///
@@ -292,9 +299,10 @@ impl Lake {
   /// `rng` is the source chunk's stream for this kind. The draws are the
   /// chance, the centre column, the two radii, and for an underground lake
   /// one level. A surface lake needs its basin and rim at or above sea
-  /// level (APPROX), and its level is `SURFACE_CLEARANCE` under the lowest
-  /// ground. An underground lake's ceiling lies `UNDERGROUND_DEPTH` under
-  /// the lowest ground of its basin (L875).
+  /// level (APPROX), and its level is `SURFACE_LEVEL_OVER_GROUND` over
+  /// the lowest ground of its basin and rim, so its lava is level with
+  /// that ground (R505). An underground lake's ceiling lies
+  /// `UNDERGROUND_DEPTH` under the lowest ground of its basin (L875).
   pub(crate) fn draw(
     kind: LakeKind,
     rng: &mut Rng,
@@ -323,7 +331,7 @@ impl Lake {
         if lowest < SEA_LEVEL {
           return None;
         }
-        lake.level = lowest - SURFACE_CLEARANCE;
+        lake.level = lowest + SURFACE_LEVEL_OVER_GROUND;
         if lake.level < MIN_LEVEL {
           return None;
         }
@@ -448,9 +456,11 @@ mod tests {
     }
   }
 
-  /// A surface lake at column (8, 8), radii 4 and 3, level 68.
+  /// A surface lake at column (8, 8), radii 4 and 3, level 71: its lava
+  /// is level with the flat ground at 70, as `Lake::draw` places it
+  /// (R505).
   fn surface_lake() -> Lake {
-    lake_at(LakeKind::Surface, 8, 8, 4, GROUND - 2)
+    lake_at(LakeKind::Surface, 8, 8, 4, GROUND + 1)
   }
 
   /// An underground lake at column (8, 8), radii 4 and 3, level 50.
@@ -493,6 +503,83 @@ mod tests {
       }
     }
     assert!(lava_columns > 0, "the surface lake placed no lava");
+  }
+
+  #[test]
+  fn r505_a_drawn_surface_lake_is_level_with_flat_ground() {
+    // The owner's rule: the surface of a lava lake is level with the
+    // terrain. On flat ground the top lava block is the ground block.
+    let seed = seed_with_a_lake(LakeKind::Surface);
+    let source = ChunkPos::new(0, 0);
+    let mut rng = Rng::for_chunk(seed, LakeKind::Surface.salt(), source);
+    let lake = Lake::draw(LakeKind::Surface, &mut rng, source, &flat)
+      .expect("the seed draws a surface lake");
+    assert_eq!(lake.level, GROUND + 1);
+    let mut region = stone_region();
+    lake.write(&mut region, &flat);
+    let mut lava_columns = 0;
+    for z in 0..16 {
+      for x in 0..16 {
+        if lake.depth(x, z).is_none() {
+          continue;
+        }
+        lava_columns += 1;
+        let top = BlockPos::new(x, GROUND, z);
+        assert!(is_lava(&region, top), "no lava at the ground in {top:?}");
+        let above = BlockPos::new(x, GROUND + 1, z);
+        assert_eq!(kind(&region, above), BlockKind::Air, "{above:?}");
+      }
+    }
+    assert!(lava_columns > 0, "the lake has no column in the centre chunk");
+  }
+
+  #[test]
+  fn r505_a_surface_lake_takes_the_lowest_ground_of_basin_and_rim() {
+    // On a slope the level follows the lowest column the lake uses, so
+    // no rim column lies under the lava.
+    let slope = |x: i32, _: i32| GROUND + x.div_euclid(2);
+    let seed = seed_with_a_lake(LakeKind::Surface);
+    let source = ChunkPos::new(0, 0);
+    let mut rng = Rng::for_chunk(seed, LakeKind::Surface.salt(), source);
+    let lake = Lake::draw(LakeKind::Surface, &mut rng, source, &slope)
+      .expect("the seed draws a surface lake on the slope");
+    let lowest = lake.lowest_ground(&slope, true);
+    assert_eq!(lake.level, lowest + 1);
+    let reach = lake.reach();
+    for z in lake.centre_z - reach..=lake.centre_z + reach {
+      for x in lake.centre_x - reach..=lake.centre_x + reach {
+        if lake.is_rim(x, z) {
+          let top = lake.column_top(x, z, &slope).expect("a rim column");
+          assert_eq!(top, lake.level - 1, "the rim holds the lava");
+          assert!(slope(x, z) >= top, "rim ({x}, {z}) is under the lava");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r505_the_rim_of_a_level_lake_holds_the_lava() {
+    // Beside every lava block of the top layer lies lava or a solid
+    // block, in all four directions, so the lake cannot run out.
+    let mut region = stone_region();
+    let lake = surface_lake();
+    lake.write(&mut region, &flat);
+    let top = lake.level - 1;
+    assert_eq!(top, GROUND);
+    for z in 1..15 {
+      for x in 1..15 {
+        if !is_lava(&region, BlockPos::new(x, top, z)) {
+          continue;
+        }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+          let side = kind(&region, BlockPos::new(x + dx, top, z + dz));
+          assert!(
+            side == BlockKind::Lava || is_solid(side),
+            "the lava at ({x}, {z}) is open toward ({dx}, {dz})"
+          );
+        }
+      }
+    }
   }
 
   #[test]

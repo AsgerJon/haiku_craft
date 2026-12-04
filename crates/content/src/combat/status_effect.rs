@@ -17,7 +17,8 @@ use crate::{EffectCategory, StatusEffectDef};
 // Types
 // --------------------------------------------------------------------------
 
-/// An effect that v1 items, mobs, or food produce (Spec 10.9.2).
+/// An effect that v1 items, mobs, food, or potions produce (Spec
+/// 10.9.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusEffect {
   /// Regeneration (golden apples, Oxeye Daisy stew).
@@ -34,6 +35,27 @@ pub enum StatusEffect {
   Hunger,
   /// Nausea (Pufferfish).
   Nausea,
+  /// Speed, movement speed up (Spec 10.9.2; the Swiftness potion).
+  Speed,
+  /// Slowness, movement speed down (Spec 10.9.2; the Slowness potion).
+  Slowness,
+  /// Strength, attack damage up (Spec 10.9.2; the Strength potion).
+  Strength,
+  /// Weakness, attack damage down (Spec 10.9.2; the Weakness potion).
+  Weakness,
+  /// Jump Boost, higher jumps (Spec 10.9.2; the Leaping potion).
+  JumpBoost,
+  /// Night Vision, seeing in the dark (Spec 10.9.2; the Night Vision
+  /// potion).
+  NightVision,
+  /// Invisibility, hidden from sight (Spec 10.9.2; the Invisibility
+  /// potion).
+  Invisibility,
+  /// Instant Health, heals at once (Spec 10.9.2; the Healing potion).
+  InstantHealth,
+  /// Instant Damage, magic damage at once (Spec 10.9.2; the Harming
+  /// potion).
+  InstantDamage,
 }
 
 // --------------------------------------------------------------------------
@@ -41,8 +63,9 @@ pub enum StatusEffect {
 // --------------------------------------------------------------------------
 
 impl StatusEffect {
-  /// Every member in declaration order.
-  pub const ALL: [StatusEffect; 7] = [
+  /// Every member in declaration order. The save format keys effects by
+  /// their index here, so new members are appended and never inserted.
+  pub const ALL: [StatusEffect; 16] = [
     StatusEffect::Regeneration,
     StatusEffect::Absorption,
     StatusEffect::Resistance,
@@ -50,7 +73,25 @@ impl StatusEffect {
     StatusEffect::Poison,
     StatusEffect::Hunger,
     StatusEffect::Nausea,
+    StatusEffect::Speed,
+    StatusEffect::Slowness,
+    StatusEffect::Strength,
+    StatusEffect::Weakness,
+    StatusEffect::JumpBoost,
+    StatusEffect::NightVision,
+    StatusEffect::Invisibility,
+    StatusEffect::InstantHealth,
+    StatusEffect::InstantDamage,
   ];
+
+  /// Whether the effect acts once when applied and is never kept as an
+  /// active effect (Spec 10.9.1, 10.9.2).
+  pub fn is_instant(self) -> bool {
+    matches!(
+      self,
+      StatusEffect::InstantHealth | StatusEffect::InstantDamage
+    )
+  }
 
   /// The effect's row of catalog/combat/status_effects.rs.
   ///
@@ -95,3 +136,44 @@ impl StatusEffect {
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn spec_10_9_2_approved_effects_have_their_table_category() {
+    let beneficial = [
+      StatusEffect::Speed,
+      StatusEffect::Strength,
+      StatusEffect::JumpBoost,
+      StatusEffect::NightVision,
+      StatusEffect::Invisibility,
+      StatusEffect::InstantHealth,
+    ];
+    for e in beneficial {
+      assert_eq!(e.category(), EffectCategory::Beneficial, "{e:?}");
+    }
+    let harmful = [
+      StatusEffect::Slowness,
+      StatusEffect::Weakness,
+      StatusEffect::InstantDamage,
+    ];
+    for e in harmful {
+      assert_eq!(e.category(), EffectCategory::Harmful, "{e:?}");
+    }
+  }
+
+  #[test]
+  fn spec_10_9_1_only_the_two_instant_effects_are_instant() {
+    let instant: Vec<StatusEffect> = StatusEffect::ALL
+      .iter()
+      .copied()
+      .filter(|e| e.is_instant())
+      .collect();
+    assert_eq!(
+      instant,
+      vec![StatusEffect::InstantHealth, StatusEffect::InstantDamage]
+    );
+  }
+}

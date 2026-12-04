@@ -13,6 +13,7 @@ use haiku_core::{Aabb, BlockPos, DimensionType, Direction, Rng, Vec3};
 use haiku_items::{
   counts_as_shelf, is_clear_middle, shelf_power, BlockEntities, BlockEntity,
   BrewingStand, Container, Furnace, Hand, ItemStack, Menu, PlayerInventory,
+  SignSide,
 };
 use haiku_world::{
   BlockHit, Explosion, ExplosionInteraction, PlaceContext, SetBlockFlags,
@@ -54,6 +55,9 @@ const PLAYER_HEIGHT: f64 = 1.8;
 /// The offset from a cell's corner to its centre (R67).
 const CELL_CENTRE: f64 = 0.5;
 
+/// Rotation steps of a standing sign in a full turn (L1520, L1667; R374).
+const SIGN_STEPS: f64 = 16.0;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -73,6 +77,9 @@ pub(crate) struct Interaction {
   /// The slots of a shulker box just placed, for `use_on_block` to keep
   /// as the box's block entity at the placed cell (R247).
   pub placed_contents: Option<Vec<Option<ItemStack>>>,
+  /// The sign whose edit screen opens, with the side the player stands in
+  /// front of (R424).
+  pub sign: Option<(BlockPos, SignSide)>,
 }
 
 // --------------------------------------------------------------------------
@@ -81,9 +88,11 @@ pub(crate) struct Interaction {
 
 /// Applies the block rules to a use on `hit` with the item in `hand`.
 ///
-/// Levers, buttons, repeaters, comparators, and the daylight detector
-/// act first (R301, R304, R306). Beds, containers, and the crafting table
-/// act next, since the block takes the use itself (Spec 9.16). Otherwise
+/// Honeycomb waxes a copper door or trapdoor first (R423). Levers, buttons,
+/// repeaters, comparators, and the daylight detector act next (R301, R304,
+/// R306). Beds, containers, and the crafting table
+/// act after them, since the block takes the use itself (Spec 9.16).
+/// Otherwise
 /// the held item's use rule applies. `ctx` gives the world, the block
 /// entities, and the
 /// enchantment seed of the tick. `body` is the player: its feet are
@@ -106,9 +115,12 @@ pub(crate) fn use_on_block(
   let c = ctx.world.content();
   let state = state_at(ctx.world, hit.pos);
   let mut out = Interaction::default();
-  // A lever or button takes the use first (Spec 5.7.2, R301), then a
+  // Honeycomb waxes a copper door or trapdoor before a use opens it (R423).
+  // Then a lever or button takes the use first (Spec 5.7.2, R301), then a
   // repeater or comparator (R304) and the daylight detector (R306).
-  out.applied = ctx.world.use_switch(hit.pos)
+  out.applied =
+    wax_copper_switch(c, state, hit, hand, inv, ctx.world, infinite)
+    || ctx.world.use_switch(hit.pos)
     || ctx.world.use_diode(hit.pos)
     || ctx.world.use_daylight_detector(hit.pos)
     || open_block(
@@ -120,6 +132,7 @@ pub(crate) fn use_on_block(
       ctx.enchant_seed,
       &mut out,
     )
+    || open_sign(c, state, hit.pos, body, ctx.block_entities, &mut out)
     || frame_eye(hit, hand, inv, ctx.world, c, infinite)
     || held_rule(hit, hand, inv, ctx, body, infinite, &mut out);
   if let Some(slots) = out.placed_contents.take() {
@@ -231,6 +244,83 @@ fn open_block(
     _ => return false,
   }
   true
+}
+
+/// Opens the edit screen of the sign the use lands on (Spec 12.6.2; R424).
+///
+/// A sign with no text entry gets an empty one. The side is the one the
+/// player stands in front of (see `sign_side`). Returns false for blocks
+/// that are not signs, so a banner or any other block takes no edit.
+fn open_sign(
+  c: &Content,
+  state: BlockStateId,
+  pos: BlockPos,
+  body: &Body,
+  blocks: &mut BlockEntities,
+  out: &mut Interaction,
+) -> bool {
+  let kind = c.blocks.kind_of(state);
+  if !kind.is_sign() {
+    return false;
+  }
+  if blocks.get(pos).is_none() {
+    let entity =
+      BlockEntity::empty_for(kind).expect("a sign keeps its text");
+    blocks.insert(pos, entity);
+  }
+  assert!(
+    matches!(blocks.get(pos), Some(BlockEntity::Sign(_))),
+    "the sign at {pos:?} holds sign text (R424)"
+  );
+  out.sign = Some((pos, sign_side(c, state, pos, body.pos)));
+  true
+}
+
+/// The side of the sign in `state` at `pos` that a player at `from` stands
+/// in front of (APPROX, R424). The front is the half of the cell that its
+/// facing points to, so the side is the front when the player is on that
+/// half.
+fn sign_side(
+  c: &Content,
+  state: BlockStateId,
+  pos: BlockPos,
+  from: Vec3,
+) -> SignSide {
+  let (nx, nz) = sign_front(c, state);
+  let dx = from.x - (f64::from(pos.x) + CELL_CENTRE);
+  let dz = from.z - (f64::from(pos.z) + CELL_CENTRE);
+  if nx * dx + nz * dz >= 0.0 {
+    SignSide::Front
+  } else {
+    SignSide::Back
+  }
+}
+
+/// The horizontal unit vector `(x, z)` that the front of a sign in `state`
+/// faces (APPROX, R424). A standing sign faces its rotation step: step 0
+/// is north (R374), and each step turns 22.5 degrees clockwise. A wall
+/// sign faces its facing. A ceiling hanging sign has no facing key (R374),
+/// so it faces north.
+fn sign_front(c: &Content, state: BlockStateId) -> (f64, f64) {
+  match c.blocks.kind_of(state) {
+    BlockKind::WoodSign(_) => {
+      let step = c
+        .blocks
+        .value(state, PropertyKey::Rotation)
+        .expect("a standing sign has a rotation");
+      let angle = f64::from(step) * std::f64::consts::TAU / SIGN_STEPS;
+      (angle.sin(), -angle.cos())
+    }
+    BlockKind::WoodWallSign(_) | BlockKind::WoodWallHangingSign(_) => {
+      let facing = c
+        .blocks
+        .value(state, PropertyKey::HorizontalFacing)
+        .expect("a wall sign has a facing");
+      let (dx, _, dz) = Direction::HORIZONTAL[usize::from(facing)].offset();
+      (f64::from(dx), f64::from(dz))
+    }
+    _ => (0.0, -1.0),
+  }
 }
 
 /// Opens the screen of the furnace-style block at `pos`, adding an empty
@@ -466,8 +556,10 @@ fn held_rule(
       let placed = place_against(world, hit, block, body);
       if let Some(state) = placed {
         out.placed_contents = contents;
+        // The kind is read from the placed state (R454).
         out.events.push(PlayerEvent::BlockPlaced {
           pos: hit.pos.offset(hit.face),
+          kind: c.blocks.kind_of(state),
           state,
         });
       }
@@ -712,6 +804,29 @@ fn wax_on(
   true
 }
 
+/// Waxes the copper door or trapdoor at `hit` with the honeycomb in hand,
+/// before a use opens it (L2849, L4454; R423). Returns false for any other
+/// held item or block, and for a copper kind that is already waxed, so the
+/// use goes on to the rules that follow.
+fn wax_copper_switch(
+  c: &Content,
+  state: BlockStateId,
+  hit: BlockHit,
+  hand: Hand,
+  inv: &mut PlayerInventory,
+  world: &mut World,
+  infinite: bool,
+) -> bool {
+  let kind = c.blocks.kind_of(state);
+  if !kind.is_copper_door() && !kind.is_copper_trapdoor() {
+    return false;
+  }
+  let honeycomb = inv
+    .hand(hand)
+    .is_some_and(|stack| stack.def(c).use_kind == ItemUse::WaxOn);
+  honeycomb && wax_on(world, inv, hand, hit.pos, infinite)
+}
+
 /// Takes one egg from the hand and reports the spawn (R67, Spec 8.2.10).
 ///
 /// The egg leaves the hand at use, so the event carries it; under
@@ -843,7 +958,7 @@ fn player_box(feet: Vec3) -> Aabb {
 mod tests {
   use super::*;
   use crate::body_params::BodyParams;
-  use haiku_content::{RockKind, WoodType};
+  use haiku_content::{CopperStage, DyeColor, RockKind, WoodType};
   use haiku_core::{ChunkPos, DimensionHeights, Rng};
   use haiku_items::MenuKind;
   use haiku_world::Chunk;
@@ -906,6 +1021,42 @@ mod tests {
   #[test]
   fn stairs_placed_while_looking_east_face_east() {
     assert_eq!(stairs_facing_for_yaw(-90.0), Direction::East);
+  }
+
+  #[test]
+  fn r454_the_placed_block_event_carries_its_kind() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let mut inv = PlayerInventory::new();
+    let item = ItemKind::Block(stone);
+    *inv.hand_mut(Hand::Main) = Some(ItemStack::of(item, 1, c));
+    let mut blocks = BlockEntities::new();
+    let feet = Vec3::new(5.5, 11.0, 5.5);
+    let body = Body::new(feet, BodyParams::player());
+    let hit = BlockHit {
+      pos: BlockPos::new(0, 10, 0),
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    assert!(out.applied, "the stone was not placed");
+    assert_eq!(out.events.len(), 1, "one placement is announced");
+    let PlayerEvent::BlockPlaced { pos, kind, .. } = &out.events[0] else {
+      panic!("the placement emits BlockPlaced");
+    };
+    assert_eq!(*pos, BlockPos::new(0, 11, 0));
+    assert_eq!(*kind, stone);
   }
 
   #[test]
@@ -1324,7 +1475,140 @@ mod tests {
   }
 
   #[test]
+  fn r423_honeycomb_waxes_a_copper_trapdoor_before_a_use_opens_it() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 11, 0);
+    let plain = BlockKind::CopperTrapdoor(CopperStage::Exposed);
+    let state = c.blocks.default_state(plain);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the trapdoor lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let honeycomb = ItemStack::of(ItemKind::Honeycomb, 2, c);
+    *inv.hand_mut(Hand::Main) = Some(honeycomb);
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.5, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    assert!(out.applied, "the honeycomb takes the use");
+    let s = w.block(pos).expect("loaded");
+    let waxed = BlockKind::WaxedCopperTrapdoor(CopperStage::Exposed);
+    assert_eq!(c.blocks.kind_of(s), waxed, "waxed, at its stage");
+    assert_eq!(c.blocks.value(s, PropertyKey::Open), Some(0), "not opened");
+  }
+
+  #[test]
   fn ccw_turns_north_into_west() {
     assert_eq!(ccw(Direction::North), Direction::West);
+  }
+
+  /// The use of an empty hand on the sign in `state`, placed at (0, 11, 0)
+  /// on the stone floor, by a player whose feet are at `feet`. Returns the
+  /// interaction and the block entity the sign cell holds afterwards.
+  fn sign_use(
+    state: BlockStateId,
+    feet: Vec3,
+  ) -> (Interaction, Option<BlockEntity>) {
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 11, 0);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the sign lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(feet, BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    (out, blocks.get(pos).cloned())
+  }
+
+  #[test]
+  fn r424_using_a_standing_sign_opens_its_edit_screen() {
+    let c = Content::get();
+    let state = c.blocks.default_state(BlockKind::WoodSign(WoodType::Oak));
+    let feet = Vec3::new(0.5, 11.0, -4.5);
+    let (out, entity) = sign_use(state, feet);
+    assert!(out.applied, "a standing sign takes the use");
+    let (pos, side) = out.sign.expect("a standing sign opens its screen");
+    assert_eq!(pos, BlockPos::new(0, 11, 0));
+    assert_eq!(side, SignSide::Front, "the player is in front (APPROX)");
+    assert_eq!(entity, Some(BlockEntity::Sign(Box::default())));
+  }
+
+  #[test]
+  fn r424_using_a_wall_sign_opens_its_edit_screen() {
+    let c = Content::get();
+    let kind = BlockKind::WoodWallSign(WoodType::Oak);
+    let state = c.blocks.default_state(kind);
+    let (out, entity) = sign_use(state, Vec3::new(0.5, 11.0, 5.5));
+    assert!(out.applied, "a wall sign takes the use");
+    assert!(out.sign.is_some(), "a wall sign opens its screen");
+    assert!(matches!(entity, Some(BlockEntity::Sign(_))));
+  }
+
+  #[test]
+  fn r424_using_a_wall_banner_does_not_open_a_sign_screen() {
+    let c = Content::get();
+    let kind = BlockKind::WallBanner(DyeColor::Red);
+    let state = c.blocks.default_state(kind);
+    let (out, entity) = sign_use(state, Vec3::new(0.5, 11.0, -4.5));
+    assert!(out.sign.is_none(), "a banner is not a sign");
+    assert!(entity.is_none(), "a banner keeps no sign text");
+  }
+
+  #[test]
+  fn r424_the_side_is_the_one_the_player_stands_in_front_of() {
+    let c = Content::get();
+    let kind = BlockKind::WoodSign(WoodType::Oak);
+    let base = c.blocks.default_state(kind);
+    // Step 8 faces south, so a player to the north is at the back.
+    let south = c.blocks.with_value(base, PropertyKey::Rotation, 8);
+    let (out, _) = sign_use(south, Vec3::new(0.5, 11.0, -4.5));
+    assert_eq!(out.sign.map(|s| s.1), Some(SignSide::Back));
+    let (out, _) = sign_use(south, Vec3::new(0.5, 11.0, 5.5));
+    assert_eq!(out.sign.map(|s| s.1), Some(SignSide::Front));
+  }
+
+  #[test]
+  fn r424_opening_a_sign_keeps_its_existing_text() {
+    let c = Content::get();
+    let state = c.blocks.default_state(BlockKind::WoodSign(WoodType::Oak));
+    let pos = BlockPos::new(3, 64, 3);
+    let mut text = haiku_items::SignText::default();
+    text.set_line(SignSide::Front, 0, "kept");
+    let mut blocks = BlockEntities::new();
+    blocks.insert(pos, BlockEntity::Sign(Box::new(text.clone())));
+    let body = Body::new(Vec3::new(3.5, 64.0, 1.5), BodyParams::player());
+    let mut out = Interaction::default();
+    assert!(open_sign(c, state, pos, &body, &mut blocks, &mut out));
+    assert_eq!(blocks.get(pos), Some(&BlockEntity::Sign(Box::new(text))));
+    assert_eq!(out.sign.map(|s| s.0), Some(pos));
   }
 }

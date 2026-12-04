@@ -89,12 +89,19 @@ pub(crate) fn update(w: &mut World, pos: BlockPos, s: BlockStateId) {
     BlockKind::CopperBulb(_) => bulb_update(w, pos, s),
     BlockKind::NoteBlock => note_update(w, pos, s),
     BlockKind::Tnt => tnt_update(w, pos),
-    // R372: a door opens and closes with its power edge (L2162).
-    BlockKind::WoodDoor(_) | BlockKind::IronDoor => {
+    // R372, R420, R423: a door opens and closes with its power edge (L2162).
+    BlockKind::WoodDoor(_)
+    | BlockKind::IronDoor
+    | BlockKind::CopperDoor(_)
+    | BlockKind::WaxedCopperDoor(_) => {
       door::power_update(w, pos, s);
     }
-    // R373: a trapdoor opens and closes with its power edge (L2162).
-    BlockKind::WoodTrapdoor(_) | BlockKind::IronTrapdoor => {
+    // R373, R420, R423: a trapdoor opens and closes with its power edge
+    // (L2162).
+    BlockKind::WoodTrapdoor(_)
+    | BlockKind::IronTrapdoor
+    | BlockKind::CopperTrapdoor(_)
+    | BlockKind::WaxedCopperTrapdoor(_) => {
       trapdoor::power_update(w, pos, s);
     }
     _ => {}
@@ -349,6 +356,27 @@ mod tests {
     put_kind(&mut w, tnt, BlockKind::Tnt);
     let events = w.drain_events();
     assert!(events.contains(&WorldEvent::TntPrimed { pos: tnt }));
+  }
+
+  #[test]
+  fn r305_a_lamp_behind_a_lamp_goes_out_when_the_source_is_removed() {
+    // Spec 5.7.1 (L2124): a full solid block that receives strong power
+    // carries it on to the consumers beside it. Removing the source must
+    // therefore wake the second lamp, which is beside the carrying first
+    // lamp and not beside the source.
+    let mut w = flat_world();
+    let first = BlockPos::new(1, 64, 0);
+    let second = BlockPos::new(2, 64, 0);
+    let src = BlockPos::new(0, 64, 0);
+    put_kind(&mut w, first, BlockKind::RedstoneLamp);
+    put_kind(&mut w, second, BlockKind::RedstoneLamp);
+    put_kind(&mut w, src, source());
+    assert_eq!(value(&w, second, PropertyKey::Lit), 1, "lit through");
+    put_kind(&mut w, src, BlockKind::Air);
+    run_ticks(&mut w, 3);
+    assert_eq!(value(&w, second, PropertyKey::Lit), 1, "still lit at 3");
+    run_ticks(&mut w, 1);
+    assert_eq!(value(&w, second, PropertyKey::Lit), 0, "out at 4 ticks");
   }
 
   #[test]

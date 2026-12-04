@@ -1,19 +1,23 @@
-//! Doors (Spec 4.4.5 (L1655), 5.7.2 (L2162); R372): a door is two blocks
-//! tall, and its halves move together. A use toggles a wooden door
-//! (`switch.rs`), and a power edge opens or closes either kind, with the
-//! Iron Door opened only by power (L1655, L2162).
+//! Doors (Spec 4.4.5 (L1655), 5.7.2 (L2162); R372, R420): a door is two
+//! blocks tall, and its halves move together. A use toggles a wooden or
+//! copper door (`switch.rs`), and a power edge opens or closes either kind,
+//! with the Iron Door opened only by power (L1655, L2162). A copper door
+//! takes no wind burst, as the spec names only the wood door for that
+//! (L1655; R420).
 //!
 //! - Power: the panel opens at a rising signal and closes at a falling one,
 //!   as the copper bulb follows its input (L2162, R305). `Powered` keeps the
 //!   input seen at the last settle, so a held signal changes nothing more.
 //!   APPROX: either half counts as powered, as the spec gives no half rule.
 //! - Halves: both halves hold the same `Open` and `Powered`, so a write is
-//!   made to each of them (R372).
+//!   made to each of them (R372). A copper door's halves also share one
+//!   stage, written together by `put_stage` (R420).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
+use crate::random_ticks::convert;
 use crate::redstone;
 use crate::World;
 use haiku_content::{BlockStateId, DoubleBlockHalf, PropertyKey};
@@ -110,6 +114,52 @@ pub(crate) fn toggle(w: &mut World, pos: BlockPos, s: BlockStateId) {
   settle(w, pos, s, powered, open);
 }
 
+/// The cell of the other half of the copper door at `pos` in state `s`, or
+/// `None` when `s` is not a copper door (R420). Unlike `partner`, it does
+/// not need the other half to hold the same stage, since a door that is
+/// weathering is changed one half at a time.
+pub(crate) fn copper_other_half(
+  w: &World,
+  pos: BlockPos,
+  s: BlockStateId,
+) -> Option<BlockPos> {
+  if !w.kind_of(s).is_copper_door() {
+    return None;
+  }
+  let lower = w.value(s, PropertyKey::DoubleBlockHalf)
+    == DoubleBlockHalf::Lower.index();
+  Some(if lower {
+    pos.offset(Direction::Up)
+  } else {
+    pos.offset(Direction::Down)
+  })
+}
+
+/// Writes `new`, the state of the copper door at `pos` after a change from
+/// `s` such as weathering, scraping, or waxing (R423), with its other half
+/// at the same stage (R420). Both halves are written quietly and then
+/// notified, so no half is seen alone, which `partner_ok` would break. A
+/// cell that is not a copper door, or whose other half is not a loaded
+/// copper door, is written alone.
+pub(crate) fn put_stage(
+  w: &mut World,
+  pos: BlockPos,
+  s: BlockStateId,
+  new: BlockStateId,
+) {
+  let half = copper_other_half(w, pos, s)
+    .and_then(|p| w.block(p).map(|o| (p, o)))
+    .filter(|&(_, o)| w.kind_of(o).is_copper_door());
+  let Some((other, o)) = half else {
+    w.put(pos, new);
+    return;
+  };
+  let theirs = convert(w, o, w.kind_of(new));
+  w.put_quiet(pos, new);
+  w.put_quiet(other, theirs);
+  w.notify(&[pos, other]);
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -117,8 +167,9 @@ pub(crate) fn toggle(w: &mut World, pos: BlockPos, s: BlockStateId) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::random_ticks::random_tick;
   use crate::world::tests::{flat_world, put_kind};
-  use haiku_content::{BlockKind, RockKind, WoodType};
+  use haiku_content::{BlockKind, CopperStage, RockKind, WoodType};
 
   /// Places a door of `kind` with its lower cell at `lower` and its upper
   /// cell above it, both written before any update runs (R372).
@@ -233,5 +284,100 @@ mod tests {
     crate::switch::use_at(&mut w, lower);
     assert_eq!(value(&w, lower, PropertyKey::Open), 0, "a use closes it");
     assert_eq!(value(&w, lower, PropertyKey::Powered), 1, "still powered");
+  }
+
+  #[test]
+  fn r420_a_use_opens_and_closes_a_copper_door_on_both_halves() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(0, 64, 0);
+    let upper = lower.offset(Direction::Up);
+    let kind = BlockKind::CopperDoor(CopperStage::Unaffected);
+    put_door(&mut w, lower, kind);
+    assert_eq!(value(&w, lower, PropertyKey::Open), 0, "shut at first");
+    assert!(
+      crate::switch::use_at(&mut w, upper),
+      "the top takes the use"
+    );
+    assert_eq!(value(&w, lower, PropertyKey::Open), 1, "lower open");
+    assert_eq!(value(&w, upper, PropertyKey::Open), 1, "upper open too");
+    assert!(crate::switch::use_at(&mut w, lower), "the bottom takes it");
+    assert_eq!(value(&w, lower, PropertyKey::Open), 0, "lower shut");
+    assert_eq!(value(&w, upper, PropertyKey::Open), 0, "upper shut too");
+  }
+
+  #[test]
+  fn r420_a_lever_opens_a_copper_door_and_its_release_closes_it() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(1, 64, 0);
+    let lever = BlockPos::new(0, 64, 0);
+    let kind = BlockKind::CopperDoor(CopperStage::Exposed);
+    put_door(&mut w, lower, kind);
+    put_kind(&mut w, lever, BlockKind::Lever);
+    assert_eq!(value(&w, lower, PropertyKey::Open), 0, "unpowered");
+    crate::switch::use_at(&mut w, lever);
+    assert_eq!(value(&w, lower, PropertyKey::Open), 1, "power opens it");
+    assert_eq!(value(&w, lower, PropertyKey::Powered), 1, "powered");
+    crate::switch::use_at(&mut w, lever);
+    assert_eq!(value(&w, lower, PropertyKey::Open), 0, "power lost closes");
+  }
+
+  #[test]
+  fn r420_a_copper_door_weathers_with_both_halves_in_step() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(0, 64, 0);
+    let upper = lower.offset(Direction::Up);
+    let first = BlockKind::CopperDoor(CopperStage::Unaffected);
+    let exposed = BlockKind::CopperDoor(CopperStage::Exposed);
+    put_door(&mut w, lower, first);
+    let mut ticks = 0;
+    while w.kind_at(lower) == Some(first) {
+      ticks += 1;
+      assert!(ticks < 20_000, "no weathering in 20,000 ticks");
+      let s = w.block(lower).expect("loaded");
+      random_tick(&mut w, lower, s, &[]);
+    }
+    assert_eq!(w.kind_at(lower), Some(exposed), "the lower half steps");
+    assert_eq!(w.kind_at(upper), Some(exposed), "the upper half steps too");
+    assert_eq!(value(&w, lower, PropertyKey::DoubleBlockHalf), 0, "lower");
+    assert_eq!(value(&w, upper, PropertyKey::DoubleBlockHalf), 1, "upper");
+    let s = w.block(lower).expect("loaded");
+    assert_eq!(partner(&w, lower, s), Some(upper), "still one door");
+  }
+
+  #[test]
+  fn r420_the_copper_door_halves_are_one_block_for_the_weathering() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(0, 64, 0);
+    let upper = lower.offset(Direction::Up);
+    let kind = BlockKind::CopperDoor(CopperStage::Weathered);
+    put_door(&mut w, lower, kind);
+    let s = w.block(upper).expect("loaded");
+    assert!(
+      !crate::random_ticks::ticks_randomly(w.content(), s),
+      "the upper half takes no tick of its own"
+    );
+    let s = w.block(lower).expect("loaded");
+    assert!(crate::random_ticks::ticks_randomly(w.content(), s));
+  }
+
+  #[test]
+  fn r423_a_waxed_copper_door_opens_by_use_and_by_power() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(1, 64, 0);
+    let upper = lower.offset(Direction::Up);
+    let lever = BlockPos::new(0, 64, 0);
+    let kind = BlockKind::WaxedCopperDoor(CopperStage::Weathered);
+    put_door(&mut w, lower, kind);
+    put_kind(&mut w, lever, BlockKind::Lever);
+    assert!(crate::switch::use_at(&mut w, upper), "the top takes a use");
+    assert_eq!(value(&w, lower, PropertyKey::Open), 1, "lower open");
+    assert_eq!(value(&w, upper, PropertyKey::Open), 1, "upper open too");
+    assert!(crate::switch::use_at(&mut w, lower), "the bottom takes one");
+    assert_eq!(value(&w, upper, PropertyKey::Open), 0, "upper shut");
+    crate::switch::use_at(&mut w, lever);
+    assert_eq!(value(&w, lower, PropertyKey::Open), 1, "power opens it");
+    crate::switch::use_at(&mut w, lever);
+    assert_eq!(value(&w, lower, PropertyKey::Open), 0, "power lost: shut");
+    assert_eq!(w.kind_at(upper), Some(kind), "the waxed stage is kept");
   }
 }

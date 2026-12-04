@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockStateId, MobKind, ThrownKind};
+use haiku_content::{BlockKind, BlockStateId, MobKind, ThrownKind};
 use haiku_core::{BlockPos, EntityId, Vec3};
 use haiku_items::{Hand, ItemStack};
 
@@ -44,16 +44,21 @@ pub enum PlayerEvent {
   BlockBroken {
     /// The broken block.
     pos: BlockPos,
+    /// The kind of the block before it was removed. The break is silent
+    /// for now (R461), so the kind picks no sound yet.
+    kind: BlockKind,
     /// The items it drops, with any removed block entity's contents.
     drops: Vec<ItemStack>,
     /// The experience points it releases.
     xp: u32,
   },
-  /// A block was placed from the held item (R380). The session plays its
-  /// sound and routes nothing else.
+  /// A block was placed from the held item (R380). The place is silent
+  /// for now (R461), so the session routes the event and plays nothing.
   BlockPlaced {
     /// The position of the new block.
     pos: BlockPos,
+    /// The kind of the placed block, read from the placed state (R454).
+    kind: BlockKind,
     /// The state that was placed.
     state: BlockStateId,
   },

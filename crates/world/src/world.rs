@@ -1049,9 +1049,10 @@ impl World {
     Ok(old)
   }
 
-  /// Queues `pos` and its six neighbours for a neighbour update, and the
-  /// wires that link through `pos` (R300), and the rails that link through
-  /// it (R310).
+  /// Queues `pos` and its six neighbours for a neighbour update, the wires
+  /// that link through `pos` (R300), the rails that link through it (R310),
+  /// and the power-driven blocks beside the full cubes at and around `pos`
+  /// (R305).
   pub(crate) fn queue_updates(&mut self, pos: BlockPos) {
     self.push_update(pos);
     for d in Direction::ALL {
@@ -1059,6 +1060,7 @@ impl World {
     }
     crate::redstone::queue_linked_wires(self, pos);
     crate::rail::queue_linked_rails(self, pos);
+    crate::redstone::queue_consumers_beside_cubes(self, pos);
   }
 
   /// Queues one cell for a neighbour update, without its neighbours
@@ -1536,6 +1538,24 @@ pub(crate) mod tests {
     // Light enters from the open edge 4 blocks away, losing 1 a block.
     assert_eq!(w.sky_light(under), Some(11));
     assert_eq!(w.sky_light(BlockPos::new(0, SURFACE + 4, 0)), Some(15));
+  }
+
+  #[test]
+  fn light_work_raises_a_section_revision_once_a_call() {
+    let mut w = flat_world();
+    // An inner cell of its section, so the block write names no other.
+    let torch = BlockPos::new(8, SURFACE + 5, 8);
+    let at = torch.section();
+    let before = w.section_revision(at).expect("loaded");
+    let state = w.state_of(BlockKind::Torch);
+    w.set_block(torch, state, SetBlockFlags::LIGHT)
+      .expect("loaded");
+    let written = w.section_revision(at);
+    assert_eq!(written, Some(before + 1), "the block write");
+    w.process_light(usize::MAX);
+    assert_eq!(w.block_light(torch.add(13, 0, 0)), Some(1), "it spread");
+    let lit = w.section_revision(at);
+    assert_eq!(lit, Some(before + 2), "one raise for all its cells");
   }
 
   #[test]

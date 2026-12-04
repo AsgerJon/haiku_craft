@@ -52,6 +52,7 @@ fn open(tag: &str) -> Game {
   let mut game =
     Game::new(config, Content::get(), Audio::silent()).expect("game starts");
   game.settings.render_distance = TEST_RENDER_DISTANCE;
+  game.settings.simulation_distance = TEST_RENDER_DISTANCE;
   let mut options = CreateWorldOptions::defaults();
   options.seed_text = "haiku".to_string();
   game.create_world(options).expect("world created");

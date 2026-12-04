@@ -14,6 +14,7 @@ use crate::bitmap_font::{BitmapFont, GLYPH_COLUMNS, GLYPH_ROWS};
 use crate::entity_model::{preview_camera, EntityModel};
 use crate::flat_batch::FlatBatch;
 use crate::framebuffer::Framebuffer;
+use crate::overlay::Overlay;
 use crate::pack_image::PackImage;
 use crate::sky_renderer::SkyRenderer;
 use crate::texture_atlas::TextureAtlas;
@@ -133,6 +134,9 @@ const FIELD_EDGE: u32 = 0xFF_A0_A0_A0;
 /// The focused text field border (own palette, R21).
 const FIELD_FOCUS: u32 = 0xFF_FF_FF_FF;
 
+/// The highlight of selected text in a field (own palette, R21; issue cua).
+const FIELD_SELECTION: u32 = 0xFF_33_66_CC;
+
 /// The selected list row tint (own palette, R21).
 const LIST_SELECTED: u32 = 0x60_80_80_FF;
 
@@ -185,15 +189,24 @@ const TEXT_WHITE_ARGB: u32 = 0xFF_FF_FF_FF;
 // Types
 // --------------------------------------------------------------------------
 
-/// Paints the game's screens and HUD into a framebuffer.
+/// Paints the game's screens and HUD into the overlay of a frame.
 ///
 /// Widgets take a rectangle `r` of (x, y, width, height) in canvas
 /// units. One canvas unit is `gui_scale` framebuffer pixels, so the
 /// canvas is the framebuffer divided by `gui_scale` (architecture
 /// section 8). Drawing outside the framebuffer is clipped.
+///
+/// The overlay has the size of the framebuffer and is laid over it
+/// after the painting (lag stage 27). A colour with alpha blends over
+/// what the overlay holds at that texel, and where the overlay is still
+/// empty it keeps its alpha for the world under it.
 pub struct GuiPainter<'a> {
-  /// The framebuffer painted into.
-  frame: &'a mut Framebuffer,
+  /// The overlay painted into, at the size of the framebuffer.
+  overlay: &'a mut Overlay,
+  /// The framebuffer the sky of the title panorama is drawn into before
+  /// it is copied into the overlay. The renderer keeps it between
+  /// frames, and `panorama` gives it the size of the overlay.
+  sky_frame: &'a mut Framebuffer,
   /// Framebuffer pixels per canvas unit, at least 1.
   gui_scale: u32,
   /// The catalog, for item names and the panorama biome.
@@ -211,14 +224,16 @@ pub struct GuiPainter<'a> {
 // --------------------------------------------------------------------------
 
 impl<'a> GuiPainter<'a> {
-  /// A painter over `frame` at `gui_scale` pixels per canvas unit.
+  /// A painter into `overlay` at `gui_scale` pixels per canvas unit.
+  /// `sky_frame` is the scratch framebuffer of `panorama`, of any size.
   ///
   /// # Panics
   ///
   /// When `gui_scale` is 0. The game resolves the Auto scale before it
   /// reaches the renderer.
   pub(crate) fn new(
-    frame: &'a mut Framebuffer,
+    overlay: &'a mut Overlay,
+    sky_frame: &'a mut Framebuffer,
     gui_scale: u32,
     content: &'static Content,
     sky: &'a SkyRenderer,
@@ -227,7 +242,8 @@ impl<'a> GuiPainter<'a> {
   ) -> GuiPainter<'a> {
     assert!(gui_scale >= 1, "the GUI scale must be at least 1");
     GuiPainter {
-      frame,
+      overlay,
+      sky_frame,
       gui_scale,
       content,
       sky,
@@ -240,19 +256,18 @@ impl<'a> GuiPainter<'a> {
   pub fn canvas(&self) -> (i32, i32) {
     let scale = self.gui_scale;
     (
-      (self.frame.width / scale) as i32,
-      (self.frame.height / scale) as i32,
+      (self.overlay.width() / scale) as i32,
+      (self.overlay.height() / scale) as i32,
     )
   }
 
   /// Blends `argb` (alpha in the top byte) over a rectangle.
   pub fn fill(&mut self, r: (i32, i32, i32, i32), argb: u32) {
     let (x0, y0, x1, y1) = self.clip(r);
-    let width = self.frame.width as usize;
+    let width = self.overlay.width() as usize;
     for py in y0..y1 {
       for px in x0..x1 {
-        let idx = py * width + px;
-        self.frame.color[idx] = blend(self.frame.color[idx], argb);
+        self.overlay.blend(py * width + px, argb);
       }
     }
   }
@@ -491,6 +506,7 @@ impl<'a> GuiPainter<'a> {
     hint: &str,
     focused: bool,
     cursor: usize,
+    selection: Option<(usize, usize)>,
   ) {
     let chars = text.chars().count();
     assert!(
@@ -506,6 +522,18 @@ impl<'a> GuiPainter<'a> {
     self.fill((x + w - 1, y, 1, h), edge);
     let tx = x + 4;
     let ty = y + (h - GLYPH_ROWS as i32) / 2;
+    if let Some((start, end)) = selection {
+      assert!(
+        start < end && end <= chars,
+        "selection {start}..{end} is outside the {chars} characters"
+      );
+      let before: String = text.chars().take(start).collect();
+      let selected: String = text.chars().take(end).skip(start).collect();
+      let left = tx + text_span(&before, 1);
+      let width = text_span(&selected, 1);
+      let height = GLYPH_ROWS as i32 + 2;
+      self.fill((left, ty - 1, width, height), FIELD_SELECTION);
+    }
     if text.is_empty() && !focused {
       self.text(tx, ty, hint, TEXT_HINT, false, 1);
     } else {
@@ -720,7 +748,7 @@ impl<'a> GuiPainter<'a> {
   /// The model turns toward the pointer at (`look_x`, `look_y`) in
   /// canvas units, within 40 units of the rectangle's centre (own
   /// layout, R21). It is drawn into a scratch framebuffer and copied
-  /// over the pixels it covers.
+  /// over the pixels it covers, which become opaque texels.
   ///
   /// # Panics
   ///
@@ -747,8 +775,9 @@ impl<'a> GuiPainter<'a> {
     self
       .models
       .draw_preview(&mut batch, p, f64::from(nx), f64::from(ny));
-    batch.fill(&mut scratch, &preview_camera());
-    let (fw, fh) = (self.frame.width as i64, self.frame.height as i64);
+    batch.fill(&mut scratch, &preview_camera(), self.models);
+    let fw = i64::from(self.overlay.width());
+    let fh = i64::from(self.overlay.height());
     let ox = i64::from(x) * i64::from(scale);
     let oy = i64::from(y) * i64::from(scale);
     for py in 0..ph as i64 {
@@ -762,12 +791,16 @@ impl<'a> GuiPainter<'a> {
           continue;
         }
         let dst = dy as usize * fw as usize + dx as usize;
-        self.frame.color[dst] = scratch.color[src];
+        self.overlay.put(dst, scratch.color[src]);
       }
     }
   }
 
-  /// Draws the title panorama at `seconds` into the whole framebuffer.
+  /// Draws the title panorama at `seconds` over the whole framebuffer.
+  ///
+  /// The sky is drawn into the scratch framebuffer, which takes the size
+  /// of the overlay first, and every pixel of it becomes an opaque texel
+  /// of the overlay.
   ///
   /// # Panics
   ///
@@ -775,20 +808,27 @@ impl<'a> GuiPainter<'a> {
   pub fn panorama(&mut self, seconds: f32) {
     let biome = self.content.biome(PANORAMA_BIOME);
     let colours = (biome.sky_color, biome.fog_color);
-    self.sky.panorama(self.frame, seconds, colours);
+    let (width, height) = (self.overlay.width(), self.overlay.height());
+    if self.sky_frame.width != width || self.sky_frame.height != height {
+      *self.sky_frame = Framebuffer::new(width, height);
+    }
+    self.sky.panorama(self.sky_frame, seconds, colours);
+    for (index, &colour) in self.sky_frame.color.iter().enumerate() {
+      self.overlay.put(index, colour);
+    }
   }
 
   /// The backdrop of a screen over the world: the pack's in-world menu
   /// picture tiled over the frame, or the frame darkened by half when the
-  /// pack gives none (R195).
+  /// pack gives none (R195). The darkening is black at half alpha over
+  /// every texel of the overlay, which halves the world under it and
+  /// what was painted before it.
   pub fn dim(&mut self) {
     if let Some(image) = self.ui_sprite(UiSprite::InworldBackground) {
       self.tile(image);
       return;
     }
-    for c in self.frame.color.iter_mut() {
-      *c = (*c >> 1) & 0x007F_7F7F;
-    }
+    self.overlay.dim();
   }
 
   /// The pixel bounds `(x0, y0, x1, y1)` of a canvas rectangle, clipped
@@ -797,8 +837,8 @@ impl<'a> GuiPainter<'a> {
     let scale = i64::from(self.gui_scale);
     let (x, y) = (i64::from(r.0), i64::from(r.1));
     let (w, h) = (i64::from(r.2), i64::from(r.3));
-    let fw = i64::from(self.frame.width);
-    let fh = i64::from(self.frame.height);
+    let fw = i64::from(self.overlay.width());
+    let fh = i64::from(self.overlay.height());
     let x0 = (x * scale).clamp(0, fw);
     let y0 = (y * scale).clamp(0, fh);
     let x1 = ((x + w) * scale).clamp(0, fw);
@@ -921,23 +961,6 @@ pub(crate) fn text_span(text: &str, scale: u32) -> i32 {
   text_width(text) * scale as i32
 }
 
-/// Blends a source colour with alpha in its top byte over `dst`.
-fn blend(dst: u32, src: u32) -> u32 {
-  let a = src >> 24;
-  if a >= 255 {
-    return src & 0x00FF_FFFF;
-  }
-  if a == 0 {
-    return dst;
-  }
-  let mix = |shift: u32| -> u32 {
-    let s = (src >> shift) & 0xFF;
-    let d = (dst >> shift) & 0xFF;
-    (s * a + d * (255 - a) + 127) / 255
-  };
-  (mix(16) << 16) | (mix(8) << 8) | mix(0)
-}
-
 /// The colour of a durability bar at `left` of its full length.
 fn durability_colour(left: f32) -> u32 {
   let green = (510.0 * left).min(255.0) as u32;
@@ -1030,27 +1053,72 @@ fn icon_face(b: &Aabb, cx: f64, cy: f64) -> Option<(usize, f64, f64)> {
 mod tests {
   use super::*;
   use haiku_content::{BlockKind, RockKind, WoodType};
+  use haiku_core::Vec3;
   use haiku_items::ItemStack;
+  use haiku_player::GameMode;
+
+  /// The alpha byte of an opaque texel of the overlay, 0xAARRGGBB.
+  const OPAQUE: u32 = 0xFF_00_00_00;
+
+  /// The texels of `overlay` as 0xAARRGGBB, row by row from the top.
+  fn texels(overlay: &Overlay) -> Vec<u32> {
+    let count = overlay.width() as usize * overlay.height() as usize;
+    (0..count).map(|index| overlay.texel(index)).collect()
+  }
+
+  /// The texels that `paint` leaves in an empty overlay of `size` (width,
+  /// height) pixels, through a painter at `gui_scale` that draws the
+  /// tiles of `atlas`. A painted texel is opaque unless its colour had an
+  /// alpha, and a texel that was not painted is 0.
+  fn painted_with<F>(
+    atlas: &TextureAtlas,
+    size: (u32, u32),
+    gui_scale: u32,
+    paint: F,
+  ) -> Vec<u32>
+  where
+    F: FnOnce(&mut GuiPainter<'_>),
+  {
+    let content = Content::get();
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut overlay = Overlay::new(size.0, size.1);
+    let mut sky_frame = Framebuffer::new(0, 0);
+    {
+      let mut painter = GuiPainter::new(
+        &mut overlay,
+        &mut sky_frame,
+        gui_scale,
+        content,
+        &sky,
+        &models,
+        atlas,
+      );
+      paint(&mut painter);
+    }
+    texels(&overlay)
+  }
+
+  /// As `painted_with`, with the built-in texture sheet.
+  fn painted<F>(size: (u32, u32), gui_scale: u32, paint: F) -> Vec<u32>
+  where
+    F: FnOnce(&mut GuiPainter<'_>),
+  {
+    let atlas = TextureAtlas::build(Content::get());
+    painted_with(&atlas, size, gui_scale, paint)
+  }
 
   #[test]
   fn block_icons_show_the_block_textures_not_one_colour() {
     let content = Content::get();
-    let atlas = TextureAtlas::build(content);
-    let sky = SkyRenderer::new(false);
-    let models = EntityModel::new(content);
-    let mut frame = Framebuffer::new(16, 16);
     let stone = ItemStack::of(
       ItemKind::Block(BlockKind::Rock(RockKind::Stone)),
       1,
       content,
     );
-    {
-      let mut painter =
-        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
-      painter.item(0, 0, &stone);
-    }
+    let icon = painted((16, 16), 1, |painter| painter.item(0, 0, &stone));
     let mut colours: Vec<u32> =
-      frame.color.iter().copied().filter(|&c| c != 0).collect();
+      icon.iter().copied().filter(|&c| c != 0).collect();
     colours.sort_unstable();
     colours.dedup();
     assert!(
@@ -1058,29 +1126,26 @@ mod tests {
       "a stone icon has {} colours, so it is one flat colour",
       colours.len()
     );
+    assert!(
+      colours.iter().all(|&c| (c & OPAQUE) == OPAQUE),
+      "a texel of the icon is not opaque"
+    );
   }
 
   #[test]
   fn r248_a_shulker_box_icon_is_a_cube_not_a_flat_sprite() {
     let content = Content::get();
-    let atlas = TextureAtlas::build(content);
-    let sky = SkyRenderer::new(false);
-    let models = EntityModel::new(content);
-    let mut frame = Framebuffer::new(16, 16);
     let shulker = ItemStack::of(
       ItemKind::Block(BlockKind::ShulkerBox),
       1,
       content,
     );
-    {
-      let mut painter =
-        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
-      painter.item(0, 0, &shulker);
-    }
+    let icon = painted((16, 16), 1, |painter| painter.item(0, 0, &shulker));
     // The cube's hexagon leaves the corner of the icon empty, and its
     // centre is filled. A flat sprite would fill the corner too.
-    assert_eq!(frame.color[0], 0, "the corner is filled, so it is flat");
-    assert_ne!(frame.color[8 * 16 + 8], 0, "the centre is empty");
+    assert_eq!(icon[0], 0, "the corner is filled, so it is flat");
+    assert_ne!(icon[8 * 16 + 8], 0, "the centre is empty");
+    assert_eq!(icon[8 * 16 + 8] & OPAQUE, OPAQUE, "the centre is opaque");
   }
 
   #[test]
@@ -1115,34 +1180,67 @@ mod tests {
     )
     .expect("the sprite loads");
     let atlas = TextureAtlas::with_pack(content, &pack);
-    let sky = SkyRenderer::new(false);
-    let models = EntityModel::new(content);
-    let mut frame = Framebuffer::new(16, 16);
-    {
-      let mut painter =
-        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+    let icon = painted_with(&atlas, (16, 16), 1, |painter| {
       painter.item(0, 0, &stack);
-    }
-    let centre = frame.color[8 * 16 + 8];
-    let hole = frame.color[8 * 16];
-    assert_eq!(centre, 0x00_00_00_FF, "the icon is not the sprite");
+    });
+    let centre = icon[8 * 16 + 8];
+    let hole = icon[8 * 16];
+    assert_eq!(centre, 0xFF_00_00_FF, "the icon is not the sprite");
     assert_eq!(hole, 0, "the sprite's hole was painted over");
   }
 
   #[test]
   fn opaque_source_replaces_the_destination() {
-    assert_eq!(blend(0x00_11_22_33, 0xFF_AA_BB_CC), 0x00_AA_BB_CC);
+    let out = painted((1, 1), 1, |painter| {
+      painter.fill((0, 0, 1, 1), 0xFF_11_22_33);
+      painter.fill((0, 0, 1, 1), 0xFF_AA_BB_CC);
+    });
+    assert_eq!(out, vec![0xFF_AA_BB_CC_u32]);
   }
 
   #[test]
   fn transparent_source_keeps_the_destination() {
-    assert_eq!(blend(0x00_11_22_33, 0x00_AA_BB_CC), 0x00_11_22_33);
+    let out = painted((2, 1), 1, |painter| {
+      painter.fill((0, 0, 1, 1), 0xFF_11_22_33);
+      painter.fill((0, 0, 2, 1), 0x00_AA_BB_CC);
+    });
+    assert_eq!(out, vec![0xFF_11_22_33_u32, 0]);
   }
 
   #[test]
   fn half_alpha_mixes_the_channels() {
-    let out = blend(0x00_00_00_00, 0x80_FF_FF_FF);
-    assert_eq!(out, 0x00_80_80_80);
+    // Over a black texel the channels mix as they did over a black
+    // frame. Over an empty texel the colour keeps its alpha, for the
+    // world that the overlay is laid over.
+    let out = painted((2, 1), 1, |painter| {
+      painter.fill((0, 0, 1, 1), 0xFF_00_00_00);
+      painter.fill((0, 0, 2, 1), 0x80_FF_FF_FF);
+    });
+    assert_eq!(out, vec![0xFF_80_80_80_u32, 0x80_80_80_80]);
+  }
+
+  #[test]
+  fn a_fill_past_the_edge_is_clipped_to_the_overlay() {
+    let colour: u32 = 0xFF_12_34_56;
+    let out =
+      painted((4, 2), 1, |painter| painter.fill((-3, -1, 5, 9), colour));
+    assert_eq!(out, vec![colour, colour, 0, 0, colour, colour, 0, 0]);
+  }
+
+  #[test]
+  fn one_canvas_unit_is_a_square_of_scale_pixels() {
+    let mut canvas = (0, 0);
+    let out = painted((7, 5), 2, |painter| {
+      canvas = painter.canvas();
+      painter.fill((1, 0, 1, 1), 0xFF_FF_FF_FF);
+    });
+    assert_eq!(canvas, (3, 2), "the canvas is the overlay over the scale");
+    for y in 0..5_usize {
+      for x in 0..7_usize {
+        let inside = (2..4).contains(&x) && y < 2;
+        assert_eq!(out[y * 7 + x] != 0, inside, "pixel ({x}, {y})");
+      }
+    }
   }
 
   #[test]
@@ -1158,21 +1256,12 @@ mod tests {
     assert_eq!(text_span("ab", 2), 24);
   }
 
-  /// The pixels an item icon of block `kind` paints, as the frame holds
+  /// The texels an item icon of block `kind` paints, as the overlay holds
   /// them, row by row.
   fn icon_pixels(kind: BlockKind) -> Vec<u32> {
     let content = Content::get();
-    let atlas = TextureAtlas::build(content);
-    let sky = SkyRenderer::new(false);
-    let models = EntityModel::new(content);
     let stack = ItemStack::of(ItemKind::Block(kind), 1, content);
-    let mut frame = Framebuffer::new(16, 16);
-    {
-      let mut painter =
-        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
-      painter.item(0, 0, &stack);
-    }
-    frame.color
+    painted((16, 16), 1, |painter| painter.item(0, 0, &stack))
   }
 
   #[test]
@@ -1195,11 +1284,11 @@ mod tests {
 
   #[test]
   fn a_stairs_icon_has_its_step_and_a_cut_back_corner() {
-    let painted =
+    let filled =
       |pixels: Vec<u32>| pixels.iter().filter(|&&c| c != 0).count();
-    let block = painted(icon_pixels(BlockKind::Rock(RockKind::Stone)));
-    let slab = painted(icon_pixels(BlockKind::WoodSlab(WoodType::Oak)));
-    let stairs = painted(icon_pixels(BlockKind::WoodStairs(WoodType::Oak)));
+    let block = filled(icon_pixels(BlockKind::Rock(RockKind::Stone)));
+    let slab = filled(icon_pixels(BlockKind::WoodSlab(WoodType::Oak)));
+    let stairs = filled(icon_pixels(BlockKind::WoodStairs(WoodType::Oak)));
     // The step adds pixels to the bottom slab's icon, and the back top
     // corner that the stairs lack leaves the icon short of a full block.
     assert!(
@@ -1210,87 +1299,120 @@ mod tests {
 
   #[test]
   fn a_picture_twice_the_layout_size_is_sampled_to_its_units() {
-    let content = Content::get();
-    let atlas = TextureAtlas::build(content);
-    let sky = SkyRenderer::new(false);
-    let models = EntityModel::new(content);
-    let mut frame = Framebuffer::new(4, 2);
     // Four columns, red red blue blue, in both rows (Faithful's HUD is
     // twice the layout's size, R206).
     let (red, blue) = (0xFF_FF_00_00, 0xFF_00_00_FF);
     let row = vec![red, red, blue, blue];
     let image = PackImage::new(4, 2, [row.clone(), row].concat());
-    {
-      let mut painter =
-        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
-      painter.blit_fit(0, 0, &image, 2, 1);
-    }
-    assert_eq!(frame.color[0], 0x00_FF_00_00);
-    assert_eq!(frame.color[1], 0x00_00_00_FF);
-    assert_eq!(frame.color[2], 0);
+    let out =
+      painted((4, 2), 1, |painter| painter.blit_fit(0, 0, &image, 2, 1));
+    assert_eq!(out[0], 0xFF_FF_00_00);
+    assert_eq!(out[1], 0xFF_00_00_FF);
+    assert_eq!(out[2], 0);
   }
 
   #[test]
   fn a_fitted_bar_fills_only_the_first_columns() {
-    let content = Content::get();
-    let atlas = TextureAtlas::build(content);
-    let sky = SkyRenderer::new(false);
-    let models = EntityModel::new(content);
-    let mut frame = Framebuffer::new(4, 1);
     let image = PackImage::new(2, 1, vec![0xFF_FF_00_00, 0xFF_00_00_FF]);
-    {
-      let mut painter =
-        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
+    let out = painted((4, 1), 1, |painter| {
       painter.blit_fit_columns(0, 0, &image, 4, 1, 2);
-    }
+    });
     // Four units from two texels: the first two units read red, and the
     // columns past the bar's fill stay clear.
-    assert_eq!(frame.color[0], 0x00_FF_00_00);
-    assert_eq!(frame.color[1], 0x00_FF_00_00);
-    assert_eq!(frame.color[2], 0);
-    assert_eq!(frame.color[3], 0);
+    assert_eq!(out[0], 0xFF_FF_00_00);
+    assert_eq!(out[1], 0xFF_FF_00_00);
+    assert_eq!(out[2], 0);
+    assert_eq!(out[3], 0);
   }
 
   #[test]
   fn a_blitted_picture_lands_at_its_place_and_skips_clear_texels() {
-    let content = Content::get();
-    let atlas = TextureAtlas::build(content);
-    let sky = SkyRenderer::new(false);
-    let models = EntityModel::new(content);
-    let mut frame = Framebuffer::new(8, 8);
     let image = PackImage::new(2, 1, vec![0xFF_FF_00_00, 0x00_00_FF_00]);
-    {
-      let mut painter =
-        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
-      painter.blit(3, 4, &image);
-    }
-    assert_eq!(frame.color[4 * 8 + 3], 0x00_FF_00_00);
-    assert_eq!(frame.color[4 * 8 + 4], 0);
+    let out = painted((8, 8), 1, |painter| painter.blit(3, 4, &image));
+    assert_eq!(out[4 * 8 + 3], 0xFF_FF_00_00);
+    assert_eq!(out[4 * 8 + 4], 0);
   }
 
   #[test]
   fn a_tiled_picture_repeats_over_the_whole_canvas() {
-    let content = Content::get();
-    let atlas = TextureAtlas::build(content);
-    let sky = SkyRenderer::new(false);
-    let models = EntityModel::new(content);
-    let mut frame = Framebuffer::new(4, 4);
     let image = PackImage::new(
       2,
       2,
       vec![0xFF_11_11_11, 0xFF_22_22_22, 0xFF_33_33_33, 0xFF_44_44_44],
     );
-    {
-      let mut painter =
-        GuiPainter::new(&mut frame, 1, content, &sky, &models, &atlas);
-      painter.tile(&image);
-    }
+    let out = painted((4, 4), 1, |painter| painter.tile(&image));
     for y in 0..4_u32 {
       for x in 0..4_u32 {
         let at = (y * 4 + x) as usize;
-        let expected = image.texel(x % 2, y % 2) & 0x00FF_FFFF;
-        assert_eq!(frame.color[at], expected, "texel ({x}, {y})");
+        let expected = image.texel(x % 2, y % 2);
+        assert_eq!(out[at], expected, "texel ({x}, {y})");
       }
     }
+  }
+
+  #[test]
+  fn dim_halves_what_was_painted_and_lays_half_black_elsewhere() {
+    // The built-in sheet has no in-world menu picture, so the dim is the
+    // darkening by half.
+    let out = painted((2, 1), 1, |painter| {
+      painter.fill((0, 0, 1, 1), 0xFF_40_80_C0);
+      painter.dim();
+    });
+    assert_eq!(out, vec![0xFF_20_40_60_u32, 0x80_00_00_00]);
+  }
+
+  #[test]
+  fn dim_reaches_the_pixels_past_the_canvas() {
+    // At scale 2 the canvas of a 3 by 3 overlay is one unit, 2 by 2
+    // pixels. The dim darkens every pixel, as it did on the frame.
+    let out = painted((3, 3), 2, |painter| painter.dim());
+    assert!(out.iter().all(|&texel| texel == 0x8000_0000), "{out:x?}");
+  }
+
+  #[test]
+  fn the_panorama_covers_the_overlay_with_the_sky_it_drew() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut overlay = Overlay::new(8, 6);
+    let mut sky_frame = Framebuffer::new(0, 0);
+    {
+      let mut painter = GuiPainter::new(
+        &mut overlay,
+        &mut sky_frame,
+        1,
+        content,
+        &sky,
+        &models,
+        &atlas,
+      );
+      painter.fill((0, 0, 8, 6), 0x80_FF_00_00);
+      painter.panorama(1.5);
+    }
+    // The scratch frame took the size of the overlay, and holds the sky
+    // that the old painter drew straight into the frame.
+    let biome = content.biome(PANORAMA_BIOME);
+    let mut direct = Framebuffer::new(8, 6);
+    sky.panorama(&mut direct, 1.5, (biome.sky_color, biome.fog_color));
+    assert_eq!((sky_frame.width, sky_frame.height), (8, 6));
+    assert_eq!(sky_frame.color, direct.color);
+    for (index, &colour) in direct.color.iter().enumerate() {
+      assert_eq!(overlay.texel(index), OPAQUE | colour, "texel {index}");
+    }
+  }
+
+  #[test]
+  fn the_player_preview_paints_opaque_texels_and_leaves_the_rest() {
+    let content = Content::get();
+    let player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    let out = painted((64, 64), 1, |painter| {
+      painter.player_preview((0, 0, 64, 64), &player, 0.0, 0.0);
+    });
+    let opaque = out.iter().filter(|&&t| (t & OPAQUE) == OPAQUE).count();
+    let empty = out.iter().filter(|&&t| t == 0).count();
+    assert!(opaque > 0, "the preview painted nothing");
+    assert!(empty > 0, "the preview filled its whole rectangle");
+    assert_eq!(opaque + empty, out.len(), "a preview texel is translucent");
   }
 }

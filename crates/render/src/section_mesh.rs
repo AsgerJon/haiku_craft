@@ -40,6 +40,9 @@ pub struct SectionMesh {
   /// The chests and shulker boxes of the section, whose lids are drawn
   /// apart from the mesh (R223, R237).
   chests: Vec<BlockPos>,
+  /// The signs of the section, whose text is drawn on their front faces
+  /// apart from the mesh (R439). Empty until `with_signs` sets them.
+  signs: Vec<BlockPos>,
 }
 
 // --------------------------------------------------------------------------
@@ -67,7 +70,7 @@ impl SectionMesh {
       ("translucent", &translucent),
     ] {
       assert!(
-        layer.len() % CORNERS == 0,
+        layer.len().is_multiple_of(CORNERS),
         "{name} layer has {} vertices, not whole triangles",
         layer.len()
       );
@@ -80,7 +83,14 @@ impl SectionMesh {
       cutout,
       translucent,
       chests,
+      signs: Vec::new(),
     }
+  }
+
+  /// Sets the signs of this mesh, by block position (R439).
+  pub fn with_signs(mut self, signs: Vec<BlockPos>) -> SectionMesh {
+    self.signs = signs;
+    self
   }
 
   /// The level of detail this mesh was built at (R365).
@@ -92,6 +102,11 @@ impl SectionMesh {
   /// (R223, R237).
   pub fn chests(&self) -> &[BlockPos] {
     &self.chests
+  }
+
+  /// The signs in this section, by block position (R439).
+  pub fn signs(&self) -> &[BlockPos] {
+    &self.signs
   }
 
   /// The section this mesh belongs to.
@@ -124,6 +139,7 @@ impl SectionMesh {
       && self.cutout.is_empty()
       && self.translucent.is_empty()
       && self.chests.is_empty()
+      && self.signs.is_empty()
   }
 }
 

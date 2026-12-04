@@ -11,6 +11,7 @@ use crate::adaptation::Adaptation;
 use crate::biome_group::BiomeGroup;
 use crate::feature_step::FeatureStep;
 use crate::plan_grid::PlanGrid;
+use crate::planned_layout::PlannedLayout;
 use crate::set_kind::SetKind;
 use crate::vertical::Vertical;
 
@@ -42,6 +43,16 @@ pub(crate) type PlanRule = fn(u64) -> PlanGrid;
 /// builds its grid from the plan seed (R355).
 pub(crate) type PlanShape = ([i32; 3], PlanRule);
 
+/// The layout of a planned structure from the plan seed of a start, as
+/// one list of fills in layout-local coordinates (Nether Fortress spec
+/// 7.5). Every chunk that derives the layout from the same seed writes
+/// the same cells.
+pub(crate) type LayoutRule = fn(u64) -> PlannedLayout;
+
+/// A layout's envelope size, as `Shape` gives a footprint's, with the
+/// rule that grows the layout from the plan seed of each start.
+pub(crate) type LayoutShape = ([i32; 3], LayoutRule);
+
 /// The loot of the chest at a footprint cell, from its local x, y and z,
 /// for a type whose chests take different tables (R354). `None` names no
 /// loot for the cell.
@@ -72,9 +83,13 @@ pub(crate) struct StructureType {
   /// The footprint and its cells, once the type is built.
   pub(crate) shape: Option<Shape>,
   /// The footprint and the rule of its grid, for a type whose plan grows
-  /// from the seed of each start (R355). A type has either a `shape` or
-  /// a `plan`, never both.
+  /// from the seed of each start (R355). A type has one of `shape`, `plan`
+  /// or `layout`, never two.
   pub(crate) plan: Option<PlanShape>,
+  /// The envelope and the rule of the layout, for a type whose pieces are
+  /// grown from the seed of each start (Nether Fortress spec 7.5). A type
+  /// has one of `shape`, `plan` or `layout`, never two.
+  pub(crate) layout: Option<LayoutShape>,
   /// The west and north corner of the footprint, as offsets in blocks
   /// from the candidate chunk's corner, in place of a drawn origin
   /// [L982] (R352). `None` draws the origin (R351).
@@ -125,6 +140,7 @@ impl StructureType {
       step,
       shape: None,
       plan: None,
+      layout: None,
       locate: None,
       loot: None,
       chest_loot: None,
@@ -148,29 +164,56 @@ impl StructureType {
   ///
   /// # Panics
   ///
-  /// When the type already has a fixed shape, since a type has one.
+  /// When the type already has a fixed shape or a layout, since a type has
+  /// one of the three.
   pub(crate) const fn with_plan(
     mut self,
     size: [i32; 3],
     rule: PlanRule,
   ) -> StructureType {
-    assert!(self.shape.is_none(), "a type has one shape");
+    assert!(
+      self.shape.is_none() && self.layout.is_none(),
+      "a type has one shape, plan or layout"
+    );
     self.plan = Some((size, rule));
     self
   }
 
-  /// Whether the type is built, by a fixed shape or a plan (R355).
+  /// The type with a layout: its envelope size, and the rule that grows
+  /// its layout from the plan seed of each start (Nether Fortress spec
+  /// 7.5). The layout's floor sets the origin's height (spec 3, point 6).
+  ///
+  /// # Panics
+  ///
+  /// When the type already has a fixed shape, a plan or a layout, since a
+  /// type has one of the three.
+  pub(crate) const fn with_layout(
+    mut self,
+    size: [i32; 3],
+    rule: LayoutRule,
+  ) -> StructureType {
+    assert!(
+      self.shape.is_none() && self.plan.is_none() && self.layout.is_none(),
+      "a type has one shape, plan or layout"
+    );
+    self.layout = Some((size, rule));
+    self
+  }
+
+  /// Whether the type is built, by a fixed shape, a plan or a layout (R355,
+  /// Nether Fortress spec 7.5).
   pub(crate) const fn is_built(&self) -> bool {
-    self.shape.is_some() || self.plan.is_some()
+    self.shape.is_some() || self.plan.is_some() || self.layout.is_some()
   }
 
   /// The size of the type's footprint, whichever way it is built, or
   /// `None` when the type is not built.
   pub(crate) fn footprint(&self) -> Option<[i32; 3]> {
-    match (self.shape, self.plan) {
-      (Some((size, _)), _) => Some(size),
-      (None, Some((size, _))) => Some(size),
-      (None, None) => None,
+    match (self.shape, self.plan, self.layout) {
+      (Some((size, _)), _, _) => Some(size),
+      (None, Some((size, _)), _) => Some(size),
+      (None, None, Some((size, _))) => Some(size),
+      (None, None, None) => None,
     }
   }
 
@@ -244,3 +287,59 @@ impl StructureType {
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::StructureType;
+  use crate::adaptation::Adaptation;
+  use crate::biome_group::BiomeGroup;
+  use crate::feature_step::FeatureStep;
+  use crate::planned_layout::PlannedLayout;
+  use crate::set_kind::SetKind;
+  use crate::vertical::Vertical;
+  use haiku_content::Biome;
+
+  /// The envelope of the test layouts: 20 wide, 10 high and 20 deep.
+  const SIZE: [i32; 3] = [20, 10, 20];
+
+  /// A layout rule of the tests, which grows an empty layout.
+  fn empty_layout(_: u64) -> PlannedLayout {
+    PlannedLayout::new(SIZE, 0, [0; 6], vec![], vec![])
+  }
+
+  /// An unbuilt type of the tests, in the nether complexes set.
+  fn unbuilt() -> StructureType {
+    StructureType::new(
+      "Test Layout",
+      SetKind::NetherComplexes,
+      1,
+      BiomeGroup::new(&[&[Biome::NetherWastes]]),
+      Vertical::Surface,
+      Adaptation::Unchanged,
+      FeatureStep::UndergroundDecoration,
+    )
+  }
+
+  #[test]
+  fn u2_a_layout_type_is_built_with_its_envelope_size() {
+    let ty = unbuilt().with_layout(SIZE, empty_layout);
+    assert!(ty.is_built());
+    assert_eq!(ty.footprint(), Some(SIZE));
+    assert!(ty.layout.is_some());
+    assert!(ty.shape.is_none() && ty.plan.is_none());
+  }
+
+  #[test]
+  fn u2_an_unbuilt_type_has_no_footprint() {
+    let ty = unbuilt();
+    assert!(!ty.is_built());
+    assert_eq!(ty.footprint(), None);
+  }
+
+  #[test]
+  #[should_panic(expected = "a type has one shape, plan or layout")]
+  fn u2_a_layout_refuses_a_type_that_already_has_a_layout() {
+    let ty = unbuilt().with_layout(SIZE, empty_layout);
+    let _ = ty.with_layout(SIZE, empty_layout);
+  }
+}

@@ -23,14 +23,35 @@ const RESIST_TOTAL: f32 = 25.0;
 /// Absorption: the absorption points each level allows (L4934).
 const ABSORPTION_PER_LEVEL: f32 = 4.0;
 
+/// Speed: the movement speed fraction each level adds (Spec 10.9.2).
+const SPEED_STEP: f64 = 0.2;
+
+/// Slowness: the movement speed fraction each level takes (Spec 10.9.2).
+const SLOWNESS_STEP: f64 = 0.15;
+
+/// Strength: the attack damage each level adds (Spec 10.9.2).
+const STRENGTH_STEP: f64 = 3.0;
+
+/// Weakness: the attack damage each level takes (Spec 10.9.2).
+const WEAKNESS_STEP: f64 = 4.0;
+
+/// Jump Boost: the jump power each level adds, in blocks per tick
+/// (Spec 10.9.2).
+const JUMP_POWER_STEP: f64 = 0.1;
+
+/// Jump Boost: the safe fall distance each level adds, in blocks
+/// (Spec 10.9.2).
+const SAFE_FALL_STEP: f64 = 1.0;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
 
 /// The status effects on one target, one active instance per effect.
 ///
-/// Mobs and the player each hold one (Spec 10.9.1). Only the seven v1
-/// effects of `StatusEffect` can appear.
+/// Mobs and the player each hold one (Spec 10.9.1). Instant effects
+/// (Instant Health and Instant Damage) act once and are never kept
+/// here, so only the timed effects of `StatusEffect` appear.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveEffects {
   /// One active instance per effect, in the order they started.
@@ -131,9 +152,47 @@ impl ActiveEffects {
     }
   }
 
+  /// The movement speed factor of Speed and Slowness (Spec 10.9.2).
+  ///
+  /// It is 1.0 with neither effect. Speed adds 20 percent and Slowness
+  /// takes 15 percent per level. APPROX: the two add as movement
+  /// modifiers, and the factor stops at 0 (at level 7 of Slowness the
+  /// spec says the speed would reach zero or below).
+  pub fn movement_factor(&self) -> f64 {
+    let speed = SPEED_STEP * self.level(StatusEffect::Speed);
+    let slow = SLOWNESS_STEP * self.level(StatusEffect::Slowness);
+    (1.0 + speed - slow).max(0.0)
+  }
+
+  /// The attack damage that Strength adds and Weakness takes away, per
+  /// level: +3 and -4 (Spec 10.9.2, 10.3.1).
+  pub fn attack_bonus(&self) -> f32 {
+    let strength = STRENGTH_STEP * self.level(StatusEffect::Strength);
+    let weakness = WEAKNESS_STEP * self.level(StatusEffect::Weakness);
+    (strength - weakness) as f32
+  }
+
+  /// The jump power that Jump Boost adds, in blocks per tick (Spec
+  /// 10.9.2).
+  pub fn jump_power_bonus(&self) -> f64 {
+    JUMP_POWER_STEP * self.level(StatusEffect::JumpBoost)
+  }
+
+  /// The safe fall distance that Jump Boost adds, in blocks (Spec
+  /// 10.9.2, 9.5).
+  pub fn safe_fall_bonus(&self) -> f64 {
+    SAFE_FALL_STEP * self.level(StatusEffect::JumpBoost)
+  }
+
   /// Every active instance, in the order they started.
   pub fn all(&self) -> Vec<&EffectInstance> {
     self.slots.iter().collect()
+  }
+
+  /// The level of the active instance of `e`, which is its amplifier
+  /// plus 1, or 0 when the target lacks the effect (Spec 10.9.1).
+  fn level(&self, e: StatusEffect) -> f64 {
+    self.get(e).map_or(0.0, |a| f64::from(a.amplifier) + 1.0)
   }
 
   /// The position of the active instance of `e`, if any.
@@ -337,5 +396,52 @@ mod tests {
     assert!(!a.remove(StatusEffect::Hunger));
     a.clear();
     assert!(a.all().is_empty());
+  }
+
+  #[test]
+  fn spec_10_9_2_speed_adds_20_percent_movement_per_level() {
+    let mut a = ActiveEffects::new();
+    assert_eq!(a.movement_factor(), 1.0, "no effect, no change");
+    a.add(inst(StatusEffect::Speed, 0, Some(10)));
+    assert!((a.movement_factor() - 1.2).abs() < 1e-9, "level 1");
+    a.add(inst(StatusEffect::Speed, 1, Some(10)));
+    assert!((a.movement_factor() - 1.4).abs() < 1e-9, "level 2");
+  }
+
+  #[test]
+  fn spec_10_9_2_slowness_takes_15_percent_per_level_to_zero() {
+    let mut a = ActiveEffects::new();
+    a.add(inst(StatusEffect::Slowness, 0, Some(10)));
+    assert!((a.movement_factor() - 0.85).abs() < 1e-9, "level 1");
+    a.clear();
+    a.add(inst(StatusEffect::Slowness, 6, Some(10)));
+    assert_eq!(a.movement_factor(), 0.0, "level 7 stops the walk");
+  }
+
+  #[test]
+  fn spec_10_9_2_strength_adds_3_attack_damage_per_level() {
+    let mut a = ActiveEffects::new();
+    a.add(inst(StatusEffect::Strength, 0, Some(10)));
+    assert_eq!(a.attack_bonus(), 3.0, "level 1");
+    a.add(inst(StatusEffect::Strength, 1, Some(10)));
+    assert_eq!(a.attack_bonus(), 6.0, "level 2");
+  }
+
+  #[test]
+  fn spec_10_9_2_weakness_takes_4_attack_damage_per_level() {
+    let mut a = ActiveEffects::new();
+    a.add(inst(StatusEffect::Weakness, 0, Some(10)));
+    assert_eq!(a.attack_bonus(), -4.0, "level 1");
+    a.add(inst(StatusEffect::Strength, 0, Some(10)));
+    assert_eq!(a.attack_bonus(), -1.0, "Strength I and Weakness I");
+  }
+
+  #[test]
+  fn spec_10_9_2_jump_boost_adds_power_and_safe_fall_per_level() {
+    let mut a = ActiveEffects::new();
+    assert_eq!(a.jump_power_bonus(), 0.0, "no effect, no change");
+    a.add(inst(StatusEffect::JumpBoost, 1, Some(10)));
+    assert!((a.jump_power_bonus() - 0.2).abs() < 1e-9, "power, level 2");
+    assert!((a.safe_fall_bonus() - 2.0).abs() < 1e-9, "fall, level 2");
   }
 }

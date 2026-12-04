@@ -1,12 +1,14 @@
 //! Spec 6.11, 8.2.10 (L2773-L2776)(L3460-L3463)(L4692): expected rows
-//! 19.
+//! 24.
 //!
 //! Kinds: Bucket (16); WaterBucket, LavaBucket, MilkBucket (stack 1, craft
 //! remainder Bucket (L2389)); PowderSnowBucket (stack 1, no remainder, as
-//! L2389 names only the other three); and `SpawnEgg(m)` for the 12
-//! `MobKind`s (`ItemUse::SpawnEgg`), the Villager egg of R430 and the
-//! Wolf, Cat, and Horse eggs of R433 included; TotemOfUndying (stack 1,
-//! Uncommon); and Saddle (stack 1, R433).
+//! L2389 names only the other three); and `SpawnEgg(m)` for the 17
+//! `MobKind`s (`ItemUse::SpawnEgg`), the Villager egg of R430, the Wolf,
+//! Cat, and Horse eggs of R433, the Rabbit egg of R440, the Fox egg of
+//! R441, the Armadillo egg of R442, the Llama egg of R444, and the Camel
+//! egg of R445 included; TotemOfUndying (stack 1, Uncommon); and Saddle
+//! (stack 1, R433).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -138,14 +140,6 @@ pub(crate) const UTILITY: &[ItemRow] = &[
     use_kind: ItemUse::SpawnEgg(MobKind::Creeper),
     ..ItemRow::BASE
   },
-  // [L2774][L3462] Spider Spawn Egg.
-  ItemRow {
-    kind: ItemKind::SpawnEgg(MobKind::Spider),
-    name: "spider_spawn_egg",
-    display_name: "Spider Spawn Egg",
-    use_kind: ItemUse::SpawnEgg(MobKind::Spider),
-    ..ItemRow::BASE
-  },
   // [L2774][L3462] Villager Spawn Egg (R430). The Faithful pack has
   // item/villager_spawn_egg.png (checked with ls).
   ItemRow {
@@ -189,6 +183,61 @@ pub(crate) const UTILITY: &[ItemRow] = &[
     name: "horse_spawn_egg",
     display_name: "Horse Spawn Egg",
     use_kind: ItemUse::SpawnEgg(MobKind::Horse),
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Rabbit Spawn Egg (R440). The Faithful pack has
+  // item/rabbit_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Rabbit),
+    name: "rabbit_spawn_egg",
+    display_name: "Rabbit Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Rabbit),
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Fox Spawn Egg (R441). The Faithful pack has
+  // item/fox_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Fox),
+    name: "fox_spawn_egg",
+    display_name: "Fox Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Fox),
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Armadillo Spawn Egg (R442). The Faithful pack has
+  // item/armadillo_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Armadillo),
+    name: "armadillo_spawn_egg",
+    display_name: "Armadillo Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Armadillo),
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Llama Spawn Egg (R444). The Faithful pack has
+  // item/llama_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Llama),
+    name: "llama_spawn_egg",
+    display_name: "Llama Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Llama),
+    ..ItemRow::BASE
+  },
+  // [L2774][L3462] Camel Spawn Egg (R445). The Faithful pack has
+  // item/camel_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Camel),
+    name: "camel_spawn_egg",
+    display_name: "Camel Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Camel),
+    ..ItemRow::BASE
+  },
+  // Four-creatures spec 8: the Wither Skeleton Spawn Egg, the last egg.
+  // No item/wither_skeleton_spawn_egg.png is in the textures folder of
+  // this copy, so its sprite is a gap.
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::WitherSkeleton),
+    name: "wither_skeleton_spawn_egg",
+    display_name: "Wither Skeleton Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::WitherSkeleton),
     ..ItemRow::BASE
   },
 ];

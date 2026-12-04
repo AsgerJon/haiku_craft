@@ -1,5 +1,10 @@
 //! FlatBatch: the world-space geometry of entities, recorded in order and
 //! rasterized into a framebuffer by the CPU path.
+//!
+//! A batch holds flat triangles, lines, and skin faces. A skin face is
+//! one face of a model box with the texels it shows (lag stage 16): the
+//! GPU path draws it as two textured triangles, and the CPU path fills
+//! one flat quad per solid texel.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -8,10 +13,12 @@
 use haiku_core::{Rgb, Vec3};
 
 use crate::camera::Camera;
+use crate::entity_model::EntityModel;
 use crate::flat_line::FlatLine;
 use crate::flat_triangle::FlatTriangle;
 use crate::framebuffer::Framebuffer;
 use crate::renderer::{half_tangents, project, view_basis};
+use crate::skin_face::SkinFace;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -36,6 +43,8 @@ pub(crate) struct FlatBatch {
   triangles: Vec<FlatTriangle>,
   /// The lines, in the order they were recorded.
   lines: Vec<FlatLine>,
+  /// The skin faces, in the order they were recorded (lag stage 16).
+  faces: Vec<SkinFace>,
 }
 
 // --------------------------------------------------------------------------
@@ -48,10 +57,11 @@ impl FlatBatch {
     FlatBatch::default()
   }
 
-  /// Empties both lists and keeps their capacity.
+  /// Empties every list and keeps their capacity.
   pub(crate) fn clear(&mut self) {
     self.triangles.clear();
     self.lines.clear();
+    self.faces.clear();
   }
 
   /// Records a triangle with world-space `corners`, filled in `colour`.
@@ -64,9 +74,25 @@ impl FlatBatch {
     self.lines.push(FlatLine { a, b, colour });
   }
 
+  /// Records a skin face (lag stage 16).
+  ///
+  /// # Panics
+  ///
+  /// When the face's texel rectangle is empty.
+  pub(crate) fn push_face(&mut self, face: SkinFace) {
+    let (_, _, tw, th) = face.rect;
+    assert!(tw > 0 && th > 0, "a skin face shows at least one texel");
+    self.faces.push(face);
+  }
+
   /// The recorded triangles, in recording order.
   pub(crate) fn triangles(&self) -> &[FlatTriangle] {
     &self.triangles
+  }
+
+  /// The recorded skin faces, in recording order (lag stage 16).
+  pub(crate) fn faces(&self) -> &[SkinFace] {
+    &self.faces
   }
 
   /// The recorded lines, in recording order.
@@ -74,36 +100,81 @@ impl FlatBatch {
     &self.lines
   }
 
-  /// Fills every recorded triangle into `fb` as seen from `cam`.
+  /// Fills every recorded triangle and skin face into `fb` as seen from
+  /// `cam`.
   ///
   /// A triangle is skipped when any corner does not project, that is
   /// when a corner lies nearer than the near plane. The others are
   /// filled in recording order, each pixel kept only when nearer than
-  /// the depth buffer. Returns the number of triangles filled.
+  /// the depth buffer. The skin faces follow the triangles: each solid
+  /// texel of a face is filled as two flat triangles, with the texels
+  /// read from the pictures of `models`. Returns the number of triangles
+  /// filled.
   ///
   /// # Panics
   ///
-  /// When `fb` has no rows.
-  pub(crate) fn fill(&self, fb: &mut Framebuffer, cam: &Camera) -> u32 {
+  /// When `fb` has no rows, or a face names a picture `models` does not
+  /// hold.
+  pub(crate) fn fill(
+    &self,
+    fb: &mut Framebuffer,
+    cam: &Camera,
+    models: &EntityModel,
+  ) -> u32 {
     let axes = view_basis(cam);
     let tangents = half_tangents(cam, fb.width, fb.height);
     let size = (fb.width, fb.height);
+    let to_screen = |p: Vec3| project(cam, axes, tangents, size, p);
     let mut count = 0;
-    for tri in self.triangles() {
-      let mut screen = [(0.0, 0.0, 0.0); 3];
-      let mut visible = true;
-      for (slot, p) in screen.iter_mut().zip(tri.corners) {
-        match project(cam, axes, tangents, size, p) {
-          Some(point) => *slot = point,
-          None => visible = false,
-        }
-      }
-      if visible {
-        fill_triangle(fb, screen, tri.colour.to_u32());
+    self.each_triangle(models, |tri| {
+      let [a, b, c] = tri.corners.map(to_screen);
+      if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+        fill_triangle(fb, [a, b, c], tri.colour.to_u32());
         count += 1;
       }
-    }
+    });
     count
+  }
+
+  /// Calls `visit` with every flat triangle the CPU path fills: the
+  /// recorded triangles in order, then two for each solid texel of every
+  /// skin face, with the texels read from the pictures of `models`.
+  ///
+  /// # Panics
+  ///
+  /// When a face names a picture `models` does not hold.
+  pub(crate) fn each_triangle(
+    &self,
+    models: &EntityModel,
+    mut visit: impl FnMut(&FlatTriangle),
+  ) {
+    for tri in self.triangles() {
+      visit(tri);
+    }
+    for face in self.faces() {
+      let (tu, tv, tw, th) = face.rect;
+      for j in 0..th {
+        for i in 0..tw {
+          let texel = models.skin_texel(face.key, tu + i, tv + j);
+          let Some(colour) = face.texel_colour(texel) else {
+            continue;
+          };
+          let q = face.texel_quad(i, j);
+          for corners in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+            visit(&FlatTriangle { corners, colour });
+          }
+        }
+      }
+    }
+  }
+
+  /// Every flat triangle the CPU path fills, as `each_triangle` gives
+  /// them, for the tests that read colours and corners.
+  #[cfg(test)]
+  pub(crate) fn expanded(&self, models: &EntityModel) -> Vec<FlatTriangle> {
+    let mut out = Vec::new();
+    self.each_triangle(models, |tri| out.push(*tri));
+    out
   }
 
   /// Draws every recorded line into `fb` as seen from `cam`.
@@ -219,7 +290,36 @@ fn fill_triangle(
 
 #[cfg(test)]
 mod tests {
+  use haiku_content::Content;
+
   use super::*;
+  use crate::skin::{Skin, SKIN_SIDE};
+  use crate::skin_key::SkinKey;
+
+  /// The entity models, with a player skin of the one colour `argb`.
+  fn models(argb: u32) -> EntityModel {
+    let mut model = EntityModel::new(Content::get());
+    let count = (SKIN_SIDE * SKIN_SIDE) as usize;
+    model.set_skin(Some(Skin::from_texels(vec![argb; count])));
+    model
+  }
+
+  /// A face at depth `z` that covers every pixel of a 4 by 4 frame, with
+  /// two by two texels of the player's skin.
+  fn wide_face(z: f64) -> SkinFace {
+    SkinFace {
+      corners: [
+        Vec3::new(-10.0, 10.0, z),
+        Vec3::new(10.0, 10.0, z),
+        Vec3::new(10.0, -10.0, z),
+        Vec3::new(-10.0, -10.0, z),
+      ],
+      rect: (0, 0, 2, 2),
+      key: SkinKey::Player,
+      light: 1.0,
+      overlay: None,
+    }
+  }
 
   /// A camera at the origin looking along +Z, 70 degrees high.
   fn camera() -> Camera {
@@ -244,15 +344,67 @@ mod tests {
   }
 
   #[test]
-  fn clear_empties_both_lists() {
+  fn clear_empties_every_list() {
     let mut batch = FlatBatch::new();
     batch.push_triangle([Vec3::ZERO; 3], Rgb::from_hex(0));
     batch.push_line(Vec3::ZERO, Vec3::ZERO, Rgb::from_hex(0));
+    batch.push_face(wide_face(2.0));
     assert_eq!(batch.triangles().len(), 1);
     assert_eq!(batch.lines().len(), 1);
+    assert_eq!(batch.faces().len(), 1);
     batch.clear();
     assert!(batch.triangles().is_empty());
     assert!(batch.lines().is_empty());
+    assert!(batch.faces().is_empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "at least one texel")]
+  fn a_face_without_texels_is_refused() {
+    let empty = SkinFace {
+      rect: (0, 0, 0, 2),
+      ..wide_face(2.0)
+    };
+    FlatBatch::new().push_face(empty);
+  }
+
+  #[test]
+  fn a_face_fills_two_triangles_per_solid_texel() {
+    let mut batch = FlatBatch::new();
+    batch.push_face(wide_face(2.0));
+    let skin = models(0xFF_30_60_90);
+    let mut fb = Framebuffer::new(4, 4);
+    assert_eq!(batch.fill(&mut fb, &camera(), &skin), 8);
+    assert!(fb.color.iter().all(|&c| c == 0x00_30_60_90));
+    assert_eq!(batch.expanded(&skin).len(), 8);
+  }
+
+  #[test]
+  fn a_face_of_hole_texels_fills_nothing() {
+    let mut batch = FlatBatch::new();
+    batch.push_face(wide_face(2.0));
+    let mut fb = Framebuffer::new(4, 4);
+    let filled = batch.fill(&mut fb, &camera(), &models(0x00_30_60_90));
+    assert_eq!(filled, 0);
+    assert!(fb.color.iter().all(|&c| c == 0));
+  }
+
+  #[test]
+  fn a_face_and_a_triangle_share_the_depth_test() {
+    let green = Rgb::from_hex(0x00_FF_00);
+    let skin = models(0xFF_30_60_90);
+    let mut batch = FlatBatch::new();
+    batch.push_face(wide_face(4.0));
+    batch.push_triangle(wide(2.0), green);
+    let mut fb = Framebuffer::new(4, 4);
+    batch.fill(&mut fb, &camera(), &skin);
+    assert!(fb.color.iter().all(|&c| c == green.to_u32()));
+    let mut batch = FlatBatch::new();
+    batch.push_face(wide_face(2.0));
+    batch.push_triangle(wide(4.0), green);
+    let mut fb = Framebuffer::new(4, 4);
+    batch.fill(&mut fb, &camera(), &skin);
+    assert!(fb.color.iter().all(|&c| c == 0x00_30_60_90));
   }
 
   #[test]
@@ -275,13 +427,14 @@ mod tests {
     far_first.push_triangle(wide(4.0), red);
     far_first.push_triangle(wide(2.0), green);
     let mut fb = Framebuffer::new(4, 4);
-    assert_eq!(far_first.fill(&mut fb, &cam), 2);
+    let plain = models(0);
+    assert_eq!(far_first.fill(&mut fb, &cam, &plain), 2);
     assert!(fb.color.iter().all(|&c| c == green.to_u32()));
     let mut near_first = FlatBatch::new();
     near_first.push_triangle(wide(2.0), green);
     near_first.push_triangle(wide(4.0), red);
     let mut fb = Framebuffer::new(4, 4);
-    assert_eq!(near_first.fill(&mut fb, &cam), 2);
+    assert_eq!(near_first.fill(&mut fb, &cam, &plain), 2);
     assert!(fb.color.iter().all(|&c| c == green.to_u32()));
   }
 
@@ -296,7 +449,7 @@ mod tests {
     ];
     batch.push_triangle(behind, Rgb::from_hex(0xFF_FF_FF));
     let mut fb = Framebuffer::new(4, 4);
-    assert_eq!(batch.fill(&mut fb, &cam), 0);
+    assert_eq!(batch.fill(&mut fb, &cam, &models(0)), 0);
     assert!(fb.color.iter().all(|&c| c == 0));
     assert!(fb.depth.iter().all(|&d| d == 0.0));
   }

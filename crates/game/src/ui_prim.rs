@@ -92,6 +92,9 @@ pub enum UiPrim {
     focused: bool,
     /// The cursor position, in characters from the start.
     cursor: usize,
+    /// The selected characters, as a start and an end (exclusive), or
+    /// `None` (issue cua).
+    selection: Option<(usize, usize)>,
   },
   /// One row of a scrolling list, one line of text per entry (12.1.3).
   ListRow {

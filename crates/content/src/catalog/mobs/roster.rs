@@ -1,6 +1,8 @@
-//! Spec 8.3, 8.6 (L3468-L3588)(L3666-L3700): expected rows 12 (the eight
-//! MUST creatures, the villager of R430, and the wolf, cat, and horse of
-//! R433).
+//! Spec 8.3, 8.6 (L3468-L3588)(L3666-L3700): expected rows 17 (the eight
+//! MUST creatures, the villager of R430, the wolf, cat, and horse of
+//! R433, the rabbit of R440, the fox of R441, the armadillo of R442, the
+//! llama of R444, and the camel of R445), and the wither skeleton of the
+//! four-creatures spec (section 8).
 //!
 //! One `MobDef` per `MobKind`; sizes are our own (R11).
 //!
@@ -11,8 +13,9 @@
 // --------------------------------------------------------------------------
 
 use crate::{
-  FoodKind, ItemKind, LootCondition, LootEntry, LootItem, MobAttack, MobDef,
-  MobKind, SeedKind, SpawnCategory, SpawnRule, TameRule, XpReward,
+  BlockKind, FoodKind, ItemKind, LootCondition, LootEntry, LootItem,
+  MobAttack, MobDef, MobKind, SeedKind, SmallFlower, SpawnCategory,
+  SpawnRule, TameRule, XpReward,
 };
 
 // --------------------------------------------------------------------------
@@ -280,20 +283,50 @@ pub(crate) const ROSTER: &[MobDef] = &[
     xp: XpReward::Fixed(5),
     // [L3613] Hostile monsters are not in the breeding list.
     breed_foods: &[],
-    // [L3676] Rotten Flesh 0 to 2. Left out, because the form has no
-    // home for them: the rare one-of Iron Ingot, Carrot, Baked Potato;
-    // Red Mushroom if riding a Zombie Horse; Music Disc if a baby rides
     tame: None,
-    // a chicken.
-    loot: &[LootEntry {
-      item: LootItem::Item(ItemKind::Food(FoodKind::RottenFlesh)),
-      min: 0,
-      max: 2,
-      chance: 1.0,
-      player_kill_only: false,
-      condition: LootCondition::Always,
-      cooks_when_burning: false,
-    }],
+    // Spec 5.7: rotten flesh 0 to 2. Equipment drops are a gap (Spec 5.2).
+    loot: &[
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::RottenFlesh)),
+        min: 0,
+        max: 2,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      // Spec 5.7: rarely, to a player or his wolf, each with chance 0.83
+      // percent. The player-only flag covers a player's kill. A wolf's
+      // kill is a gap, since wolves do not fight in v1.
+      LootEntry {
+        item: LootItem::Item(ItemKind::IronIngot),
+        min: 1,
+        max: 1,
+        chance: 0.0083,
+        player_kill_only: true,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::Carrot)),
+        min: 1,
+        max: 1,
+        chance: 0.0083,
+        player_kill_only: true,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      // Spec 5.7 marks the potato (V): the same chance as the others.
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::Potato)),
+        min: 1,
+        max: 1,
+        chance: 0.0083,
+        player_kill_only: true,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+    ],
   },
   // [L3531] Skeleton: health 20, speed 0.25, bow, follow 16.
   MobDef {
@@ -308,9 +341,9 @@ pub(crate) const ROSTER: &[MobDef] = &[
     follow_range: 16.0,
     // APPROX: the spec gives no armor for it, so 0.
     armor: 0.0,
-    // APPROX: our own size, proportioned to the player box (R11).
+    // Spec 4 and 6.1: 0.6 wide and 1.99 high.
     width: 0.6,
-    height: 1.95,
+    height: 1.99,
     eye_height: 1.75,
     // [L4583] Not immune to fall damage.
     fall_immune: false,
@@ -387,9 +420,10 @@ pub(crate) const ROSTER: &[MobDef] = &[
     xp: XpReward::Fixed(5),
     // [L3613] Hostile monsters are not in the breeding list.
     breed_foods: &[],
-    // [L3691] Gunpowder 0 to 2. Left out: the Music Disc if killed by a
     tame: None,
-    // Skeleton-family attacker (no such condition).
+    // Spec 7.6: gunpowder 0 to 2, which falls whatever killed the creeper
+    // (Spec 3.6). Gap: the Music Disc (Spec 7.6) needs a skeleton's kill,
+    // which the loot form cannot name, and no Music Disc item exists.
     loot: &[LootEntry {
       item: LootItem::Item(ItemKind::Gunpowder),
       min: 0,
@@ -400,57 +434,65 @@ pub(crate) const ROSTER: &[MobDef] = &[
       cooks_when_burning: false,
     }],
   },
-  // [L3536] Spider: health 16, speed 0.3, melee 2, follow 16.
+  // Four-creatures spec 8.1 and 8.4: health 20, speed 0.25 at rest (the
+  // 0.3125 of the hunt is set in mob.rs), melee 8, follow 16.
   MobDef {
-    kind: MobKind::Spider,
-    name: "spider",
-    display_name: "Spider",
+    kind: MobKind::WitherSkeleton,
+    name: "wither_skeleton",
+    display_name: "Wither Skeleton",
     // [L3300] Hostile monster.
     category: SpawnCategory::Monster,
-    max_health: 16.0,
-    movement_speed: 0.3,
-    attack: MobAttack::Melee { damage: 2.0 },
+    max_health: 20.0,
+    movement_speed: 0.25,
+    // Four-creatures spec 8.3: a stone sword hit of 8 on Normal. Easy and
+    // Hard scale it in Player::hurt (four-creatures spec 3.4).
+    attack: MobAttack::Melee { damage: 8.0 },
     follow_range: 16.0,
-    // APPROX: the spec gives no armor for it, so 0.
+    // Four-creatures spec 8.1 and 4: no armour.
     armor: 0.0,
-    // APPROX: our own size, proportioned to the player box (R11).
-    width: 1.4,
-    height: 0.9,
-    eye_height: 0.65,
-    // [L4583] Not immune to fall damage.
+    // Four-creatures spec 8.1: 0.7 wide and 2.4 high.
+    width: 0.7,
+    height: 2.4,
+    // APPROX: the spec gives no eye height, so the skeleton's 1.75 is
+    // scaled by the height ratio 2.4 over 1.99 (four-creatures spec 6.1).
+    eye_height: 1.75 * 2.4 / 1.99,
+    // APPROX: the spec gives no fall rule, so as the other hostiles.
     fall_immune: false,
-    // [L4904] Not undead.
-    undead: false,
-    // [L4841] Spider is in the Bane of Arthropods list.
-    arthropod: true,
-    // [L208] Does not burn in daylight.
+    // Four-creatures spec 3.5 and 8.4: undead.
+    undead: true,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // Four-creatures spec 3.5 and 8.4: does not burn in daylight.
     burns_in_daylight: false,
-    // [L3317] Not allowed in Peaceful.
+    // Four-creatures spec 3.1: no Peaceful.
     allowed_in_peaceful: false,
-    // [L3337][L3345] Standard hostile, monster light rule.
-    spawn_rule: SpawnRule::MonsterLight,
-    // [L3734] Monster default 5.
+    // Four-creatures spec 8.2 places it only in Nether fortresses, a later
+    // stage. No biome list names it yet, so natural spawning never does.
+    spawn_rule: SpawnRule::Structure,
+    // Four-creatures spec 3.6: 5 experience.
     xp: XpReward::Fixed(5),
     // [L3613] Hostile monsters are not in the breeding list.
     breed_foods: &[],
     tame: None,
-    // [L3692] String 0 to 2; Spider Eye -1 to 1 (player only).
+    // Four-creatures spec 8.5: coal 0 or 1, on average 1 time in 3, which
+    // is one coal with chance 1/3; bone 0 to 2. Gaps: the skull (no skull
+    // item, and the Looting rule) and the stone sword (no mob equipment).
     loot: &[
       LootEntry {
-        item: LootItem::Item(ItemKind::String),
-        min: 0,
-        max: 2,
-        chance: 1.0,
+        item: LootItem::Item(ItemKind::Coal),
+        min: 1,
+        max: 1,
+        chance: 1.0 / 3.0,
         player_kill_only: false,
         condition: LootCondition::Always,
         cooks_when_burning: false,
       },
       LootEntry {
-        item: LootItem::Item(ItemKind::Food(FoodKind::SpiderEye)),
-        min: -1,
-        max: 1,
+        item: LootItem::Item(ItemKind::Bone),
+        min: 0,
+        max: 2,
         chance: 1.0,
-        player_kill_only: true,
+        player_kill_only: false,
         condition: LootCondition::Always,
         cooks_when_burning: false,
       },
@@ -525,14 +567,37 @@ pub(crate) const ROSTER: &[MobDef] = &[
     burns_in_daylight: false,
     // [L3317] Animals are not on the Peaceful exclusion list.
     allowed_in_peaceful: true,
-    // [L3339] Animal light rule. No biome list names a wolf yet, so
-    // natural spawning of wolves is a gap (R433).
-    spawn_rule: SpawnRule::Animal,
+    // [L3339] Animal light rule, on the wolf floors of L3351 (R435). The
+    // forest, taiga, grove, savanna plateau, sparse jungle and wooded
+    // badlands lists name it (R435). APPROX: the "snow" of L3351 is read
+    // as the snow layer, since L1611 names the snow layer and snow block.
+    spawn_rule: SpawnRule::WolfFloor,
     // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
     xp: XpReward::Between(1, 3),
-    // [L3625] Breeding on meat and fish is a gap (R432 built four kinds),
-    // so no food is listed.
-    breed_foods: &[],
+    // [L3625] Meat, fish, and Rabbit Stew (R434). APPROX: the spec names
+    // no items for "meat", so the raw and cooked forms of beef, pork,
+    // mutton, chicken, and rabbit are taken (L4437 names them). The fish
+    // are cod, salmon, pufferfish, and tropical fish (L3724), raw and
+    // cooked, so the spec's "fish" is read as those four kinds.
+    breed_foods: &[
+      ItemKind::Food(FoodKind::Beef),
+      ItemKind::Food(FoodKind::CookedBeef),
+      ItemKind::Food(FoodKind::Porkchop),
+      ItemKind::Food(FoodKind::CookedPorkchop),
+      ItemKind::Food(FoodKind::Mutton),
+      ItemKind::Food(FoodKind::CookedMutton),
+      ItemKind::Food(FoodKind::Chicken),
+      ItemKind::Food(FoodKind::CookedChicken),
+      ItemKind::Food(FoodKind::Rabbit),
+      ItemKind::Food(FoodKind::CookedRabbit),
+      ItemKind::Food(FoodKind::Cod),
+      ItemKind::Food(FoodKind::CookedCod),
+      ItemKind::Food(FoodKind::Salmon),
+      ItemKind::Food(FoodKind::CookedSalmon),
+      ItemKind::Food(FoodKind::Pufferfish),
+      ItemKind::Food(FoodKind::TropicalFish),
+      ItemKind::Food(FoodKind::RabbitStew),
+    ],
     // [L3642] A bone tames a wolf, with a 1 in 3 chance per use. A tamed
     // wolf has 40 health (L3642, L3491).
     tame: Some(TameRule {
@@ -553,7 +618,7 @@ pub(crate) const ROSTER: &[MobDef] = &[
     max_health: 10.0,
     movement_speed: 0.3,
     // APPROX: the spec gives attack 3 (L3489), but a cat is not hostile
-    // in v1, so none. The cat's Creeper scare is a gap.
+    // in v1, so none. A creeper flees a cat (Spec 7.4, in the mob AI).
     attack: MobAttack::None,
     follow_range: 16.0,
     // APPROX: the spec gives no armor for animals, so 0.
@@ -572,13 +637,18 @@ pub(crate) const ROSTER: &[MobDef] = &[
     burns_in_daylight: false,
     // [L3317] Animals are not on the Peaceful exclusion list.
     allowed_in_peaceful: true,
-    // [L3339] Animal light rule. Cats spawn only in structures (L3420),
-    // and no village or hut places one yet (a gap, R433).
-    spawn_rule: SpawnRule::Animal,
+    // [L3420] Cats spawn from structures only (8.2.5 table), so no biome
+    // list names one (R435). No village or hut places one yet, so a cat
+    // comes only from a spawn egg (a gap, R433).
+    spawn_rule: SpawnRule::Structure,
     // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
     xp: XpReward::Between(1, 3),
-    // [L3624] Breeding on raw fish is a gap, so no food is listed.
-    breed_foods: &[],
+    // [L3624] Raw Cod and Raw Salmon (R434). A wild cat takes its first
+    // fish as a taming use, not a breeding use: the store checks that.
+    breed_foods: &[
+      ItemKind::Food(FoodKind::Cod),
+      ItemKind::Food(FoodKind::Salmon),
+    ],
     // [L3643] Raw fish tames a cat. The spec gives no chance for a cat,
     // so every use tames it. APPROX: one in one. The tamed health is the
     // wild value, since the spec gives none for a cat.
@@ -633,13 +703,18 @@ pub(crate) const ROSTER: &[MobDef] = &[
     burns_in_daylight: false,
     // [L3317] Animals are not on the Peaceful exclusion list.
     allowed_in_peaceful: true,
-    // [L3339] Animal light rule. No biome list names a horse yet, so
-    // natural spawning of horses is a gap (R433).
+    // [L3339] Standard animal rule: grass below and light above 8 (L3347).
+    // The plains, sunflower plains, and savanna lists name it (R435).
     spawn_rule: SpawnRule::Animal,
     // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
     xp: XpReward::Between(1, 3),
-    // [L3621] Breeding on golden foods is a gap, so no food is listed.
-    breed_foods: &[],
+    // [L3621] Golden Carrot, Golden Apple, and Enchanted Golden Apple
+    // (R434). A golden food also feeds the horse (8.5.3, R433).
+    breed_foods: &[
+      ItemKind::Food(FoodKind::GoldenCarrot),
+      ItemKind::Food(FoodKind::GoldenApple),
+      ItemKind::Food(FoodKind::EnchantedGoldenApple),
+    ],
     // [L3645] A horse is tamed by riding, not by items, so no item rule
     // is listed. Feeding raises its temper (L3650 to L3660), see
     // `horse_food` and `Mob::ride_attempt` (R433).
@@ -654,6 +729,275 @@ pub(crate) const ROSTER: &[MobDef] = &[
       condition: LootCondition::Always,
       cooks_when_burning: false,
     }],
+  },
+  // [L3481] Rabbit: health 3, speed 0.3, attack 3 (not used, see below),
+  // follow 16. Jumping and fleeing (L3481) are not built.
+  MobDef {
+    kind: MobKind::Rabbit,
+    name: "rabbit",
+    display_name: "Rabbit",
+    // [L3301] Passive land animal, in the Creature category.
+    category: SpawnCategory::Creature,
+    max_health: 3.0,
+    movement_speed: 0.3,
+    // APPROX: the spec gives attack 3 (L3481), but the rabbit is passive
+    // in v1 (it flees, L3481), and a melee attack would make it hunt
+    // players. So none, as the wild wolf has (R433). The Killer Bunny
+    // variant (L3598, attack 8) is not built.
+    attack: MobAttack::None,
+    follow_range: 16.0,
+    // APPROX: the spec gives no armor for animals, so 0.
+    armor: 0.0,
+    // APPROX: our own size, proportioned to the player box (R11).
+    width: 0.5,
+    height: 0.5,
+    eye_height: 0.4,
+    // [L4583] Not immune to fall damage.
+    fall_immune: false,
+    // [L4904] Not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Does not burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] Animals are not on the Peaceful exclusion list.
+    allowed_in_peaceful: true,
+    // [L3339][L3352] Animal light, on the rabbit floors: grass, snow,
+    // snow block, and sand (R440). APPROX: "snow" is read as the snow
+    // layer, as the wolf floors read it (R435).
+    spawn_rule: SpawnRule::RabbitFloor,
+    // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
+    xp: XpReward::Between(1, 3),
+    // [L3620] Carrot, Golden Carrot, and Dandelion (R440).
+    breed_foods: &[
+      ItemKind::Food(FoodKind::Carrot),
+      ItemKind::Food(FoodKind::GoldenCarrot),
+      ItemKind::Block(BlockKind::Flower(SmallFlower::Dandelion)),
+    ],
+    tame: None,
+    // [L3717] Rabbit Hide 0 to 1; Rabbit 1; Rabbit Foot 10 percent (player
+    // only). APPROX: the Looting bonus of the foot (13 percent plus 3 per
+    // level) is a gap, since a loot entry has no Looting field, as in the
+    // other rows.
+    loot: &[
+      LootEntry {
+        item: LootItem::Item(ItemKind::RabbitHide),
+        min: 0,
+        max: 1,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::Rabbit)),
+        min: 1,
+        max: 1,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: true,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::RabbitFoot),
+        min: 1,
+        max: 1,
+        chance: 0.1,
+        player_kill_only: true,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+    ],
+  },
+  // [L3492] Fox: health 10, speed 0.3, attack 2, follow 32. R441.
+  MobDef {
+    kind: MobKind::Fox,
+    name: "fox",
+    display_name: "Fox",
+    // [L3301] Passive land animal, in the Creature category.
+    category: SpawnCategory::Creature,
+    max_health: 10.0,
+    movement_speed: 0.3,
+    // [L3492] The spec gives attack 2. A fox never strikes in v1: like the
+    // other friendly creatures (R433, R440) it stands and never hunts, so
+    // the bite is inert. APPROX: the fox's sleeping and item carrying are
+    // not built either.
+    attack: MobAttack::Melee { damage: 2.0 },
+    // [L3492] Follow range 32, twice the 16 of the other passive animals.
+    follow_range: 32.0,
+    // APPROX: the spec gives no armor for animals, so 0.
+    armor: 0.0,
+    // APPROX: our own size, proportioned to the player box (R11).
+    width: 0.6,
+    height: 0.6,
+    eye_height: 0.5,
+    // [L4583] Not immune to fall damage. The fox's safe fall of 5
+    // (L3492) is a gap, since no row carries a safe fall distance.
+    fall_immune: false,
+    // [L4904] Not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Does not burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] Animals are not on the Peaceful exclusion list.
+    allowed_in_peaceful: true,
+    // [L3339][L3356] Animal light, on the fox floors: grass, snow, snow
+    // block, podzol, and coarse dirt (R441). APPROX: "snow" is read as the
+    // snow layer, as the wolf floors read it (R435).
+    spawn_rule: SpawnRule::FoxFloor,
+    // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
+    xp: XpReward::Between(1, 3),
+    // [L3627] Sweet Berries (R441). APPROX: Glow Berries is a gap, since
+    // no Glow Berries item is built.
+    breed_foods: &[ItemKind::Food(FoodKind::SweetBerries)],
+    tame: None,
+    // [L3730] No standard loot table drops (Spec 8.6.2).
+    loot: &[],
+  },
+  // [L3487] Armadillo: health 12, speed 0.14, no attack, follow 16. R442.
+  MobDef {
+    kind: MobKind::Armadillo,
+    name: "armadillo",
+    display_name: "Armadillo",
+    // [L3301] Passive land animal, in the Creature category.
+    category: SpawnCategory::Creature,
+    max_health: 12.0,
+    movement_speed: 0.14,
+    // [L3487] No attack, so it never strikes.
+    attack: MobAttack::None,
+    // [L3487] Follow range 16, as the other passive animals.
+    follow_range: 16.0,
+    // APPROX: the spec gives no armor for animals, so 0.
+    armor: 0.0,
+    // APPROX: our own size, proportioned to the player box (R11). The
+    // spec gives no size for the armadillo.
+    width: 0.7,
+    height: 0.6,
+    eye_height: 0.5,
+    // [L4583] Not on the fall-immune list, so it takes fall damage.
+    fall_immune: false,
+    // [L4904] Not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Does not burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] Animals are not on the Peaceful exclusion list.
+    allowed_in_peaceful: true,
+    // [L3339][L3359] Animal light, on the armadillo floors: grass, badlands
+    // terracotta, red sand, and coarse dirt (R442). APPROX: the terracotta
+    // is read as the plain and the 16 dyed blocks; glazed terracotta is
+    // left out, as the spec names no set.
+    spawn_rule: SpawnRule::ArmadilloFloor,
+    // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
+    xp: XpReward::Between(1, 3),
+    // [L3631] Spider Eye (R442).
+    breed_foods: &[ItemKind::Food(FoodKind::SpiderEye)],
+    tame: None,
+    // [L3730] No standard loot table drops. The scute of shedding (L3730,
+    // L6270) is a gap, since shedding and the brush are not built.
+    loot: &[],
+  },
+  // [L3484] Llama: speed about 0.175, follow 16, spit attack. Health is
+  // variable (R444).
+  MobDef {
+    kind: MobKind::Llama,
+    name: "llama",
+    display_name: "Llama",
+    // [L3301] Passive land animal, in the Creature category.
+    category: SpawnCategory::Creature,
+    // APPROX: the spec leaves llama health variable with no base range
+    // (L3484, gap L3885), so a fixed 22 stands in.
+    max_health: 22.0,
+    // APPROX: the spec gives "about 0.175" (L3484), so 0.175 is used.
+    movement_speed: 0.175,
+    // APPROX: the spec gives a spit attack (L3484, projectile L3853). No
+    // ranged attack is built for a friendly creature, so none is given.
+    attack: MobAttack::None,
+    follow_range: 16.0,
+    // APPROX: the spec gives no armor for animals, so 0.
+    armor: 0.0,
+    // APPROX: our own size (R11, R444).
+    width: 1.0,
+    height: 1.5,
+    eye_height: 1.35,
+    // [L4583] Not immune to fall damage.
+    fall_immune: false,
+    // [L4904] Not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Does not burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] Animals are not on the Peaceful exclusion list.
+    allowed_in_peaceful: true,
+    // [L3339][L3347] Standard animal rule: grass below, light above 8.
+    // The savanna plateau and windswept lists name it (R444, L3406).
+    spawn_rule: SpawnRule::Animal,
+    // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
+    xp: XpReward::Between(1, 3),
+    // [L3622] Wheat and Hay Bale (Spec 8.5.1, R444).
+    breed_foods: &[
+      ItemKind::Wheat,
+      ItemKind::Block(BlockKind::HayBale),
+    ],
+    // [L3645] A llama is tamed by riding temper, which is not built (a
+    // gap, R444), so no item rule is listed.
+    tame: None,
+    // [L3718] Leather 0 to 2.
+    loot: &[LootEntry {
+      item: LootItem::Item(ItemKind::Leather),
+      min: 0,
+      max: 2,
+      chance: 1.0,
+      player_kill_only: false,
+      condition: LootCondition::Always,
+      cooks_when_burning: false,
+    }],
+  },
+  // [L3486] Camel: health 32, speed 0.09, no attack, follow 16. The jump,
+  // the step height, and the dash are not fields of this row (R445).
+  MobDef {
+    kind: MobKind::Camel,
+    name: "camel",
+    display_name: "Camel",
+    // [L3301] Passive land animal, in the Creature category.
+    category: SpawnCategory::Creature,
+    max_health: 32.0,
+    movement_speed: 0.09,
+    attack: MobAttack::None,
+    follow_range: 16.0,
+    // APPROX: the spec gives no armor for animals, so 0.
+    armor: 0.0,
+    // APPROX: our own size, taller than the horse (R11, R445). The spec
+    // gives the camel no box size.
+    width: 1.4,
+    height: 2.0,
+    // APPROX: our own eye height, 0.9 of the box height (R11, R445).
+    eye_height: 1.8,
+    // [L4583] Not immune to fall damage.
+    fall_immune: false,
+    // [L4904] Not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Does not burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] Animals are not on the Peaceful exclusion list.
+    allowed_in_peaceful: true,
+    // [L3357] Stands on any sand block (R445). APPROX: the animal light
+    // of [L3339] is taken as well, since the spec lists only the floors.
+    spawn_rule: SpawnRule::SandFloor,
+    // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
+    xp: XpReward::Between(1, 3),
+    // [L3623] Cactus (Spec 8.5.1, R445).
+    breed_foods: &[ItemKind::Block(BlockKind::Cactus)],
+    // [L3647] A camel is ridden by two players, not tamed by an item, so
+    // no tame rule is listed.
+    tame: None,
+    // [L3730] No standard loot table drops.
+    loot: &[],
   },
 ];
 
@@ -721,7 +1065,6 @@ mod tests {
       MobKind::Zombie,
       MobKind::Skeleton,
       MobKind::Creeper,
-      MobKind::Spider,
       MobKind::Villager,
     ];
     for kind in none {
@@ -770,5 +1113,294 @@ mod tests {
     assert_eq!(cat.one_in, 1, "no spec chance, so every use (APPROX)");
     assert!(tame(MobKind::Horse).is_none(), "a horse is tamed by riding");
     assert!(tame(MobKind::Cow).is_none(), "a cow is not tamed");
+  }
+
+  #[test]
+  fn r434_breeding_foods_for_wolf_cat_and_horse_match_the_spec() {
+    let foods = |kind: MobKind| -> &'static [ItemKind] {
+      ROSTER
+        .iter()
+        .find(|d| d.kind == kind)
+        .expect("the roster has the row")
+        .breed_foods
+    };
+    // [L3625] Meat and fish, raw and cooked, and Rabbit Stew.
+    let wolf: &[ItemKind] = &[
+      ItemKind::Food(FoodKind::Beef),
+      ItemKind::Food(FoodKind::CookedBeef),
+      ItemKind::Food(FoodKind::Porkchop),
+      ItemKind::Food(FoodKind::CookedPorkchop),
+      ItemKind::Food(FoodKind::Mutton),
+      ItemKind::Food(FoodKind::CookedMutton),
+      ItemKind::Food(FoodKind::Chicken),
+      ItemKind::Food(FoodKind::CookedChicken),
+      ItemKind::Food(FoodKind::Rabbit),
+      ItemKind::Food(FoodKind::CookedRabbit),
+      ItemKind::Food(FoodKind::Cod),
+      ItemKind::Food(FoodKind::CookedCod),
+      ItemKind::Food(FoodKind::Salmon),
+      ItemKind::Food(FoodKind::CookedSalmon),
+      ItemKind::Food(FoodKind::Pufferfish),
+      ItemKind::Food(FoodKind::TropicalFish),
+      ItemKind::Food(FoodKind::RabbitStew),
+    ];
+    assert_eq!(foods(MobKind::Wolf), wolf, "17 wolf foods (L3625)");
+    // [L3624] Raw cod and raw salmon only.
+    let cat: &[ItemKind] = &[
+      ItemKind::Food(FoodKind::Cod),
+      ItemKind::Food(FoodKind::Salmon),
+    ];
+    assert_eq!(foods(MobKind::Cat), cat, "raw cod and salmon (L3624)");
+    // [L3621] The three golden foods.
+    let horse: &[ItemKind] = &[
+      ItemKind::Food(FoodKind::GoldenCarrot),
+      ItemKind::Food(FoodKind::GoldenApple),
+      ItemKind::Food(FoodKind::EnchantedGoldenApple),
+    ];
+    assert_eq!(foods(MobKind::Horse), horse, "three golden foods (L3621)");
+  }
+
+  #[test]
+  fn r444_llama_row_matches_the_spec() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Llama)
+      .expect("the roster has the llama row");
+    assert_eq!(row.name, "llama");
+    assert_eq!(row.category, SpawnCategory::Creature);
+    assert_eq!(row.movement_speed, 0.175, "about 0.175 (L3484)");
+    assert_eq!(row.follow_range, 16.0, "L3484");
+    assert_eq!(row.spawn_rule, SpawnRule::Animal, "grass (L3347)");
+    assert!(row.tame.is_none(), "a llama is tamed by riding (L3645)");
+    assert_eq!(row.loot.len(), 1, "leather only (L3718)");
+    assert_eq!(row.loot[0].min, 0);
+    assert_eq!(row.loot[0].max, 2);
+  }
+
+  #[test]
+  fn r444_llama_breeds_on_wheat_and_hay_bale() {
+    let foods = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Llama)
+      .expect("the roster has the llama row")
+      .breed_foods;
+    // [L3622] Wheat and Hay Bale, and nothing else.
+    assert_eq!(
+      foods,
+      &[ItemKind::Wheat, ItemKind::Block(BlockKind::HayBale)]
+    );
+  }
+
+  #[test]
+  fn r445_camel_row_matches_the_spec() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Camel)
+      .expect("the roster has the camel row");
+    assert_eq!(row.name, "camel");
+    assert_eq!(row.category, SpawnCategory::Creature);
+    assert_eq!(row.max_health, 32.0, "L3486");
+    assert_eq!(row.movement_speed, 0.09, "L3486");
+    assert_eq!(row.follow_range, 16.0, "L3486");
+    assert_eq!(row.attack, MobAttack::None, "L3486");
+    assert_eq!(row.spawn_rule, SpawnRule::SandFloor, "any sand (L3357)");
+    assert!(row.tame.is_none(), "a camel is ridden, not tamed (L3647)");
+    assert!(row.loot.is_empty(), "no standard loot table drop (L3730)");
+  }
+
+  #[test]
+  fn r445_camel_breeds_on_cactus_only() {
+    let foods = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Camel)
+      .expect("the roster has the camel row")
+      .breed_foods;
+    // [L3623] Cactus, and nothing else.
+    assert_eq!(foods, &[ItemKind::Block(BlockKind::Cactus)]);
+  }
+
+  #[test]
+  fn r435_spawn_rules_of_wolf_cat_and_horse() {
+    let rule = |kind: MobKind| -> SpawnRule {
+      ROSTER
+        .iter()
+        .find(|d| d.kind == kind)
+        .expect("the roster has the row")
+        .spawn_rule
+    };
+    assert_eq!(rule(MobKind::Wolf), SpawnRule::WolfFloor, "L3351 floors");
+    assert_eq!(rule(MobKind::Horse), SpawnRule::Animal, "grass (L3347)");
+    assert_eq!(rule(MobKind::Cat), SpawnRule::Structure, "L3420");
+  }
+
+  #[test]
+  fn r440_rabbit_row_matches_the_spec() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Rabbit)
+      .expect("the roster has a rabbit row");
+    assert_eq!(row.name, "rabbit");
+    assert_eq!(row.category, SpawnCategory::Creature);
+    assert_eq!(row.max_health, 3.0, "L3481");
+    assert_eq!(row.movement_speed, 0.3, "L3481");
+    assert_eq!(row.attack, MobAttack::None, "APPROX, see the row");
+    assert_eq!(row.follow_range, 16.0, "L3481");
+    assert_eq!(row.spawn_rule, SpawnRule::RabbitFloor, "L3352");
+    assert!(row.tame.is_none(), "no taming item (L3481 has none)");
+    assert!(row.allowed_in_peaceful, "L3317");
+    assert_eq!(row.loot.len(), 3, "hide, meat, and foot (L3717)");
+  }
+
+  #[test]
+  fn r440_the_rabbit_breeds_on_carrot_golden_carrot_and_dandelion() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Rabbit)
+      .expect("the roster has a rabbit row");
+    assert_eq!(
+      row.breed_foods,
+      &[
+        ItemKind::Food(FoodKind::Carrot),
+        ItemKind::Food(FoodKind::GoldenCarrot),
+        ItemKind::Block(BlockKind::Flower(SmallFlower::Dandelion)),
+      ],
+      "L3620"
+    );
+  }
+
+  #[test]
+  fn r440_the_rabbit_drops_its_hide_its_meat_and_a_foot_by_chance() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Rabbit)
+      .expect("the roster has a rabbit row");
+    let [hide, meat, foot] = row.loot else {
+      panic!("the rabbit has three loot entries");
+    };
+    assert_eq!(hide.item, LootItem::Item(ItemKind::RabbitHide));
+    assert_eq!((hide.min, hide.max, hide.chance), (0, 1, 1.0));
+    assert_eq!(meat.item, LootItem::Item(ItemKind::Food(FoodKind::Rabbit)));
+    assert_eq!((meat.min, meat.max, meat.chance), (1, 1, 1.0));
+    assert!(
+      meat.cooks_when_burning,
+      "a burning rabbit drops cooked meat"
+    );
+    assert_eq!(foot.item, LootItem::Item(ItemKind::RabbitFoot));
+    assert_eq!((foot.min, foot.max), (1, 1));
+    assert_eq!(foot.chance, 0.1, "10 percent (L3717)");
+    assert!(foot.player_kill_only, "player only (L3717)");
+  }
+
+  #[test]
+  fn r441_fox_row_matches_the_spec() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Fox)
+      .expect("the roster has a fox row");
+    assert_eq!(row.name, "fox");
+    assert_eq!(row.category, SpawnCategory::Creature);
+    assert_eq!(row.max_health, 10.0, "L3492");
+    assert_eq!(row.movement_speed, 0.3, "L3492");
+    assert_eq!(row.attack, MobAttack::Melee { damage: 2.0 }, "L3492");
+    assert_eq!(row.follow_range, 32.0, "L3492");
+    assert_eq!(row.spawn_rule, SpawnRule::FoxFloor, "L3356");
+    assert!(row.tame.is_none(), "no taming item (8.5.2)");
+    assert!(row.allowed_in_peaceful, "L3317");
+    assert!(row.loot.is_empty(), "no standard loot table drops (L3730)");
+  }
+
+  #[test]
+  fn r441_the_fox_breeds_on_sweet_berries() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Fox)
+      .expect("the roster has a fox row");
+    assert_eq!(
+      row.breed_foods,
+      &[ItemKind::Food(FoodKind::SweetBerries)],
+      "L3627"
+    );
+  }
+
+  #[test]
+  fn r442_armadillo_row_matches_the_spec() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Armadillo)
+      .expect("the roster has an armadillo row");
+    assert_eq!(row.name, "armadillo");
+    assert_eq!(row.category, SpawnCategory::Creature);
+    assert_eq!(row.max_health, 12.0, "L3487");
+    assert_eq!(row.movement_speed, 0.14, "L3487");
+    assert_eq!(row.attack, MobAttack::None, "L3487");
+    assert_eq!(row.follow_range, 16.0, "L3487");
+    assert_eq!(row.spawn_rule, SpawnRule::ArmadilloFloor, "L3359");
+    assert!(row.tame.is_none(), "no taming item (8.5.2)");
+    assert!(row.allowed_in_peaceful, "L3317");
+    assert!(row.loot.is_empty(), "no standard loot table drops (L3730)");
+  }
+
+  #[test]
+  fn r442_the_armadillo_breeds_on_spider_eyes() {
+    let row = ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::Armadillo)
+      .expect("the roster has an armadillo row");
+    assert_eq!(
+      row.breed_foods,
+      &[ItemKind::Food(FoodKind::SpiderEye)],
+      "L3631"
+    );
+  }
+
+  /// The wither skeleton row, from the four-creatures spec 8.1 to 8.5.
+  fn wither_row() -> &'static MobDef {
+    ROSTER
+      .iter()
+      .find(|d| d.kind == MobKind::WitherSkeleton)
+      .expect("the roster has the wither skeleton row")
+  }
+
+  #[test]
+  fn four_creatures_wither_skeleton_row_matches_the_spec() {
+    let row = wither_row();
+    assert_eq!(row.name, "wither_skeleton");
+    assert_eq!(row.display_name, "Wither Skeleton");
+    assert_eq!(row.category, SpawnCategory::Monster);
+    assert_eq!(row.max_health, 20.0, "section 8.1");
+    assert_eq!(row.movement_speed, 0.25, "section 8.1 at rest");
+    assert_eq!(row.attack, MobAttack::Melee { damage: 8.0 }, "section 8.3");
+    assert_eq!(row.follow_range, 16.0, "section 8.4");
+    assert_eq!((row.width, row.height), (0.7, 2.4), "section 8.1");
+    assert_eq!(row.armor, 0.0, "section 8.1");
+    assert!(row.undead, "section 3.5");
+    assert!(!row.burns_in_daylight, "section 8.4");
+    assert!(!row.fall_immune, "no fall rule in the spec");
+    assert!(!row.allowed_in_peaceful, "section 3.1");
+    assert_eq!(row.xp, XpReward::Fixed(5), "section 3.6");
+    assert!(row.tame.is_none(), "no taming item");
+    assert!(row.breed_foods.is_empty(), "hostile, so no breeding");
+  }
+
+  #[test]
+  fn four_creatures_wither_eye_height_is_scaled_from_the_skeleton() {
+    // APPROX: 1.75 is the skeleton's eye height, scaled by 2.4 over 1.99.
+    let eye = wither_row().eye_height;
+    let want = 1.75 * 2.4 / 1.99;
+    assert!((eye - want).abs() < 1e-9, "eye height {eye}");
+  }
+
+  #[test]
+  fn four_creatures_wither_skeleton_drops_coal_and_bone() {
+    // Section 8.5: coal 0 or 1, on average 1 time in 3; bone 0 to 2.
+    let [coal, bone] = wither_row().loot else {
+      panic!("the wither skeleton has coal and bone entries");
+    };
+    assert_eq!(coal.item, LootItem::Item(ItemKind::Coal));
+    assert_eq!((coal.min, coal.max), (1, 1));
+    assert!((coal.chance - 1.0 / 3.0).abs() < 1e-6, "one third");
+    assert_eq!(bone.item, LootItem::Item(ItemKind::Bone));
+    assert_eq!((bone.min, bone.max), (0, 2));
+    assert!(!coal.player_kill_only && !bone.player_kill_only, "3.6");
   }
 }

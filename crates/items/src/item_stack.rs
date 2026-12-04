@@ -60,6 +60,42 @@ const EFFECT_CODE_HUNGER: u8 = 5;
 /// README, Disk layout; decision R83).
 const EFFECT_CODE_NAUSEA: u8 = 6;
 
+/// Disk code of the Speed stew effect in an item slot record. Appended
+/// after the v1 codes, which never move (decision R83).
+const EFFECT_CODE_SPEED: u8 = 7;
+
+/// Disk code of the Slowness stew effect in an item slot record
+/// (decision R83).
+const EFFECT_CODE_SLOWNESS: u8 = 8;
+
+/// Disk code of the Strength stew effect in an item slot record
+/// (decision R83).
+const EFFECT_CODE_STRENGTH: u8 = 9;
+
+/// Disk code of the Weakness stew effect in an item slot record
+/// (decision R83).
+const EFFECT_CODE_WEAKNESS: u8 = 10;
+
+/// Disk code of the Jump Boost stew effect in an item slot record
+/// (decision R83).
+const EFFECT_CODE_JUMP_BOOST: u8 = 11;
+
+/// Disk code of the Night Vision stew effect in an item slot record
+/// (decision R83).
+const EFFECT_CODE_NIGHT_VISION: u8 = 12;
+
+/// Disk code of the Invisibility stew effect in an item slot record
+/// (decision R83).
+const EFFECT_CODE_INVISIBILITY: u8 = 13;
+
+/// Disk code of the Instant Health stew effect in an item slot record
+/// (decision R83).
+const EFFECT_CODE_INSTANT_HEALTH: u8 = 14;
+
+/// Disk code of the Instant Damage stew effect in an item slot record
+/// (decision R83).
+const EFFECT_CODE_INSTANT_DAMAGE: u8 = 15;
+
 /// Number of slots a shulker box carries on its item (Spec 4.4.12,
 /// L1741; R247).
 const SHULKER_SLOTS: usize = 27;
@@ -677,6 +713,15 @@ fn effect_code(effect: StatusEffect) -> u8 {
     StatusEffect::Poison => EFFECT_CODE_POISON,
     StatusEffect::Hunger => EFFECT_CODE_HUNGER,
     StatusEffect::Nausea => EFFECT_CODE_NAUSEA,
+    StatusEffect::Speed => EFFECT_CODE_SPEED,
+    StatusEffect::Slowness => EFFECT_CODE_SLOWNESS,
+    StatusEffect::Strength => EFFECT_CODE_STRENGTH,
+    StatusEffect::Weakness => EFFECT_CODE_WEAKNESS,
+    StatusEffect::JumpBoost => EFFECT_CODE_JUMP_BOOST,
+    StatusEffect::NightVision => EFFECT_CODE_NIGHT_VISION,
+    StatusEffect::Invisibility => EFFECT_CODE_INVISIBILITY,
+    StatusEffect::InstantHealth => EFFECT_CODE_INSTANT_HEALTH,
+    StatusEffect::InstantDamage => EFFECT_CODE_INSTANT_DAMAGE,
   }
 }
 

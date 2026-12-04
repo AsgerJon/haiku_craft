@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use crate::frame_bench_options::FrameBenchOptions;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -18,11 +20,17 @@ use std::path::PathBuf;
 /// section 3.11).
 #[derive(Clone, Debug, PartialEq)]
 pub enum CliMode {
-  /// The windowed game, with no arguments or with `--no-audio` alone.
+  /// The windowed game, with no arguments or with only the switches of
+  /// the window: `--no-audio` and `--cpu-present`.
   Window {
     /// Whether the game runs silent: it accepts every sound and plays
     /// none (`--no-audio`, R379).
     no_audio: bool,
+    /// Whether the frames are presented the old way (`--cpu-present`):
+    /// read back from the GPU and scaled into the window on the CPU.
+    /// Without it they go straight to the window's own GPU surface (lag
+    /// stage 27, the present to the window).
+    cpu_present: bool,
   },
   /// Print the usage text and exit with status 0.
   Help,
@@ -58,6 +66,8 @@ pub enum CliMode {
     /// The seed text, or None for the bench default seed.
     seed: Option<String>,
   },
+  /// Time the parts of drawn frames of a fresh world (lag stage 15).
+  FrameBench(FrameBenchOptions),
 }
 
 // --------------------------------------------------------------------------

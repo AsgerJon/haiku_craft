@@ -81,8 +81,9 @@ pub(crate) fn update(w: &mut World, pos: BlockPos) {
   let full = StateFlags::FULL_CUBE;
   if w.content().blocks.info(s).flags.contains(full) {
     redstone::wake_wire_beside(w, pos);
-    // R305: a carried cube powers the consumers beside it (L2124, 5.7.3).
-    redstone::wake_consumers_beside(w, pos);
+    // R305: the consumers beside a full cube are queued with the change, in
+    // `World::queue_updates`, not here, so a consumer cannot wake the
+    // consumer that woke it (L2124, L2127; 5.7.3).
     // R310: a carried cube powers the rails beside it (L2124, 5.12.1).
     rail::wake_beside(w, pos);
   }
@@ -623,15 +624,22 @@ fn support_ok(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
     BlockKind::TallGrass
     | BlockKind::LargeFern
     | BlockKind::TallFlower(_) => lower_half(w, s) == Some(false) || ground,
-    // R372: a door's lower half stands on a solid top face, and its upper
-    // half is held by the lower one (`partner_ok`), as a tall flower's is
-    // (L1655).
-    BlockKind::WoodDoor(_) | BlockKind::IronDoor => {
+    // R372, R420: a door's lower half stands on a solid top face, and its
+    // upper half is held by the lower one (`partner_ok`), as a tall flower's
+    // is (L1655).
+    // R423: the waxed copper door stands as its unwaxed door does.
+    BlockKind::WoodDoor(_)
+    | BlockKind::IronDoor
+    | BlockKind::CopperDoor(_)
+    | BlockKind::WaxedCopperDoor(_) => {
       lower_half(w, s) == Some(false) || solid_face(w, below, Direction::Up)
     }
     // APPROX: the spec gives no support rule for trapdoors, so they stand
-    // anywhere (R373).
-    BlockKind::WoodTrapdoor(_) | BlockKind::IronTrapdoor => true,
+    // anywhere (R373, R420, R423).
+    BlockKind::WoodTrapdoor(_)
+    | BlockKind::IronTrapdoor
+    | BlockKind::CopperTrapdoor(_)
+    | BlockKind::WaxedCopperTrapdoor(_) => true,
     // R374, APPROX: the spec gives no support rule for signs. A standing
     // sign needs a solid top below it, a wall sign the wall behind its
     // facing (as the wall torch, L1667), and a ceiling hanging sign a solid
@@ -1505,6 +1513,39 @@ mod tests {
     let mut c = ctx(BlockKind::Dirt, ground(), Direction::Up);
     c.pos = ground();
     assert_eq!(w.place_block(&c), Err(PlaceError::NotReplaceable));
+  }
+
+  #[test]
+  fn r305_two_tnt_blocks_side_by_side_settle_at_once() {
+    // Spec 5.6.4 (L2113) and 5.7.3 (L2168): TNT primes only when powered.
+    // Neither block here is powered, so no TNT is primed, and the cascade
+    // of the second placement drains a few updates. A player's box stands
+    // over the second cell, as when the player jumps to place it.
+    let mut w = flat_world();
+    let on_grass = BlockPos::new(1, SURFACE, 0);
+    let first = BlockPos::new(1, SURFACE + 1, 0);
+    let ok = w.place_block(&ctx(BlockKind::Tnt, on_grass, Direction::Up));
+    assert!(ok.is_ok(), "the first TNT is placed");
+    let second = BlockPos::new(0, SURFACE + 1, 0);
+    let mut c = ctx(
+      BlockKind::Tnt,
+      BlockPos::new(0, SURFACE, 0),
+      Direction::Up,
+    );
+    c.blockers = vec![Aabb::new(
+      Vec3::new(0.2, 65.5, 0.2),
+      Vec3::new(0.8, 67.3, 0.8),
+    )];
+    assert!(w.place_block(&c).is_ok(), "the second TNT is placed");
+    assert_eq!(w.kind_at(first), Some(BlockKind::Tnt), "the first stays");
+    assert_eq!(w.kind_at(second), Some(BlockKind::Tnt), "the second stays");
+    let events = w.drain_events();
+    assert!(
+      !events.iter().any(|e| matches!(e, WorldEvent::TntPrimed { .. })),
+      "no TNT is primed"
+    );
+    let drained = w.redstone_mut().peak_pops();
+    assert!(drained <= 32, "a cascade drained {drained} updates");
   }
 
   #[test]

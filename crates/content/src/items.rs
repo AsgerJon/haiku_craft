@@ -20,6 +20,7 @@ pub(crate) mod item_row;
 pub(crate) mod item_use;
 pub(crate) mod mining_speed;
 pub(crate) mod potion_base;
+pub(crate) mod potion_effect;
 pub(crate) mod potion_form;
 pub(crate) mod potion_tier;
 pub(crate) mod potion_type;

@@ -10,14 +10,17 @@ use haiku_core::GLYPH_ADVANCE;
 // Constants
 // --------------------------------------------------------------------------
 
-/// Ticks a line stays fully opaque after it arrives (R109).
+/// Ticks a line stays fully opaque after it arrives: 5 seconds.
 ///
-/// The spec gives no value for the fade (L5663); see R109.
-const OPAQUE_TICKS: u32 = 180;
+/// APPROX: the spec gives no value for the fade (L5663), and the issue
+/// chat_fade asks for the chat to fade after about 5 seconds, so this
+/// is 100 ticks at 20 per second. It was 9 seconds (R109).
+const OPAQUE_TICKS: u32 = 100;
 
-/// Ticks over which a line fades to invisible (R109).
+/// Ticks over which a line fades to invisible: 1 second.
 ///
-/// The spec gives no value for the fade (L5663); see R109.
+/// APPROX: as OPAQUE_TICKS, the spec gives no value (L5663). The fade
+/// was 20 ticks before the issue chat_fade (R109).
 const FADE_TICKS: u32 = 20;
 
 // --------------------------------------------------------------------------
@@ -146,6 +149,16 @@ mod tests {
     assert_eq!(line.alpha(), 0.5);
     line.age_ticks = OPAQUE_TICKS + FADE_TICKS;
     assert_eq!(line.alpha(), 0.0);
+  }
+
+  #[test]
+  fn issue_chat_fade_a_line_starts_to_fade_after_five_seconds() {
+    // Five seconds is 100 ticks at 20 ticks per second (issue chat_fade).
+    let mut line = ChatLine::new("hi".to_string(), false);
+    line.age_ticks = 99;
+    assert_eq!(line.alpha(), 1.0, "still opaque at 4.95 seconds");
+    line.age_ticks = 100 + FADE_TICKS / 2;
+    assert_eq!(line.alpha(), 0.5, "half faded half a second later");
   }
 
   #[test]

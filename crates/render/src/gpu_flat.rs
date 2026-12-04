@@ -165,6 +165,14 @@ mod tests {
   use super::*;
 
   #[test]
+  fn the_flat_shader_parses_and_is_valid() {
+    let module = crate::gpu_pipeline::validated_wgsl("flat.wgsl", SHADER);
+    let names: Vec<&str> =
+      module.entry_points.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["vs_main", "vs_line", "fs_main"]);
+  }
+
+  #[test]
   fn flat_vertex_is_position_and_colour() {
     let total: u64 = ATTRIBUTES.iter().map(|a| a.format.size()).sum();
     assert_eq!(total, FLAT_VERTEX_BYTES);

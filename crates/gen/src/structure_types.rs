@@ -404,24 +404,27 @@ pub(crate) const STRUCTURE_TYPES: [StructureType; 54] = [
   )
   .with_plan(mineshaft::SIZE, mineshaft::mesa_grid),
   // Nether Fortress [L948, L1018, L1054, L1340]. Weight 2 of 5 [L948].
-  // Built (R356) as a plan of 13 pieces, each drawn by weight with its
-  // maximum count (L1340), laid along x in a 40 by 12 by 40 box (APPROX,
-  // nether_fortress.rs). The floor is drawn from the Nether band (APPROX,
-  // `NETHER_LOW`). Gaps: the throne's Blaze spawner and the monster
-  // overrides of L1340 (mobs), the rails (the fence is not built), and
-  // the left and right turns, which are drawn as straight corridors. The
-  // chests are APPROX: one per bridge crossing, and the table is Nether
-  // Bridge (L1340), without its Rib Armor Trim (a gap).
+  // Built (R356) as a planned layout: a list of pieces grown
+  // from the plan seed (spec 4), with the 14 kinds of spec 5 and the caps
+  // of spec 6.2, in a centred envelope of 304 by 80 by 304 cells (APPROX,
+  // nether_fortress.rs). The layout sets its own floor through
+  // fortress_shift.rs (spec 3, point 6; the draw is (V)). The origin rule
+  // skips the vertical rule for a layout, so Surface is named here only as
+  // a placeholder and is never read. Supports stand under the bridge and
+  // corridor spans only (APPROX, spec 7.4). Gaps: the Blaze spawner's
+  // entity (only the block is built), and the creatures (spec 9). The
+  // chest table's substitutes are named in the loot table (U9).
   StructureType::new(
     "Nether Fortress",
     SetKind::NetherComplexes,
     2,
     BiomeGroup::new(&[NETHER]),
-    Vertical::Between(NETHER_LOW, NETHER_HIGH),
+    Vertical::Surface,
     Adaptation::Unchanged,
     FeatureStep::UndergroundDecoration,
   )
-  .with_plan(nether_fortress::SIZE, nether_fortress::grid),
+  .with_layout(nether_fortress::ENVELOPE, nether_fortress::layout)
+  .with_centred_origin(),
   // Bastion Remnant [L948, L1010, L1053, L1065, L1075]. Weight 3 of 5
   // [L948]. Built (R356) as one of four equally weighted layouts (L1328):
   // housing units, hoglin stable, treasure room or bridge, each a 40 by

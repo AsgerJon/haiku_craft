@@ -31,6 +31,9 @@ wgpu = "30"
 pollster = "1"
 winit = "0.30"
 softbuffer = "0.4"
+# The system clipboard for copy, cut and paste in the game (issue cua;
+# docs/architecture.md, R465).
+arboard = "3"
 # Skin fetch from Mojang's servers (docs/architecture.md, R162): HTTPS
 # client, the JSON of the profile responses, and the base64 texture value.
 ureq = "3"

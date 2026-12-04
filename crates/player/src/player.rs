@@ -5,15 +5,16 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockKind, Content, DamageSource, DamageType, Enchantment, ItemKind,
-  ItemUse, PropertyKey, StatusEffect, ThrownKind, ToolDef, ToolKind,
+  ArmorPiece, BlockKind, Content, DamageSource, DamageType, Enchantment,
+  ItemKind, ItemUse, PotionType, PropertyKey, StatusEffect, ThrownKind,
+  ToolDef, ToolKind,
 };
 use haiku_core::{
   Aabb, BlockPos, Direction, EntityId, Rng, Vec3, TICKS_PER_SECOND,
 };
 use haiku_items::{
   drops_with_contents, ArmorStats, EquipmentSlot, Hand, ItemStack, Menu,
-  PlayerInventory, RecipeBookState,
+  PlayerInventory, RecipeBookState, SignSide,
 };
 use haiku_world::{
   BlockHit, BreakContext, Difficulty, FluidMode, HeightmapKind,
@@ -22,7 +23,7 @@ use haiku_world::{
 
 use crate::abilities::Abilities;
 use crate::active_effects::ActiveEffects;
-use crate::body::Body;
+use crate::body::{Body, LAVA_FIRE_TICKS};
 use crate::body_params::BodyParams;
 use crate::damage_window::DamageWindow;
 use crate::effect_instance::EffectInstance;
@@ -35,6 +36,7 @@ use crate::interaction::use_on_block;
 use crate::item_use_state::ItemUseState;
 use crate::melee_hit::MeleeHit;
 use crate::mining_state::MiningState;
+use crate::mining_tool::MiningTool;
 use crate::perspective::Perspective;
 use crate::player_event::PlayerEvent;
 use crate::player_input::PlayerInput;
@@ -45,6 +47,7 @@ use crate::respawn_point::RespawnPoint;
 use crate::sleep_refusal::SleepRefusal;
 use crate::sleep_state::SleepState;
 use crate::travel_outcome::TravelOutcome;
+use crate::withering::Withering;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -91,6 +94,33 @@ const FLY_SPRINT_FACTOR: f64 = 2.0;
 /// Air supply in ticks, drowning starts when it runs out (L1965).
 const AIR_MAX: i32 = 300;
 
+/// Lava damage per hit, in points (L1909; clean-room spec section 4).
+const LAVA_DAMAGE: f32 = 4.0;
+
+/// Fire damage per hit of contact, in points (clean-room spec section 4).
+/// Soul fire is not built (R81), so only this size is used.
+const FIRE_CONTACT_DAMAGE: f32 = 1.0;
+
+/// Ticks of unbroken fire contact before the fire lights the body
+/// (clean-room spec section 4, (V)).
+const FIRE_CONTACT_TICKS: i32 = 20;
+
+/// The burn timer that fire sets, in ticks: 8 seconds (clean-room spec
+/// section 4, (V)).
+const FIRE_BURN_TICKS: i32 = 160;
+
+/// Ticks between burn hits: a burning body loses a point each time its
+/// counter, after falling by one, is a positive multiple of this (L2057;
+/// clean-room spec section 5).
+const BURN_PERIOD: i32 = 20;
+
+/// Points of each burn hit (L2057; clean-room spec section 5).
+const BURN_DAMAGE: f32 = 1.0;
+
+/// Percent cut from the burn timer per level of the best Fire Protection
+/// piece worn (clean-room spec section 6, (V)).
+const FIRE_PROTECTION_BURN_CUT: i32 = 15;
+
 /// Radius around the world spawn searched for a safe spot (L4155).
 const RESPAWN_RADIUS: i32 = 10;
 
@@ -125,6 +155,15 @@ const SPRINT_JUMP_EXHAUSTION: f32 = 0.2;
 
 /// Hunger per block broken [L3998, L2637].
 const BLOCK_BREAK_EXHAUSTION: f32 = 0.005;
+
+/// Durability shears lose per block broken (L2446).
+const SHEARS_WEAR_PER_BLOCK: u16 = 1;
+
+/// Ticks after a break that took time during which no new break may
+/// start (the block breaking spec, section 7 rule 4). A break that needs
+/// `n` ticks is followed by the next one `n + 6` ticks later (its test
+/// T3). Creative breaks arm the same delay (section 8.9).
+pub const BREAK_DELAY_TICKS: u8 = 6;
 
 /// Strength scale above which a swing may be a critical hit (L4706).
 const CRIT_STRENGTH: f32 = 0.9;
@@ -207,6 +246,17 @@ const FALL_POINT_SLACK: f64 = 1e-9;
 /// L4931).
 const POISON_FLOOR: f32 = 1.0;
 
+/// Ticks a potion takes to drink: 1.6 s, 32 ticks (Spec 6.8.2, L2640).
+const DRINK_TICKS: u32 = 32;
+
+/// Health that Instant Health heals at amplifier 0 (Spec 10.9.2,
+/// L4919).
+const INSTANT_HEALTH_BASE: f32 = 4.0;
+
+/// Magic damage that Instant Damage deals at amplifier 0 (Spec 10.9.2,
+/// L4920).
+const INSTANT_DAMAGE_BASE: f32 = 6.0;
+
 /// The name put into death messages. APPROX: the single player has no
 /// name in v1, so the death text uses this placeholder. Our own
 /// value, R91.
@@ -231,6 +281,9 @@ pub struct Player {
   pub recipes: RecipeBookState,
   /// The open menu, if any.
   pub menu: Option<Menu>,
+  /// The sign whose edit screen is open, and the side being edited
+  /// (R424). Set by a use on a sign, cleared when the screen closes.
+  pub sign_edit: Option<(BlockPos, SignSide)>,
   /// The current game mode.
   pub game_mode: GameMode,
   /// The mode before the current one, used by a toggle (L4164).
@@ -253,6 +306,12 @@ pub struct Player {
   pub effects: ActiveEffects,
   /// The invulnerability window after a hit (Spec 10.2.2, L4666).
   pub damage_window: DamageWindow,
+  /// Ticks of unbroken fire contact, zero on any tick out of fire
+  /// (clean-room spec section 4).
+  fire_contact: i32,
+  /// The withering of a wither skeleton's blows (four-creatures spec 8.3).
+  /// Runtime only: it is not saved, so a reloaded player is not withered.
+  withering: Withering,
   /// The sleep state (Spec 9.8).
   pub sleep: SleepState,
   /// The bed spawn, if one was set (L4116).
@@ -282,8 +341,20 @@ pub struct Player {
   pub ticks_since_hand_swing: u32,
   /// The block being mined, if any.
   pub mining: Option<MiningState>,
+  /// Ticks left of the break delay: while it is above 0 no break may
+  /// start (the block breaking spec, section 7 rule 4). It is not saved.
+  pub break_delay: u8,
+  /// The held item the break in `mining` began with. A break loses its
+  /// progress when the held item changes (the block breaking spec,
+  /// section 7 rule 3). It has a meaning only while `mining` is set.
+  mining_tool: MiningTool,
   /// The item being used with a hand, if any.
   pub using: Option<ItemUseState>,
+  /// Whether the press that began the current hold of the use button
+  /// took effect at once (a block used or placed, an item thrown), so
+  /// that no meal, drink or shield use begins until the button is
+  /// released (R503). It is not saved.
+  pub use_spent: bool,
   /// Whether the player is dead and waiting to respawn (L4137).
   pub dead: bool,
   /// Ticks since death.
@@ -298,9 +369,6 @@ pub struct Player {
   death_reported: bool,
   /// The damage type of the last hit, for the death message.
   last_hurt: Option<DamageType>,
-  /// Whether a hit passed the invulnerability window since the session
-  /// last took the flag (`take_landed_hit`, R380).
-  landed_hit: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -320,6 +388,7 @@ impl Player {
       inventory: PlayerInventory::new(),
       recipes: RecipeBookState::new(content),
       menu: None,
+      sign_edit: None,
       game_mode: mode,
       previous_game_mode: None,
       abilities: mode.abilities(),
@@ -339,6 +408,8 @@ impl Player {
         last_hurt: 0.0,
         hurt_flash: 0,
       },
+      fire_contact: 0,
+      withering: Withering::default(),
       sleep: SleepState::Awake,
       respawn: None,
       pose: Pose::Standing,
@@ -351,7 +422,10 @@ impl Player {
       swing_hand: Hand::Main,
       ticks_since_hand_swing: u32::MAX,
       mining: None,
+      break_delay: 0,
+      mining_tool: MiningTool::default(),
       using: None,
+      use_spent: false,
       dead: false,
       death_ticks: 0,
       score: 0,
@@ -359,15 +433,14 @@ impl Player {
       content,
       death_reported: false,
       last_hurt: None,
-      landed_hit: false,
     }
   }
 
   /// Runs one player tick (architecture 5, step 9) and returns the
   /// events it produced, in emission order.
   ///
-  /// Order: sleep, effects, food, hands, look, stance, movement, fall
-  /// and air, then the swing or mining, then item use. The block use
+  /// Order: sleep, effects, food, hands, look, stance, movement, fall,
+  /// air, and heat, then the swing or mining, then item use. The block use
   /// rules live in the interaction module, which this function calls.
   ///
   /// # Panics
@@ -418,12 +491,16 @@ impl Player {
     self.accrue_travel(start);
     self.apply_fall(&travel, ctx.world, ctx.rng);
     self.apply_air(ctx.world, ctx.rng);
+    self.apply_heat(ctx.world, ctx.rng);
     if self.dead {
       self.report_death(ctx.world, &mut events);
       return events;
     }
     let hit = self.block_hit(ctx.world);
     self.apply_pick_block(input, hit, ctx.world);
+    // The break delay runs out by itself, whatever the buttons do (the
+    // block breaking spec, section 7 rule 4).
+    self.break_delay = self.break_delay.saturating_sub(1);
     if self.apply_attack(input, ctx.target, ctx.rng, &mut events) {
       self.mining = None;
     } else {
@@ -508,7 +585,6 @@ impl Player {
       dealt = ArmorStats::protect(dealt, points);
     }
     self.last_hurt = Some(kind);
-    self.landed_hit = true;
     let absorbed = dealt.min(self.absorption);
     self.absorption -= absorbed;
     self.health -= dealt - absorbed;
@@ -532,16 +608,6 @@ impl Player {
       blocked: false,
       killed,
     }
-  }
-
-  /// Returns whether a hit passed the invulnerability window since the
-  /// last call, and clears the flag (R380).
-  ///
-  /// The session calls it once per tick, so a tick plays the hurt sound
-  /// at most once, whatever the number of hits. A hit that a shield
-  /// blocks does not count, since the shield's sound plays instead.
-  pub fn take_landed_hit(&mut self) -> bool {
-    std::mem::take(&mut self.landed_hit)
   }
 
   /// Adds `amount` health points, up to the maximum.
@@ -681,11 +747,13 @@ impl Player {
     self.absorption = 0.0;
     self.food = FoodData::new();
     self.effects.clear();
+    self.withering.clear();
     self.damage_window = DamageWindow {
       invul_ticks: 0,
       last_hurt: 0.0,
       hurt_flash: 0,
     };
+    self.fire_contact = 0;
     self.sleep = SleepState::Awake;
     self.using = None;
     self.mining = None;
@@ -881,6 +949,11 @@ impl Player {
   }
 
   /// Whether `src` is refused before any other rule (Spec 10.2.1 step 1).
+  ///
+  /// The invulnerable ability of creative and spectator players refuses
+  /// every type except those that bypass invulnerability: the void and
+  /// the kill command (L3972, L4655). Every damage path of the player
+  /// reaches this check through `hurt`, so no path skips it (R471).
   fn is_immune(&self, src: &DamageSource) -> bool {
     let kind = src.kind;
     let creative_shield =
@@ -946,6 +1019,7 @@ impl Player {
         *slot = None;
         self.health = TOTEM_HEALTH;
         self.effects.clear();
+        self.withering.clear();
         self.effects.add(timed_effect(
           StatusEffect::Regeneration,
           TOTEM_REGEN_AMPLIFIER,
@@ -969,11 +1043,12 @@ impl Player {
   }
 
   /// Applies the effect pulse of this tick: healing, exhaustion, and
-  /// the magic damage of poison and similar effects.
+  /// the magic damage of poison and similar effects, then the point of a
+  /// withering when one falls due.
   fn apply_effects(&mut self, w: &mut World, rng: &mut Rng) {
     let pulse = self.effects.tick(false);
     self.absorption = self.absorption.min(self.effects.absorption_limit());
-    self.food.add_exhaustion(pulse.exhaustion);
+    self.add_exhaustion(pulse.exhaustion);
     self.heal(pulse.heal);
     // Absorption takes damage first, so the health above the floor
     // plus the absorption is the most that poison may deal.
@@ -983,10 +1058,59 @@ impl Player {
       let src = DamageSource::new(DamageType::Magic);
       self.hurt(&src, amount, w, rng);
     }
+    // A withering is not poison: its last point is taken too, so it can
+    // kill (four-creatures spec 8.3). APPROX: the spec names no damage
+    // type for it, so it is dealt as magic.
+    let wither = self.withering.tick();
+    if wither > 0.0 {
+      let src = DamageSource::new(DamageType::Magic);
+      self.hurt(&src, wither, w, rng);
+    }
+  }
+
+  /// Withers the player for 10 seconds, as a wither skeleton's blow does
+  /// (four-creatures spec 8.3). A dead player is not withered.
+  pub fn wither(&mut self) {
+    if !self.dead {
+      self.withering.renew();
+    }
+  }
+
+  /// Whether a withering runs on the player (four-creatures spec 8.3).
+  pub fn is_withered(&self) -> bool {
+    self.withering.is_active()
+  }
+
+  /// Whether the hunger rules apply to this player (Spec 9.3).
+  ///
+  /// APPROX (R471): a creative player takes no hunger, as the user
+  /// ruled. The spec gives hunger to survival (L4174) and hides the
+  /// hunger bar in creative (L5571), but it sets no creative rule for
+  /// exhaustion or the food tick. Spectators keep their behaviour: the
+  /// tick already skips the food rules for them (L4177).
+  fn hunger_applies(&self) -> bool {
+    self.game_mode != GameMode::Creative
+  }
+
+  /// Adds `amount` exhaustion when hunger applies (Spec 9.3.3).
+  ///
+  /// Every hunger source of the player calls this, so none adds
+  /// exhaustion in creative mode (R471).
+  fn add_exhaustion(&mut self, amount: f32) {
+    if self.hunger_applies() {
+      self.food.add_exhaustion(amount);
+    }
   }
 
   /// Applies hunger: the healing and starvation of the food pulse.
+  ///
+  /// Skipped while hunger does not apply, so a creative player's food
+  /// is neither drained nor healed, and its starvation never runs
+  /// (R471).
   fn apply_food(&mut self, w: &mut World, rng: &mut Rng) {
+    if !self.hunger_applies() {
+      return;
+    }
     let regen = w.rules.natural_regeneration;
     let pulse =
       self
@@ -1071,10 +1195,11 @@ impl Player {
   /// the pose (L3932 to L3934).
   fn apply_stance(&mut self, input: &PlayerInput) {
     self.sneaking = input.sneak;
+    // APPROX (R471): hunger does not limit a creative sprint.
     self.sprinting = input.sprint
       && !self.sneaking
       && self.using.is_none()
-      && self.food.can_sprint();
+      && (self.food.can_sprint() || !self.hunger_applies());
     self.pose = if self.is_sleeping() {
       Pose::Sleeping
     } else if self.swimming() {
@@ -1098,9 +1223,9 @@ impl Player {
   }
 
   /// The movement speed of this tick in blocks per tick (L4048 to
-  /// L4056).
+  /// L4056), scaled by Speed and Slowness (Spec 10.9.2).
   fn move_speed(&self, flying: bool) -> f64 {
-    if flying {
+    let base = if flying {
       if self.sprinting {
         FLY_SPEED * FLY_SPRINT_FACTOR
       } else {
@@ -1112,7 +1237,8 @@ impl Player {
       WALK_SPEED * SNEAK_FACTOR
     } else {
       WALK_SPEED
-    }
+    };
+    base * self.effects.movement_factor()
   }
 
   /// Moves the body by the input, with a jump from the ground.
@@ -1140,13 +1266,22 @@ impl Player {
     if flying {
       local.y =
         f64::from(u8::from(input.jump)) - f64::from(u8::from(input.sneak));
-    } else if input.jump && self.body.jump(w) {
-      let rate = if self.sprinting {
-        SPRINT_JUMP_EXHAUSTION
-      } else {
-        JUMP_EXHAUSTION
-      };
-      self.food.add_exhaustion(rate);
+    } else {
+      // A held jump is the swim-up in lava (R469). On ground it starts a
+      // jump, which the body refuses while it is in lava.
+      local.y = f64::from(u8::from(input.jump));
+      if input.jump && self.body.jump(w) {
+        // APPROX: Jump Boost adds its power after the block's jump
+        // factor, since the spec gives no order for the two.
+        let boost = self.effects.jump_power_bonus();
+        self.body.velocity.y += boost;
+        let rate = if self.sprinting {
+          SPRINT_JUMP_EXHAUSTION
+        } else {
+          JUMP_EXHAUSTION
+        };
+        self.add_exhaustion(rate);
+      }
     }
     self.body.update_fluids(w);
     self.body.prev_pos = self.body.pos;
@@ -1180,7 +1315,7 @@ impl Player {
     } else {
       WALK_EXHAUSTION_PER_METRE
     };
-    self.food.add_exhaustion(rate * (distance as f32));
+    self.add_exhaustion(rate * (distance as f32));
   }
 
   /// Handles the attack button: resets the cooldown, then, when the
@@ -1214,7 +1349,7 @@ impl Player {
     let Some(hit) = self.melee_hit(t, strength) else {
       return true;
     };
-    self.food.add_exhaustion(ATTACK_EXHAUSTION);
+    self.add_exhaustion(ATTACK_EXHAUSTION);
     self.wear_held_weapon(rng);
     if hit.sprint_hit {
       self.body.velocity.x *= SPRINT_SLOW;
@@ -1227,8 +1362,14 @@ impl Player {
 
   /// The block the look ray hits within block reach, if any (Spec 9.16).
   ///
-  /// Fluids are hit only while a bucket is held in the main hand, which
-  /// is the only use that targets them.
+  /// A fluid is hit only while an empty bucket is held in the main hand,
+  /// and then only a source: the ray looks through flowing and falling
+  /// fluid, so the bucket scoops the source behind it (R456). A filled
+  /// bucket and every other item see no fluid.
+  ///
+  /// APPROX: the look ray of an empty bucket is ours. The spec gives a
+  /// full bucket only for a source (L1860), and the video shows the
+  /// scoop through falling water; the spec names no ray rule for it.
   fn block_hit(&self, w: &World) -> Option<BlockHit> {
     let from = self.eye_pos();
     let to = from + self.look() * self.block_reach();
@@ -1237,16 +1378,52 @@ impl Player {
       .hand(Hand::Main)
       .is_some_and(|s| s.def(self.content).use_kind == ItemUse::FillBucket);
     let fluids = if bucket {
-      FluidMode::Any
+      FluidMode::SourcesOnly
     } else {
       FluidMode::Ignore
     };
     w.raycast(from, to, fluids)
   }
 
+  /// Whether mining treats the body as submerged (Spec 4.1.1, L1446).
+  ///
+  /// The eyes must be under water and no Aqua Affinity helmet may be
+  /// worn. Aqua Affinity multiplies the underwater speed by 5 (L4823),
+  /// which cancels the divisor of 5 for water (L1446, L3924).
+  fn mining_submerged(&self) -> bool {
+    let helmet = self.inventory.equipment(EquipmentSlot::Head);
+    let aqua = helmet.map_or(0, |s| s.level_of(Enchantment::AquaAffinity));
+    self.body.eyes_in_water && aqua == 0
+  }
+
   /// Mining of the block under the look ray, while the attack button is
-  /// held and the mode may build (Spec 4.1.1). A block breaks when its
-  /// progress reaches 1; a change of target starts over.
+  /// held and the mode may build (Spec 4.1.1; the block breaking spec,
+  /// sections 7 and 8).
+  ///
+  /// A break starts on a tick with the button down, a block in view, and
+  /// no break delay running. If the damage per tick is 1 or more, the
+  /// block breaks on that tick: an instant break, which arms no delay,
+  /// so a row of such blocks breaks one per tick (section 8.4). Otherwise
+  /// the break begins with no progress, and the start tick adds none
+  /// (section 7 rule 1).
+  ///
+  /// Every later tick with the button down, the same block in view, and
+  /// the same item in the hand adds the damage per tick, computed anew
+  /// from the player's state (rule 2). When the progress reaches 1 the
+  /// block breaks and the break delay of `BREAK_DELAY_TICKS` begins
+  /// (rule 4). A release of the button, another block or no block in
+  /// view, or another held item drops the progress (rule 3).
+  ///
+  /// The tick that sees the press counts as a tick with the button down,
+  /// even when the button is already up again, so a short tap breaks an
+  /// instant block (section 7 rule 1: the break starts "when the attack
+  /// input goes down").
+  ///
+  /// A creative player breaks every breakable block at once, whatever
+  /// the tool, and each such break arms the break delay, so a held
+  /// button breaks one block in six ticks (section 8.9). APPROX: a new
+  /// press in Creative waits for the delay too, as in Survival; that
+  /// section names the held button only.
   fn apply_mining(
     &mut self,
     input: &PlayerInput,
@@ -1254,8 +1431,8 @@ impl Player {
     ctx: &mut PlayerTickContext<'_>,
     events: &mut Vec<PlayerEvent>,
   ) {
-    let Some(hit) = hit.filter(|_| input.mine && self.abilities.may_build)
-    else {
+    let down = input.mine || input.attack;
+    let Some(hit) = hit.filter(|_| down && self.abilities.may_build) else {
       self.mining = None;
       return;
     };
@@ -1269,34 +1446,69 @@ impl Player {
       .block(hit.pos)
       .expect("the hit cell lies in a loaded chunk");
     let held = self.inventory.hand(Hand::Main);
+    // A sword cannot break blocks in Creative mode (L2429, L2485), so
+    // creative mining with one never starts.
+    let sword = held.is_some_and(|s| {
+      matches!(s.def(c).kind, ItemKind::Tool(ToolKind::Sword, _))
+    });
+    if sword && self.abilities.instabuild {
+      self.mining = None;
+      return;
+    }
+    let tool = MiningTool::of(held);
     let efficiency = held.map_or(0, |s| s.level_of(Enchantment::Efficiency));
     let speed = c
       .mining_speed(held.map(|s| s.item), state)
       .with_efficiency(efficiency);
     let hardness = c.blocks.def(c.blocks.block_of(state)).hardness;
-    // Haste and Mining Fatigue are not in the v1 catalog (R79), so the
-    // effect levels are 0.
+    // Haste, Conduit Power and Mining Fatigue are not in the v1 catalog
+    // (R79), so the effect levels are 0.
     let rate = MiningState::tick_rate(
       speed,
       hardness,
       0,
       0,
-      self.body.eyes_in_water,
+      self.mining_submerged(),
       !self.body.on_ground,
     );
     let Some(rate) = rate else {
       self.mining = None;
       return;
     };
-    let mut mining = match self.mining {
-      Some(m) if m.pos == hit.pos => m,
-      _ => MiningState::new(hit.pos, hit.face),
+    // Creative mode breaks a block at once (L4169, L4175). An infinite
+    // rate is the hardness 0 path, which is always instant.
+    let rate = if self.abilities.instabuild {
+      f32::INFINITY
+    } else {
+      rate
     };
-    if mining.advance(rate) {
-      self.mining = None;
+    let same_tool = self.mining_tool.same_as(&tool);
+    let breaking = self.mining.filter(|m| m.pos == hit.pos && same_tool);
+    if let Some(mut mining) = breaking {
+      // A tick of a break in progress.
+      if mining.advance(rate) {
+        self.mining = None;
+        self.break_delay = BREAK_DELAY_TICKS;
+        self.break_block(hit.pos, speed.correct, ctx, events);
+      } else {
+        self.mining = Some(mining);
+      }
+      return;
+    }
+    // A start: nothing was being broken, or the target or the held item
+    // changed, which drops the old progress.
+    self.mining = None;
+    if self.break_delay > 0 {
+      return;
+    }
+    if MiningState::is_instant(rate) {
+      if self.abilities.instabuild {
+        self.break_delay = BREAK_DELAY_TICKS;
+      }
       self.break_block(hit.pos, speed.correct, ctx, events);
     } else {
-      self.mining = Some(mining);
+      self.mining = Some(MiningState::new(hit.pos, hit.face));
+      self.mining_tool = tool;
     }
   }
 
@@ -1317,6 +1529,15 @@ impl Player {
       .inventory
       .hand(Hand::Main)
       .is_some_and(|s| s.def(c).kind == ItemKind::Shears);
+    // The kind is read before the break removes the block (R453).
+    let state = ctx
+      .world
+      .block(pos)
+      .expect("the broken cell lies in a loaded chunk");
+    let kind = c.blocks.kind_of(state);
+    // A block of hardness 0 costs the tool nothing (the block breaking
+    // spec, section 7 rule 6).
+    let wears = c.blocks.def(c.blocks.block_of(state)).hardness != 0.0;
     let entity = ctx.block_entities.remove(pos);
     let broken = ctx
       .world
@@ -1329,7 +1550,10 @@ impl Player {
         },
       )
       .expect("the broken cell lies in a loaded chunk");
-    self.food.add_exhaustion(BLOCK_BREAK_EXHAUSTION);
+    self.add_exhaustion(BLOCK_BREAK_EXHAUSTION);
+    if wears {
+      self.wear_mining_tool(ctx.rng);
+    }
     let mut drops: Vec<ItemStack> = broken
       .drops
       .iter()
@@ -1340,15 +1564,61 @@ impl Player {
     }
     events.push(PlayerEvent::BlockBroken {
       pos,
+      kind,
       drops,
       xp: broken.xp,
     });
   }
 
-  /// Item use of this tick (Spec 9.3.5, 6.6.1). A block use comes first
-  /// and ends the use. Otherwise a meal is finished when its time has
-  /// run, and a use of an edible or blockable item begins. Releasing
-  /// the button ends an eating or blocking use.
+  /// Wears the main-hand item by one block break, and clears it when it
+  /// breaks (R512). A pickaxe, axe, shovel or hoe loses 1 durability per
+  /// block and a sword 2 (L2429, L2471); shears lose 1 (L2446). Any
+  /// other item does not wear. The caller leaves out the breaks of
+  /// blocks of hardness 0; an instant break of a harder block wears the
+  /// tool as any other (the block breaking spec, section 7 rule 6).
+  /// Unbreaking spares points through `ItemStack::wear` (L4877).
+  ///
+  /// APPROX: a creative player's item does not wear. The spec names no
+  /// rule for it; Creative has infinite materials (L4171).
+  fn wear_mining_tool(&mut self, rng: &mut Rng) {
+    if self.abilities.instabuild {
+      return;
+    }
+    let c = self.content;
+    let slot = self.inventory.hand_mut(Hand::Main);
+    let Some(stack) = slot.as_mut() else {
+      return;
+    };
+    let def = stack.def(c);
+    let wear = match (&def.tool, def.kind) {
+      (Some(tool), _) => tool.wear_per_block,
+      (None, ItemKind::Shears) => SHEARS_WEAR_PER_BLOCK,
+      _ => return,
+    };
+    if stack.wear(wear, c, rng) {
+      *slot = None;
+    }
+  }
+
+  /// Item use of this tick (Spec 9.3.5, 6.6.1).
+  ///
+  /// `use_held` drives the uses that continue while the button stays
+  /// down: an eating, drinking or shield use. Releasing the button ends
+  /// one at once. While it is held, a meal or drink is finished when its
+  /// time has run, and a meal, drink or shield may begin.
+  ///
+  /// `use_item` is the press edge. It drives the placing and throwing
+  /// uses: a block placed or used on, and a pearl or thrown item. A press
+  /// that makes one of them ends any use in progress, and nothing more
+  /// begins until the button is released (R503).
+  ///
+  /// The hands take the press in turn, the main hand first (R503, APPROX:
+  /// the spec gives no order). Each hand first uses its item on the block
+  /// in view, then throws its item (the main hand only), then begins the
+  /// held use of its item. The off hand gets its turn only when the main
+  /// hand did none of these. So food in the main hand is eaten before a
+  /// block in the off hand is placed, and a block in the main hand is
+  /// placed before food in the off hand is eaten.
   fn apply_item_use(
     &mut self,
     input: &PlayerInput,
@@ -1356,42 +1626,81 @@ impl Player {
     ctx: &mut PlayerTickContext<'_>,
     events: &mut Vec<PlayerEvent>,
   ) {
-    if !input.use_item {
+    if !input.use_held {
       self.end_item_use();
+      self.use_spent = false;
       return;
     }
-    if let Some(hit) = hit {
-      let infinite = self.abilities.infinite_materials;
-      // The main hand is tried first, then the off hand when the main hand
-      // does not apply, so a block held in the off hand places (R168).
+    self.drop_stale_use();
+    if input.use_item {
+      self.use_spent = false;
       for hand in [Hand::Main, Hand::Off] {
-        let inter = use_on_block(
-          hit,
-          hand,
-          &mut self.inventory,
-          ctx,
-          &self.body,
-          infinite,
-        );
-        events.extend(inter.events);
-        if let Some(menu) = inter.menu {
-          self.menu = Some(menu);
-        }
-        if inter.applied {
-          // A use that took effect swings the hand that made it (R216).
-          self.start_swing(hand);
+        if self.press_takes_effect(hand, hit, ctx, events) {
           self.end_item_use();
+          self.use_spent = true;
           return;
+        }
+        if self.startable_use(hand).is_some() {
+          // This hand's item takes the held use, so the other hand is
+          // not tried.
+          break;
         }
       }
     }
-    if self.try_throw_pearl(events) || self.try_throw_item(events) {
-      self.end_item_use();
-      return;
-    }
     self.finish_meal(ctx);
-    if self.using.is_none() {
+    self.finish_drink(ctx);
+    if self.using.is_none() && !self.use_spent {
       self.begin_item_use();
+    }
+  }
+
+  /// The press-edge uses of `hand`: its item used on the block in view,
+  /// and for the main hand a thrown pearl or item. Returns whether one
+  /// took effect.
+  fn press_takes_effect(
+    &mut self,
+    hand: Hand,
+    hit: Option<BlockHit>,
+    ctx: &mut PlayerTickContext<'_>,
+    events: &mut Vec<PlayerEvent>,
+  ) -> bool {
+    if let Some(hit) = hit {
+      let infinite = self.abilities.infinite_materials;
+      let inter = use_on_block(
+        hit,
+        hand,
+        &mut self.inventory,
+        ctx,
+        &self.body,
+        infinite,
+      );
+      events.extend(inter.events);
+      if let Some(menu) = inter.menu {
+        self.menu = Some(menu);
+      }
+      if let Some(spot) = inter.sign {
+        self.sign_edit = Some(spot);
+      }
+      if inter.applied {
+        // A use that took effect swings the hand that made it (R216).
+        self.start_swing(hand);
+        return true;
+      }
+    }
+    hand == Hand::Main
+      && (self.try_throw_pearl(events) || self.try_throw_item(events))
+  }
+
+  /// Ends a use whose item is no longer in the hand that began it, such
+  /// as food that was dropped or moved away during the meal (R503,
+  /// APPROX: the spec gives no rule; a use needs its item).
+  fn drop_stale_use(&mut self) {
+    let stale = self.using.is_some_and(|using| {
+      let held = self.inventory.hand(using.hand).map(|stack| stack.item);
+      held != Some(using.item)
+    });
+    if stale {
+      self.using = None;
     }
   }
 
@@ -1504,37 +1813,49 @@ impl Player {
     self.ticks_since_hand_swing = 0;
   }
 
-  /// Starts an eating or blocking use of the main-hand item, when the
-  /// item allows it: food only while hunger is below the maximum or
-  /// the food is always edible (Spec 9.3.5).
+  /// Starts an eating, drinking or blocking use of a held item, when one
+  /// allows it. The main hand is asked first, then the off hand (R503),
+  /// so food or a shield in the off hand is used when the main hand has
+  /// no use to begin.
   fn begin_item_use(&mut self) {
-    let c = self.content;
-    let Some(stack) = self.inventory.hand(Hand::Main) else {
-      return;
-    };
-    let def = stack.def(c);
+    for hand in [Hand::Main, Hand::Off] {
+      if let Some(state) = self.startable_use(hand) {
+        self.using = Some(state);
+        return;
+      }
+    }
+  }
+
+  /// The eating, drinking or blocking use that the item in `hand` can
+  /// begin now, or None: food only while hunger is below the maximum or
+  /// the food is always edible (Spec 9.3.5), a shield always, and a
+  /// potion when it holds one.
+  fn startable_use(&self, hand: Hand) -> Option<ItemUseState> {
+    let stack = self.inventory.hand(hand)?;
+    let def = stack.def(self.content);
     let startable = match def.use_kind {
       ItemUse::Eat => def.food.as_ref().is_some_and(|f| {
         f.always_edible || self.food.level < MAX_FOOD_LEVEL
       }),
       ItemUse::Block => true,
+      ItemUse::DrinkPotion => stack.potion.is_some(),
       _ => false,
     };
-    if startable {
-      self.using = Some(ItemUseState {
-        hand: Hand::Main,
-        item: stack.item,
-        ticks: 0,
-        kind: def.use_kind,
-      });
-    }
+    startable.then_some(ItemUseState {
+      hand,
+      item: stack.item,
+      ticks: 0,
+      kind: def.use_kind,
+    })
   }
 
-  /// Ends an eating or blocking use; other uses are left as they are.
+  /// Ends an eating, drinking, or blocking use; other uses are left as
+  /// they are. APPROX: releasing the button cancels a drink as it does
+  /// a meal, since the spec gives no rule for cancelling one.
   fn end_item_use(&mut self) {
-    let ends = self
-      .using
-      .is_some_and(|u| matches!(u.kind, ItemUse::Eat | ItemUse::Block));
+    let ends = self.using.is_some_and(|u| {
+      matches!(u.kind, ItemUse::Eat | ItemUse::Block | ItemUse::DrinkPotion)
+    });
     if ends {
       self.using = None;
     }
@@ -1542,7 +1863,7 @@ impl Player {
 
   /// Finishes the meal in hand once its eating time has run: hunger and
   /// saturation rise, the food's effects roll (Spec 9.3.5), and one item
-  /// is used up.
+  /// is used up from the hand that holds the meal (R503).
   fn finish_meal(&mut self, ctx: &mut PlayerTickContext<'_>) {
     let Some(using) = self.using else {
       return;
@@ -1567,8 +1888,8 @@ impl Player {
       }
     }
     self.absorption = self.absorption.max(self.effects.absorption_limit());
-    let slot = self.inventory.hand_mut(Hand::Main);
-    let stack = slot.as_mut().expect("the eaten item is in the main hand");
+    let slot = self.inventory.hand_mut(using.hand);
+    let stack = slot.as_mut().expect("the eaten item is in its hand");
     if stack.count > 1 {
       stack.count -= 1;
     } else {
@@ -1577,10 +1898,80 @@ impl Player {
     self.using = None;
   }
 
+  /// Finishes the potion in hand once its drinking time has run (Spec
+  /// 6.8.2): its effects apply, and the stack becomes a Glass Bottle
+  /// (Spec 6.8.4). Potions stack to 1, so the bottle takes the slot.
+  /// A use whose potion is no longer held ends with no effect.
+  ///
+  /// APPROX: every Potion item drinks, the effect-less bottles included,
+  /// since Spec 6.8.2 names no exception.
+  fn finish_drink(&mut self, ctx: &mut PlayerTickContext<'_>) {
+    let Some(using) = self.using else {
+      return;
+    };
+    if using.kind != ItemUse::DrinkPotion || using.ticks < DRINK_TICKS {
+      return;
+    }
+    self.using = None;
+    let Some(potion) = self.inventory.hand(using.hand).and_then(|s| s.potion)
+    else {
+      return;
+    };
+    self.apply_potion_effects(potion, ctx.world, ctx.rng);
+    let bottle = ItemStack::of(ItemKind::GlassBottle, 1, self.content);
+    *self.inventory.hand_mut(using.hand) = Some(bottle);
+  }
+
+  /// Applies each effect of `potion` (Spec 10.10). A timed effect joins
+  /// the active ones, and an instant effect acts once.
+  fn apply_potion_effects(
+    &mut self,
+    potion: PotionType,
+    w: &mut World,
+    rng: &mut Rng,
+  ) {
+    for fx in potion.effects() {
+      if fx.effect.is_instant() {
+        self.apply_instant(fx.effect, fx.amplifier, w, rng);
+      } else {
+        let e = timed_effect(fx.effect, fx.amplifier, fx.ticks);
+        self.effects.add(e);
+      }
+    }
+  }
+
+  /// Applies an instant effect once (Spec 10.9.2): Instant Health heals
+  /// by 4 per doubling of the level, and Instant Damage hurts as magic
+  /// by 6 per doubling.
+  ///
+  /// # Panics
+  ///
+  /// When `effect` is not an instant effect.
+  fn apply_instant(
+    &mut self,
+    effect: StatusEffect,
+    amplifier: u8,
+    w: &mut World,
+    rng: &mut Rng,
+  ) {
+    match effect {
+      StatusEffect::InstantHealth => {
+        self.heal(instant_amount(INSTANT_HEALTH_BASE, amplifier));
+      }
+      StatusEffect::InstantDamage => {
+        let amount = instant_amount(INSTANT_DAMAGE_BASE, amplifier);
+        let src = DamageSource::new(DamageType::Magic);
+        self.hurt(&src, amount, w, rng);
+      }
+      other => panic!("{other:?} is not an instant effect"),
+    }
+  }
+
   /// Fall damage on landing (Spec 9.5): the distance over the safe
   /// distance, times the landing block's factor and the player's
-  /// multiplier, rounded down. Flying players and fall-immune bodies
-  /// take none.
+  /// multiplier, rounded down. Flying players, fall-immune bodies, and
+  /// a landing in lava take none (APPROX: spec 5.2.6 and 9.5 name only
+  /// water).
   ///
   /// # Panics
   ///
@@ -1597,12 +1988,19 @@ impl Player {
     if self.abilities.may_fly || self.body.params.fall_immune {
       return;
     }
+    // APPROX: lava stops fall damage, as the user decided. Spec 5.2.6 and
+    // 9.5 name only water.
+    if self.body.in_lava {
+      return;
+    }
     let state = travel
       .landed_on
       .expect("a landing has a block below the feet");
     let c = self.content;
     let factor = c.blocks.def(c.blocks.block_of(state)).fall_damage_factor;
-    let points = (distance - SAFE_FALL_DISTANCE)
+    // Jump Boost raises the safe fall distance by 1 per level (Spec 9.5).
+    let safe = SAFE_FALL_DISTANCE + self.effects.safe_fall_bonus();
+    let points = (distance - safe)
       * f64::from(factor)
       * PLAYER_FALL_MULTIPLIER
       + FALL_POINT_SLACK;
@@ -1625,6 +2023,97 @@ impl Player {
     }
   }
 
+  /// Heat for this tick: fire, lava, and burning (clean-room spec
+  /// sections 3 to 6; Spec 5.2.5, 5.5.4).
+  ///
+  /// The order within a tick: the fire contact count moves; the burn
+  /// timer falls by one; contact sets it (lava on every tick, fire once
+  /// the contact has lasted 20 ticks); water, rain, and powder snow put
+  /// it out unless lava touches the body; the contact hits land, lava
+  /// first; and the burning hit lands only outside fire and lava, where
+  /// it adds nothing (clean-room spec section 5, (V)). Water and rain
+  /// clear the burning (L2058). APPROX: fire re-sets the timer on every
+  /// tick after the 20th, not only on the 20th, because H6 needs the
+  /// full 8 seconds after stepping out. (V): the exact tick of each
+  /// burn hit follows from this order, settled by H4 counted tick by
+  /// tick. APPROX: no water cauldron is checked, as the cauldron has no
+  /// water form in this build (R245).
+  fn apply_heat(&mut self, w: &mut World, rng: &mut Rng) {
+    self.fire_contact = if self.body.in_fire {
+      self.fire_contact.saturating_add(1)
+    } else {
+      0
+    };
+    let contact = self.body.in_lava || self.body.in_fire;
+    if self.body.fire_ticks > 0 {
+      self.body.fire_ticks -= 1;
+    }
+    if self.body.in_lava {
+      self.body.fire_ticks = self.burn_ticks(LAVA_FIRE_TICKS);
+    } else if self.fire_contact >= FIRE_CONTACT_TICKS {
+      self.body.fire_ticks = self.burn_ticks(FIRE_BURN_TICKS);
+    }
+    if !self.body.in_lava && self.puts_out_burning(w) {
+      self.body.fire_ticks = 0;
+    }
+    if self.body.in_lava {
+      let src = DamageSource::new(DamageType::Lava);
+      self.hurt(&src, LAVA_DAMAGE, w, rng);
+    }
+    if self.body.in_fire {
+      let src = DamageSource::new(DamageType::InFire);
+      self.hurt(&src, FIRE_CONTACT_DAMAGE, w, rng);
+    }
+    let burn_point = self.body.fire_ticks > 0
+      && self.body.fire_ticks % BURN_PERIOD == 0;
+    if burn_point && !contact {
+      let src = DamageSource::new(DamageType::OnFire);
+      self.hurt(&src, BURN_DAMAGE, w, rng);
+    }
+  }
+
+  /// The burn timer that a contact of `base` ticks sets, shortened by
+  /// 15 percent per level of the best Fire Protection piece worn
+  /// (clean-room spec section 6, (V)). APPROX: the cut applies to the
+  /// lava and fire timers alike, as the spec names only "the burn timer",
+  /// and the result is rounded down to whole ticks.
+  fn burn_ticks(&self, base: i32) -> i32 {
+    let level = i32::from(self.best_fire_protection());
+    base * (100 - FIRE_PROTECTION_BURN_CUT * level) / 100
+  }
+
+  /// The highest Fire Protection level on a worn armour piece, or 0 when
+  /// none is worn. A piece counts only in its own slot (L2553).
+  fn best_fire_protection(&self) -> u8 {
+    let c = self.content;
+    let mut best = 0_u8;
+    for piece in ArmorPiece::ALL {
+      let slot = EquipmentSlot::for_piece(piece);
+      let Some(stack) = self.inventory.equipment(slot) else {
+        continue;
+      };
+      let Some((worn, _)) = stack.def(c).armor else {
+        continue;
+      };
+      if worn != piece {
+        continue;
+      }
+      for &(e, level) in &stack.enchants {
+        if e == Enchantment::FireProtection {
+          best = best.max(level);
+        }
+      }
+    }
+    best
+  }
+
+  /// Whether water, rain, or powder snow touches the player now
+  /// (clean-room spec section 5). The caller checks lava.
+  fn puts_out_burning(&self, w: &World) -> bool {
+    let pos = BlockPos::containing(self.body.pos);
+    self.body.in_water || self.body.in_powder_snow || w.is_raining_at(pos)
+  }
+
   /// The hit one swing at `t` makes at `strength` (Spec 10.3.2 steps
   /// 1 to 6), or `None` when the swing does nothing.
   ///
@@ -1638,7 +2127,10 @@ impl Player {
     let tool = self.held_tool();
     let weapon =
       tool.map_or(0.0, |w| w.attack_damage + w.material.attack_bonus());
-    let base = BARE_HAND_DAMAGE + weapon;
+    // Strength adds and Weakness takes away from the attack damage
+    // attribute (Spec 10.3.1 step 1). APPROX: the attribute stops at 0.
+    let attribute = BARE_HAND_DAMAGE + weapon + self.effects.attack_bonus();
+    let base = attribute.max(0.0);
     let held = self.inventory.hand(Hand::Main);
     let level = |e: Enchantment| held.map_or(0, |s| s.level_of(e));
     // The Sharpness points are added after the critical multiplier, so
@@ -1774,6 +2266,12 @@ fn timed_effect(
   }
 }
 
+/// The points an instant effect moves at an amplifier: its base, doubled
+/// per amplifier (Spec 10.9.2).
+fn instant_amount(base: f32, amplifier: u8) -> f32 {
+  base * 2_f32.powi(i32::from(amplifier))
+}
+
 /// The center of the cell at `pos`, at its floor height: the feet
 /// position of a sleeper lying there (Spec 9.8.2).
 fn bed_center(pos: BlockPos) -> Vec3 {
@@ -1896,17 +2394,24 @@ mod tests {
     PlayerInventory,
   };
 
-  use super::{Player, WIND_CHARGE_COOLDOWN_TICKS};
+  use super::{
+    instant_amount, timed_effect, Player, DRINK_TICKS,
+    INSTANT_DAMAGE_BASE, INSTANT_HEALTH_BASE, WIND_CHARGE_COOLDOWN_TICKS,
+  };
   use crate::game_mode::GameMode;
-  use crate::{EntityTarget, PlayerEvent, PlayerTickContext};
+  use crate::travel_outcome::TravelOutcome;
+  use crate::{EntityTarget, PlayerEvent, PlayerInput, PlayerTickContext};
   use haiku_content::{
-    ArmorMaterial, ArmorPiece, BlockKind, Content, DamageSource, DamageType,
-    Enchantment, ItemKind, ThrownKind, ToolKind, ToolMaterial,
+    ArmorMaterial, ArmorPiece, BlockKind, BlockStateId, Content,
+    DamageSource, DamageType, Enchantment, ItemKind, PotionBase,
+    PotionTier, PotionType, PropertyKey, RockKind, StatusEffect,
+    ThrownKind, ToolKind, ToolMaterial,
   };
   use haiku_core::{
-    Aabb, BlockPos, ChunkPos, DimensionHeights, EntityId, Rng, Vec3,
+    Aabb, BlockPos, ChunkPos, Direction, DimensionHeights, EntityId, Rng,
+    Vec3,
   };
-  use haiku_world::{Chunk, SetBlockFlags, World};
+  use haiku_world::{BlockHit, Chunk, SetBlockFlags, World};
 
   fn player(mode: GameMode) -> Player {
     Player::new(Vec3::ZERO, mode, Content::get())
@@ -2087,6 +2592,37 @@ mod tests {
     assert!(blocks.get(pos).is_none(), "the entity left with the break");
   }
 
+  #[test]
+  fn r453_the_block_broken_event_carries_its_kind() {
+    let content = Content::get();
+    let mut w = World::new(0, Rng::new(0), content);
+    let chunk = ChunkPos::new(0, 0);
+    w.insert_chunk(Chunk::new(chunk, DimensionHeights::OVERWORLD));
+    let pos = BlockPos::new(0, 10, 0);
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let state = content.blocks.default_state(stone);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the stone lies in a loaded chunk");
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let mut p = player(GameMode::Survival);
+    let mut events = Vec::new();
+    p.break_block(pos, true, &mut ctx, &mut events);
+    assert_eq!(events.len(), 1, "one break is announced");
+    let PlayerEvent::BlockBroken { kind, .. } = &events[0] else {
+      panic!("the break emits BlockBroken");
+    };
+    assert_eq!(*kind, stone);
+  }
+
   /// A world with one empty loaded chunk, for the hunger tests.
   fn r363_world() -> World {
     let mut w = World::new(0, Rng::new(0), Content::get());
@@ -2207,28 +2743,6 @@ mod tests {
     assert_eq!(p.food.exhaustion, 0.0, "damage adds no exhaustion");
   }
 
-  #[test]
-  fn r380_a_landed_hit_sets_the_flag_until_it_is_taken() {
-    let mut w = r363_world();
-    let mut p = player(GameMode::Survival);
-    let src = DamageSource::new(DamageType::PlayerAttack);
-    assert!(!p.take_landed_hit(), "no hit yet");
-    p.hurt(&src, 4.0, &mut w, &mut Rng::new(0));
-    assert!(p.take_landed_hit(), "the hit landed");
-    assert!(!p.take_landed_hit(), "the flag is taken once");
-  }
-
-  #[test]
-  fn r380_a_hit_the_window_refuses_sets_no_flag() {
-    let mut w = r363_world();
-    let mut p = player(GameMode::Survival);
-    let src = DamageSource::new(DamageType::PlayerAttack);
-    p.hurt(&src, 4.0, &mut w, &mut Rng::new(0));
-    assert!(p.take_landed_hit());
-    p.hurt(&src, 4.0, &mut w, &mut Rng::new(0));
-    assert!(!p.take_landed_hit(), "an equal hit inside the window");
-  }
-
   /// Puts one leather piece with `e` at `level` in each armour slot.
   fn wear_all(p: &mut Player, c: &Content, e: Enchantment, level: u8) {
     for (i, piece) in ArmorPiece::ALL.into_iter().enumerate() {
@@ -2320,5 +2834,1844 @@ mod tests {
     let hit = p.melee_hit(target(), 1.0).expect("the sword hits");
     assert_eq!(hit.knockback, 1.0, "Knockback II pushes 1");
     assert_eq!((hit.smite, hit.bane), (0, 0), "no Smite or Bane");
+  }
+
+  /// A world with one loaded chunk, for the look ray tests (R456).
+  fn r456_world() -> World {
+    let mut w = World::new(0, Rng::new(0), Content::get());
+    w.insert_chunk(Chunk::new(
+      ChunkPos::new(0, 0),
+      DimensionHeights::OVERWORLD,
+    ));
+    w
+  }
+
+  /// The state of a water or lava block at `level` (R456).
+  fn r456_fluid(kind: BlockKind, level: u8) -> BlockStateId {
+    let blocks = &Content::get().blocks;
+    let s = blocks.default_state(kind);
+    blocks.with_value(s, PropertyKey::Level, level)
+  }
+
+  /// Sets the cell at height `y` over the origin to `s` (R456).
+  fn r456_put(w: &mut World, y: i32, s: BlockStateId) {
+    w.set_block(BlockPos::new(0, y, 0), s, SetBlockFlags::RAW)
+      .expect("the column lies in a loaded chunk");
+  }
+
+  /// A player whose eye is at `eye_y` over the origin, looking straight
+  /// down (R456).
+  fn r456_looking_down(eye_y: f64) -> Player {
+    let mut p = player(GameMode::Survival);
+    p.body.pitch = 90.0;
+    let feet = eye_y - p.body.params.eye_height;
+    p.body.pos = Vec3::new(0.5, feet, 0.5);
+    p
+  }
+
+  /// Holds one `kind` in the main hand of `p` (R456).
+  fn r456_hold(p: &mut Player, kind: ItemKind) {
+    let stack = ItemStack::of(kind, 1, Content::get());
+    *p.inventory.hand_mut(Hand::Main) = Some(stack);
+  }
+
+  #[test]
+  fn r456_an_empty_bucket_looks_through_flowing_water_to_a_lava_source() {
+    let mut w = r456_world();
+    r456_put(&mut w, 10, r456_fluid(BlockKind::Lava, 0));
+    r456_put(&mut w, 11, r456_fluid(BlockKind::Water, 3));
+    r456_put(&mut w, 12, r456_fluid(BlockKind::Water, 8));
+    let mut p = r456_looking_down(13.5);
+    r456_hold(&mut p, ItemKind::Bucket);
+    let hit = p.block_hit(&w).expect("the lava source is hit");
+    assert_eq!(hit.pos, BlockPos::new(0, 10, 0));
+  }
+
+  #[test]
+  fn r456_an_empty_bucket_stops_at_a_water_source() {
+    let mut w = r456_world();
+    r456_put(&mut w, 10, r456_fluid(BlockKind::Lava, 0));
+    r456_put(&mut w, 11, r456_fluid(BlockKind::Water, 3));
+    r456_put(&mut w, 12, r456_fluid(BlockKind::Water, 0));
+    let mut p = r456_looking_down(13.5);
+    r456_hold(&mut p, ItemKind::Bucket);
+    let hit = p.block_hit(&w).expect("the water source is hit");
+    assert_eq!(hit.pos, BlockPos::new(0, 12, 0));
+  }
+
+  #[test]
+  fn r456_an_empty_bucket_passes_flowing_water_with_no_source_behind() {
+    let mut w = r456_world();
+    r456_put(&mut w, 11, r456_fluid(BlockKind::Water, 3));
+    r456_put(&mut w, 12, r456_fluid(BlockKind::Water, 8));
+    let mut p = r456_looking_down(13.5);
+    r456_hold(&mut p, ItemKind::Bucket);
+    let stone = Content::get()
+      .blocks
+      .default_state(BlockKind::Rock(RockKind::Stone));
+    r456_put(&mut w, 9, stone);
+    let hit = p.block_hit(&w).expect("the stone behind is hit");
+    assert_eq!(hit.pos, BlockPos::new(0, 9, 0));
+    r456_put(&mut w, 9, BlockStateId::AIR);
+    assert_eq!(p.block_hit(&w), None, "no solid block, no hit");
+  }
+
+  #[test]
+  fn r456_a_filled_bucket_still_ignores_fluids() {
+    for kind in [ItemKind::WaterBucket, ItemKind::LavaBucket] {
+      let mut w = r456_world();
+      let stone = Content::get()
+        .blocks
+        .default_state(BlockKind::Rock(RockKind::Stone));
+      r456_put(&mut w, 9, stone);
+      r456_put(&mut w, 10, r456_fluid(BlockKind::Lava, 0));
+      r456_put(&mut w, 11, r456_fluid(BlockKind::Water, 3));
+      r456_put(&mut w, 12, r456_fluid(BlockKind::Water, 0));
+      let mut p = r456_looking_down(13.5);
+      r456_hold(&mut p, kind);
+      let hit = p.block_hit(&w).expect("the stone behind is hit");
+      assert_eq!(hit.pos, BlockPos::new(0, 9, 0), "every fluid is passed");
+    }
+  }
+
+  #[test]
+  fn r456_an_empty_bucket_scoops_the_lava_source_through_falling_water() {
+    let content = Content::get();
+    let mut w = r456_world();
+    r456_put(&mut w, 10, r456_fluid(BlockKind::Lava, 0));
+    r456_put(&mut w, 11, r456_fluid(BlockKind::Water, 3));
+    r456_put(&mut w, 12, r456_fluid(BlockKind::Water, 8));
+    let mut p = r456_looking_down(13.5);
+    r456_hold(&mut p, ItemKind::Bucket);
+    let hit = p.block_hit(&w);
+    let input = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let mut events = Vec::new();
+    p.apply_item_use(&input, hit, &mut ctx, &mut events);
+    assert!(w.fluid(BlockPos::new(0, 10, 0)).is_none(), "the source");
+    let falling = w.fluid(BlockPos::new(0, 12, 0));
+    assert!(falling.is_some(), "the falling water stays");
+    let lava = content.items.id(ItemKind::LavaBucket);
+    assert_eq!(p.inventory.count(lava), 1, "a lava bucket is held");
+    let empty = content.items.id(ItemKind::Bucket);
+    assert_eq!(p.inventory.count(empty), 0, "the empty bucket is used");
+  }
+
+  #[test]
+  fn l4823_aqua_affinity_cancels_the_submerged_divisor() {
+    let c = Content::get();
+    let mut p = player(GameMode::Survival);
+    p.body.eyes_in_water = true;
+    assert!(p.mining_submerged(), "no helmet: the water penalty (L1446)");
+    let kind = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Leather);
+    let stack = ItemStack::of(kind, 1, c)
+      .with_enchants(vec![(Enchantment::AquaAffinity, 1)], c);
+    *p.inventory.slot_mut(PlayerInventory::ARMOR.start) = Some(stack);
+    assert!(!p.mining_submerged(), "Aqua Affinity times 5 (L4823)");
+    p.body.eyes_in_water = false;
+    assert!(!p.mining_submerged(), "dry eyes are never submerged");
+  }
+
+  /// Sets the cell at `pos` to `s` (R469).
+  fn issue_lava_set(w: &mut World, pos: BlockPos, s: BlockStateId) {
+    w.set_block(pos, s, SetBlockFlags::RAW)
+      .expect("the column lies in a loaded chunk");
+  }
+
+  /// A stone floor over the chunk and a lava pool two cells deep over x
+  /// and z 6 to 10, with its surface at y 3. Natural regeneration is off,
+  /// so every hit shows in the health (R469).
+  fn issue_lava_world() -> World {
+    let c = Content::get();
+    let mut w = World::new(0, Rng::new(0), c);
+    w.insert_chunk(Chunk::new(
+      ChunkPos::new(0, 0),
+      DimensionHeights::OVERWORLD,
+    ));
+    w.rules.natural_regeneration = false;
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    for x in 0..16 {
+      for z in 0..16 {
+        issue_lava_set(&mut w, BlockPos::new(x, 0, z), stone);
+      }
+    }
+    let lava = r456_fluid(BlockKind::Lava, 0);
+    for x in 6..=10 {
+      for z in 6..=10 {
+        for y in 1..=2 {
+          issue_lava_set(&mut w, BlockPos::new(x, y, z), lava);
+        }
+      }
+    }
+    w
+  }
+
+  /// A player standing on the floor of the lava pool (R469).
+  fn issue_lava_pool_player(mode: GameMode) -> Player {
+    Player::new(Vec3::new(8.5, 1.0, 8.5), mode, Content::get())
+  }
+
+  /// Runs one player tick of `input` in `w` (R469).
+  fn issue_lava_tick(p: &mut Player, w: &mut World, input: &PlayerInput) {
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    p.tick(input, &mut ctx);
+  }
+
+  #[test]
+  fn issue_lava_survival_damage_repeats_every_ten_ticks() {
+    // [L1909]: 4 damage in lava. A full hit lands when 10 ticks or fewer
+    // of the 20 tick window remain (L4666), so the hits fall 10 ticks
+    // apart. The burn does no damage in lava (L2056 to L2057).
+    let mut w = issue_lava_world();
+    let mut p = issue_lava_pool_player(GameMode::Survival);
+    let idle = PlayerInput::default();
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert_eq!(p.health, 16.0, "the entry hit lands at once");
+    for _ in 0..9 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    assert_eq!(p.health, 16.0, "the window holds the next hit back");
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert_eq!(p.health, 12.0, "the second hit lands at tick 11");
+    for _ in 0..9 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    assert_eq!(p.health, 12.0, "the window holds the third hit back");
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert_eq!(p.health, 8.0, "the third hit lands at tick 21");
+    assert!(p.body.fire_ticks > 0, "entering lava set the body alight");
+  }
+
+  #[test]
+  fn issue_lava_creative_player_takes_no_lava_damage() {
+    // [L1909] and [L2057]: creative is invulnerable (Spec 9.2.4), so the
+    // lava hit and the burn both fail, while the body still burns.
+    let mut w = issue_lava_world();
+    let mut p = issue_lava_pool_player(GameMode::Creative);
+    let idle = PlayerInput::default();
+    for _ in 0..30 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    assert!(p.body.in_lava, "the player stood in the lava");
+    assert_eq!(p.health, 20.0, "creative takes no lava damage");
+    assert!(p.body.fire_ticks > 0, "the body still burns");
+  }
+
+  #[test]
+  fn issue_lava_jump_raises_the_player_out_of_lava() {
+    // [L1958] to [L1961]: a held jump lifts the player off the floor of
+    // the pool until the feet clear the surface at y 3. The swim-up rate
+    // is APPROX (R469). Creative, so that no lava hit ends the climb.
+    let mut w = issue_lava_world();
+    let mut p = issue_lava_pool_player(GameMode::Creative);
+    let jump = PlayerInput {
+      jump: true,
+      ..PlayerInput::default()
+    };
+    for _ in 0..200 {
+      issue_lava_tick(&mut p, &mut w, &jump);
+      if !p.body.in_lava {
+        break;
+      }
+    }
+    assert!(!p.body.in_lava, "the held jump never left the lava");
+    assert!(p.body.pos.y >= 3.0 - 1e-6, "left at y {}", p.body.pos.y);
+  }
+
+  #[test]
+  fn issue_lava_falling_into_lava_takes_no_fall_damage() {
+    // APPROX: lava stops fall damage, so the 13 block fall (L4039) costs
+    // nothing. Spec 5.2.6 and 9.5 name only water. The run is 20 ticks.
+    // Tick 19 starts in the air at y 3.19 and moves the body to y 1.998,
+    // under the lava top at y 3. Tick 20 starts in the lava and lands on
+    // the floor at y 1, so the body is in the lava for one tick. That
+    // tick is the entry hit of 4 (L1909). The next hit would come 10
+    // ticks later (L4666), which the run never reaches. Health 16.
+    let mut w = issue_lava_world();
+    let mut p = Player::new(
+      Vec3::new(8.5, 14.0, 8.5),
+      GameMode::Survival,
+      Content::get(),
+    );
+    let idle = PlayerInput::default();
+    for _ in 0..100 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+      if p.body.on_ground {
+        break;
+      }
+    }
+    assert!(p.body.on_ground, "the fall never landed");
+    assert!(p.body.in_lava, "the landing is in the lava");
+    assert_eq!(p.health, 16.0, "one lava hit and no fall damage");
+  }
+
+  #[test]
+  fn issue_lava_fire_resistance_falling_into_lava_takes_no_damage() {
+    // APPROX: lava stops fall damage (spec 5.2.6 and 9.5 name only
+    // water). Fire Resistance also blocks the lava hit, which is a fire
+    // type (L1909), so the landing in the lava costs nothing.
+    let mut w = issue_lava_world();
+    let mut p = Player::new(
+      Vec3::new(8.5, 14.0, 8.5),
+      GameMode::Survival,
+      Content::get(),
+    );
+    p.effects
+      .add(timed_effect(StatusEffect::FireResistance, 0, 10_000));
+    let idle = PlayerInput::default();
+    for _ in 0..100 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+      if p.body.on_ground {
+        break;
+      }
+    }
+    assert!(p.body.on_ground, "the fall never landed");
+    assert!(p.body.in_lava, "the landing is in the lava");
+    assert_eq!(p.health, 20.0, "Fire Resistance blocks the lava hit");
+  }
+
+  #[test]
+  fn issue_lava_short_drop_into_lava_takes_only_lava_damage() {
+    // [L4039]: a fall of 2.5 blocks is inside the 3 block safe distance,
+    // so the landing costs nothing. Every point lost is a lava hit of 4
+    // (L1909). Sinking through the lava takes longer than the window, so
+    // the hits repeat every 10 ticks (L4666).
+    let mut w = issue_lava_world();
+    let mut p = Player::new(
+      Vec3::new(8.5, 3.5, 8.5),
+      GameMode::Survival,
+      Content::get(),
+    );
+    let idle = PlayerInput::default();
+    let mut hits = Vec::new();
+    let mut last = p.health;
+    for tick in 0..100 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+      if p.health < last {
+        hits.push(tick);
+      }
+      last = p.health;
+      if p.body.on_ground {
+        break;
+      }
+    }
+    assert!(p.body.on_ground, "the drop never landed");
+    assert!(p.body.in_lava, "the landing is in the lava");
+    assert!(!hits.is_empty(), "the lava entry hurts");
+    assert_eq!(p.health, 20.0 - 4.0 * hits.len() as f32, "only lava hits");
+    assert!(
+      hits.windows(2).all(|pair| pair[1] - pair[0] == 10),
+      "the hits fall 10 ticks apart: {:?}",
+      hits
+    );
+  }
+
+  #[test]
+  fn issue_lava_burning_player_takes_fire_damage_out_of_lava() {
+    // [L2057], clean-room spec section 5: the counter falls by one each
+    // tick, and a point is taken where it reaches a multiple of 20. So a
+    // counter of 300 first reaches 280, after 20 ticks. (The old test
+    // expected a point at once, which section 7 (H4) rules out.)
+    let mut w = issue_lava_world();
+    let mut p = Player::new(
+      Vec3::new(2.5, 1.0, 2.5),
+      GameMode::Survival,
+      Content::get(),
+    );
+    p.body.fire_ticks = 300;
+    let idle = PlayerInput::default();
+    for _ in 0..19 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    assert_eq!(p.health, 20.0, "no point before the counter reaches 280");
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert_eq!(p.health, 19.0, "the first point lands at counter 280");
+    assert_eq!(p.body.fire_ticks, 280, "the counter drops by one a tick");
+    for _ in 0..19 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    assert_eq!(p.health, 19.0, "no point between the multiples of 20");
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert_eq!(p.health, 18.0, "the next point lands at counter 260");
+    assert_eq!(p.body.fire_ticks, 260);
+  }
+
+  // Hunger depletion (R470). A new player has 5 saturation [L3979], and
+  // each drain step takes 4 exhaustion and removes one point of
+  // saturation, or of hunger once saturation is 0 [L3984]. Sprinting
+  // adds 0.1 exhaustion a metre [L3992]. Walking adds 0 [L3990], but
+  // R360 item 4 (APPROX, R363) gives 0.01 a metre.
+
+  /// A stone floor at y 0, one chunk wide and `chunks` long along +z
+  /// (R470). The cells lie at x 0 to 15 and z 0 up to 16 times `chunks`.
+  fn issue_hunger_floor(chunks: i32) -> World {
+    let c = Content::get();
+    let mut w = World::new(0, Rng::new(0), c);
+    for k in 0..chunks {
+      w.insert_chunk(Chunk::new(
+        ChunkPos::new(0, k),
+        DimensionHeights::OVERWORLD,
+      ));
+    }
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    for x in 0..16 {
+      for z in 0..(16 * chunks) {
+        issue_lava_set(&mut w, BlockPos::new(x, 0, z), stone);
+      }
+    }
+    w
+  }
+
+  /// A survival player standing on the floor of `issue_hunger_floor`
+  /// (R470).
+  fn issue_hunger_player() -> Player {
+    Player::new(Vec3::new(8.5, 1.0, 8.5), GameMode::Survival, Content::get())
+  }
+
+  /// Runs forward input at yaw 0, which walks along +z, through
+  /// `Player::tick` until the body has moved `metres` in z (R470). A
+  /// sprint is held when `sprint` is set. Returns the ticks run.
+  fn issue_hunger_walk(
+    p: &mut Player,
+    w: &mut World,
+    metres: f64,
+    sprint: bool,
+  ) -> u32 {
+    let input = PlayerInput {
+      forward: 1.0,
+      sprint,
+      ..PlayerInput::default()
+    };
+    let start = p.body.pos.z;
+    let mut ticks = 0;
+    while p.body.pos.z - start < metres {
+      issue_lava_tick(p, w, &input);
+      ticks += 1;
+      assert!(
+        ticks < 200_000,
+        "the walk stalled at z {} after {ticks} ticks",
+        p.body.pos.z
+      );
+    }
+    ticks
+  }
+
+  #[test]
+  fn issue_hunger_depletion_sprint_lowers_hunger() {
+    // 300 m of sprint adds 30 exhaustion [L3992]. That is 7 drain
+    // steps [L3984]: the 5 saturation empties, then 2 hunger go.
+    let mut w = issue_hunger_floor(40);
+    let mut p = issue_hunger_player();
+    let ticks = issue_hunger_walk(&mut p, &mut w, 300.0, true);
+    assert!(
+      p.food.level < 20,
+      "300 m of sprint left hunger at {} after {ticks} ticks",
+      p.food.level
+    );
+  }
+
+  #[test]
+  fn issue_hunger_depletion_walk_lowers_saturation() {
+    // R360 item 4 (APPROX, R363): 500 m of walking adds 5 exhaustion,
+    // one drain step of 4 [L3984], so saturation falls below 5 while the
+    // hunger points stay until the saturation is spent.
+    let mut w = issue_hunger_floor(40);
+    let mut p = issue_hunger_player();
+    let ticks = issue_hunger_walk(&mut p, &mut w, 500.0, false);
+    assert!(
+      p.food.saturation < 5.0,
+      "500 m of walk left saturation at {} after {ticks} ticks",
+      p.food.saturation
+    );
+  }
+
+  // Creative mode takes no damage and no hunger (R471). The invulnerable
+  // ability refuses every type but the void and the kill command
+  // (L3972, L4655), and creative players have it (L4170). The hunger
+  // rule is APPROX (R471): the spec gives hunger to survival (L4174).
+
+  /// A player on the dry stone floor of `issue_lava_world`, away from the
+  /// pool (R471).
+  fn issue_dry_player(mode: GameMode) -> Player {
+    Player::new(Vec3::new(2.5, 1.0, 2.5), mode, Content::get())
+  }
+
+  /// The hunger a player of `mode` has after breaking one shulker box
+  /// (R471).
+  fn issue_break_exhaustion(mode: GameMode) -> f32 {
+    let content = Content::get();
+    let mut w = r363_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = content.blocks.default_state(BlockKind::ShulkerBox);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the box lies in a loaded chunk");
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let mut p = player(mode);
+    let mut events = Vec::new();
+    p.break_block(pos, true, &mut ctx, &mut events);
+    assert_eq!(events.len(), 1, "the break is announced");
+    p.food.exhaustion
+  }
+
+  #[test]
+  fn issue_creative_takes_no_fall_damage() {
+    // [L4040] and [L3972]: creative players take no fall damage, and the
+    // fall type is refused by the invulnerable check. A survival player
+    // landing from 20 blocks takes the fall (L4039).
+    let c = Content::get();
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    let landing = TravelOutcome {
+      landed: Some(20.0),
+      landed_on: Some(stone),
+      moved: Vec3::ZERO,
+    };
+    let mut p = player(GameMode::Creative);
+    p.apply_fall(&landing, &mut w, &mut rng);
+    assert_eq!(p.health, 20.0, "creative takes no fall damage");
+    let src = DamageSource::new(DamageType::Fall);
+    let out = p.hurt(&src, 10.0, &mut w, &mut rng);
+    assert_eq!(out.dealt, 0.0, "the fall type is refused");
+    assert_eq!(p.last_hurt, None, "no fall reached the victim");
+    let mut s = player(GameMode::Survival);
+    s.apply_fall(&landing, &mut w, &mut rng);
+    assert!(s.health < 20.0, "survival takes the fall");
+  }
+
+  #[test]
+  fn issue_creative_takes_no_lava_damage() {
+    // [L1909] and [L3972]: the lava hit is refused for a creative player,
+    // so no hit is ever recorded as the last hurt.
+    let mut w = issue_lava_world();
+    let mut p = issue_lava_pool_player(GameMode::Creative);
+    let idle = PlayerInput::default();
+    for _ in 0..20 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    assert!(p.body.in_lava, "the player stood in the lava");
+    assert_eq!(p.health, 20.0, "creative takes no lava damage");
+    assert_eq!(p.last_hurt, None, "no lava hit reached the victim");
+  }
+
+  #[test]
+  fn issue_creative_takes_no_fire_damage() {
+    // [L2057] and [L3972]: a burning body loses a point each 20 ticks,
+    // and the fire types are refused for creative. The counter still runs
+    // down, so the burn happens without the damage.
+    let mut w = issue_lava_world();
+    let idle = PlayerInput::default();
+    let mut p = issue_dry_player(GameMode::Creative);
+    p.body.fire_ticks = 60;
+    let src = DamageSource::new(DamageType::InFire);
+    let out = p.hurt(&src, 10.0, &mut w, &mut Rng::new(0));
+    assert_eq!(out.dealt, 0.0, "fire is refused");
+    for _ in 0..60 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    assert_eq!(p.health, 20.0, "the burn does no damage");
+    assert_eq!(p.body.fire_ticks, 0, "the burn still ran down");
+    let mut s = issue_dry_player(GameMode::Survival);
+    s.body.fire_ticks = 60;
+    for _ in 0..60 {
+      issue_lava_tick(&mut s, &mut w, &idle);
+    }
+    assert!(s.health < 20.0, "survival burns");
+  }
+
+  #[test]
+  fn issue_creative_takes_no_melee_damage() {
+    // [L4655] and [L3972]: a mob's melee hit is refused before armor, the
+    // hurt window and knockback, so the velocity does not change.
+    let mut w = r363_world();
+    let src =
+      DamageSource::new(DamageType::MobAttack).by(EntityId(3), false);
+    let mut p = player(GameMode::Creative);
+    let before = p.body.velocity;
+    let out = p.hurt(&src, 6.0, &mut w, &mut Rng::new(0));
+    assert_eq!(out.dealt, 0.0, "creative takes no melee damage");
+    assert_eq!(p.health, 20.0, "the health is whole");
+    assert_eq!(p.body.velocity, before, "no knockback");
+    assert_eq!(p.last_hurt, None, "no melee hit reached the victim");
+    let mut s = player(GameMode::Survival);
+    s.hurt(&src, 6.0, &mut w, &mut Rng::new(0));
+    assert!(s.health < 20.0, "survival takes the melee hit");
+  }
+
+  #[test]
+  fn issue_creative_takes_no_starvation_damage() {
+    // [L4008]: at hunger 0 a starving player loses a point every 80
+    // ticks. A creative player has no hunger, so its food is not ticked
+    // and it never starves (APPROX, R471).
+    let mut w = issue_hunger_floor(1);
+    let idle = PlayerInput::default();
+    let mut c = issue_dry_player(GameMode::Creative);
+    c.food.level = 0;
+    for _ in 0..200 {
+      issue_lava_tick(&mut c, &mut w, &idle);
+    }
+    assert_eq!(c.health, 20.0, "creative never starves");
+    assert_eq!(c.food.level, 0, "creative food is left as it is");
+    let mut s = issue_dry_player(GameMode::Survival);
+    s.food.level = 0;
+    for _ in 0..200 {
+      issue_lava_tick(&mut s, &mut w, &idle);
+    }
+    assert!(s.health < 20.0, "survival starves at hunger 0");
+  }
+
+  #[test]
+  fn issue_creative_takes_no_poison_damage() {
+    // [L4931] and [L3972]: Poison's magic damage is refused for creative,
+    // so the creative player keeps full health through 200 ticks.
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let mut c = player(GameMode::Creative);
+    c.effects.add(timed_effect(StatusEffect::Poison, 0, 200));
+    for _ in 0..200 {
+      c.apply_effects(&mut w, &mut rng);
+    }
+    assert_eq!(c.health, 20.0, "creative takes no poison damage");
+    let mut s = player(GameMode::Survival);
+    s.effects.add(timed_effect(StatusEffect::Poison, 0, 200));
+    for _ in 0..200 {
+      s.apply_effects(&mut w, &mut rng);
+    }
+    assert!(s.health < 20.0, "survival is poisoned");
+  }
+
+  #[test]
+  fn four_creatures_a_withering_takes_five_points_in_200_ticks() {
+    // Four-creatures spec 8.3: 1 point every 2 seconds, 5 in all.
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let mut s = player(GameMode::Survival);
+    s.wither();
+    assert!(s.is_withered(), "a blow withers the player");
+    for _ in 0..200 {
+      s.damage_window.tick();
+      s.apply_effects(&mut w, &mut rng);
+    }
+    assert_eq!(s.health, 15.0, "five points in all");
+    assert!(!s.is_withered(), "the withering ends after 10 seconds");
+  }
+
+  #[test]
+  fn four_creatures_a_withering_can_kill_where_poison_stops() {
+    // Four-creatures spec 8.3 (V): withering takes the last point too.
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let mut s = player(GameMode::Survival);
+    s.health = 3.0;
+    s.wither();
+    for _ in 0..200 {
+      s.damage_window.tick();
+      s.apply_effects(&mut w, &mut rng);
+    }
+    assert!(s.dead, "three points of withering kill a 3-point player");
+    assert_eq!(s.health, 0.0);
+  }
+
+  #[test]
+  fn four_creatures_a_dead_player_is_not_withered() {
+    let mut s = player(GameMode::Survival);
+    s.dead = true;
+    s.wither();
+    assert!(!s.is_withered());
+  }
+
+  #[test]
+  fn issue_creative_survival_still_takes_damage() {
+    // [L3972] and [L4655]: only the creative and spectator players are
+    // refused. A survival player takes the fall, melee and lava types.
+    // Each hit uses a fresh player, since the hurt window (L4666) would
+    // hold back a second hit.
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let kinds = [DamageType::Fall, DamageType::MobAttack, DamageType::Lava];
+    for kind in kinds {
+      let mut s = player(GameMode::Survival);
+      s.hurt(&DamageSource::new(kind), 4.0, &mut w, &mut rng);
+      assert!(s.health < 20.0, "survival takes every one of the types");
+    }
+  }
+
+  #[test]
+  fn issue_creative_never_dies_from_any_type_but_the_exceptions() {
+    // [L3972] and [L4655]: a creative player takes no damage from any
+    // type that does not bypass invulnerability, so at half a heart it
+    // never dies. The void and the kill command bypass it (L4580 and
+    // L4581), so they still hurt and kill it. Each type hits a fresh
+    // player, since the hurt window (L4666) would hold back a second hit.
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    for kind in DamageType::ALL {
+      let mut c = player(GameMode::Creative);
+      c.health = 0.5;
+      let out = c.hurt(&DamageSource::new(kind), 20.0, &mut w, &mut rng);
+      if kind.bypasses_invulnerability() {
+        assert!(out.dealt > 0.0, "{kind:?} still hurts creative");
+        assert!(c.dead, "{kind:?} still kills creative");
+      } else {
+        assert_eq!(out.dealt, 0.0, "creative takes no {kind:?} damage");
+        assert_eq!(c.health, 0.5, "creative health after {kind:?}");
+        assert!(!c.dead, "creative does not die from {kind:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn issue_creative_walk_and_sprint_add_no_hunger() {
+    // [L3990] and [L3992]: walking and sprinting add exhaustion in
+    // survival. A creative player adds none (APPROX, R471): 100 m of
+    // walking and 100 m of sprinting leave hunger, saturation and
+    // exhaustion as they were.
+    let mut w = issue_hunger_floor(40);
+    let mut c = issue_dry_player(GameMode::Creative);
+    issue_hunger_walk(&mut c, &mut w, 100.0, false);
+    issue_hunger_walk(&mut c, &mut w, 100.0, true);
+    assert_eq!(c.food.level, 20, "creative hunger");
+    assert_eq!(c.food.saturation, 5.0, "creative saturation");
+    assert_eq!(c.food.exhaustion, 0.0, "creative exhaustion");
+    let mut s = issue_dry_player(GameMode::Survival);
+    issue_hunger_walk(&mut s, &mut w, 100.0, true);
+    assert!(s.food.saturation < 5.0, "survival sprint costs saturation");
+  }
+
+  #[test]
+  fn issue_creative_jump_adds_no_hunger() {
+    // [L3996]: a jump adds 0.05 exhaustion in survival. A creative jump
+    // adds none (APPROX, R471). The survival jump on the same input shows
+    // that the jump ran.
+    let mut w = r363_world();
+    let jump = PlayerInput {
+      jump: true,
+      ..PlayerInput::default()
+    };
+    let mut c = player(GameMode::Creative);
+    c.body.on_ground = true;
+    c.apply_movement(&jump, &mut w);
+    assert_eq!(c.food.exhaustion, 0.0, "a creative jump adds no hunger");
+    let mut s = player(GameMode::Survival);
+    s.body.on_ground = true;
+    s.apply_movement(&jump, &mut w);
+    assert!((s.food.exhaustion - 0.05).abs() < 1e-4, "a survival jump");
+  }
+
+  #[test]
+  fn issue_creative_block_break_adds_no_hunger() {
+    // [L3998]: a block break adds 0.005 exhaustion in survival. A creative
+    // break adds none (APPROX, R471).
+    assert_eq!(issue_break_exhaustion(GameMode::Creative), 0.0);
+    let survival = issue_break_exhaustion(GameMode::Survival);
+    assert!(
+      (survival - 0.005).abs() < 1e-6,
+      "survival breaks cost 0.005"
+    );
+  }
+
+  /// One tick of mining at `pos` from its top face, with the attack
+  /// button held (Spec 4.1.1). Returns the events of that tick.
+  fn issue_mine_once(
+    p: &mut Player,
+    w: &mut World,
+    pos: BlockPos,
+  ) -> Vec<PlayerEvent> {
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 1.0, 0.5),
+    };
+    let input = PlayerInput {
+      mine: true,
+      ..PlayerInput::default()
+    };
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let mut events = Vec::new();
+    p.apply_mining(&input, Some(hit), &mut ctx, &mut events);
+    events
+  }
+
+  /// A world holding one stone block at `pos` (Spec 4.4.1).
+  fn issue_mine_world(pos: BlockPos) -> (World, BlockStateId) {
+    let content = Content::get();
+    let mut w = r363_world();
+    let stone =
+      content.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    w.set_block(pos, stone, SetBlockFlags::RAW)
+      .expect("the stone lies in a loaded chunk");
+    (w, stone)
+  }
+
+  /// Holds the attack button on the stone at `pos` until it breaks.
+  fn r512_mine_out(p: &mut Player, w: &mut World, pos: BlockPos) {
+    for _ in 0..400 {
+      if !issue_mine_once(p, w, pos).is_empty() {
+        return;
+      }
+    }
+    panic!("the stone did not break within 400 ticks");
+  }
+
+  /// A survival player on the ground holding one `kind`.
+  fn r512_miner(kind: ItemKind, mode: GameMode) -> Player {
+    let content = Content::get();
+    let mut p = player(mode);
+    p.body.on_ground = true;
+    *p.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::new(content.items.id(kind), 1, content));
+    p
+  }
+
+  /// The durability damage of the main-hand item; None for an empty
+  /// hand.
+  fn r512_damage(p: &Player) -> Option<u16> {
+    p.inventory.hand(Hand::Main).map(|s| s.damage)
+  }
+
+  #[test]
+  fn r512_a_block_break_wears_a_tool_by_one() {
+    // [L2429]: each block break costs a pickaxe, axe, shovel or hoe 1
+    // durability, whether or not the tool suits the block.
+    let pos = BlockPos::new(0, 10, 0);
+    for kind in [ToolKind::Pickaxe, ToolKind::Axe, ToolKind::Hoe] {
+      let (mut w, _) = issue_mine_world(pos);
+      let tool = ItemKind::Tool(kind, ToolMaterial::Iron);
+      let mut p = r512_miner(tool, GameMode::Survival);
+      assert_eq!(r512_damage(&p), Some(0), "a new tool has no wear");
+      r512_mine_out(&mut p, &mut w, pos);
+      assert_eq!(r512_damage(&p), Some(1), "{kind:?} wears by 1");
+    }
+  }
+
+  #[test]
+  fn r512_a_block_break_wears_a_sword_by_two() {
+    // [L2429] and [L2471]: mining costs a sword 2 durability per block.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, _) = issue_mine_world(pos);
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let mut p = r512_miner(sword, GameMode::Survival);
+    r512_mine_out(&mut p, &mut w, pos);
+    assert_eq!(r512_damage(&p), Some(2));
+  }
+
+  #[test]
+  fn r512_a_block_break_wears_shears_by_one() {
+    // [L2446]: shears lose 1 durability per block.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, _) = issue_mine_world(pos);
+    let mut p = r512_miner(ItemKind::Shears, GameMode::Survival);
+    r512_mine_out(&mut p, &mut w, pos);
+    assert_eq!(r512_damage(&p), Some(1));
+  }
+
+  #[test]
+  fn r512_a_tool_on_its_last_point_breaks_with_the_block() {
+    // [L2403]: a wooden tool has 59 durability. On the break that
+    // brings its damage to 59 it is gone, and the block still breaks.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, stone) = issue_mine_world(pos);
+    let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Wood);
+    let mut p = r512_miner(pick, GameMode::Survival);
+    p.inventory
+      .hand_mut(Hand::Main)
+      .as_mut()
+      .expect("the pickaxe is held")
+      .damage = 58;
+    r512_mine_out(&mut p, &mut w, pos);
+    assert_eq!(r512_damage(&p), None, "the worn out pickaxe is gone");
+    assert_ne!(w.block(pos), Some(stone), "the stone broke");
+  }
+
+  #[test]
+  fn r512_a_bare_hand_and_a_plain_item_wear_nothing() {
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, _) = issue_mine_world(pos);
+    let mut p = player(GameMode::Survival);
+    p.body.on_ground = true;
+    r512_mine_out(&mut p, &mut w, pos);
+    assert_eq!(r512_damage(&p), None, "the hand stays empty");
+    let (mut w, _) = issue_mine_world(pos);
+    let mut p = r512_miner(ItemKind::Stick, GameMode::Survival);
+    r512_mine_out(&mut p, &mut w, pos);
+    assert_eq!(r512_damage(&p), Some(0), "a stick has no durability");
+  }
+
+  #[test]
+  fn r517_a_tap_starts_a_break_and_breaks_only_what_is_instant() {
+    // The press is seen by one tick even when the button is up again
+    // before that tick runs. A creative tap breaks the block [L4175];
+    // a survival tap on stone starts a break, and the start tick adds
+    // no progress (the block breaking spec, section 7 rule 1).
+    let pos = BlockPos::new(0, 10, 0);
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 1.0, 0.5),
+    };
+    let tap = PlayerInput {
+      attack: true,
+      mine: false,
+      ..PlayerInput::default()
+    };
+    for (mode, breaks) in
+      [(GameMode::Creative, true), (GameMode::Survival, false)]
+    {
+      let (mut w, stone) = issue_mine_world(pos);
+      let mut p = player(mode);
+      p.body.on_ground = true;
+      let mut blocks = BlockEntities::new();
+      let mut rng = Rng::new(0);
+      let mut ctx = PlayerTickContext {
+        world: &mut w,
+        block_entities: &mut blocks,
+        target: None,
+        entity_boxes: &[],
+        rng: &mut rng,
+        enchant_seed: 0,
+      };
+      let mut events = Vec::new();
+      p.apply_mining(&tap, Some(hit), &mut ctx, &mut events);
+      assert_eq!(!events.is_empty(), breaks, "{mode:?} tap");
+      assert_eq!(w.block(pos) != Some(stone), breaks, "{mode:?} block");
+      let ticks = p.mining.map(|m| m.ticks);
+      let expected = if breaks { None } else { Some(0) };
+      assert_eq!(ticks, expected, "{mode:?} progress");
+      // The next tick, with the button up, drops the progress.
+      let mut ctx = PlayerTickContext {
+        world: &mut w,
+        block_entities: &mut blocks,
+        target: None,
+        entity_boxes: &[],
+        rng: &mut rng,
+        enchant_seed: 0,
+      };
+      let idle = PlayerInput::default();
+      p.apply_mining(&idle, Some(hit), &mut ctx, &mut events);
+      assert!(p.mining.is_none(), "{mode:?}: a release drops progress");
+    }
+  }
+
+  /// One tick of held mining at `pos`. The break delay runs down first,
+  /// as `Player::tick` does it.
+  fn r517_hold(
+    p: &mut Player,
+    w: &mut World,
+    pos: BlockPos,
+  ) -> Vec<PlayerEvent> {
+    p.break_delay = p.break_delay.saturating_sub(1);
+    issue_mine_once(p, w, pos)
+  }
+
+  /// Holds the button on `pos` for `ticks` ticks and returns the ticks
+  /// (counted from 1) on which a block broke. A broken block is put
+  /// back as `state` at once, so the next break has a target.
+  fn r517_break_ticks(
+    p: &mut Player,
+    w: &mut World,
+    pos: BlockPos,
+    state: BlockStateId,
+    ticks: u32,
+  ) -> Vec<u32> {
+    let mut broke = Vec::new();
+    for tick in 1..=ticks {
+      if !r517_hold(p, w, pos).is_empty() {
+        broke.push(tick);
+        w.set_block(pos, state, SetBlockFlags::RAW)
+          .expect("the cell lies in a loaded chunk");
+      }
+    }
+    broke
+  }
+
+  /// The default state of `kind`.
+  fn r517_state(kind: BlockKind) -> BlockStateId {
+    Content::get().blocks.default_state(kind)
+  }
+
+  #[test]
+  fn r517_the_start_tick_adds_no_progress() {
+    // The block breaking spec, section 7 rule 1 and vector "stone,
+    // wooden pickaxe": 23 ticks of progress after the start tick.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, stone) = issue_mine_world(pos);
+    let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Wood);
+    let mut p = r512_miner(pick, GameMode::Survival);
+    assert!(r517_hold(&mut p, &mut w, pos).is_empty());
+    let started = p.mining.expect("the break has started");
+    assert_eq!((started.ticks, started.progress), (0, 0.0));
+    let broke = r517_break_ticks(&mut p, &mut w, pos, stone, 23);
+    assert_eq!(broke, vec![23], "23 ticks after the start tick");
+  }
+
+  #[test]
+  fn r517_a_break_is_followed_by_six_ticks_of_delay() {
+    // Test T3 of the block breaking spec: a plain diamond pickaxe on
+    // stone takes 6 ticks a block plus 6 ticks between blocks. The
+    // first block breaks 6 ticks after the start tick.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, stone) = issue_mine_world(pos);
+    let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Diamond);
+    let mut p = r512_miner(pick, GameMode::Survival);
+    let broke = r517_break_ticks(&mut p, &mut w, pos, stone, 50);
+    assert_eq!(broke, vec![7, 19, 31, 43]);
+  }
+
+  #[test]
+  fn r517_instant_blocks_break_one_per_tick() {
+    // Section 8.4: an instant break arms no delay. Shears on leaves
+    // (hardness 0.2, speed 15) are instant.
+    use haiku_content::LeafType;
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, _) = issue_mine_world(pos);
+    let leaves = r517_state(BlockKind::Leaves(LeafType::Oak));
+    w.set_block(pos, leaves, SetBlockFlags::RAW)
+      .expect("the cell lies in a loaded chunk");
+    let mut p = r512_miner(ItemKind::Shears, GameMode::Survival);
+    let broke = r517_break_ticks(&mut p, &mut w, pos, leaves, 5);
+    assert_eq!(broke, vec![1, 2, 3, 4, 5]);
+    assert_eq!(p.break_delay, 0, "an instant break arms no delay");
+    // Section 7 rule 6: an instant break of a block harder than 0 wears
+    // the tool as any other break.
+    assert_eq!(r512_damage(&p), Some(5), "one point a block");
+  }
+
+  #[test]
+  fn r517_an_instant_block_waits_for_a_running_delay() {
+    // Section 7 rule 4 and 8.4: a delay armed by an ordinary break runs
+    // out first; after it instant blocks go one per tick.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, _) = issue_mine_world(pos);
+    let tnt = r517_state(BlockKind::Tnt);
+    let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Diamond);
+    let mut p = r512_miner(pick, GameMode::Survival);
+    // The stone breaks on tick 7 and is replaced by TNT (hardness 0).
+    let broke = r517_break_ticks(&mut p, &mut w, pos, tnt, 15);
+    assert_eq!(broke, vec![7, 13, 14, 15]);
+    // Section 7 rule 6: the stone cost 1 durability, the TNT none.
+    assert_eq!(r512_damage(&p), Some(1));
+  }
+
+  #[test]
+  fn r517_a_block_of_hardness_zero_wears_no_tool() {
+    // Test T4 of the block breaking spec.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, _) = issue_mine_world(pos);
+    let tnt = r517_state(BlockKind::Tnt);
+    w.set_block(pos, tnt, SetBlockFlags::RAW)
+      .expect("the cell lies in a loaded chunk");
+    for kind in [
+      ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Iron),
+      ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron),
+      ItemKind::Shears,
+    ] {
+      let mut p = r512_miner(kind, GameMode::Survival);
+      let broke = r517_break_ticks(&mut p, &mut w, pos, tnt, 3);
+      assert_eq!(broke, vec![1, 2, 3], "{kind:?}: hardness 0 is instant");
+      assert_eq!(r512_damage(&p), Some(0), "{kind:?} does not wear");
+    }
+  }
+
+  #[test]
+  fn r517_a_changed_item_drops_the_progress() {
+    // Section 7 rule 3: another item, or another set of enchantments,
+    // starts the break over; the same kind of item keeps it.
+    let pos = BlockPos::new(0, 10, 0);
+    let content = Content::get();
+    let wooden = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Wood);
+    let stack = |kind: ItemKind| {
+      ItemStack::new(content.items.id(kind), 1, content)
+    };
+    let progress_after = |change: &dyn Fn(&mut Player)| -> u32 {
+      let (mut w, _) = issue_mine_world(pos);
+      let mut p = r512_miner(wooden, GameMode::Survival);
+      for _ in 0..5 {
+        assert!(r517_hold(&mut p, &mut w, pos).is_empty());
+      }
+      assert_eq!(p.mining.map(|m| m.ticks), Some(4));
+      change(&mut p);
+      assert!(r517_hold(&mut p, &mut w, pos).is_empty());
+      p.mining.expect("a break is in progress").ticks
+    };
+    let stone = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Stone);
+    let other = progress_after(&|p| {
+      *p.inventory.hand_mut(Hand::Main) = Some(stack(stone));
+    });
+    assert_eq!(other, 0, "another item starts over");
+    let enchanted = progress_after(&|p| {
+      let mut fast = stack(wooden);
+      fast.enchants.push((Enchantment::Efficiency, 1));
+      *p.inventory.hand_mut(Hand::Main) = Some(fast);
+    });
+    assert_eq!(enchanted, 0, "another enchantment set starts over");
+    let empty = progress_after(&|p| {
+      *p.inventory.hand_mut(Hand::Main) = None;
+    });
+    assert_eq!(empty, 0, "an emptied hand starts over");
+    let twin = progress_after(&|p| {
+      *p.inventory.hand_mut(Hand::Main) = Some(stack(wooden));
+    });
+    assert_eq!(twin, 5, "the same kind of item keeps the progress");
+  }
+
+  #[test]
+  fn r520_a_cobweb_gives_itself_to_shears_and_string_to_a_sword() {
+    // The owner's rule (2026-12-03), through the player's own break:
+    // shears drop the cobweb, a sword drops string, and a break with
+    // anything else, or by hand, drops nothing.
+    let content = Content::get();
+    let pos = BlockPos::new(0, 10, 0);
+    let web = r517_state(BlockKind::Cobweb);
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Iron);
+    let cases: [(Option<ItemKind>, Option<ItemKind>); 4] = [
+      (Some(ItemKind::Shears), Some(ItemKind::Block(BlockKind::Cobweb))),
+      (Some(sword), Some(ItemKind::String)),
+      (Some(pick), None),
+      (None, None),
+    ];
+    for (held, want) in cases {
+      let (mut w, _) = issue_mine_world(pos);
+      w.set_block(pos, web, SetBlockFlags::RAW)
+        .expect("the cell lies in a loaded chunk");
+      let mut p = player(GameMode::Survival);
+      p.body.on_ground = true;
+      *p.inventory.hand_mut(Hand::Main) =
+        held.map(|k| ItemStack::new(content.items.id(k), 1, content));
+      let mut events = Vec::new();
+      for _ in 0..500 {
+        events = issue_mine_once(&mut p, &mut w, pos);
+        if !events.is_empty() {
+          break;
+        }
+      }
+      let Some(PlayerEvent::BlockBroken { drops, .. }) = events.first()
+      else {
+        panic!("the cobweb did not break with {held:?}");
+      };
+      let got: Vec<_> = drops.iter().map(|s| (s.item, s.count)).collect();
+      let want: Vec<_> = want
+        .into_iter()
+        .map(|k| (content.items.id(k), 1))
+        .collect();
+      assert_eq!(got, want, "held {held:?}");
+    }
+  }
+
+  #[test]
+  fn r517_creative_breaks_one_block_in_six_ticks_while_held() {
+    // Section 8.9: a creative player breaks a block on the first tick,
+    // and a held button breaks at most one block every 6 ticks.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, stone) = issue_mine_world(pos);
+    let mut p = player(GameMode::Creative);
+    let broke = r517_break_ticks(&mut p, &mut w, pos, stone, 14);
+    assert_eq!(broke, vec![1, 7, 13]);
+  }
+
+  #[test]
+  fn r512_creative_breaks_wear_nothing() {
+    // APPROX: Creative has infinite materials [L4171], so its breaks
+    // cost the tool nothing.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, _) = issue_mine_world(pos);
+    let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Iron);
+    let mut p = r512_miner(pick, GameMode::Creative);
+    r512_mine_out(&mut p, &mut w, pos);
+    assert_eq!(r512_damage(&p), Some(0));
+  }
+
+  #[test]
+  fn issue_creative_mining_breaks_at_once() {
+    // [L4169] and [L4175]: a creative player breaks a block in one tick.
+    // Creative players drop no item loot, so the break carries no drops.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, _) = issue_mine_world(pos);
+    let mut p = player(GameMode::Creative);
+    let events = issue_mine_once(&mut p, &mut w, pos);
+    assert_eq!(events.len(), 1, "the break is announced once");
+    match &events[0] {
+      PlayerEvent::BlockBroken { drops, .. } => {
+        assert!(drops.is_empty(), "creative breaks drop nothing");
+      }
+      other => panic!("expected a block break, got {other:?}"),
+    }
+    assert!(p.mining.is_none(), "no mining is left over");
+    assert_eq!(w.block(pos), Some(BlockStateId::AIR), "the stone is gone");
+  }
+
+  #[test]
+  fn issue_survival_mining_is_not_instant() {
+    // The instant break is creative only: a bare-hand survival player
+    // needs many ticks for stone (L4164 table, L1443).
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, stone) = issue_mine_world(pos);
+    let mut p = player(GameMode::Survival);
+    let events = issue_mine_once(&mut p, &mut w, pos);
+    assert!(events.is_empty(), "one tick does not break stone by hand");
+    assert!(p.mining.is_some(), "mining has started");
+    assert_eq!(w.block(pos), Some(stone), "the stone stands");
+  }
+
+  #[test]
+  fn issue_creative_sword_cannot_break_blocks() {
+    // [L2429] and [L2485]: a sword cannot break blocks in Creative mode,
+    // so the instant break does not apply to it.
+    let pos = BlockPos::new(0, 10, 0);
+    let (mut w, stone) = issue_mine_world(pos);
+    let content = Content::get();
+    let sword = content
+      .items
+      .id(ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron));
+    let mut p = player(GameMode::Creative);
+    *p.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::new(sword, 1, content));
+    let events = issue_mine_once(&mut p, &mut w, pos);
+    assert!(events.is_empty(), "a sword breaks nothing in creative");
+    assert!(p.mining.is_none(), "no mining starts");
+    assert_eq!(w.block(pos), Some(stone), "the stone stands");
+  }
+
+  #[test]
+  fn issue_creative_attack_adds_no_hunger() {
+    // [L4708] and [L3999]: a landed swing adds 0.1 exhaustion in survival.
+    // A creative swing that lands adds none (APPROX, R471).
+    let attack = PlayerInput {
+      attack: true,
+      ..PlayerInput::default()
+    };
+    let mut rng = Rng::new(0);
+    let mut c = player(GameMode::Creative);
+    let mut events = Vec::new();
+    c.apply_attack(&attack, Some(target()), &mut rng, &mut events);
+    assert_eq!(events.len(), 1, "the swing lands");
+    assert_eq!(c.food.exhaustion, 0.0, "a creative swing adds no hunger");
+    let mut s = player(GameMode::Survival);
+    let mut events = Vec::new();
+    s.apply_attack(&attack, Some(target()), &mut rng, &mut events);
+    assert!((s.food.exhaustion - 0.1).abs() < 1e-4, "a survival swing");
+  }
+
+  #[test]
+  fn issue_creative_effect_pulse_adds_no_hunger() {
+    // [L4002]: the Hunger effect adds 0.005 exhaustion a tick a level. A
+    // creative player takes none of it (APPROX, R471).
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let mut c = player(GameMode::Creative);
+    c.effects.add(timed_effect(StatusEffect::Hunger, 0, 100));
+    for _ in 0..10 {
+      c.apply_effects(&mut w, &mut rng);
+    }
+    assert_eq!(c.food.exhaustion, 0.0, "creative takes no effect hunger");
+    let mut s = player(GameMode::Survival);
+    s.effects.add(timed_effect(StatusEffect::Hunger, 0, 100));
+    for _ in 0..10 {
+      s.apply_effects(&mut w, &mut rng);
+    }
+    assert!(s.food.exhaustion > 0.0, "survival takes effect hunger");
+  }
+
+  #[test]
+  fn issue_creative_food_tick_neither_drains_nor_heals() {
+    // [L3984] drains exhaustion, and [L2635] heals at food 20 with
+    // saturation above zero. A creative player's food is left as it is
+    // (APPROX, R471): 200 ticks change nothing. Survival in the same
+    // state heals and drains.
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let mut c = player(GameMode::Creative);
+    c.health = 15.0;
+    c.food.exhaustion = 10.0;
+    for _ in 0..200 {
+      c.apply_food(&mut w, &mut rng);
+    }
+    assert_eq!(c.health, 15.0, "creative is not healed");
+    assert_eq!(c.food.exhaustion, 10.0, "creative is not drained");
+    assert_eq!(c.food.level, 20, "creative hunger");
+    assert_eq!(c.food.saturation, 5.0, "creative saturation");
+    let mut s = player(GameMode::Survival);
+    s.health = 15.0;
+    s.food.exhaustion = 10.0;
+    for _ in 0..200 {
+      s.apply_food(&mut w, &mut rng);
+    }
+    assert!(s.health > 15.0, "survival heals at saturated hunger");
+    assert!(s.food.exhaustion < 10.0, "survival drains exhaustion");
+  }
+
+  #[test]
+  fn issue_creative_sprint_ignores_hunger() {
+    // [L4012]: a sprint needs hunger above 6. A creative player may sprint
+    // at any hunger (APPROX, R471); a survival player may not.
+    let sprint = PlayerInput {
+      sprint: true,
+      ..PlayerInput::default()
+    };
+    let mut c = player(GameMode::Creative);
+    c.food.level = 3;
+    c.apply_stance(&sprint);
+    assert!(c.sprinting, "creative sprints at hunger 3");
+    let mut s = player(GameMode::Survival);
+    s.food.level = 3;
+    s.apply_stance(&sprint);
+    assert!(!s.sprinting, "survival cannot sprint at hunger 3");
+  }
+
+  // Heat (clean-room spec section 7, tests H1 to H12). The player stands
+  // on the dry floor of `issue_lava_world` unless a test says otherwise.
+
+  /// Sets the cell at `pos` to the default state of `kind` (heat tests).
+  fn heat_set(w: &mut World, pos: BlockPos, kind: BlockKind) {
+    let s = Content::get().blocks.default_state(kind);
+    issue_lava_set(w, pos, s);
+  }
+
+  /// Puts one armour piece of `material` in its slot, with `enchants`.
+  fn heat_wear(
+    p: &mut Player,
+    c: &Content,
+    piece: ArmorPiece,
+    material: ArmorMaterial,
+    enchants: Vec<(Enchantment, u8)>,
+  ) {
+    let index = ArmorPiece::ALL
+      .iter()
+      .position(|&a| a == piece)
+      .expect("every piece lies in ALL");
+    let kind = ItemKind::Armor(piece, material);
+    let stack = ItemStack::of(kind, 1, c).with_enchants(enchants, c);
+    let slot = PlayerInventory::ARMOR.start + index;
+    *p.inventory.slot_mut(slot) = Some(stack);
+  }
+
+  /// Runs `ticks` idle ticks and returns the index of each tick on which
+  /// the player lost health.
+  fn heat_run(p: &mut Player, w: &mut World, ticks: u32) -> Vec<u32> {
+    let idle = PlayerInput::default();
+    let mut hits = Vec::new();
+    let mut last = p.health;
+    for t in 0..ticks {
+      issue_lava_tick(p, w, &idle);
+      if p.health < last {
+        hits.push(t);
+      }
+      last = p.health;
+    }
+    hits
+  }
+
+  #[test]
+  fn heat_h1_fire_hits_one_every_ten_ticks() {
+    // H1: stand in fire for 5 seconds. Ten hits of 1 at ticks 0, 10, ...
+    // 90, and 10 points remain.
+    let mut w = issue_lava_world();
+    heat_set(&mut w, BlockPos::new(2, 1, 2), BlockKind::Fire);
+    let mut p = issue_dry_player(GameMode::Survival);
+    let hits = heat_run(&mut p, &mut w, 100);
+    let want: Vec<u32> = (0..10).map(|k| 10 * k).collect();
+    assert_eq!(hits, want);
+    assert_eq!(p.health, 10.0);
+  }
+
+  #[test]
+  fn heat_h2_soul_fire_size_two_kills_on_the_tenth_hit_at_tick_90() {
+    // H2: hits of 2 every 10 ticks, dead on the tenth at tick 90. Soul
+    // fire is not built (R81), so the size 2 hit goes through `hurt` as
+    // an InFire source.
+    let mut w = issue_lava_world();
+    let mut p = issue_dry_player(GameMode::Survival);
+    let src = DamageSource::new(DamageType::InFire);
+    let mut rng = Rng::new(0);
+    let idle = PlayerInput::default();
+    for t in 0..90 {
+      if t % 10 == 0 {
+        p.hurt(&src, 2.0, &mut w, &mut rng);
+      }
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    assert_eq!(p.health, 2.0, "nine hits of 2 so far");
+    p.hurt(&src, 2.0, &mut w, &mut rng);
+    assert!(p.dead, "the tenth hit, at tick 90, kills");
+  }
+
+  #[test]
+  fn heat_h3_lava_hits_four_and_kills_on_the_fifth_hit_at_tick_40() {
+    // H3: stand in lava. Hits of 4 every 10 ticks, dead on the fifth at
+    // tick 40.
+    let mut w = issue_lava_world();
+    let mut p = issue_lava_pool_player(GameMode::Survival);
+    let hits = heat_run(&mut p, &mut w, 41);
+    assert_eq!(hits, vec![0, 10, 20, 30, 40]);
+    assert!(p.dead, "the fifth hit kills");
+  }
+
+  #[test]
+  fn heat_h4_one_lava_tick_then_fourteen_burn_hits() {
+    // H4: touch lava for one tick, then stand on dry ground. One hit of
+    // 4, then 14 hits of 1 over just under 15 seconds, and 2 points
+    // remain. The first burn hit comes when the counter reaches 280.
+    let mut w = issue_lava_world();
+    let mut p = issue_lava_pool_player(GameMode::Survival);
+    let idle = PlayerInput::default();
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert_eq!(p.health, 16.0, "one lava hit of 4");
+    p.body.pos = Vec3::new(2.5, 1.0, 2.5);
+    let hits = heat_run(&mut p, &mut w, 300);
+    assert_eq!(hits.len(), 14, "fourteen burn hits");
+    assert_eq!(hits[0], 19, "the first at counter 280, 20 ticks on");
+    assert_eq!(p.health, 2.0, "2 points remain");
+    assert_eq!(p.body.fire_ticks, 0, "the burn is over");
+  }
+
+  #[test]
+  fn heat_h5_brushing_fire_hurts_twice_and_does_not_burn() {
+    // H5: run through one cell of fire in under a second. One or two
+    // hits of 1, and no burning afterwards.
+    let mut w = issue_lava_world();
+    let cell = BlockPos::new(2, 1, 2);
+    heat_set(&mut w, cell, BlockKind::Fire);
+    let mut p = issue_dry_player(GameMode::Survival);
+    let idle = PlayerInput::default();
+    for _ in 0..15 {
+      issue_lava_tick(&mut p, &mut w, &idle);
+    }
+    heat_set(&mut w, cell, BlockKind::Air);
+    let hits = heat_run(&mut p, &mut w, 60);
+    assert!(hits.is_empty(), "no burning after the brush");
+    assert_eq!(p.health, 18.0, "the hits at ticks 0 and 10");
+    assert_eq!(p.body.fire_ticks, 0, "the timer never started");
+  }
+
+  #[test]
+  fn heat_h6_two_seconds_of_fire_then_seven_burn_hits() {
+    // H6: stand in fire for 2 seconds, then step out. Contact hits while
+    // inside, then 7 hits of 1 over just under 8 seconds.
+    let mut w = issue_lava_world();
+    let cell = BlockPos::new(2, 1, 2);
+    heat_set(&mut w, cell, BlockKind::Fire);
+    let mut p = issue_dry_player(GameMode::Survival);
+    let inside = heat_run(&mut p, &mut w, 40);
+    assert_eq!(inside, vec![0, 10, 20, 30], "contact hits while inside");
+    heat_set(&mut w, cell, BlockKind::Air);
+    let burn = heat_run(&mut p, &mut w, 200);
+    assert_eq!(burn.len(), 7, "seven burn hits");
+    assert_eq!(p.health, 9.0, "16 less 7");
+  }
+
+  #[test]
+  fn heat_h7_water_ends_burning_on_the_tick_of_contact() {
+    // H7 with water, after lava. The water cauldron is not built (R245),
+    // so it is not run. Rain is not set up here (see H8).
+    let mut w = issue_lava_world();
+    let water = r456_fluid(BlockKind::Water, 0);
+    issue_lava_set(&mut w, BlockPos::new(2, 1, 2), water);
+    let mut p = issue_lava_pool_player(GameMode::Survival);
+    let idle = PlayerInput::default();
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert_eq!(p.body.fire_ticks, 300, "the lava lit the body");
+    p.body.pos = Vec3::new(2.5, 1.0, 2.5);
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert!(p.body.in_water, "the body touches the water");
+    assert_eq!(p.body.fire_ticks, 0, "the water ends the burning");
+    let hits = heat_run(&mut p, &mut w, 60);
+    assert!(hits.is_empty(), "no burn hit follows");
+    assert_eq!(p.health, 16.0);
+  }
+
+  #[test]
+  fn heat_h7_powder_snow_ends_burning_on_the_tick_of_contact() {
+    // H7 with powder snow, after lava.
+    let mut w = issue_lava_world();
+    heat_set(&mut w, BlockPos::new(2, 1, 2), BlockKind::PowderSnow);
+    let mut p = issue_lava_pool_player(GameMode::Survival);
+    let idle = PlayerInput::default();
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert_eq!(p.body.fire_ticks, 300, "the lava lit the body");
+    p.body.pos = Vec3::new(2.5, 1.0, 2.5);
+    issue_lava_tick(&mut p, &mut w, &idle);
+    assert!(p.body.in_powder_snow, "the body is in the powder snow");
+    assert_eq!(p.body.fire_ticks, 0, "the powder snow ends the burning");
+    let hits = heat_run(&mut p, &mut w, 60);
+    assert!(hits.is_empty(), "no burn hit follows");
+  }
+
+  #[test]
+  fn heat_h8_rain_does_not_stop_lava_hits() {
+    // H8: stand in lava with water falling on the player. Rain is set on
+    // the world, but whether it reaches the cell depends on the biome and
+    // heightmap, which this test does not set up. The lava hits do not
+    // depend on rain, and lava keeps the timer at 300.
+    let mut w = issue_lava_world();
+    w.weather.raining = true;
+    let mut p = issue_lava_pool_player(GameMode::Survival);
+    let hits = heat_run(&mut p, &mut w, 40);
+    assert_eq!(hits, vec![0, 10, 20, 30], "the hits keep their rate");
+    assert_eq!(p.health, 4.0);
+    assert_eq!(p.body.fire_ticks, 300, "lava keeps the timer at 300");
+  }
+
+  #[test]
+  fn heat_h9_fire_resistance_cancels_every_heat_hit() {
+    // H9: H1, H2, H3, and H4 with Fire Resistance. No health is lost.
+    let mut w = issue_lava_world();
+    let cell = BlockPos::new(2, 1, 2);
+    heat_set(&mut w, cell, BlockKind::Fire);
+    let mut fire = issue_dry_player(GameMode::Survival);
+    fire.effects
+      .add(timed_effect(StatusEffect::FireResistance, 0, 10_000));
+    heat_run(&mut fire, &mut w, 100);
+    assert_eq!(fire.health, 20.0, "H1 with Fire Resistance");
+    let src = DamageSource::new(DamageType::InFire);
+    let out = fire.hurt(&src, 2.0, &mut w, &mut Rng::new(0));
+    assert_eq!(out.dealt, 0.0, "H2: the size 2 hit is cancelled");
+    heat_set(&mut w, cell, BlockKind::Air);
+    let mut lava = issue_lava_pool_player(GameMode::Survival);
+    lava.effects
+      .add(timed_effect(StatusEffect::FireResistance, 0, 10_000));
+    heat_run(&mut lava, &mut w, 41);
+    assert_eq!(lava.health, 20.0, "H3 with Fire Resistance");
+    let mut dip = issue_lava_pool_player(GameMode::Survival);
+    dip.effects
+      .add(timed_effect(StatusEffect::FireResistance, 0, 10_000));
+    let idle = PlayerInput::default();
+    issue_lava_tick(&mut dip, &mut w, &idle);
+    dip.body.pos = Vec3::new(2.5, 1.0, 2.5);
+    heat_run(&mut dip, &mut w, 300);
+    assert_eq!(dip.health, 20.0, "H4 with Fire Resistance");
+  }
+
+  #[test]
+  fn heat_h10_diamond_armour_softens_the_lava_hit_not_the_burn() {
+    // H10: H4 in a full set of diamond armour. The lava hit is smaller
+    // than 4, and each burning hit is still 1.
+    let c = Content::get();
+    let mut w = issue_lava_world();
+    let mut p = issue_lava_pool_player(GameMode::Survival);
+    for piece in ArmorPiece::ALL {
+      heat_wear(&mut p, c, piece, ArmorMaterial::Diamond, Vec::new());
+    }
+    let lava_hit = ArmorStats::of(&p.inventory, c).reduce(4.0);
+    assert!(lava_hit < 4.0, "armour cuts the lava hit to {lava_hit}");
+    let idle = PlayerInput::default();
+    issue_lava_tick(&mut p, &mut w, &idle);
+    let entry = 20.0 - lava_hit;
+    assert!((p.health - entry).abs() < 1e-4, "the entry hit");
+    p.body.pos = Vec3::new(2.5, 1.0, 2.5);
+    let hits = heat_run(&mut p, &mut w, 300);
+    assert_eq!(hits.len(), 14, "fourteen burn hits");
+    let want = entry - 14.0;
+    assert!((p.health - want).abs() < 1e-4, "each burn hit is 1");
+  }
+
+  #[test]
+  fn heat_h11_fire_protection_cuts_lava_to_a_fifth() {
+    // H11: two pieces of Fire Protection IV and one of Protection IV.
+    // Armour applies first, then the enchantments (clean-room spec
+    // section 6), so each hit is a fifth of what armour leaves (the
+    // 80 percent cap). The best Fire Protection piece shortens the
+    // 300 ticks to 120.
+    let c = Content::get();
+    let mut w = issue_lava_world();
+    let mut p = issue_lava_pool_player(GameMode::Survival);
+    let fire_iv = vec![(Enchantment::FireProtection, 4)];
+    let prot_iv = vec![(Enchantment::Protection, 4)];
+    let leather = ArmorMaterial::Leather;
+    heat_wear(&mut p, c, ArmorPiece::Helmet, leather, fire_iv.clone());
+    heat_wear(&mut p, c, ArmorPiece::Chestplate, leather, fire_iv);
+    heat_wear(&mut p, c, ArmorPiece::Leggings, leather, prot_iv);
+    let armored = ArmorStats::of(&p.inventory, c).reduce(4.0);
+    let idle = PlayerInput::default();
+    issue_lava_tick(&mut p, &mut w, &idle);
+    let fifth = 0.2 * armored;
+    assert!((p.health - (20.0 - fifth)).abs() < 1e-4, "a fifth per hit");
+    assert_eq!(p.body.fire_ticks, 120, "300 less 60 percent");
+    heat_run(&mut p, &mut w, 40);
+    let want = 20.0 - 5.0 * fifth;
+    assert!((p.health - want).abs() < 1e-3, "five hits in 41 ticks");
+  }
+
+  #[test]
+  fn heat_h12_fire_beside_lava_costs_four_per_ten_ticks() {
+    // H12: a body that touches fire and the edge of lava loses 4 points
+    // per 10 ticks, not 5. The fire is at x 5 and the pool begins at x 6,
+    // so a body at x 6.0 reaches both cells.
+    let c = Content::get();
+    let mut w = issue_lava_world();
+    heat_set(&mut w, BlockPos::new(5, 1, 8), BlockKind::Fire);
+    let mut p = Player::new(Vec3::new(6.0, 1.0, 8.5), GameMode::Survival, c);
+    let hits = heat_run(&mut p, &mut w, 40);
+    assert_eq!(hits, vec![0, 10, 20, 30]);
+    assert_eq!(p.health, 4.0, "4 points per 10 ticks");
+  }
+
+  #[test]
+  fn heat_creative_takes_no_fire_contact_damage() {
+    // Clean-room spec section 6 (V): creative takes no heat damage.
+    let mut w = issue_lava_world();
+    heat_set(&mut w, BlockPos::new(2, 1, 2), BlockKind::Fire);
+    let mut p = issue_dry_player(GameMode::Creative);
+    let hits = heat_run(&mut p, &mut w, 60);
+    assert!(hits.is_empty(), "creative takes no fire hits");
+    assert_eq!(p.health, 20.0);
+  }
+
+  #[test]
+  fn spec_10_9_2_instant_health_heals_4_then_8_per_amplifier() {
+    // [L4919]: heals 4 times 2 to the power of the amplifier, once.
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let mut p = player(GameMode::Survival);
+    p.health = 10.0;
+    p.apply_instant(StatusEffect::InstantHealth, 0, &mut w, &mut rng);
+    assert_eq!(p.health, 14.0, "level I heals 4");
+    p.apply_instant(StatusEffect::InstantHealth, 1, &mut w, &mut rng);
+    assert_eq!(p.health, 20.0, "level II heals 8, to the maximum");
+    assert_eq!(instant_amount(INSTANT_HEALTH_BASE, 2), 16.0);
+    assert!(p.effects.all().is_empty(), "an instant effect is not kept");
+  }
+
+  #[test]
+  fn spec_10_9_2_instant_damage_hurts_6_then_12_per_amplifier() {
+    // [L4920]: magic damage 6 times 2 to the power of the amplifier.
+    let mut w = r363_world();
+    let mut rng = Rng::new(0);
+    let mut p = player(GameMode::Survival);
+    p.apply_instant(StatusEffect::InstantDamage, 0, &mut w, &mut rng);
+    assert_eq!(p.health, 14.0, "level I deals 6");
+    assert_eq!(instant_amount(INSTANT_DAMAGE_BASE, 1), 12.0);
+    assert!(p.effects.all().is_empty(), "an instant effect is not kept");
+  }
+
+  #[test]
+  fn spec_10_11_drinking_a_potion_takes_its_time_and_gives_its_duration() {
+    // [L2640] drink 1.6 s (32 ticks); [L2696] a Glass Bottle is left;
+    // [L4980] Night Vision base lasts 3,600 ticks.
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    let night = PotionType::new(PotionBase::NightVision, PotionTier::Normal);
+    let potion = ItemStack::of(ItemKind::Potion, 1, c).with_potion(night, c);
+    *p.inventory.hand_mut(Hand::Main) = Some(potion);
+    let input = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    // The first tick starts the drink with a count of 0, so the drink
+    // ends on the tick that brings the count to DRINK_TICKS.
+    issue_lava_tick(&mut p, &mut w, &input);
+    for _ in 1..DRINK_TICKS {
+      issue_lava_tick(&mut p, &mut w, &input);
+    }
+    assert!(p.effects.get(StatusEffect::NightVision).is_none(), "not yet");
+    issue_lava_tick(&mut p, &mut w, &input);
+    let effect = p.effects.get(StatusEffect::NightVision).expect("drunk");
+    assert_eq!(effect.duration, Some(3600), "3:00 at amplifier 0");
+    assert_eq!(effect.amplifier, 0);
+    let held = p.inventory.hand(Hand::Main).map(|s| s.item);
+    assert_eq!(held, Some(c.items.id(ItemKind::GlassBottle)));
+  }
+
+  #[test]
+  fn issue_hunger_eating_needs_the_use_button_held() {
+    // Spec 9.3.5: a meal runs while the use button is held. A press alone
+    // starts no meal, and the same press with the hold starts one.
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    p.food.level = 10;
+    let apple = ItemKind::Food(haiku_content::FoodKind::Apple);
+    let stack = ItemStack::of(apple, 2, Content::get());
+    *p.inventory.hand_mut(Hand::Main) = Some(stack);
+    let press = PlayerInput {
+      use_item: true,
+      ..PlayerInput::default()
+    };
+    issue_lava_tick(&mut p, &mut w, &press);
+    assert!(p.using.is_none(), "a press alone started a meal");
+    let held = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    issue_lava_tick(&mut p, &mut w, &held);
+    assert!(p.using.is_some(), "the held press started no meal");
+  }
+
+  /// The input of a tick that presses and holds the use button.
+  fn r503_press() -> PlayerInput {
+    PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    }
+  }
+
+  /// The input of a tick that keeps the use button held.
+  fn r503_hold() -> PlayerInput {
+    PlayerInput {
+      use_held: true,
+      ..PlayerInput::default()
+    }
+  }
+
+  /// `count` apples as one stack.
+  fn r503_apples(count: u8) -> ItemStack {
+    let apple = ItemKind::Food(haiku_content::FoodKind::Apple);
+    ItemStack::of(apple, count, Content::get())
+  }
+
+  /// Presses the use button and holds it for 60 ticks in all, which is
+  /// longer than any meal or drink.
+  fn r503_press_and_hold(p: &mut Player, w: &mut World) {
+    issue_lava_tick(p, w, &r503_press());
+    for _ in 1..60 {
+      issue_lava_tick(p, w, &r503_hold());
+    }
+  }
+
+  #[test]
+  fn r503_food_in_the_off_hand_is_eaten_when_the_main_hand_is_empty() {
+    // The owner reported that eating did not work from the off hand.
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    p.food.level = 10;
+    *p.inventory.hand_mut(Hand::Off) = Some(r503_apples(2));
+    r503_press_and_hold(&mut p, &mut w);
+    assert!(p.food.level > 10, "hunger stayed at {}", p.food.level);
+    let left = p.inventory.hand(Hand::Off).map_or(0, |s| s.count);
+    assert_eq!(left, 1, "one apple of the off hand is eaten");
+  }
+
+  #[test]
+  fn r503_the_main_hand_meal_comes_before_the_off_hand_one() {
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    p.food.level = 10;
+    *p.inventory.hand_mut(Hand::Main) = Some(r503_apples(2));
+    *p.inventory.hand_mut(Hand::Off) = Some(r503_apples(2));
+    issue_lava_tick(&mut p, &mut w, &r503_press());
+    let using = p.using.expect("a meal began");
+    assert_eq!(using.hand, Hand::Main);
+    for _ in 1..40 {
+      issue_lava_tick(&mut p, &mut w, &r503_hold());
+    }
+    let main = p.inventory.hand(Hand::Main).map_or(0, |s| s.count);
+    let off = p.inventory.hand(Hand::Off).map_or(0, |s| s.count);
+    assert_eq!((main, off), (1, 2), "the main hand's apple is eaten");
+  }
+
+  #[test]
+  fn r503_a_meal_ends_when_its_food_leaves_the_hand() {
+    // The food is taken away during the meal, as a drop does. The meal
+    // ends with nothing eaten; before R503 the finish panicked.
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    p.food.level = 10;
+    *p.inventory.hand_mut(Hand::Main) = Some(r503_apples(1));
+    issue_lava_tick(&mut p, &mut w, &r503_press());
+    for _ in 1..5 {
+      issue_lava_tick(&mut p, &mut w, &r503_hold());
+    }
+    assert!(p.using.is_some(), "the meal runs");
+    *p.inventory.hand_mut(Hand::Main) = None;
+    for _ in 5..60 {
+      issue_lava_tick(&mut p, &mut w, &r503_hold());
+    }
+    assert!(p.using.is_none(), "the meal went on without its food");
+    assert_eq!(p.food.level, 10, "a meal without food fed the player");
+  }
+
+  #[test]
+  fn r503_a_meal_ends_when_other_food_takes_its_place() {
+    // Another item in the hand is not the meal that began, so the meal
+    // ends and a new one begins with the new food, from its start.
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    p.food.level = 10;
+    *p.inventory.hand_mut(Hand::Main) = Some(r503_apples(1));
+    issue_lava_tick(&mut p, &mut w, &r503_press());
+    for _ in 1..20 {
+      issue_lava_tick(&mut p, &mut w, &r503_hold());
+    }
+    let bread = ItemKind::Food(haiku_content::FoodKind::Bread);
+    *p.inventory.hand_mut(Hand::Main) = Some(ItemStack::of(bread, 1, c));
+    issue_lava_tick(&mut p, &mut w, &r503_hold());
+    let using = p.using.expect("the new food begins a meal");
+    assert_eq!(using.item, c.items.id(bread));
+    assert_eq!(using.ticks, 0, "the new meal kept the old meal's time");
+  }
+
+  #[test]
+  fn r503_a_potion_in_the_off_hand_is_drunk_there() {
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    let night = PotionType::new(PotionBase::NightVision, PotionTier::Normal);
+    let potion = ItemStack::of(ItemKind::Potion, 1, c).with_potion(night, c);
+    *p.inventory.hand_mut(Hand::Off) = Some(potion);
+    r503_press_and_hold(&mut p, &mut w);
+    assert!(p.effects.get(StatusEffect::NightVision).is_some(), "not drunk");
+    let held = p.inventory.hand(Hand::Off).map(|s| s.item);
+    assert_eq!(held, Some(c.items.id(ItemKind::GlassBottle)));
+    assert!(p.inventory.hand(Hand::Main).is_none(), "the main hand changed");
+  }
+
+  #[test]
+  fn r503_a_shield_in_the_off_hand_is_raised() {
+    // Spec L2542: the shield goes into the off hand. A sword in the main
+    // hand has no held use, so the press raises the shield.
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    *p.inventory.hand_mut(Hand::Off) =
+      Some(ItemStack::of(ItemKind::Shield, 1, c));
+    issue_lava_tick(&mut p, &mut w, &r503_press());
+    let using = p.using.expect("the shield is raised");
+    assert_eq!(using.kind, haiku_content::ItemUse::Block);
+    assert_eq!(using.hand, Hand::Off);
+    issue_lava_tick(&mut p, &mut w, &PlayerInput::default());
+    assert!(p.using.is_none(), "the release lowers the shield");
   }
 }

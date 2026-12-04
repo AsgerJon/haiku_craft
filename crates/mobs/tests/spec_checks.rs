@@ -25,7 +25,6 @@ const PASSIVE_NAMES: &[&str] = &[
   "chicken",
   "rabbit",
   "horse",
-  "donkey",
   "mule",
   "llama",
   "trader_llama",
@@ -35,7 +34,6 @@ const PASSIVE_NAMES: &[&str] = &[
   "armadillo",
   "goat",
   "cat",
-  "ocelot",
   "wolf",
   "fox",
   "panda",
@@ -60,11 +58,14 @@ const PASSIVE_NAMES: &[&str] = &[
 ];
 
 /// The passive creatures v1 holds: the MUST row of 8.3.1 (coverage.md),
-/// the Villager of the 8.3 row (R430), and the Wolf, Cat, and Horse of
-/// the 8.3.1 table (R433). The SHOULD row (rabbit) and the DEFER rows
-/// stay absent (R76, R79).
+/// the Villager of the 8.3 row (R430), the Wolf, Cat, and Horse of the
+/// 8.3.1 table (R433), the Rabbit of the same table (R440), the Fox of
+/// the same table (R441), the Armadillo of the same table (R442), the
+/// Llama of the same table (R444), and the Camel of the same table
+/// (R445). The DEFER rows stay absent (R76, R79).
 const PASSIVE_MUST: &[&str] = &[
   "pig", "cow", "sheep", "chicken", "villager", "wolf", "cat", "horse",
+  "rabbit", "fox", "armadillo", "llama", "camel",
 ];
 
 /// Hostile Overworld creature names from spec 8.3.3, snake_case. Only the
@@ -79,6 +80,7 @@ const HOSTILE_NAMES: &[&str] = &[
   "bogged",
   "parched",
   "creeper",
+  "wither_skeleton",
   "spider",
   "cave_spider",
   "enderman",
@@ -97,10 +99,13 @@ const HOSTILE_NAMES: &[&str] = &[
   "giant",
 ];
 
-/// The hostile creatures v1 holds: the MUST row of 8.3.3 (coverage.md).
-/// The SHOULD rows (slime, cave spider) and the DEFER rows stay absent
-/// (R76, R79).
-const HOSTILE_MUST: &[&str] = &["zombie", "skeleton", "creeper", "spider"];
+/// The hostile creatures v1 holds: the MUST row of 8.3.3 (coverage.md),
+/// less the Spider, which the owner had removed (Cleanroom spec four
+/// hostile creatures, section 1), and the Wither Skeleton of the same
+/// spec (section 8). The SHOULD rows (slime, cave spider) and the DEFER
+/// rows stay absent (R76, R79).
+const HOSTILE_MUST: &[&str] =
+  &["zombie", "skeleton", "creeper", "wither_skeleton"];
 
 // --------------------------------------------------------------------------
 // Types
@@ -279,6 +284,65 @@ fn r433_wolf_cat_and_horse_are_passive_members() {
 }
 
 #[test]
+fn r440_rabbit_is_a_passive_member_with_three_health() {
+  // [L3481] Health 3, speed 0.3, follow 16. No attack is checked, since
+  // the v1 rabbit is passive (R440, APPROX in the roster row).
+  let mut bad = Vec::new();
+  check_member(&mut bad, "rabbit", true);
+  check_stats(&mut bad, MobKind::Rabbit, 3.0, 0.3, 16.0);
+  check_spawn_health(&mut bad, MobKind::Rabbit, 3.0);
+  settle(bad);
+}
+
+#[test]
+fn r441_fox_is_a_passive_member_with_ten_health() {
+  // [L3492] Health 10, speed 0.3, follow 32. The attack 2 is inert in v1
+  // (R441), so it is not checked here.
+  let mut bad = Vec::new();
+  check_member(&mut bad, "fox", true);
+  check_stats(&mut bad, MobKind::Fox, 10.0, 0.3, 32.0);
+  check_spawn_health(&mut bad, MobKind::Fox, 10.0);
+  settle(bad);
+}
+
+#[test]
+fn r442_armadillo_is_a_passive_member_with_twelve_health() {
+  // [L3487] Health 12, speed 0.14, follow 16. The attack is none (L3487),
+  // so it is not checked here beyond the stats.
+  let mut bad = Vec::new();
+  check_member(&mut bad, "armadillo", true);
+  check_stats(&mut bad, MobKind::Armadillo, 12.0, 0.14, 16.0);
+  check_spawn_health(&mut bad, MobKind::Armadillo, 12.0);
+  settle(bad);
+}
+
+#[test]
+fn r444_llama_is_a_passive_member() {
+  // [L3484] Speed about 0.175 and follow 16. The health is variable, so
+  // the spec gives no value to check, and the spit attack is a gap.
+  let mut bad = Vec::new();
+  check_member(&mut bad, "llama", true);
+  let d = content_def(MobKind::Llama);
+  near(&mut bad, "llama speed", d.movement_speed, 0.175);
+  near(&mut bad, "llama follow", d.follow_range, 16.0);
+  settle(bad);
+}
+
+#[test]
+fn r445_camel_is_a_passive_member() {
+  // [L3486] Health 32, speed 0.09, follow 16, and no attack. The spec
+  // gives no loot for the camel (L3730).
+  let mut bad = Vec::new();
+  check_member(&mut bad, "camel", true);
+  check_stats(&mut bad, MobKind::Camel, 32.0, 0.09, 16.0);
+  check_attack(&mut bad, MobKind::Camel, MobAttack::None);
+  if !content_def(MobKind::Camel).loot.is_empty() {
+    bad.push("camel loot want none".to_string());
+  }
+  settle(bad);
+}
+
+#[test]
 fn spec_8_3_3_hostile_roster_members() {
   let mut bad = Vec::new();
   for name in HOSTILE_NAMES {
@@ -306,9 +370,14 @@ fn spec_8_3_3_hostile_stats() {
       fuse: 30,
     },
   );
-  // Spider: 16 health, 0.3 speed, follow 16, melee 2.
-  check_stats(&mut bad, MobKind::Spider, 16.0, 0.3, 16.0);
-  check_attack(&mut bad, MobKind::Spider, MobAttack::Melee { damage: 2.0 });
+  // Wither skeleton (four-creatures spec 8.1, 8.3): 20 health, speed 0.25
+  // at rest, follow 16, a melee of 8 on Normal.
+  check_stats(&mut bad, MobKind::WitherSkeleton, 20.0, 0.25, 16.0);
+  check_attack(
+    &mut bad,
+    MobKind::WitherSkeleton,
+    MobAttack::Melee { damage: 8.0 },
+  );
   settle(bad);
 }
 
@@ -318,7 +387,7 @@ fn spec_8_3_3_hostile_spawn_health() {
   check_spawn_health(&mut bad, MobKind::Zombie, 20.0);
   check_spawn_health(&mut bad, MobKind::Skeleton, 20.0);
   check_spawn_health(&mut bad, MobKind::Creeper, 20.0);
-  check_spawn_health(&mut bad, MobKind::Spider, 16.0);
+  check_spawn_health(&mut bad, MobKind::WitherSkeleton, 20.0);
   settle(bad);
 }
 
@@ -343,21 +412,19 @@ fn spec_8_6_2_loot_zombie_and_skeleton() {
 }
 
 #[test]
-fn spec_8_6_2_loot_creeper_and_spider() {
+fn spec_8_6_2_loot_creeper() {
   let mut bad = Vec::new();
   check_loot(&mut bad, MobKind::Creeper, "gunpowder", 0, 2);
-  check_loot(&mut bad, MobKind::Spider, "string", 0, 2);
-  match loot_range(content_def(MobKind::Spider), "eye") {
-    None => bad.push("Spider eye no loot entry".to_string()),
-    Some((min, max, player_only)) => {
-      if min != -1 || max != 1 {
-        bad.push(format!("Spider eye want -1..1 got {}..{}", min, max));
-      }
-      if !player_only {
-        bad.push("Spider eye want player_kill_only true".to_string());
-      }
-    }
-  }
+  settle(bad);
+}
+
+#[test]
+fn four_creatures_loot_wither_skeleton() {
+  // Coal 0 or 1 on average 1 time in 3 (one coal with chance 1/3), and
+  // bone 0 to 2 (four-creatures spec 8.5).
+  let mut bad = Vec::new();
+  check_loot(&mut bad, MobKind::WitherSkeleton, "coal", 1, 1);
+  check_loot(&mut bad, MobKind::WitherSkeleton, "bone", 0, 2);
   settle(bad);
 }
 
@@ -369,6 +436,7 @@ fn spec_8_6_2_loot_passive_animals() {
   check_loot(&mut bad, MobKind::Cow, "beef", 1, 3);
   check_loot(&mut bad, MobKind::Sheep, "mutton", 1, 2);
   check_loot(&mut bad, MobKind::Chicken, "feather", 0, 2);
+  check_loot(&mut bad, MobKind::Llama, "leather", 0, 2);
   if loot_range(content_def(MobKind::Sheep), "wool").is_none() {
     bad.push("Sheep wool entry missing (OwnWoolColor)".to_string());
   }

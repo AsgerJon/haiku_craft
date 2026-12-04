@@ -162,6 +162,8 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     display_name: "Packed Mud",
     hardness: 1.0,
     resistance: 3.0,
+    // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
+    mineable: Some(ToolKind::Pickaxe),
     ..BlockRow::SOLID
   },
   // [L1608][L1781] Muddy Mangrove Roots 0.7 / 0.7, shovel.
@@ -355,7 +357,8 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     hardness: 0.5,
     resistance: 0.5,
     mineable: Some(ToolKind::Pickaxe),
-    requires_tool: true,
+    // CSV (textures/minecraft_mining_data.csv): min_tier none.
+    requires_tool: false,
     friction: 0.98,
     opacity: 1,
     loot: BlockLoot::Nothing,
@@ -372,7 +375,8 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     hardness: 0.5,
     resistance: 0.5,
     mineable: Some(ToolKind::Pickaxe),
-    requires_tool: true,
+    // CSV (textures/minecraft_mining_data.csv): min_tier none.
+    requires_tool: false,
     friction: 0.98,
     opacity: 1,
     loot: BlockLoot::Nothing,
@@ -388,7 +392,8 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     hardness: 2.8,
     resistance: 2.8,
     mineable: Some(ToolKind::Pickaxe),
-    requires_tool: true,
+    // CSV (textures/minecraft_mining_data.csv): min_tier none.
+    requires_tool: false,
     friction: 0.989,
     opacity: 1,
     loot: BlockLoot::Nothing,

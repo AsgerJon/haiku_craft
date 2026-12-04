@@ -27,6 +27,7 @@ use super::{Session, WORLD_RNG_SALT};
 use crate::arrival::{Arrival, Landing};
 use crate::chunk_loader::ChunkLoader;
 use crate::game_error::GameError;
+use crate::perf_counter::Counter;
 use crate::portal_timer::{CREATIVE_DELAY, SURVIVAL_DELAY};
 
 // --------------------------------------------------------------------------
@@ -248,10 +249,14 @@ impl Session {
     to: DimensionId,
   ) -> Result<(), GameError> {
     self.close_menu();
+    // R424: a sign being edited belongs to the dimension it was in.
+    self.player.sign_edit = None;
     self.save_all()?;
     let everything = self.world.chunk_positions();
     let records = self.capture_unloads(everything);
+    let saved = records.len();
     self.save.save_chunks(records).map_err(GameError::Save)?;
+    self.perf.add(Counter::ChunksSaved, saved as u64);
     let c = self.world.content();
     let seed = self.level.seed;
     let salt = WORLD_RNG_SALT ^ (u64::from(to.code()) << 8);
@@ -350,8 +355,9 @@ impl Session {
     self.land(frame);
   }
 
-  /// Whether every chunk within `ring` of `centre` is `Full`.
-  fn ring_full(&self, centre: ChunkPos, ring: i32) -> bool {
+  /// Whether every chunk within `ring` of `centre` is `Full`. A chunk
+  /// that is not loaded is not `Full`.
+  pub(super) fn ring_full(&self, centre: ChunkPos, ring: i32) -> bool {
     (-ring..=ring).all(|dz| {
       (-ring..=ring)
         .all(|dx| self.is_full(ChunkPos::new(centre.x + dx, centre.z + dz)))

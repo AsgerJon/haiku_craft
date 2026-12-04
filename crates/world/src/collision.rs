@@ -65,8 +65,8 @@ pub(crate) fn collisions(w: &World, area: Aabb) -> Vec<Aabb> {
 
 /// Sweeps `aabb` by `motion`: Y first, then the larger horizontal
 /// axis; on a horizontal hit while landing, tries stepping up by
-/// `step_height` and keeps the longer horizontal move (Spec 5.3.1
-/// (L1938)).
+/// `step_height`, cut by any box met along the motion, and keeps the
+/// longer horizontal move (Spec 5.3.1 (L1938)).
 pub(crate) fn move_aabb(
   w: &World,
   aabb: Aabb,
@@ -81,7 +81,12 @@ pub(crate) fn move_aabb(
   }
   let reach = Vec3::new(motion.x, step_height, motion.z);
   let boxes = collisions(w, aabb.expand_towards(reach));
-  let up = boxes.iter().fold(step_height, |dy, b| b.clip_y(&aabb, dy));
+  // The raise is cut by every box the body passes under on the way
+  // across, not only by boxes already over its footprint. Otherwise a
+  // ceiling one cell ahead stops the step (Spec 4.3 (L1560), 9.1.2
+  // (L3938)).
+  let ahead = aabb.expand_towards(Vec3::new(motion.x, 0.0, motion.z));
+  let up = boxes.iter().fold(step_height, |dy, b| b.clip_y(&ahead, dy));
   let raised = aabb.offset(Vec3::new(0.0, up, 0.0));
   let across = sweep(&boxes, raised, Vec3::new(motion.x, 0.0, motion.z));
   let moved = raised.offset(across.motion);
@@ -370,6 +375,32 @@ mod tests {
     let r = w.move_aabb(b, Vec3::new(0.5, -0.08, 0.0), 0.6);
     assert!(r.hit_x);
     assert!(r.motion.x < 0.21, "{:?}", r.motion);
+  }
+
+  #[test]
+  fn issue_collision_farmland_steps_into_a_two_block_room() {
+    // Farmland (15 high, Spec 4.3 L1560) beside a full block, with two
+    // blocks of air above the block and a ceiling after them.
+    let mut w = flat_world();
+    let base = SURFACE + 1;
+    put_kind(&mut w, BlockPos::new(0, base, 0), BlockKind::Farmland);
+    put_kind(
+      &mut w,
+      BlockPos::new(1, base, 0),
+      BlockKind::Rock(RockKind::Stone),
+    );
+    put_kind(
+      &mut w,
+      BlockPos::new(1, base + 3, 0),
+      BlockKind::Rock(RockKind::Stone),
+    );
+    let feet = top() + 15.0 / 16.0;
+    let b = body(0.7, feet, 0.5);
+    let r = w.move_aabb(b, Vec3::new(0.1, -0.08, 0.0), 0.6);
+    assert!(!r.hit_x, "{:?}", r.motion);
+    assert!((r.motion.x - 0.1).abs() < 1e-9, "{:?}", r.motion);
+    assert!((r.motion.y - 1.0 / 16.0).abs() < 1e-9, "{:?}", r.motion);
+    assert!(r.on_ground);
   }
 
   #[test]

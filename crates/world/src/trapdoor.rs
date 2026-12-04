@@ -1,7 +1,9 @@
-//! Trapdoors (Spec 4.4.5 (L1657), 5.7.2 (L2162); R373): a trapdoor is one
-//! cell. A use toggles a wooden trapdoor (`switch.rs`), a wind burst does
-//! the same (L2085, L2162), and a power edge opens or closes either kind.
-//! The Iron Trapdoor is opened only by power (L1657, L2162).
+//! Trapdoors (Spec 4.4.5 (L1657), 5.7.2 (L2162); R373, R420): a trapdoor is
+//! one cell. A use toggles a wooden or copper trapdoor (`switch.rs`), a wind
+//! burst does the same for a wooden trapdoor (L2085, L2162), and a power
+//! edge opens or closes either kind. The Iron Trapdoor is opened only by
+//! power (L1657, L2162). A copper trapdoor takes no wind burst, as the spec
+//! names only the wood types for it (L2162; R420).
 //!
 //! - Power: the panel opens at a rising signal and closes at a falling one,
 //!   as the door does (`door.rs`, L2162). `Powered` keeps the input seen at
@@ -67,9 +69,10 @@ pub(crate) fn toggle(w: &mut World, pos: BlockPos, s: BlockStateId) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::random_ticks::random_tick;
   use crate::switch::use_at;
   use crate::world::tests::{flat_world, put_kind};
-  use haiku_content::{BlockKind, WoodType};
+  use haiku_content::{BlockKind, CopperStage, WoodType};
 
   /// The value of `key` in the cell at `pos`.
   fn value(w: &World, pos: BlockPos, key: PropertyKey) -> u8 {
@@ -116,5 +119,39 @@ mod tests {
     use_at(&mut w, trap);
     assert_eq!(value(&w, trap, PropertyKey::Open), 0, "a use closes it");
     assert_eq!(value(&w, trap, PropertyKey::Powered), 1, "still powered");
+  }
+
+  #[test]
+  fn r420_a_lever_opens_a_copper_trapdoor_and_its_release_closes_it() {
+    let mut w = flat_world();
+    let trap = BlockPos::new(1, 64, 0);
+    let lever = BlockPos::new(0, 64, 0);
+    let kind = BlockKind::CopperTrapdoor(CopperStage::Unaffected);
+    put_kind(&mut w, trap, kind);
+    put_kind(&mut w, lever, BlockKind::Lever);
+    assert_eq!(value(&w, trap, PropertyKey::Open), 0, "unpowered");
+    use_at(&mut w, lever);
+    assert_eq!(value(&w, trap, PropertyKey::Open), 1, "power opens it");
+    assert_eq!(value(&w, trap, PropertyKey::Powered), 1, "powered");
+    use_at(&mut w, lever);
+    assert_eq!(value(&w, trap, PropertyKey::Open), 0, "power lost closes");
+  }
+
+  #[test]
+  fn r420_a_copper_trapdoor_weathers_one_stage_and_keeps_its_state() {
+    let mut w = flat_world();
+    let trap = BlockPos::new(0, 64, 0);
+    let first = BlockKind::CopperTrapdoor(CopperStage::Unaffected);
+    put_kind(&mut w, trap, first);
+    let mut ticks = 0;
+    while w.kind_at(trap) == Some(first) {
+      ticks += 1;
+      assert!(ticks < 20_000, "no weathering in 20,000 ticks");
+      let s = w.block(trap).expect("loaded");
+      random_tick(&mut w, trap, s, &[]);
+    }
+    let exposed = BlockKind::CopperTrapdoor(CopperStage::Exposed);
+    assert_eq!(w.kind_at(trap), Some(exposed), "one stage on");
+    assert_eq!(value(&w, trap, PropertyKey::Open), 0, "shut is kept");
   }
 }

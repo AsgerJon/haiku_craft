@@ -18,8 +18,8 @@ use haiku_world::World;
 
 /// What one entity tick reads and changes (R57, architecture section 5).
 ///
-/// `Session::tick` lends the world, the player, the ticking set, and
-/// the session stream for the length of one `EntityStore::tick`.
+/// `Session::tick` lends the world, the player, the ticking set, the live
+/// set, and the session stream for the length of one `EntityStore::tick`.
 #[derive(Debug)]
 pub struct MobTickContext<'a> {
   /// The world the mobs stand in.
@@ -28,6 +28,10 @@ pub struct MobTickContext<'a> {
   pub player: &'a mut Player,
   /// The loaded `Full` chunks whose entities tick this tick (R57).
   pub ticking: &'a [ChunkPos],
+  /// The loaded chunks within simulation distance of the player, full or
+  /// not. A superset of `ticking`. A hostile mob outside this set is
+  /// removed (owner, 2026-12-03; L5969).
+  pub live: &'a [ChunkPos],
   /// The session random stream (architecture 4.9, salt 2).
   pub rng: &'a mut Rng,
 }

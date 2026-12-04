@@ -5,6 +5,7 @@
 // --------------------------------------------------------------------------
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::Instant;
 
 use haiku_content::{
   BlockKind, BlockStateId, Content, DamageSource, DamageType, DecodeContext,
@@ -27,6 +28,7 @@ use crate::ender_pearl::{EnderPearl, PearlStep, ARRIVAL_DAMAGE};
 use crate::entity::Entity;
 use crate::entity_event::EntityEvent;
 use crate::entity_kind::EntityKind;
+use crate::entity_tick_timing::EntityTickTiming;
 use crate::projectile::{fly, FlightStep};
 use crate::experience_orb::{ExperienceOrb, GROUP_LIMIT, SCAN_INTERVAL};
 use crate::falling_block::FallingBlock;
@@ -35,6 +37,7 @@ use crate::kill_context::KillContext;
 use crate::lightning_bolt::{LightningBolt, DAMAGE, FIRE_TICKS};
 use crate::mob::{Mob, HORSE_TEMPER_MAX};
 use crate::mob_tick_context::MobTickContext;
+use crate::natural_spawner::reinforce;
 use crate::primed_tnt::PrimedTnt;
 use crate::spawn_reason::SpawnReason;
 use crate::summon_error::SummonError;
@@ -64,6 +67,11 @@ const PUSH_LIFT_CAP: f64 = 0.4;
 
 /// Radius in which a strike picks a living target, in blocks (L261).
 const CANDIDATE_RADIUS: f64 = 3.0;
+
+/// Distance within which lightning charges a creeper, in blocks (Spec
+/// 7.5). It is measured to the creeper's feet, as the other mob distances
+/// are. APPROX: the spec gives no height, so the feet are the point.
+const CHARGE_RANGE: f64 = 4.0;
 
 /// Durability one use of flint and steel, or of shears, costs (L2113).
 const USE_WEAR: u16 = 1;
@@ -112,7 +120,7 @@ const BREED_XP_MAX: i32 = 7;
 /// Entities live in a map keyed by `EntityId`, so iteration is in id
 /// order. Every add, remove, and chunk change records the chunk as
 /// dirty (R70).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct EntityStore {
   /// The catalog, kept for the life of the store (section 3.0).
   content: &'static Content,
@@ -124,14 +132,26 @@ pub struct EntityStore {
   dirty: HashSet<ChunkPos>,
   /// The next id to hand out; ids start at 1 (architecture 4.5).
   next_id: u32,
-  /// Events that hurts raised outside `tick`, handed on by `take_events`
-  /// or by the next tick (R386).
-  pending: Vec<EntityEvent>,
+  /// The wall time of each part of the last tick (stage 10b). It is a
+  /// measurement, not state, so it is left out of equality.
+  last_tick: EntityTickTiming,
 }
 
 // --------------------------------------------------------------------------
 // Implementation
 // --------------------------------------------------------------------------
+
+impl PartialEq for EntityStore {
+  /// Two stores are equal when their entities, reasons, dirty chunks, and
+  /// next ids are equal. The tick timing is not part of that.
+  fn eq(&self, other: &EntityStore) -> bool {
+    self.content == other.content
+      && self.entities == other.entities
+      && self.reasons == other.reasons
+      && self.dirty == other.dirty
+      && self.next_id == other.next_id
+  }
+}
 
 impl EntityStore {
   /// An empty store whose first id is 1.
@@ -142,8 +162,14 @@ impl EntityStore {
       reasons: BTreeMap::new(),
       dirty: HashSet::new(),
       next_id: 1,
-      pending: Vec::new(),
+      last_tick: EntityTickTiming::default(),
     }
+  }
+
+  /// The wall time of each part of the last `tick` (stage 10b). All zero
+  /// before the first tick.
+  pub fn last_tick(&self) -> EntityTickTiming {
+    self.last_tick
   }
 
   /// Adds a mob or other entity and returns its new id.
@@ -196,15 +222,17 @@ impl EntityStore {
     if w.chunk(at.chunk()).is_none() {
       return Err(SummonError::ChunkNotLoaded);
     }
-    let area = Aabb::of_body(feet, def.width, def.height);
+    let yaw = rng.next_f32() * FULL_TURN_DEGREES;
+    let state = Mob::new(mob, self.content, rng);
+    // The body is sized after the roll, since a zombie may be a baby.
+    let params = Mob::body_params(def, state.is_baby());
+    let area = Aabb::of_body(feet, params.width, params.height);
     if !w.collisions(area).is_empty() {
       return Err(SummonError::Obstructed);
     }
-    let yaw = rng.next_f32() * FULL_TURN_DEGREES;
-    let mut body = Body::new(feet, Mob::body_params(def));
+    let mut body = Body::new(feet, params);
     body.yaw = yaw;
     body.prev_yaw = yaw;
-    let state = Mob::new(mob, self.content, rng);
     Ok(self.spawn(EntityKind::Mob(state), body, why))
   }
 
@@ -226,6 +254,29 @@ impl EntityStore {
     let owner_is_player = owner == Some(EntityId::PLAYER);
     let arrow =
       Arrow::new(owner, owner_is_player, critical, owner_is_player, false);
+    let mut body = Body::new(pos, Arrow::body_params());
+    body.velocity = velocity;
+    self.add(EntityKind::Arrow(arrow), body, None)
+  }
+
+  /// Adds an arrow that the mob `owner` shot from `pos` at `velocity`.
+  /// On a hit it deals `damage` points, rolled at the shot (Spec 6.3).
+  ///
+  /// The arrow cannot be picked up (APPROX: the spec gives no owner rule
+  /// for mobs). Returns its id.
+  ///
+  /// # Panics
+  ///
+  /// When the id counter would pass `u32::MAX`.
+  pub fn shoot_mob_arrow(
+    &mut self,
+    pos: Vec3,
+    velocity: Vec3,
+    owner: EntityId,
+    damage: u8,
+  ) -> EntityId {
+    let arrow = Arrow::new(Some(owner), false, false, false, false)
+      .with_rolled_damage(damage);
     let mut body = Body::new(pos, Arrow::body_params());
     body.velocity = velocity;
     self.add(EntityKind::Arrow(arrow), body, None)
@@ -367,21 +418,6 @@ impl EntityStore {
     chunks
   }
 
-  /// The number of mobs of `category` whose feet lie in `chunks`.
-  pub(crate) fn count_in(
-    &self,
-    category: SpawnCategory,
-    chunks: &HashSet<ChunkPos>,
-  ) -> u64 {
-    let n = self
-      .entities
-      .values()
-      .filter(|e| self.category_of(e) == Some(category))
-      .filter(|e| chunks.contains(&e.chunk()))
-      .count();
-    u64::try_from(n).expect("entity count fits u64")
-  }
-
   /// The entity that a ray from `from` to `to` hits first.
   ///
   /// Only living mobs can be hit (architecture 3.7). The result is the
@@ -501,7 +537,6 @@ impl EntityStore {
     let EntityKind::Mob(mob) = &mut entity.kind else {
       return None;
     };
-    let kind = mob.kind;
     let outcome = mob.hurt(src, amount, content)?;
     let mut loot = Vec::new();
     let mut xp = 0;
@@ -511,14 +546,9 @@ impl EntityStore {
       xp = mob.experience(kill, content, ctx.rng);
     }
     self.dirty.insert(BlockPos::containing(pos).chunk());
-    // R386: a blow that dealt health plays the mob's hurt voice, and a
-    // killing blow plays its death voice instead (APPROX).
     if outcome.killed {
       self.drop_stacks(pos, loot, ctx.rng);
       self.drop_xp(pos, xp);
-      self.pending.push(EntityEvent::MobDied { kind, pos });
-    } else if outcome.dealt > 0.0 {
-      self.pending.push(EntityEvent::MobHurt { kind, pos });
     }
     Some(outcome)
   }
@@ -558,9 +588,10 @@ impl EntityStore {
 
   /// Applies the item in `hand` to the mob `id`, when the pair has a use.
   ///
-  /// Shears shear a sheep, a bucket milks a cow, and flint and steel
-  /// light a creeper (Spec 8.3, 2113). The item takes its wear or is
-  /// replaced. Returns false when nothing happens and the item stays.
+  /// Shears shear a sheep, a bucket milks a cow, and flint and steel or a
+  /// fire charge light a creeper (Spec 7.2, 8.3, 2113). The item takes its
+  /// wear or is used up, or is replaced. Returns false when nothing
+  /// happens and the item stays.
   ///
   /// # Panics
   ///
@@ -603,7 +634,9 @@ impl EntityStore {
 
   /// Feeds the animal `id` the item in `hand` when that item is one of
   /// its breeding foods (Spec 8.5.1; R432) or, for a horse, one of its
-  /// feeding foods (Spec 8.5.3; R433). The food is used up when it takes
+  /// feeding foods (Spec 8.5.3; R433). A golden food does both for a
+  /// horse (R434). A food that tames an untamed animal is a taming use
+  /// and is not fed (L3643; R434). The food is used up when it takes
   /// effect and is kept when nothing happens. Returns whether the animal
   /// took it.
   ///
@@ -633,8 +666,20 @@ impl EntityStore {
     if mob.health <= 0.0 {
       return false;
     }
-    let foods = content.mob(mob.kind).breed_foods;
-    if !mob.feed_horse(food) && !mob.feed(food, foods) {
+    let def = content.mob(mob.kind);
+    // APPROX: a wild cat's first raw fish is a taming use, not a breeding
+    // use, since L3643 says raw fish tames a cat (R434).
+    let taming_foods: &[ItemKind] = match def.tame.as_ref() {
+      Some(rule) => rule.foods,
+      None => &[],
+    };
+    if !mob.tamed && taming_foods.contains(&food) {
+      return false;
+    }
+    // Both run, so a golden food heals a horse and also breeds it (R434).
+    let fed = mob.feed_horse(food);
+    let bred = mob.feed(food, def.breed_foods);
+    if !fed && !bred {
       return false;
     }
     eat_one(slot);
@@ -745,7 +790,7 @@ impl EntityStore {
     let EntityKind::Mob(mob) = &mut entity.kind else {
       return false;
     };
-    if mob.health <= 0.0 || mob.kind != MobKind::Horse || mob.tamed {
+    if mob.health <= 0.0 || !mob.kind.is_horse_family() || mob.tamed {
       return false;
     }
     let roll = ctx.rng.below(HORSE_TEMPER_MAX as u32);
@@ -871,7 +916,8 @@ impl EntityStore {
   /// at its feet, one picked at random. Otherwise the strike lands at
   /// `pos`. The strike is valid only while it rains at that cell. A
   /// bolt damages and sets fire to the mobs and player within its
-  /// damage radius, and a struck creeper is charged.
+  /// damage radius, and charges each creeper within `CHARGE_RANGE`
+  /// (Spec 7.5).
   ///
   /// # Panics
   ///
@@ -1003,7 +1049,9 @@ impl EntityStore {
 
   /// Adds the entities of a chunk blob with fresh ids.
   ///
-  /// Nothing is recorded dirty: a loaded chunk matches its saved blob.
+  /// A mob in a retired save slot is dropped here and takes no id (see
+  /// `Entity::decode`). Nothing is recorded dirty, so such a mob stays
+  /// in the saved blob until the chunk is saved for another reason.
   ///
   /// # Errors
   ///
@@ -1023,7 +1071,10 @@ impl EntityStore {
     for _ in 0..count {
       let next = self.next_id + loaded.len() as u32;
       let id = EntityId(next);
-      loaded.push(Entity::decode(&mut r, ctx, id)?);
+      // A retired mob comes back as None and is dropped (spec 1).
+      if let Some(entity) = Entity::decode(&mut r, ctx, id)? {
+        loaded.push(entity);
+      }
     }
     r.finish()?;
     for entity in loaded {
@@ -1037,8 +1088,11 @@ impl EntityStore {
   ///
   /// Each ticked entity ages by one tick and runs its own step. A mob
   /// then applies the harm, arrow, and egg it produced, and may despawn.
-  /// Entities outside the ticking set are not touched (R57). Entities
-  /// spawned during the tick wait for the next one.
+  /// Entities outside the ticking set are not ticked (R57). Their frozen
+  /// mobs, and the hostile mobs outside `ctx.live`, are checked by
+  /// `sweep_frozen` at the end. Entities spawned during the tick wait for
+  /// the next one. The wall time of each part is kept for `last_tick`
+  /// (stage 10b), and the timing does not change the tick's result.
   ///
   /// # Panics
   ///
@@ -1046,10 +1100,17 @@ impl EntityStore {
   pub fn tick(&mut self, ctx: &mut MobTickContext<'_>) -> Vec<EntityEvent> {
     let ids = self.ticking_ids(ctx.ticking);
     let mut events = Vec::new();
+    let mut timing = EntityTickTiming::default();
     for &id in &ids {
       let Some(mut entity) = self.entities.remove(&id) else {
         continue;
       };
+      let is_mob = matches!(entity.kind, EntityKind::Mob(_));
+      let is_item = matches!(
+        entity.kind,
+        EntityKind::Item(_) | EntityKind::ExperienceOrb(_)
+      );
+      let mark = Instant::now();
       let before = entity.chunk();
       entity.age = entity.age.checked_add(1).expect("entity age fits u32");
       let removed = self.step_kind(id, &mut entity, ctx, &mut events);
@@ -1061,22 +1122,24 @@ impl EntityStore {
       if removed {
         self.dirty.insert(after);
         self.reasons.remove(&id);
-        continue;
+      } else {
+        self.entities.insert(id, entity);
+        self.mob_follow_up(id, ctx);
       }
-      self.entities.insert(id, entity);
-      self.mob_follow_up(id, ctx);
+      if is_mob {
+        timing.mob_ticks += mark.elapsed();
+      } else if is_item {
+        timing.item_ticks += mark.elapsed();
+      }
     }
+    let mark = Instant::now();
     self.breed_pairs(&ids, ctx);
-    // R386: the hurts raised before this tick, and during it, are handed
-    // on with the tick's own events.
-    events.append(&mut self.pending);
+    timing.breeding = mark.elapsed();
+    let mark = Instant::now();
+    self.sweep_frozen(ctx);
+    timing.sweep = mark.elapsed();
+    self.last_tick = timing;
     events
-  }
-
-  /// Takes the hurt and death events that were raised outside a tick
-  /// (R386). A tick takes them too, so no event is lost.
-  pub fn take_events(&mut self) -> Vec<EntityEvent> {
-    std::mem::take(&mut self.pending)
   }
 
   /// The live entities whose chunk is in `ticking`, in id order.
@@ -1088,6 +1151,54 @@ impl EntityStore {
       .filter(|e| set.contains(&e.chunk()))
       .map(|e| e.id)
       .collect()
+  }
+
+  /// Checks the removal rules that run after the ticks (owner, 2026-12-03).
+  ///
+  /// A hostile mob (`SpawnCategory::Monster`) whose chunk is not in
+  /// `ctx.live` is outside the simulation distance, and is removed at
+  /// once, whether or not its chunk ticks, unless it is persistent
+  /// (Spec 8.2.9). Then the frozen mobs, which are the mobs whose chunk
+  /// is not in `ctx.ticking`, get the despawn rules.
+  /// A frozen mob runs no follow-up step, so `despawns` is checked here
+  /// with the player's position and the difficulty (Spec 3.1). A frozen
+  /// mob past 128 blocks is removed at once. Every removal goes through
+  /// `remove`, which marks its chunk dirty and clears its reason. A frozen
+  /// mob is not ticked, so its idle counter does not advance: the random
+  /// rule of `despawns` can fire only for a mob already idle past its
+  /// limit when it froze. Non-mob entities are left alone.
+  fn sweep_frozen(&mut self, ctx: &mut MobTickContext<'_>) {
+    let live: HashSet<ChunkPos> = ctx.live.iter().copied().collect();
+    let outside: Vec<EntityId> = self
+      .entities
+      .values()
+      .filter(|e| self.category_of(e) == Some(SpawnCategory::Monster))
+      .filter(|e| !live.contains(&e.chunk()))
+      .filter(|e| !is_persistent_mob(e))
+      .map(|e| e.id)
+      .collect();
+    for id in outside {
+      self.remove(id);
+    }
+    let ticking: HashSet<ChunkPos> = ctx.ticking.iter().copied().collect();
+    let frozen: Vec<EntityId> = self
+      .entities
+      .values()
+      .filter(|e| matches!(e.kind, EntityKind::Mob(_)))
+      .filter(|e| !ticking.contains(&e.chunk()))
+      .map(|e| e.id)
+      .collect();
+    let content = self.content;
+    let difficulty = ctx.world.difficulty;
+    let player = ctx.player.body.pos;
+    for id in frozen {
+      let Some(entity) = self.entities.get_mut(&id) else {
+        continue;
+      };
+      if despawns(content, entity, player, difficulty, ctx.rng) {
+        self.remove(id);
+      }
+    }
   }
 
   /// The ids of saved entities in `pos`, in id order (lightning excluded).
@@ -1153,7 +1264,11 @@ impl EntityStore {
     let c = ctx.world.content();
     match &mut entity.kind {
       EntityKind::Mob(mob) => {
-        events.extend(mob.tick(id, &mut entity.body, ctx));
+        let cat = match mob.kind {
+          MobKind::Creeper => self.nearest_cat(entity.body.pos),
+          _ => None,
+        };
+        events.extend(mob.tick(id, &mut entity.body, ctx, cat));
         false
       }
       EntityKind::Item(item) => {
@@ -1170,10 +1285,10 @@ impl EntityStore {
         removed
       }
       EntityKind::ExperienceOrb(orb) => {
-        if u64::from(age) % SCAN_INTERVAL == 0 {
+        if u64::from(age).is_multiple_of(SCAN_INTERVAL) {
           self.absorb_orbs(orb, &entity.body);
         }
-        orb.tick(&mut entity.body, age, &*ctx.world, ctx.player, events)
+        orb.tick(&mut entity.body, age, &*ctx.world, ctx.player)
       }
       EntityKind::PrimedTnt(tnt) => {
         match tnt.tick(&mut entity.body, &*ctx.world) {
@@ -1196,7 +1311,13 @@ impl EntityStore {
         removed
       }
       EntityKind::Arrow(arrow) => {
-        let targets = self.hittables(ctx.player);
+        // A stuck arrow only counts its time (arrow.rs), so it needs no
+        // targets and must not scan the entities (R366).
+        let targets = if arrow.stuck.is_some() {
+          Vec::new()
+        } else {
+          self.hittables(ctx.player)
+        };
         match arrow.tick(&mut entity.body, &*ctx.world, &targets) {
           FlightStep::Struck(target) => {
             self.arrow_strike(target, arrow, &entity.body, ctx);
@@ -1296,36 +1417,46 @@ impl EntityStore {
     }
   }
 
-  /// Applies the harm, arrow, and egg of a mob, then checks removal.
+  /// Applies the arrow, egg, reinforcement call, and harm of a mob, then
+  /// checks removal.
   ///
   /// A dead mob is removed once it has lain long enough (Spec 8.1). A
-  /// living one despawns by the rules of `despawns` (Spec 8.2.9).
+  /// living one despawns by the rules of `despawns` (Spec 8.2.9). A
+  /// reinforcement call spawns its newcomer here (Spec 5.6).
   fn mob_follow_up(&mut self, id: EntityId, ctx: &mut MobTickContext<'_>) {
-    let (arrow, egg, harm, pos) = match self.entities.get_mut(&id) {
+    let difficulty = ctx.world.difficulty;
+    let (arrow, egg, harm, pos, call) = match self.entities.get_mut(&id) {
       Some(entity) => {
         let pos = entity.body.pos;
         match &mut entity.kind {
-          EntityKind::Mob(mob) => {
-            (mob.take_arrow(), mob.take_egg(), mob.take_harm(), pos)
-          }
+          EntityKind::Mob(mob) => (
+            mob.take_arrow(),
+            mob.take_egg(),
+            mob.take_harm(),
+            pos,
+            mob.take_reinforcement(difficulty, ctx.rng),
+          ),
           _ => return,
         }
       }
       None => return,
     };
-    if let Some((start, velocity)) = arrow {
-      self.shoot_arrow(start, velocity, false, Some(id));
+    if let Some((start, velocity, damage)) = arrow {
+      self.shoot_mob_arrow(start, velocity, id, damage);
     }
     if egg {
       let stack = ItemStack::of(ItemKind::Egg, 1, ctx.world.content());
       self.drop_stacks(pos, vec![stack], ctx.rng);
+    }
+    if call {
+      let near = BlockPos::containing(ctx.player.body.pos);
+      reinforce(self, &*ctx.world, pos, near, ctx.rng);
     }
     for (kind, amount) in harm {
       self.hurt(id, &DamageSource::new(kind), amount, ctx);
     }
     let content = self.content;
     let player = ctx.player.body.pos;
-    let difficulty = ctx.world.difficulty;
     let Some(entity) = self.entities.get_mut(&id) else {
       return;
     };
@@ -1429,12 +1560,17 @@ impl EntityStore {
     ctx: &mut MobTickContext<'_>,
   ) {
     let amount = arrow.impact_damage(body, ctx.rng);
-    let src = match arrow.owner {
+    let mut src = match arrow.owner {
       Some(owner) => {
         DamageSource::new(DamageType::Arrow).by(owner, arrow.owner_is_player)
       }
       None => DamageSource::new(DamageType::Arrow),
     };
+    if arrow.rolled_damage.is_some() {
+      // The rolled damage is final, so the difficulty does not scale it
+      // again (Spec 6.3).
+      src = src.difficulty_applied();
+    }
     if target == EntityId::PLAYER {
       ctx.player.hurt(&src, amount, ctx.world, ctx.rng);
       if arrow.burning {
@@ -1641,7 +1777,9 @@ impl EntityStore {
     }
   }
 
-  /// Strikes the mob `id` if the bolt at `strike` reaches it.
+  /// Charges the creeper `id` when the strike is within `CHARGE_RANGE`,
+  /// and strikes the mob `id` if the bolt at `strike` reaches it (Spec
+  /// 7.5).
   fn strike_mob(
     &mut self,
     id: EntityId,
@@ -1651,19 +1789,42 @@ impl EntityStore {
     let Some(entity) = self.entities.get_mut(&id) else {
       return;
     };
-    if !is_living_mob(entity)
-      || !LightningBolt::in_damage_range(strike, &entity.body.aabb())
-    {
+    if !is_living_mob(entity) {
       return;
     }
+    let feet = entity.body.pos;
     if let EntityKind::Mob(mob) = &mut entity.kind {
-      if mob.kind == MobKind::Creeper {
+      let near = (feet - strike).length() <= CHARGE_RANGE;
+      if mob.kind == MobKind::Creeper && near {
         mob.charged = true;
       }
+    }
+    if !LightningBolt::in_damage_range(strike, &entity.body.aabb()) {
+      return;
     }
     entity.body.fire_ticks = FIRE_TICKS;
     let src = DamageSource::new(DamageType::LightningBolt);
     self.hurt(id, &src, DAMAGE, ctx);
+  }
+
+  /// The feet of the nearest living cat to `from`, or None when no cat
+  /// lives (Spec 7.4). A tie goes to the cat with the lower id, since the
+  /// entities are kept in id order.
+  fn nearest_cat(&self, from: Vec3) -> Option<Vec3> {
+    self
+      .entities
+      .values()
+      .filter(|e| is_living_mob(e))
+      .filter(|e| match &e.kind {
+        EntityKind::Mob(mob) => mob.kind == MobKind::Cat,
+        _ => false,
+      })
+      .map(|e| e.body.pos)
+      .min_by(|a, b| {
+        let da = (*a - from).length();
+        let db = (*b - from).length();
+        da.total_cmp(&db)
+      })
   }
 
   /// Whether `entity` is a hostile mob, which is not a friendly one.
@@ -1691,6 +1852,14 @@ impl EntityStore {
 fn is_living_mob(entity: &Entity) -> bool {
   match &entity.kind {
     EntityKind::Mob(mob) => mob.health > 0.0,
+    _ => false,
+  }
+}
+
+/// Whether `entity` is a mob whose persistent flag is set (Spec 8.2.9).
+fn is_persistent_mob(entity: &Entity) -> bool {
+  match &entity.kind {
+    EntityKind::Mob(mob) => mob.persistent,
     _ => false,
   }
 }
@@ -1817,6 +1986,14 @@ fn apply_use(
         None
       }
     }
+    (MobKind::Creeper, ItemKind::FireCharge) => {
+      if mob.ignite(c.mob(MobKind::Creeper)) {
+        eat_one(slot);
+        Some(Vec::new())
+      } else {
+        None
+      }
+    }
     _ => None,
   }
 }
@@ -1862,9 +2039,10 @@ fn wool_range(c: &Content) -> (i32, i32) {
 ///
 /// A persistent or dead mob is never removed here. On Peaceful, a
 /// monster not allowed there is removed (L3317). Land animals never
-/// despawn for distance (L3458). Past 128 blocks the mob is removed.
-/// Within 32 blocks its idle timer resets. Between them, a mob idle for
-/// more than 600 ticks has a 1 in 800 chance per tick (L3458).
+/// despawn for distance (L3458). Past 128 blocks the mob is removed at
+/// once (Spec 3.1). Within 32 blocks its idle timer resets. Between
+/// them, a mob idle for more than 600 ticks has a 1 in 800 chance per
+/// tick, so it may vanish at random (Spec 3.1, L3458).
 fn despawns(
   content: &Content,
   entity: &mut Entity,
@@ -1904,11 +2082,12 @@ fn despawns(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::ambient_timer::AMBIENT_INTERVAL;
-  use haiku_content::{FoodKind, ItemKind, MobKind};
+  use crate::arrow::STUCK_LIFE;
+  use haiku_content::{FoodKind, ItemKind, MobKind, RockKind};
   use haiku_core::DimensionHeights;
-  use haiku_player::BodyParams;
-  use haiku_world::Chunk;
+  use crate::natural_spawner::tests::sealed_world;
+  use haiku_player::{BodyParams, GameMode, Player};
+  use haiku_world::{Chunk, Explosion, ExplosionInteraction};
 
   fn body(feet: Vec3) -> Body {
     let params = BodyParams {
@@ -1932,6 +2111,138 @@ mod tests {
       life: 0,
       struck: false,
     })
+  }
+
+  /// Spawns a mob of `kind` with its feet at `feet`, and returns its id.
+  fn spawn_mob(
+    store: &mut EntityStore,
+    kind: MobKind,
+    feet: Vec3,
+  ) -> EntityId {
+    let content = Content::get();
+    let mut rng = Rng::new(34);
+    let mob = Mob::new(kind, content, &mut rng);
+    let params = Mob::body_params(content.mob(kind), false);
+    let body = Body::new(feet, params);
+    store.spawn(EntityKind::Mob(mob), body, SpawnReason::Command)
+  }
+
+  /// Whether the creeper `id` in `store` is charged (Spec 7.5).
+  fn charged(store: &EntityStore, id: EntityId) -> bool {
+    match &store.get(id).expect("the creeper is alive").kind {
+      EntityKind::Mob(mob) => mob.charged,
+      _ => panic!("the entity is not a mob"),
+    }
+  }
+
+  /// The health a player on `difficulty` loses to a blast of `radius` at
+  /// the centre of its box (Spec 7.3, 3.4). The player stands one block
+  /// above a stone floor, so that no block lies between the centre and
+  /// the box. The player starts at 200 health, so that the largest figure
+  /// of the spec (127.5 on Hard) does not reach zero and clamp the loss.
+  fn centre_blast_loss(difficulty: Difficulty, radius: f32) -> f32 {
+    let content = Content::get();
+    let mut world = sealed_world(BlockKind::Rock(RockKind::Stone));
+    world.difficulty = difficulty;
+    let mut player =
+      Player::new(Vec3::new(8.5, 65.0, 8.5), GameMode::Survival, content);
+    player.health = 200.0;
+    let centre = player.body.aabb().center();
+    let source = DamageSource::new(DamageType::Explosion)
+      .by(EntityId(1), false)
+      .at(centre);
+    let explosion = Explosion {
+      center: centre,
+      radius,
+      fire: false,
+      interaction: ExplosionInteraction::Keep,
+      source,
+    };
+    let plan = world.plan_explosion(explosion);
+    let mut store = EntityStore::new(content);
+    let mut rng = Rng::new(31);
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      live: &ticking[..],
+      rng: &mut rng,
+    };
+    store.explode_entities(&plan, &mut ctx);
+    200.0 - player.health
+  }
+
+  #[test]
+  fn spec_7_3_a_creeper_centre_damage_is_22_5_43_and_64_5() {
+    assert_eq!(centre_blast_loss(Difficulty::Easy, 3.0), 22.5);
+    assert_eq!(centre_blast_loss(Difficulty::Normal, 3.0), 43.0);
+    assert_eq!(centre_blast_loss(Difficulty::Hard, 3.0), 64.5);
+  }
+
+  #[test]
+  fn spec_7_5_a_charged_creeper_centre_damage_is_85_on_normal() {
+    assert_eq!(centre_blast_loss(Difficulty::Normal, 6.0), 85.0);
+    assert_eq!(centre_blast_loss(Difficulty::Easy, 6.0), 43.5);
+    assert_eq!(centre_blast_loss(Difficulty::Hard, 6.0), 127.5);
+  }
+
+  #[test]
+  fn spec_7_5_lightning_charges_a_creeper_within_4_blocks_only() {
+    let content = Content::get();
+    let mut world = sealed_world(BlockKind::Rock(RockKind::Stone));
+    let mut player =
+      Player::new(Vec3::new(14.5, 65.0, 14.5), GameMode::Survival, content);
+    let mut store = EntityStore::new(content);
+    let near_feet = Vec3::new(4.5, 64.0, 0.5);
+    let far_feet = Vec3::new(5.0, 64.0, 0.5);
+    let near = spawn_mob(&mut store, MobKind::Creeper, near_feet);
+    let far = spawn_mob(&mut store, MobKind::Creeper, far_feet);
+    let strike = Vec3::new(0.5, 64.0, 0.5);
+    let mut rng = Rng::new(35);
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      live: &ticking[..],
+      rng: &mut rng,
+    };
+    store.strike_mob(near, strike, &mut ctx);
+    store.strike_mob(far, strike, &mut ctx);
+    assert!(charged(&store, near), "a creeper 4 blocks off is charged");
+    assert!(!charged(&store, far), "a creeper 4.5 blocks off is not");
+  }
+
+  #[test]
+  fn spec_7_4_the_store_finds_the_nearest_cat() {
+    let content = Content::get();
+    let mut store = EntityStore::new(content);
+    let from = Vec3::new(0.5, 64.0, 0.5);
+    assert!(store.nearest_cat(from).is_none(), "no cat lives");
+    spawn_mob(&mut store, MobKind::Cat, Vec3::new(8.5, 64.0, 0.5));
+    spawn_mob(&mut store, MobKind::Zombie, Vec3::new(1.5, 64.0, 0.5));
+    spawn_mob(&mut store, MobKind::Cat, Vec3::new(3.5, 64.0, 0.5));
+    let found = store.nearest_cat(from).expect("a cat lives");
+    assert_eq!(found.x, 3.5, "the nearer cat is found, not the zombie");
+  }
+
+  #[test]
+  fn spec_7_2_a_fire_charge_lights_a_creeper_and_is_used_up() {
+    let content = Content::get();
+    let mut rng = Rng::new(36);
+    let mut creeper = Mob::new(MobKind::Creeper, content, &mut rng);
+    let mut slot = Some(ItemStack::of(ItemKind::FireCharge, 2, content));
+    let used = apply_use(
+      &mut creeper,
+      ItemKind::FireCharge,
+      &mut slot,
+      content,
+      &mut rng,
+    );
+    assert!(used.is_some_and(|drops| drops.is_empty()));
+    assert!(creeper.forced, "the creeper is lit");
+    assert_eq!(slot.map(|stack| stack.count), Some(1), "one is used up");
   }
 
   #[test]
@@ -2018,7 +2329,8 @@ mod tests {
     let mut store = EntityStore::new(content);
     let feet = Vec3::new(3.5, 64.0, 3.5);
     let mob = Mob::new(MobKind::Sheep, content, &mut rng);
-    let mob_body = Body::new(feet, Mob::body_params(content.mob(mob.kind)));
+    let mob_params = Mob::body_params(content.mob(mob.kind), mob.is_baby());
+    let mob_body = Body::new(feet, mob_params);
     let mob_id =
       store.spawn(EntityKind::Mob(mob), mob_body, SpawnReason::Natural);
     let stack = ItemStack::of(ItemKind::Stick, 3, content);
@@ -2043,6 +2355,53 @@ mod tests {
     let after = loaded.get(item_id).expect("item is loaded");
     assert_eq!(before.kind, after.kind);
     assert_eq!(before.body, after.body);
+  }
+
+  #[test]
+  fn r447_the_chunk_blob_keeps_taming_saddle_love_and_growth() {
+    // [L3611; L3645] A tamed and saddled horse keeps its temper, a cow
+    // keeps its love, and a baby keeps its age, across a save and load.
+    let content = Content::get();
+    let mut rng = Rng::new(12);
+    let mut store = EntityStore::new(content);
+    let mut horse = Mob::new(MobKind::Horse, content, &mut rng);
+    horse.tamed = true;
+    horse.temper = 60;
+    horse.saddled = true;
+    let mut cow = Mob::new(MobKind::Cow, content, &mut rng);
+    cow.love_ticks = 200;
+    let mut pig = Mob::new(MobKind::Pig, content, &mut rng);
+    pig.make_baby();
+    pig.growth = -5000;
+    for (x, mob) in [(3.5, horse), (4.5, cow), (5.5, pig)] {
+      let feet = Vec3::new(x, 64.0, 3.5);
+      let params = Mob::body_params(content.mob(mob.kind), mob.is_baby());
+      store.spawn(
+        EntityKind::Mob(mob),
+        Body::new(feet, params),
+        SpawnReason::Natural,
+      );
+    }
+    let blob = store.encode_chunk(ChunkPos::new(0, 0));
+    let mut ctx = DecodeContext::new(content);
+    let mut loaded = EntityStore::new(content);
+    loaded
+      .load_chunk(&blob, &mut ctx)
+      .expect("own blob decodes");
+    assert_eq!(loaded.len(), 3);
+    for id in loaded.ids() {
+      let mob = mob_of(&loaded, id).expect("every entry is a mob");
+      match mob.kind {
+        MobKind::Horse => {
+          assert!(mob.tamed);
+          assert_eq!(mob.temper, 60);
+          assert!(mob.saddled);
+        }
+        MobKind::Cow => assert_eq!(mob.love_ticks, 200),
+        MobKind::Pig => assert_eq!(mob.growth, -5000),
+        _ => panic!("an unexpected mob was loaded"),
+      }
+    }
   }
 
   #[test]
@@ -2097,12 +2456,48 @@ mod tests {
         world: &mut world,
         player: &mut player,
         ticking: &ticking[..],
+        live: &ticking[..],
         rng: &mut rng,
       };
       store.tick(&mut ctx);
     }
     assert!(store.is_empty(), "the arrow is removed by its hit");
     assert_eq!(before - player.health, 2.0, "one hit of 2, dealt once");
+  }
+
+  #[test]
+  fn spec_6_3_a_skeleton_arrow_deals_its_rolled_damage_on_hard() {
+    // Hard scales a creature's hit by 1.5, but a rolled arrow is final
+    // (Spec 6.3), so the 7 rolled at the shot is the whole hit.
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let chunk = Chunk::new(ChunkPos::new(0, 0), DimensionHeights::OVERWORLD);
+    world.insert_chunk(chunk);
+    world.difficulty = Difficulty::Hard;
+    let mut player =
+      Player::new(Vec3::new(5.5, 100.0, 0.5), GameMode::Survival, content);
+    let before = player.health;
+    let mut rng = Rng::new(5);
+    let mut store = EntityStore::new(content);
+    store.shoot_mob_arrow(
+      Vec3::new(0.5, 100.5, 0.5),
+      Vec3::new(1.0, 0.0, 0.0),
+      EntityId(9),
+      7,
+    );
+    let ticking = [ChunkPos::new(0, 0)];
+    for _ in 0..30 {
+      let mut ctx = MobTickContext {
+        world: &mut world,
+        player: &mut player,
+        ticking: &ticking[..],
+        live: &ticking[..],
+        rng: &mut rng,
+      };
+      store.tick(&mut ctx);
+    }
+    assert!(store.is_empty(), "the arrow is removed by its hit");
+    assert_eq!(before - player.health, 7.0, "the rolled 7, not 10.5");
   }
 
   /// A world with one loaded chunk, a player far from the flights, and an
@@ -2131,6 +2526,7 @@ mod tests {
         world: &mut *world,
         player: &mut *player,
         ticking: &ticking[..],
+        live: &ticking[..],
         rng: &mut rng,
       };
       store.tick(&mut ctx);
@@ -2201,6 +2597,7 @@ mod tests {
       world: &mut world,
       player: &mut player,
       ticking: &ticking[..],
+      live: &ticking[..],
       rng: &mut rng,
     };
     store.wind_burst(centre, &mut ctx);
@@ -2231,179 +2628,6 @@ mod tests {
       })
       .count();
     assert!(orbs >= 1, "the bottle released experience orbs");
-  }
-
-  /// A world of 5 by 5 loaded chunks over a stone floor at y 99, with the
-  /// chunks that tick them and a player at the origin (R386). The floor
-  /// keeps a walking mob from falling, and the ring of chunks keeps it in
-  /// the ticking set for a whole ambient interval.
-  fn floored_world() -> (World, Player, Vec<ChunkPos>) {
-    let content = Content::get();
-    let mut world = World::new(1, Rng::new(1), content);
-    let mut ticking = Vec::new();
-    for cx in -2..=2 {
-      for cz in -2..=2 {
-        let pos = ChunkPos::new(cx, cz);
-        world.insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
-        ticking.push(pos);
-      }
-    }
-    let stone = content.blocks.default_state(BlockKind::Rock(
-      haiku_content::RockKind::Stone,
-    ));
-    for x in -32..32 {
-      for z in -32..32 {
-        let floor = BlockPos::new(x, 99, z);
-        world
-          .set_block(floor, stone, SetBlockFlags::DEFAULT)
-          .expect("loaded");
-      }
-    }
-    let player =
-      Player::new(Vec3::new(0.5, 100.0, 0.5), GameMode::Survival, content);
-    (world, player, ticking)
-  }
-
-  /// Summons one pig on the floor at the origin and returns its id (R386).
-  fn summon_pig(
-    store: &mut EntityStore,
-    world: &World,
-    rng: &mut Rng,
-  ) -> EntityId {
-    store
-      .summon(
-        MobKind::Pig,
-        Vec3::new(0.5, 100.0, 0.5),
-        SpawnReason::Command,
-        world,
-        rng,
-      )
-      .expect("the pig fits on the floor")
-  }
-
-  /// Ticks `store` once and returns the events it raised (R386).
-  fn tick_once(
-    store: &mut EntityStore,
-    world: &mut World,
-    player: &mut Player,
-    ticking: &[ChunkPos],
-    rng: &mut Rng,
-  ) -> Vec<EntityEvent> {
-    let mut ctx = MobTickContext {
-      world,
-      player,
-      ticking,
-      rng,
-    };
-    store.tick(&mut ctx)
-  }
-
-  #[test]
-  fn r386_a_blow_that_leaves_a_mob_alive_reports_a_hurt() {
-    let (mut world, mut player, ticking) = floored_world();
-    let mut rng = Rng::new(5);
-    let mut store = EntityStore::new(Content::get());
-    let pig = summon_pig(&mut store, &world, &mut rng);
-    let feet = store.get(pig).expect("the pig is live").body.pos;
-    let src =
-      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
-    let mut ctx = MobTickContext {
-      world: &mut world,
-      player: &mut player,
-      ticking: &ticking[..],
-      rng: &mut rng,
-    };
-    let outcome = store.hurt(pig, &src, 1.0, &mut ctx).expect("it lands");
-    assert!(!outcome.killed, "a pig of 10 health lives");
-    let hurt = EntityEvent::MobHurt {
-      kind: MobKind::Pig,
-      pos: feet,
-    };
-    assert_eq!(store.take_events(), vec![hurt], "one hurt, at the feet");
-  }
-
-  #[test]
-  fn r386_a_killing_blow_reports_a_death_and_no_hurt() {
-    let (mut world, mut player, ticking) = floored_world();
-    let mut rng = Rng::new(5);
-    let mut store = EntityStore::new(Content::get());
-    let pig = summon_pig(&mut store, &world, &mut rng);
-    let feet = store.get(pig).expect("the pig is live").body.pos;
-    let src =
-      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
-    let mut ctx = MobTickContext {
-      world: &mut world,
-      player: &mut player,
-      ticking: &ticking[..],
-      rng: &mut rng,
-    };
-    let outcome = store.hurt(pig, &src, 1000.0, &mut ctx).expect("it lands");
-    assert!(outcome.killed, "1000 damage kills a pig");
-    let death = EntityEvent::MobDied {
-      kind: MobKind::Pig,
-      pos: feet,
-    };
-    assert_eq!(store.take_events(), vec![death], "one death, no hurt");
-  }
-
-  #[test]
-  fn r386_a_tick_hands_on_the_hurts_raised_before_it() {
-    let (mut world, mut player, ticking) = floored_world();
-    let mut rng = Rng::new(5);
-    let mut store = EntityStore::new(Content::get());
-    let pig = summon_pig(&mut store, &world, &mut rng);
-    let feet = store.get(pig).expect("the pig is live").body.pos;
-    let src =
-      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
-    let mut ctx = MobTickContext {
-      world: &mut world,
-      player: &mut player,
-      ticking: &ticking[..],
-      rng: &mut rng,
-    };
-    store.hurt(pig, &src, 1.0, &mut ctx).expect("it lands");
-    let events = tick_once(
-      &mut store,
-      &mut world,
-      &mut player,
-      &ticking[..],
-      &mut rng,
-    );
-    let hurt = EntityEvent::MobHurt {
-      kind: MobKind::Pig,
-      pos: feet,
-    };
-    assert!(events.contains(&hurt), "the tick returns the earlier hurt");
-    assert!(store.take_events().is_empty(), "nothing is left behind");
-  }
-
-  #[test]
-  fn r386_a_living_mob_makes_its_ambient_voice_on_its_interval() {
-    let (mut world, mut player, ticking) = floored_world();
-    let mut rng = Rng::new(4);
-    let mut store = EntityStore::new(Content::get());
-    let pig = summon_pig(&mut store, &world, &mut rng);
-    let mut voices = Vec::new();
-    for tick in 1..=AMBIENT_INTERVAL {
-      let events = tick_once(
-        &mut store,
-        &mut world,
-        &mut player,
-        &ticking[..],
-        &mut rng,
-      );
-      for event in events {
-        if let EntityEvent::MobAmbient { kind, .. } = event {
-          voices.push((tick, kind));
-        }
-      }
-    }
-    assert_eq!(
-      voices,
-      vec![(AMBIENT_INTERVAL, MobKind::Pig)],
-      "one voice, on the interval and not before"
-    );
-    assert!(store.get(pig).is_some(), "the pig is still in the store");
   }
 
   /// Summons a mob of `kind` with its feet at (`x`, 64, `z`) in `store`
@@ -2464,6 +2688,7 @@ mod tests {
       world,
       player,
       ticking: &ticking[..],
+      live: &ticking[..],
       rng: &mut rng,
     };
     store.feed(id, Hand::Main, &mut ctx)
@@ -2493,6 +2718,7 @@ mod tests {
       world,
       player,
       ticking: &ticking[..],
+      live: &ticking[..],
       rng: &mut rng,
     };
     store.tame(id, Hand::Main, &mut ctx)
@@ -2511,6 +2737,7 @@ mod tests {
       world,
       player,
       ticking: &ticking[..],
+      live: &ticking[..],
       rng: &mut rng,
     };
     store.saddle(id, Hand::Main, &mut ctx)
@@ -2529,6 +2756,7 @@ mod tests {
       world,
       player,
       ticking: &ticking[..],
+      live: &ticking[..],
       rng: &mut rng,
     };
     store.ride(id, Hand::Main, &mut ctx)
@@ -2757,5 +2985,652 @@ mod tests {
     let (mut world, mut player, mut store) = thrown_world();
     let cow = summon_at(&mut store, &world, MobKind::Cow, 8.5, 8.5);
     assert!(!ride_main(&mut store, &mut world, &mut player, cow));
+  }
+
+  /// Puts two lovers of `kind` one block apart, runs one tick, and returns
+  /// the number of `kind` afterwards and the first parent's cooldown
+  /// (R434).
+  fn breed_pair(kind: MobKind) -> (usize, i32) {
+    let (mut world, mut player, mut store) = thrown_world();
+    let a = summon_at(&mut store, &world, kind, 8.5, 8.5);
+    let b = summon_at(&mut store, &world, kind, 9.5, 8.5);
+    with_mob(&mut store, a, |m| m.love_ticks = 600);
+    with_mob(&mut store, b, |m| m.love_ticks = 600);
+    run_store(&mut store, &mut world, &mut player, 1);
+    let cooldown = mob_of(&store, a).map_or(-1, |m| m.breed_cooldown);
+    (count_mobs(&store, kind), cooldown)
+  }
+
+  #[test]
+  fn r434_raw_beef_puts_a_wolf_in_love_and_uses_one() {
+    // [L3625] Meat feeds a wolf into Love mode, and one item is used.
+    let (mut world, mut player, mut store) = thrown_world();
+    let wolf = summon_at(&mut store, &world, MobKind::Wolf, 8.5, 8.5);
+    hold(&mut player, ItemKind::Food(FoodKind::Beef), 2);
+    assert!(feed_main(&mut store, &mut world, &mut player, wolf));
+    assert_eq!(mob_of(&store, wolf).map(|m| m.love_ticks), Some(600));
+    assert_eq!(held_count(&player), 1, "one beef is used");
+  }
+
+  #[test]
+  fn r434_a_wild_cat_takes_cod_as_a_taming_use_not_a_feeding() {
+    // [L3643] The first raw cod tames a wild cat, so it does not breed it.
+    let (mut world, mut player, mut store) = thrown_world();
+    let cat = summon_at(&mut store, &world, MobKind::Cat, 8.5, 8.5);
+    hold(&mut player, ItemKind::Food(FoodKind::Cod), 2);
+    assert!(!feed_main(&mut store, &mut world, &mut player, cat));
+    assert_eq!(mob_of(&store, cat).map(|m| m.love_ticks), Some(0));
+    assert_eq!(held_count(&player), 2, "the cod is kept for taming");
+    assert!(tame_main(&mut store, &mut world, &mut player, cat));
+    assert_eq!(mob_of(&store, cat).map(|m| m.tamed), Some(true));
+    assert_eq!(held_count(&player), 1, "one cod is used to tame it");
+  }
+
+  #[test]
+  fn r434_a_tamed_cat_takes_raw_salmon_into_love() {
+    // [L3624] A tamed cat breeds on raw salmon, and one is used.
+    let (mut world, mut player, mut store) = thrown_world();
+    let cat = summon_at(&mut store, &world, MobKind::Cat, 8.5, 8.5);
+    with_mob(&mut store, cat, |m| m.tamed = true);
+    hold(&mut player, ItemKind::Food(FoodKind::Salmon), 2);
+    assert!(feed_main(&mut store, &mut world, &mut player, cat));
+    assert_eq!(mob_of(&store, cat).map(|m| m.love_ticks), Some(600));
+    assert_eq!(held_count(&player), 1, "one salmon is used");
+  }
+
+  #[test]
+  fn r434_a_golden_carrot_breeds_a_horse_and_heals_it() {
+    // [L3621; L3659] A golden carrot heals a horse by 4, adds 5 temper,
+    // and puts it in Love mode, and one carrot is used.
+    let (mut world, mut player, mut store) = thrown_world();
+    let horse = summon_at(&mut store, &world, MobKind::Horse, 8.5, 8.5);
+    with_mob(&mut store, horse, |m| m.health = 20.0);
+    hold(&mut player, ItemKind::Food(FoodKind::GoldenCarrot), 2);
+    assert!(feed_main(&mut store, &mut world, &mut player, horse));
+    let (love, health, temper) = match mob_of(&store, horse) {
+      Some(m) => (m.love_ticks, m.health, m.temper),
+      None => (-1, -1.0, -1),
+    };
+    assert_eq!(love, 600, "the horse is in love");
+    assert_eq!(health, 24.0, "the golden carrot heals 4");
+    assert_eq!(temper, 5, "the golden carrot adds 5 temper");
+    assert_eq!(held_count(&player), 1, "one golden carrot is used");
+  }
+
+  #[test]
+  fn r434_the_wrong_food_does_nothing_for_a_wolf_cat_or_horse() {
+    // [L3621; L3624; L3625] Wheat breeds no wolf, cat, or horse; a horse
+    // takes wheat only for its health. A horse keeps a bone.
+    let (mut world, mut player, mut store) = thrown_world();
+    let wolf = summon_at(&mut store, &world, MobKind::Wolf, 8.5, 8.5);
+    let cat = summon_at(&mut store, &world, MobKind::Cat, 12.5, 12.5);
+    let horse = summon_at(&mut store, &world, MobKind::Horse, 4.5, 12.5);
+    hold(&mut player, ItemKind::Wheat, 2);
+    assert!(!feed_main(&mut store, &mut world, &mut player, wolf));
+    assert!(!feed_main(&mut store, &mut world, &mut player, cat));
+    assert_eq!(held_count(&player), 2, "the wheat is kept");
+    assert_eq!(mob_of(&store, wolf).map(|m| m.love_ticks), Some(0));
+    assert_eq!(mob_of(&store, cat).map(|m| m.love_ticks), Some(0));
+    assert!(feed_main(&mut store, &mut world, &mut player, horse));
+    assert_eq!(mob_of(&store, horse).map(|m| m.love_ticks), Some(0));
+    hold(&mut player, ItemKind::Bone, 1);
+    assert!(!feed_main(&mut store, &mut world, &mut player, horse));
+    assert_eq!(held_count(&player), 1, "the bone is kept");
+  }
+
+  #[test]
+  fn r434_two_lovers_of_each_kind_make_a_baby() {
+    // [L3611] Two wolves, two cats, or two horses in Love mode make one
+    // baby, and the first parent waits 6,000 ticks.
+    for kind in [MobKind::Wolf, MobKind::Cat, MobKind::Horse] {
+      let (count, cooldown) = breed_pair(kind);
+      assert_eq!(count, 3, "{kind:?}: one baby is born");
+      assert_eq!(cooldown, 6000, "{kind:?}: the parent waits");
+    }
+  }
+
+  #[test]
+  fn r444_two_llamas_in_love_make_a_baby() {
+    // [L3611] Two llamas in Love mode make one baby, and the first
+    // parent waits 6,000 ticks (R444).
+    let (count, cooldown) = breed_pair(MobKind::Llama);
+    assert_eq!(count, 3, "one llama baby is born");
+    assert_eq!(cooldown, 6000, "the parent waits");
+  }
+
+  #[test]
+  fn r434_a_baby_horse_takes_golden_apple_by_its_table() {
+    // [L3660] A golden apple cuts 4,800 ticks off a baby horse's
+    // childhood. The enchanted apple has no growth row, so it is kept.
+    let (mut world, mut player, mut store) = thrown_world();
+    let horse = summon_at(&mut store, &world, MobKind::Horse, 8.5, 8.5);
+    with_mob(&mut store, horse, |m| m.make_baby());
+    hold(&mut player, ItemKind::Food(FoodKind::GoldenApple), 1);
+    assert!(feed_main(&mut store, &mut world, &mut player, horse));
+    assert_eq!(mob_of(&store, horse).map(|m| m.growth), Some(-19200));
+    assert_eq!(held_count(&player), 0, "the golden apple is used");
+    let enchanted = ItemKind::Food(FoodKind::EnchantedGoldenApple);
+    hold(&mut player, enchanted, 1);
+    assert!(!feed_main(&mut store, &mut world, &mut player, horse));
+    assert_eq!(held_count(&player), 1, "a baby horse keeps it");
+  }
+
+  /// A world whose chunk at the origin is floored with stone at y 63, and
+  /// an empty store. The player stands on the floor, away from the arrows.
+  fn stuck_world() -> (World, Player, EntityStore) {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let chunk = Chunk::new(ChunkPos::new(0, 0), DimensionHeights::OVERWORLD);
+    world.insert_chunk(chunk);
+    let stone = content.blocks.default_state(BlockKind::Rock(
+      haiku_content::RockKind::Stone,
+    ));
+    for x in 0..16 {
+      for z in 0..16 {
+        let floor = BlockPos::new(x, 63, z);
+        world
+          .set_block(floor, stone, SetBlockFlags::DEFAULT)
+          .expect("loaded");
+      }
+    }
+    let player =
+      Player::new(Vec3::new(12.5, 64.0, 12.5), GameMode::Survival, content);
+    (world, player, EntityStore::new(content))
+  }
+
+  /// Stores an arrow stuck in the block (`x`, 65, `z`) and returns its id.
+  /// A stuck arrow only counts its time (arrow.rs).
+  fn stuck_arrow(store: &mut EntityStore, x: i32, z: i32) -> EntityId {
+    let mut arrow = Arrow::new(None, false, false, false, false);
+    arrow.stuck = Some(BlockPos::new(x, 65, z));
+    let pos = Vec3::new(f64::from(x) + 0.5, 65.0, f64::from(z) + 0.5);
+    let body = Body::new(pos, Arrow::body_params());
+    store.add(EntityKind::Arrow(arrow), body, None)
+  }
+
+  /// Sets the stuck time of the arrow `id` back to 0 (APPROX), so that a
+  /// timing run keeps the arrow in the store.
+  fn rearm(store: &mut EntityStore, id: EntityId) {
+    if let Some(entity) = store.get_mut(id) {
+      if let EntityKind::Arrow(arrow) = &mut entity.kind {
+        arrow.stuck_ticks = 0;
+      }
+    }
+  }
+
+  #[test]
+  fn issue_stuck_arrows_do_not_scan_the_entities() {
+    // A stuck arrow builds no target list (arrow.rs). The helper count is
+    // not exposed, so this checks by behaviour: the arrow stays for its
+    // life with mobs beside it, and is removed on the tick after.
+    let (mut world, mut player, mut store) = stuck_world();
+    summon_at(&mut store, &world, MobKind::Chicken, 4.5, 4.5);
+    summon_at(&mut store, &world, MobKind::Chicken, 8.5, 8.5);
+    summon_at(&mut store, &world, MobKind::Cow, 12.5, 4.5);
+    let arrow = stuck_arrow(&mut store, 2, 2);
+    run_store(&mut store, &mut world, &mut player, STUCK_LIFE);
+    assert!(store.get(arrow).is_some(), "the arrow stays for its life");
+    run_store(&mut store, &mut world, &mut player, 1);
+    assert!(store.get(arrow).is_none(), "the arrow expires after its life");
+  }
+
+  #[test]
+  fn issue_stuck_arrow_tick_timing() {
+    // Prints the time of 2000 store ticks with 500 stuck arrows. It asserts
+    // nothing. Each block of 100 ticks re-arms the arrows first (APPROX:
+    // the spec gives no rule for a timing run), outside the timed part.
+    let (mut world, mut player, mut store) = stuck_world();
+    let mut ids = Vec::new();
+    for i in 0..500 {
+      ids.push(stuck_arrow(&mut store, i % 16, (i / 16) % 16));
+    }
+    let mut total_ms = 0.0_f64;
+    for _ in 0..20 {
+      for &id in &ids {
+        rearm(&mut store, id);
+      }
+      let start = std::time::Instant::now();
+      run_store(&mut store, &mut world, &mut player, 100);
+      total_ms += start.elapsed().as_secs_f64() * 1_000.0;
+    }
+    let left = ids.iter().filter(|id| store.get(**id).is_some()).count();
+    println!("TIMING stuck_arrows=500 ticks=2000 ms={total_ms:.3}");
+    println!("TIMING arrows_left={left} of 500");
+  }
+
+  /// Hits a zombie on a sealed floor with a blow from the player, on
+  /// `difficulty`, then ticks the store once. Returns how many
+  /// reinforcements the store holds afterwards (Spec 5.6).
+  fn reinforcements_after_a_hit(difficulty: Difficulty, seed: u64) -> usize {
+    let content = Content::get();
+    let mut world = sealed_world(BlockKind::GrassBlock);
+    world.difficulty = difficulty;
+    let far = Vec3::new(200.5, 64.0, 200.5);
+    let mut player = Player::new(far, GameMode::Survival, content);
+    let mut store = EntityStore::new(content);
+    let zombie = summon_at(&mut store, &world, MobKind::Zombie, 8.5, 8.5);
+    let src =
+      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
+    let mut rng = Rng::new(seed);
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      live: &ticking[..],
+      rng: &mut rng,
+    };
+    store.hurt(zombie, &src, 1.0, &mut ctx);
+    store.tick(&mut ctx);
+    store
+      .ids()
+      .into_iter()
+      .filter(|id| store.reason(*id) == Some(SpawnReason::Reinforcement))
+      .count()
+  }
+
+  #[test]
+  fn spec_5_6_on_hard_a_hit_may_call_one_reinforcement() {
+    let mut calls = 0;
+    for seed in 0..300 {
+      let got = reinforcements_after_a_hit(Difficulty::Hard, seed);
+      assert!(got <= 1, "one call per hit, seed {seed}");
+      calls += got;
+    }
+    assert!(calls > 0, "a call on Hard in 300 hits");
+  }
+
+  #[test]
+  fn spec_5_6_easy_and_normal_never_call_a_reinforcement() {
+    for difficulty in [Difficulty::Easy, Difficulty::Normal] {
+      for seed in 0..120 {
+        let got = reinforcements_after_a_hit(difficulty, seed);
+        assert_eq!(got, 0, "{difficulty:?} never calls, seed {seed}");
+      }
+    }
+  }
+
+  #[test]
+  fn spec_5_1_a_summoned_zombie_baby_has_the_baby_body() {
+    let content = Content::get();
+    let world = sealed_world(BlockKind::GrassBlock);
+    let feet = Vec3::new(8.5, 64.0, 8.5);
+    let mut babies = 0;
+    for seed in 0..200 {
+      let mut store = EntityStore::new(content);
+      let mut rng = Rng::new(seed);
+      let id = store
+        .summon(
+          MobKind::Zombie,
+          feet,
+          SpawnReason::Command,
+          &world,
+          &mut rng,
+        )
+        .expect("the spot is free");
+      let baby = match mob_of(&store, id) {
+        Some(mob) => mob.is_baby(),
+        None => false,
+      };
+      if !baby {
+        continue;
+      }
+      babies += 1;
+      let entity = store.get(id).expect("the baby is in the store");
+      assert!((entity.body.params.width - 0.3).abs() < 1e-9);
+      assert!((entity.body.params.height - 0.975).abs() < 1e-9);
+    }
+    assert!(babies > 0, "a baby in 200 summoned zombies");
+  }
+
+  #[test]
+  fn spec_3_1_a_hostile_130_blocks_from_every_player_vanishes_at_once() {
+    let content = Content::get();
+    let mut store = EntityStore::new(content);
+    let feet = Vec3::new(0.5, 64.0, 0.5);
+    let id = spawn_mob(&mut store, MobKind::Zombie, feet);
+    let player = Vec3::new(130.5, 64.0, 0.5);
+    let difficulty = Difficulty::Normal;
+    let mut rng = Rng::new(34);
+    let entity = store.get_mut(id).expect("the zombie is alive");
+    assert!(despawns(content, entity, player, difficulty, &mut rng));
+  }
+
+  #[test]
+  fn spec_3_1_a_hostile_within_32_blocks_is_never_removed_for_distance() {
+    let content = Content::get();
+    let mut store = EntityStore::new(content);
+    let feet = Vec3::new(0.5, 64.0, 0.5);
+    let id = spawn_mob(&mut store, MobKind::Zombie, feet);
+    with_mob(&mut store, id, |mob| mob.idle_ticks = 10_000);
+    let player = Vec3::new(20.5, 64.0, 0.5);
+    let difficulty = Difficulty::Normal;
+    let mut rng = Rng::new(32);
+    for _ in 0..100 {
+      let entity = store.get_mut(id).expect("the zombie is alive");
+      assert!(!despawns(content, entity, player, difficulty, &mut rng));
+    }
+    assert_eq!(mob_of(&store, id).map(|m| m.idle_ticks), Some(0));
+  }
+
+  #[test]
+  fn spec_3_1_a_hostile_past_32_blocks_vanishes_at_random_when_idle() {
+    let content = Content::get();
+    let mut store = EntityStore::new(content);
+    let feet = Vec3::new(0.5, 64.0, 0.5);
+    let id = spawn_mob(&mut store, MobKind::Zombie, feet);
+    let player = Vec3::new(100.5, 64.0, 0.5);
+    let difficulty = Difficulty::Normal;
+    let mut rng = Rng::new(33);
+    let entity = store.get_mut(id).expect("the zombie is alive");
+    assert!(!despawns(content, entity, player, difficulty, &mut rng));
+    with_mob(&mut store, id, |mob| mob.idle_ticks = 601);
+    let mut removals = 0;
+    for _ in 0..20_000 {
+      let entity = store.get_mut(id).expect("the zombie is alive");
+      if despawns(content, entity, player, difficulty, &mut rng) {
+        removals += 1;
+      }
+    }
+    assert!(removals > 0, "no random removal in 20000 idle ticks");
+    assert!(removals < 20_000, "every idle tick removed the mob");
+  }
+
+  #[test]
+  fn owner_2026_12_03_a_frozen_mob_past_128_blocks_is_swept() {
+    let content = Content::get();
+    let mut world = sealed_world(BlockKind::GrassBlock);
+    // The chunks of the two zombies are loaded, but none of them ticks.
+    for cx in [6, 8] {
+      let pos = ChunkPos::new(cx, 0);
+      world.insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
+      world.finish_chunk(pos);
+    }
+    let mut player =
+      Player::new(Vec3::new(0.5, 64.0, 0.5), GameMode::Survival, content);
+    let mut store = EntityStore::new(content);
+    let far_feet = Vec3::new(130.5, 64.0, 0.5);
+    let far = spawn_mob(&mut store, MobKind::Zombie, far_feet);
+    let near_feet = Vec3::new(100.5, 64.0, 0.5);
+    let near = spawn_mob(&mut store, MobKind::Zombie, near_feet);
+    store.drop_xp(far_feet, 4);
+    // Every entity that is not one of the two zombies is an orb.
+    let orbs = store.len() - 2;
+    store.take_dirty_chunks();
+    let mut rng = Rng::new(130);
+    let ticking = [ChunkPos::new(0, 0)];
+    // The three loaded chunks are all inside the square, so the 128 block
+    // rule alone decides here, as the owner test intends.
+    let live = [
+      ChunkPos::new(0, 0),
+      ChunkPos::new(6, 0),
+      ChunkPos::new(8, 0),
+    ];
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      live: &live[..],
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+    assert!(store.get(far).is_none(), "the zombie at 130 blocks stayed");
+    assert!(store.get(near).is_some(), "the zombie at 100 blocks went");
+    assert!(store.reason(far).is_none(), "the swept zombie kept a reason");
+    assert_eq!(store.len(), 1 + orbs, "the orbs must stay");
+    let dirty = store.take_dirty_chunks();
+    assert!(dirty.contains(&ChunkPos::new(8, 0)), "dirty: {dirty:?}");
+  }
+
+  /// The chunks of the row `z = 0` within `radius` of chunk `centre`. The
+  /// store reads only this slice as the live set of a player in that row.
+  fn row(centre: i32, radius: i32) -> Vec<ChunkPos> {
+    (centre - radius..=centre + radius)
+      .map(|cx| ChunkPos::new(cx, 0))
+      .collect()
+  }
+
+  /// Loads the chunk at `pos` as a finished chunk.
+  fn load_finished(world: &mut World, pos: ChunkPos) {
+    world.insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
+    world.finish_chunk(pos);
+  }
+
+  /// The world, player, store and id for the 60 block tests: the chunks
+  /// (0, 0) and (3, 0) are loaded, the player stands at the origin, and
+  /// one mob of `kind` stands 60 blocks east, in the chunk (3, 0).
+  fn mob_sixty_east(
+    kind: MobKind,
+  ) -> (World, Player, EntityStore, EntityId) {
+    let content = Content::get();
+    let mut world = sealed_world(BlockKind::GrassBlock);
+    load_finished(&mut world, ChunkPos::new(3, 0));
+    let player =
+      Player::new(Vec3::new(0.5, 64.0, 0.5), GameMode::Survival, content);
+    let mut store = EntityStore::new(content);
+    let id = spawn_mob(&mut store, kind, Vec3::new(60.5, 64.0, 0.5));
+    store.take_dirty_chunks();
+    (world, player, store, id)
+  }
+
+  #[test]
+  fn owner_2026_12_03_a_hostile_outside_live_is_removed_at_60_blocks() {
+    let (mut world, mut player, mut store, zombie) =
+      mob_sixty_east(MobKind::Zombie);
+    let live = row(0, 0);
+    let mut rng = Rng::new(60);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      live: &live[..],
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+    assert!(store.get(zombie).is_none(), "the zombie outside live stayed");
+    assert!(
+      store.reason(zombie).is_none(),
+      "the removed zombie kept a reason"
+    );
+    let dirty = store.take_dirty_chunks();
+    assert!(dirty.contains(&ChunkPos::new(3, 0)), "dirty: {dirty:?}");
+  }
+
+  #[test]
+  fn owner_2026_12_03_b_hostile_inside_live_but_frozen_is_kept() {
+    let (mut world, mut player, mut store, zombie) =
+      mob_sixty_east(MobKind::Zombie);
+    let live = row(0, 3);
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut rng = Rng::new(62);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      live: &live[..],
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+    assert!(store.get(zombie).is_some(), "the zombie inside live went");
+  }
+
+  #[test]
+  fn owner_2026_12_03_c_a_creature_outside_live_is_kept() {
+    let (mut world, mut player, mut store, cow) =
+      mob_sixty_east(MobKind::Cow);
+    let live = row(0, 0);
+    let mut rng = Rng::new(63);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      live: &live[..],
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+    assert!(store.get(cow).is_some(), "the cow outside live went");
+  }
+
+  #[test]
+  fn owner_2026_12_03_d_hostile_in_a_ticking_chunk_is_not_removed() {
+    let (mut world, mut player, mut store, zombie) =
+      mob_sixty_east(MobKind::Zombie);
+    let live = row(0, 3);
+    let ticking = [ChunkPos::new(3, 0)];
+    let mut rng = Rng::new(64);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      live: &live[..],
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+    assert!(
+      store.get(zombie).is_some(),
+      "the zombie in a ticking chunk went"
+    );
+  }
+
+  #[test]
+  fn owner_2026_12_03_e_hostile_that_leaves_live_goes_on_the_next_tick() {
+    let (mut world, mut player, mut store, zombie) =
+      mob_sixty_east(MobKind::Zombie);
+    let inside = row(0, 3);
+    let mut rng = Rng::new(65);
+    {
+      let mut ctx = MobTickContext {
+        world: &mut world,
+        player: &mut player,
+        ticking: &[],
+        live: &inside[..],
+        rng: &mut rng,
+      };
+      store.tick(&mut ctx);
+    }
+    assert!(store.get(zombie).is_some(), "the zombie inside live went");
+    // The player walks 21 blocks west, to chunk -2. Chunk 3 is then
+    // outside the square, and the zombie is 81 blocks away, within 128.
+    player.body.pos = Vec3::new(-20.5, 64.0, 0.5);
+    let outside = row(-2, 3);
+    {
+      let mut ctx = MobTickContext {
+        world: &mut world,
+        player: &mut player,
+        ticking: &[],
+        live: &outside[..],
+        rng: &mut rng,
+      };
+      store.tick(&mut ctx);
+    }
+    assert!(store.get(zombie).is_none(), "the zombie that left live stayed");
+  }
+
+  #[test]
+  fn s9_persistent_hostile_outside_live_is_kept_at_60_blocks() {
+    let (mut world, mut player, mut store, zombie) =
+      mob_sixty_east(MobKind::Zombie);
+    with_mob(&mut store, zombie, |mob| mob.persistent = true);
+    let live = row(0, 0);
+    let mut rng = Rng::new(66);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      live: &live[..],
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+    assert!(store.get(zombie).is_some(), "the persistent zombie went");
+  }
+
+  #[test]
+  fn s9_persistent_hostile_past_128_blocks_is_kept() {
+    let content = Content::get();
+    let mut world = sealed_world(BlockKind::GrassBlock);
+    load_finished(&mut world, ChunkPos::new(8, 0));
+    let mut player =
+      Player::new(Vec3::new(0.5, 64.0, 0.5), GameMode::Survival, content);
+    let mut store = EntityStore::new(content);
+    let zombie =
+      spawn_mob(&mut store, MobKind::Zombie, Vec3::new(130.5, 64.0, 0.5));
+    with_mob(&mut store, zombie, |mob| mob.persistent = true);
+    store.take_dirty_chunks();
+    // The zombie stands 130 blocks away, in chunk 8, outside live.
+    let live = row(0, 0);
+    let mut rng = Rng::new(68);
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &[],
+      live: &live[..],
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+    assert!(store.get(zombie).is_some(), "the persistent zombie went");
+  }
+
+  #[test]
+  fn s9_summoned_and_loaded_hostiles_are_not_persistent() {
+    let content = Content::get();
+    let (world, _player, mut store) = thrown_world();
+    let zombie = summon_at(&mut store, &world, MobKind::Zombie, 8.5, 8.5);
+    let summoned = mob_of(&store, zombie).expect("the zombie is a mob");
+    assert!(!summoned.persistent, "a summoned zombie is persistent");
+    let blob = store.encode_chunk(ChunkPos::new(0, 0));
+    let mut ctx = DecodeContext::new(content);
+    let mut loaded = EntityStore::new(content);
+    loaded
+      .load_chunk(&blob, &mut ctx)
+      .expect("own blob decodes");
+    let reloaded = loaded.ids()[0];
+    let mob = mob_of(&loaded, reloaded).expect("the zombie is a mob");
+    assert!(!mob.persistent, "a loaded zombie is persistent");
+  }
+
+  /// Ticks `store` once in the ticking chunk (0, 0) of a sealed world,
+  /// with the player far away, so that no mob is near the player.
+  fn tick_once_far_from_player(store: &mut EntityStore) {
+    let content = Content::get();
+    let mut world = sealed_world(BlockKind::GrassBlock);
+    let mut player = Player::new(
+      Vec3::new(200.5, 64.0, 200.5),
+      GameMode::Survival,
+      content,
+    );
+    let mut rng = Rng::new(3);
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      live: &ticking[..],
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+  }
+
+  #[test]
+  fn a_tick_with_one_mob_times_the_mob_ticks() {
+    let content = Content::get();
+    let mut store = EntityStore::new(content);
+    spawn_mob(&mut store, MobKind::Zombie, Vec3::new(8.5, 64.0, 8.5));
+    tick_once_far_from_player(&mut store);
+    let timing = store.last_tick();
+    let idle = std::time::Duration::ZERO;
+    assert!(timing.mob_ticks > idle, "the zombie's step is timed");
+    assert_eq!(timing.item_ticks, idle, "no item or orb ticked");
+  }
+
+  #[test]
+  fn a_tick_with_no_mob_times_no_mob_ticks() {
+    let content = Content::get();
+    let mut store = EntityStore::new(content);
+    assert_eq!(store.last_tick(), EntityTickTiming::default());
+    tick_once_far_from_player(&mut store);
+    let timing = store.last_tick();
+    let idle = std::time::Duration::ZERO;
+    assert_eq!(timing.mob_ticks, idle, "no mob ticked");
+    assert_eq!(timing.item_ticks, idle, "no item or orb ticked");
   }
 }

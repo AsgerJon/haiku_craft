@@ -1,6 +1,6 @@
 //! Signs (Spec 4.4.5 (L1667); R374): the placement states of the standing
-//! and hanging signs. A sign's text, its dye and glow ink, and its wax are
-//! gaps (R374): no block entity keeps sign text, and no edit screen exists.
+//! and hanging signs. A sign's text is kept in its block entity and edited
+//! on the sign screen (R424). Its dye, glow ink, and wax stay gaps (R374).
 //!
 //! - Rotation: a standing sign takes one of 16 steps from the placer's yaw
 //!   (APPROX, R374: L1667 gives the range, not the rule).

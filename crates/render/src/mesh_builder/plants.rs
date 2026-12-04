@@ -39,7 +39,7 @@ impl MeshBuilder<'_> {
   ) {
     let model = self.content.blocks.def(info.block).model;
     match model {
-      BlockModel::Crop => self.cross(cell, info),
+      BlockModel::Crop => self.crop(cell, state, info),
       BlockModel::Stem
       | BlockModel::Cocoa
       | BlockModel::Vine
@@ -52,6 +52,33 @@ impl MeshBuilder<'_> {
       }
       other => panic!("{other:?} is not a plant model"),
     }
+  }
+
+  /// Meshes the crop at `cell` with the tile of its growth stage (R468).
+  ///
+  /// The crop is drawn as two crossed planes, as before, in the tile of
+  /// its age (L1689), so each stage shows its own picture.
+  ///
+  /// # Panics
+  ///
+  /// When the block is not a crop, or its state has no age.
+  fn crop(
+    &mut self,
+    cell: [usize; 3],
+    state: BlockStateId,
+    info: StateInfo,
+  ) {
+    let kind = match self.content.blocks.def(info.block).kind {
+      BlockKind::Crop(kind) => kind,
+      other => panic!("{other:?} is not a crop"),
+    };
+    let age = self
+      .content
+      .blocks
+      .value(state, PropertyKey::Age)
+      .expect("a crop has an age");
+    let texture = self.atlas.crop_stage_tile(kind, age);
+    self.cross_with(cell, info, texture);
   }
 }
 
@@ -213,6 +240,24 @@ mod tests {
     let mesh = mesh_of(&[([9, 9, 9], post)]);
     assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 6 * 6);
     assert!(mesh.layer(RenderLayer::Solid).is_empty());
+  }
+
+  /// A wheat crop draws the tile of its age at every stage, so each stage
+  /// shows its own picture (R468, L1689).
+  #[test]
+  fn issue_crop_textures_a_wheat_crop_draws_the_tile_of_its_age() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let kind = haiku_content::CropKind::Wheat;
+    for age in 0..=kind.max_age() {
+      let state = aged(BlockKind::Crop(kind), age);
+      let snap = snapshot_with(&[([9, 9, 9], state)]);
+      let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+      let cutout = mesh.layer(RenderLayer::Cutout);
+      let want = atlas.crop_stage_tile(kind, age).index() as u32;
+      assert!(!cutout.is_empty(), "age {age} draws its planes");
+      assert!(cutout.iter().all(|v| v.tile == want), "age {age}");
+    }
   }
 
   /// A lily pad is a flat pad whose top stands one sixteenth up.
