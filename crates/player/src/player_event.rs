@@ -121,6 +121,9 @@ pub enum PlayerEvent {
     /// The egg taken from the hand, if any.
     egg: Option<ItemStack>,
   },
+  /// The player finished a meal: the food was eaten and its item used
+  /// up (Spec 9.3.5). The game plays the burp from it (R523).
+  Ate,
   /// The player died. Items and experience are empty under
   /// `keep_inventory` (Spec 9.9.1).
   Died {

@@ -96,8 +96,19 @@ impl Listener {
   /// channel (APPROX; the spec gives no pan law). A source with no
   /// horizontal offset, above, below, or at the listener, is centred.
   pub(crate) fn gains_at(&self, source: Vec3) -> Option<Gains> {
+    self.gains_within(source, AUDIBLE_RANGE_BLOCKS)
+  }
+
+  /// As `gains_at`, for a sound that falls silent `range` blocks from
+  /// its source (R524): a sound played louder than 1 carries farther
+  /// than `AUDIBLE_RANGE_BLOCKS`.
+  pub(crate) fn gains_within(
+    &self,
+    source: Vec3,
+    range: f64,
+  ) -> Option<Gains> {
     let offset = source - self.position;
-    let level = attenuation(offset.length())?;
+    let level = attenuation(offset.length(), range)?;
     let angle = (self.pan(offset) + 1.0) * FRAC_PI_4;
     Some(Gains {
       left: (angle.cos() * level) as f32,
@@ -121,10 +132,11 @@ impl Listener {
 }
 
 /// The level of a sound `distance` blocks away: 1 at the source, falling
-/// linearly to 0 at `AUDIBLE_RANGE_BLOCKS`, and `None` at or beyond it.
-fn attenuation(distance: f64) -> Option<f64> {
-  if distance < AUDIBLE_RANGE_BLOCKS {
-    Some(1.0 - distance / AUDIBLE_RANGE_BLOCKS)
+/// linearly to 0 at `range` blocks, and `None` at or beyond it (the
+/// sound volume spec, "Distance").
+fn attenuation(distance: f64, range: f64) -> Option<f64> {
+  if distance < range {
+    Some(1.0 - distance / range)
   } else {
     None
   }

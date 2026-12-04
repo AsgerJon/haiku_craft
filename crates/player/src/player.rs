@@ -1647,7 +1647,7 @@ impl Player {
         }
       }
     }
-    self.finish_meal(ctx);
+    self.finish_meal(ctx, events);
     self.finish_drink(ctx);
     if self.using.is_none() && !self.use_spent {
       self.begin_item_use();
@@ -1864,7 +1864,11 @@ impl Player {
   /// Finishes the meal in hand once its eating time has run: hunger and
   /// saturation rise, the food's effects roll (Spec 9.3.5), and one item
   /// is used up from the hand that holds the meal (R503).
-  fn finish_meal(&mut self, ctx: &mut PlayerTickContext<'_>) {
+  fn finish_meal(
+    &mut self,
+    ctx: &mut PlayerTickContext<'_>,
+    events: &mut Vec<PlayerEvent>,
+  ) {
     let Some(using) = self.using else {
       return;
     };
@@ -1896,6 +1900,7 @@ impl Player {
       *slot = None;
     }
     self.using = None;
+    events.push(PlayerEvent::Ate);
   }
 
   /// Finishes the potion in hand once its drinking time has run (Spec

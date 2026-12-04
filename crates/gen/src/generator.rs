@@ -436,6 +436,16 @@ impl Generator {
   ///
   /// Air is the chunk's starting state, so an empty position writes
   /// nothing.
+  ///
+  /// The column is written from the top down. Every empty position above
+  /// the first solid block of the column is open to the sky, so it takes
+  /// the global fluid: air above sea level and water from sea level down
+  /// to the ground (R522). Only below that first solid block do the
+  /// aquifers decide. The preliminary surface alone must not make that
+  /// split: it lies a few blocks above the real sea floor in most ocean
+  /// columns, and the aquifers left the positions between the two as a
+  /// layer of air under the sea, dark enough for hostile mobs to appear
+  /// in.
   fn shape_column(&self, chunk: &mut Chunk, lx: u8, lz: u8) {
     let heights = DimensionHeights::OVERWORLD;
     let x = chunk.pos.min_block_x() + i32::from(lx);
@@ -443,7 +453,8 @@ impl Generator {
     let column = self.router.column_climate(x, z);
     let jagged = self.router.jagged(x, z);
     let surface = self.shaper.preliminary_surface(&self.router, x, z);
-    for y in heights.min_y..=heights.max_y() {
+    let mut open_to_sky = true;
+    for y in (heights.min_y..=heights.max_y()).rev() {
       let at = BlockPos::new(x, y, z);
       let here = column.clone().with_height(y);
       let base = self.router.base_noise(at);
@@ -452,9 +463,14 @@ impl Generator {
         Some(BlockKind::Bedrock)
       } else if density > 0.0 {
         Some(BlockKind::Rock(RockKind::Stone))
+      } else if open_to_sky {
+        fluid_block(Aquifer::global_fluid(y))
       } else {
         self.empty_kind(at, &here, surface)
       };
+      if density > 0.0 || kind == Some(BlockKind::Bedrock) {
+        open_to_sky = false;
+      }
       if let Some(kind) = kind {
         let state = self.content.blocks.default_state(kind);
         chunk.set_raw(lx, y, lz, state, self.content);
@@ -473,9 +489,7 @@ impl Generator {
   ) -> Option<BlockKind> {
     match self.aquifer.fluid_at(at, climate, surface) {
       None => Some(BlockKind::Rock(RockKind::Stone)),
-      Some(None) => None,
-      Some(Some(FluidKind::Water)) => Some(BlockKind::Water),
-      Some(Some(FluidKind::Lava)) => Some(BlockKind::Lava),
+      Some(fluid) => fluid_block(fluid),
     }
   }
 
@@ -484,6 +498,15 @@ impl Generator {
     let chance = TerrainShaper::bedrock_chance(at.y);
     chance > 0.0
       && Rng::for_block(self.seed, BEDROCK_SALT, at).chance(chance)
+  }
+}
+
+/// The block of a fluid answer: `None`, which is air, for no fluid.
+fn fluid_block(fluid: Option<FluidKind>) -> Option<BlockKind> {
+  match fluid {
+    None => None,
+    Some(FluidKind::Water) => Some(BlockKind::Water),
+    Some(FluidKind::Lava) => Some(BlockKind::Lava),
   }
 }
 
@@ -606,6 +629,47 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn r522_the_sea_reaches_the_sea_floor() {
+    // The owner saw hostile mobs appear "in the ocean" (2026-12-04). A
+    // probe of seed 1 around the origin found the cause: the water stopped
+    // at about y 49 and a layer of air lay between it and the floor at y
+    // 43 to 45. From the top of a column down to its first block that is
+    // neither air nor water, no position at or below sea level may be air.
+    let c = Content::get();
+    let g = generator(1);
+    let air = BlockStateId::AIR;
+    let water = c.blocks.default_state(BlockKind::Water);
+    let mut deep_columns = 0;
+    for cx in -3..=2 {
+      for cz in -3..=2 {
+        let chunk = g.generate_terrain(ChunkPos::new(cx, cz));
+        for lz in 0..16 {
+          for lx in 0..16 {
+            let mut depth = 0;
+            for y in (-64..=SEA_LEVEL).rev() {
+              let b = chunk.block(lx, y, lz);
+              if b == water {
+                depth += 1;
+                continue;
+              }
+              assert_ne!(
+                b, air,
+                "air under the sea at chunk {cx}, {cz}, column {lx}, {lz}, \
+                 y {y}, with {depth} water above"
+              );
+              break;
+            }
+            deep_columns += u32::from(depth >= 14);
+          }
+        }
+      }
+    }
+    // The area is ocean, so the test looked at real sea: seed 1 has more
+    // than a thousand columns here with 14 or more blocks of water.
+    assert!(deep_columns > 1000, "only {deep_columns} deep columns");
   }
 
   #[test]

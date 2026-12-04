@@ -1,20 +1,18 @@
 # haiku_audio
 
-Status: footsteps done (R385, R452), with the clips of
+Status: footsteps done (R385, R452), with the footstep clips of
 `textures/sounds`, decoded when the device opens; the default output
-device and the silent handle done (R379); stereo output and the
-positioned footstep done (R381). Every other sound is removed (R461):
-the block break, the block place, and the item pickup are silent until
-their clips exist. Contract: `docs/architecture.md` rows R379, R381,
-R385, R452, and R461.
+device and the silent handle done (R379); stereo output and positioned
+sounds done (R381); block sounds and sound effects done from the same
+folder (R523). Contract: `docs/architecture.md` rows R379, R381, R385,
+R452, R461, R523, and R524.
 
 ## Purpose
 
-The sound output of the window. The game makes one kind of sound: the
-footsteps of a walk. Each footstep is an Ogg clip of the sound folder
-(`textures/sounds`), decoded once and played through the default output
-device in stereo. The folder is for footsteps only (R461), so no other
-sound is read from it.
+The sound output of the window. Every sound is an Ogg clip of the sound
+folder (`textures/sounds`), played through the default output device in
+stereo: the footsteps of a walk, the sounds of blocks that are broken,
+placed, or struck, and a set of effects (R523).
 
 No sound is generated in code. The synthesized sound bank, its loops,
 the mob voices, and the ambient choice of earlier rounds are removed
@@ -48,24 +46,48 @@ to the linker as an rpath, so the binaries find `libasound.so.2` at run
 time from that directory, without `LD_LIBRARY_PATH`. Test binaries that
 link the device layer need the same library at run time.
 
-## Silent events (R461)
+## Block sounds and effects (R523)
 
-The game routes three events and plays nothing for them, since no clip
-of their own is in the sound folder:
+No sound is generated in code (R461). Every sound is an Ogg clip of the
+sound folder. `SoundBank` finds the clip files of each sound when the
+device opens and decodes a clip the first time it plays.
+
+Block sounds, through `Audio::play_block_at`:
 
 | Event | Source | Sound |
 |---|---|---|
-| The player breaks a block | `PlayerEvent::BlockBroken` | silent |
-| The player places a block from the held item | `PlayerEvent::BlockPlaced` | silent |
-| The player takes an item stack | `EntityEvent::ItemPickedUp` | silent |
+| The player breaks a block | `PlayerEvent::BlockBroken` | the break of the block's group |
+| The player places a block | `PlayerEvent::BlockPlaced` | the place of the block's group |
+| A block is struck while mined | every 4th tick of progress | the hit of the block's group |
 
-The events stay routed in `crates/game/src/session.rs`, so a clip can be
-played at the point where each one is handled. The doc comment on that
-routing says why they are silent.
+Which clip files a sound has, and the volume and range of each file,
+come from the owner's sound table, `textures/sounds/sound_volumes.json`,
+by the name of the sound's event (R524). A block group plays the events
+`block.<group>.break`, `.place`, and `.hit`; a group with no event of
+that name for an action plays that of the classic material of its
+footstep family (stone, wood, grass, gravel, sand, snow, or wool). The
+volumes are those of the owner's sound volume spec in the same folder:
+`(V + 1) / 2` for a break and a place and `(V + 1) / 8` for a mining
+hit, with the group's volume `V`; the gain at the source is the play
+volume times the file volume, held to 1; a play volume above 1 carries
+farther, 16 blocks times the volume.
 
-The game's other sound events are removed (R461): the hurt sound, the
-mob voices, the experience pickup, and the ambient loops. The game
-plays no sound for them.
+Effects, through `Audio::play_sound_at` (`Sound`):
+
+| Event | Sound | Sound event and play volume |
+|---|---|---|
+| A bite, every 4th tick of a meal | `Eat` | `entity.generic.eat`, 1.0 |
+| The end of a meal | `Burp` | `entity.player.burp`, 0.5 |
+| A gulp, every 4th tick of a drink | `Drink` | `entity.generic.drink`, 1.0 |
+| The player's health dropped | `Hurt` | `entity.player.hurt`, 1.0 |
+| An item stack is picked up | `Pop` | `entity.item.pickup`, 0.2 |
+| An explosion | `Explode` | `entity.generic.explode`, 4.0 |
+| TNT is primed | `Fuse` | `entity.tnt.primed`, 1.0 |
+| An arrow is shot | `Bow` | `entity.arrow.shoot`, 1.0 |
+
+Not built yet: the sounds of mobs, doors, chests, and other block
+entities, the fall sounds, experience orbs and the level up, water,
+fire, the interface clicks, ambient sounds, and music.
 
 ## Footsteps (R382, R385, R452)
 

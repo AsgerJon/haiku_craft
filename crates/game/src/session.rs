@@ -9,10 +9,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use haiku_audio::{Audio, BlockSound, Gait, Listener};
+use haiku_audio::{Audio, BlockAction, BlockSound, Gait, Listener, Sound};
 use haiku_content::{
-  BlockKind, Content, ItemDrop, ItemKind, Job, MobKind, Profession,
-  PropertyKey, SpawnCategory, JOB_SITE_RANGE,
+  BlockKind, Content, ItemDrop, ItemKind, ItemUse, Job, MobKind,
+  Profession, PropertyKey, SpawnCategory, JOB_SITE_RANGE,
 };
 use haiku_core::{
   mix64, Aabb, BlockPos, ChunkPos, DimensionId, EntityId, Rng, Vec3,
@@ -98,6 +98,16 @@ pub const MOB_SPAWN_CHUNK_RADIUS: i32 = 8;
 
 /// The render distance default, in chunks (L5968).
 pub const DEFAULT_RENDER_DISTANCE: u32 = 12;
+
+/// Ticks of mining progress between two strikes that are heard (the
+/// block breaking spec, section 7 rule 5: "on every 4th tick").
+const HIT_INTERVAL_TICKS: u32 = 4;
+
+/// Ticks of eating or drinking between two bites or gulps that are
+/// heard (R523). APPROX: the spec names the eat and drink sounds
+/// (13.7.3) and no rhythm for them; 4 ticks gives 8 bites in a meal of
+/// 32 ticks.
+const CHEW_INTERVAL_TICKS: u32 = 4;
 
 /// Chunks requested beyond the larger of the render and simulation
 /// distances, so that the ring at that distance can decorate and reach
@@ -307,6 +317,12 @@ pub struct Session {
   /// The walked distance that the footsteps were last planned up to
   /// (R385), so each tick plans only the walk since the last one.
   footstep_mark: f64,
+  /// The number of sound effects played so far (R523). Each sound takes
+  /// the next number, which picks its clip.
+  sound_count: u64,
+  /// The player's health when the hurt sound was last looked at (R523):
+  /// a lower health at the next look plays the sound.
+  heard_health: f32,
   /// The timers and counters of the tick, for the lag log (stage 10a).
   perf: PerfCounters,
 }
@@ -375,6 +391,7 @@ impl Session {
     };
     chat.extend(save.take_notices());
     let footstep_mark = player.walked;
+    let heard_health = player.health;
     let generator =
       Arc::new(Generator::for_dimension(dimension, level.seed, c));
     let loader = ChunkLoader::new(Arc::clone(&generator), threads);
@@ -416,6 +433,8 @@ impl Session {
       tripwire_touched: HashSet::new(),
       audio,
       footstep_mark,
+      sound_count: 0,
+      heard_health,
       perf: PerfCounters::new(),
     })
   }
@@ -1496,6 +1515,7 @@ impl Session {
       self.player.tick(&input, &mut ctx)
     };
     self.play_footsteps();
+    self.play_player_sounds();
     let eye = self.player.eye_pos();
     let block_to = eye + self.player.look() * self.player.block_reach();
     self.target = self.world.raycast(eye, block_to, FluidMode::Ignore);
@@ -1534,6 +1554,67 @@ impl Session {
     for (step, at) in plan_footsteps(group, from, to, stepping, gait, feet) {
       self.audio.play_footstep_at(step, at, &listener);
     }
+  }
+
+  /// Plays the sounds that the player's state of this tick calls for
+  /// (R523): the strike on the block being mined, the bites of a meal
+  /// and the gulps of a drink, and the hurt.
+  ///
+  /// A block being mined is struck on every `HIT_INTERVAL_TICKS`-th tick
+  /// of progress (the block breaking spec, section 7 rule 5). A meal and
+  /// a drink sound on every `CHEW_INTERVAL_TICKS`-th tick of the use. The
+  /// hurt plays when the health is lower than at the last look, whatever
+  /// took it; a dead player makes no sound.
+  fn play_player_sounds(&mut self) {
+    if let Some(mining) = self.player.mining {
+      let struck =
+        mining.ticks > 0 && mining.ticks % HIT_INTERVAL_TICKS == 0;
+      let blocks = &self.world.content().blocks;
+      let kind = self.world.block(mining.pos).map(|s| blocks.kind_of(s));
+      if let Some(kind) = kind.filter(|_| struck) {
+        self.play_block(kind, BlockAction::Hit, mining.pos);
+      }
+    }
+    if let Some(using) = self.player.using {
+      let chews = using.ticks > 0 && using.ticks % CHEW_INTERVAL_TICKS == 0;
+      let sound = match using.kind {
+        ItemUse::Eat => Some(Sound::Eat),
+        ItemUse::DrinkMilk | ItemUse::DrinkPotion => Some(Sound::Drink),
+        _ => None,
+      };
+      if let Some(sound) = sound.filter(|_| chews) {
+        self.play_sound(sound, self.player.eye_pos());
+      }
+    }
+    let health = self.player.health;
+    if health < self.heard_health && !self.player.dead {
+      self.play_sound(Sound::Hurt, self.player.eye_pos());
+    }
+    self.heard_health = health;
+  }
+
+  /// Starts `sound` at `at`, as the player hears it (R523).
+  fn play_sound(&mut self, sound: Sound, at: Vec3) {
+    self.sound_count += 1;
+    let listener =
+      Listener::new(self.player.eye_pos(), self.player.body.yaw);
+    self.audio.play_sound_at(sound, self.sound_count, at, &listener);
+  }
+
+  /// Starts the sound of `action` on the block of `kind` at `pos`, as
+  /// the player hears it (R523).
+  fn play_block(
+    &mut self,
+    kind: BlockKind,
+    action: BlockAction,
+    pos: BlockPos,
+  ) {
+    self.sound_count += 1;
+    let listener =
+      Listener::new(self.player.eye_pos(), self.player.body.yaw);
+    let block = (BlockSound::of_kind(kind), action);
+    let at = block_centre(pos);
+    self.audio.play_block_at(block, self.sound_count, at, &listener);
   }
 
   /// Whether the block under the look ray lies nearer than `distance`, so
@@ -1652,22 +1733,32 @@ impl Session {
 
   /// Step 10: routes one player event to the crate that handles it.
   ///
-  /// A block break, a block place, and an item pickup (step 11) are silent
-  /// for now (R461): the sound folder holds footstep clips only, so none
-  /// of them has a clip to play. Their events stay routed here, so that a
-  /// clip can be played where each one is handled once its clip exists.
+  /// A block break and a block place play the sound of the block's
+  /// group, an arrow shot the bow, a lit TNT its fuse, and the end of a
+  /// meal the burp (R523).
   fn route_player_event(
     &mut self,
     event: PlayerEvent,
     ticking: &[ChunkPos],
   ) {
     match event {
-      PlayerEvent::BlockBroken { pos, drops, xp, .. } => {
+      PlayerEvent::BlockBroken {
+        pos,
+        kind,
+        drops,
+        xp,
+      } => {
         let at = block_centre(pos);
         self.entities.drop_stacks(at, drops, &mut self.rng);
         self.entities.drop_xp(at, xp);
+        self.play_block(kind, BlockAction::Break, pos);
       }
-      PlayerEvent::BlockPlaced { .. } => {}
+      PlayerEvent::BlockPlaced { pos, kind, .. } => {
+        self.play_block(kind, BlockAction::Place, pos);
+      }
+      PlayerEvent::Ate => {
+        self.play_sound(Sound::Burp, self.player.eye_pos());
+      }
       PlayerEvent::PearlThrown { pos, velocity } => {
         self.entities.shoot_pearl(pos, velocity);
       }
@@ -1707,6 +1798,7 @@ impl Session {
           critical,
           Some(EntityId::PLAYER),
         );
+        self.play_sound(Sound::Bow, pos);
       }
       PlayerEvent::ItemDropped {
         stack,
@@ -1725,6 +1817,7 @@ impl Session {
       }
       PlayerEvent::TntIgnited { pos } => {
         self.entities.prime_tnt(pos, false, &mut self.rng);
+        self.play_sound(Sound::Fuse, block_centre(pos));
       }
       PlayerEvent::SpawnEggUsed { mob, feet, egg } => {
         self.spawn_egg(mob, feet, egg);
@@ -1828,9 +1921,13 @@ impl Session {
     for event in events {
       match event {
         EntityEvent::Message(text) => self.chat.push(text),
-        EntityEvent::Exploded(explosion) => explosions.push(explosion),
-        // An item pickup is silent for now (R461).
-        EntityEvent::ItemPickedUp => {}
+        EntityEvent::Exploded(explosion) => {
+          self.play_sound(Sound::Explode, explosion.center);
+          explosions.push(explosion);
+        }
+        EntityEvent::ItemPickedUp => {
+          self.play_sound(Sound::Pop, self.player.body.pos);
+        }
       }
     }
     explosions
@@ -1971,6 +2068,7 @@ impl Session {
       }
       WorldEvent::TntPrimed { pos } => {
         self.entities.prime_tnt(pos, false, &mut self.rng);
+        self.play_sound(Sound::Fuse, block_centre(pos));
       }
       // R305: a Note Block plays its note. The sound and its pitch are not
       // played yet (a gap, L2163, L6250), so the event is received and
@@ -3977,6 +4075,91 @@ mod tests {
     for _ in 1..60 {
       session.tick(&hold).expect("the tick runs");
     }
+  }
+
+  /// Ticks `session` with no input until the player stands on the
+  /// ground.
+  fn r523_settle(session: &mut Session) {
+    for _ in 0..40 {
+      session.tick(&PlayerInput::default()).expect("the tick runs");
+    }
+    assert!(session.player.body.on_ground, "the player has landed");
+  }
+
+  #[test]
+  fn r523_a_meal_sounds_its_bites_and_ends_with_a_burp() {
+    // Cooked beef takes 32 ticks. The use shows 1 to 31 ticks on the 31
+    // ticks before the one that ends the meal, so every fourth of them
+    // is a bite that is heard: 7 bites. The tick that ends the meal
+    // plays the burp.
+    let c = Content::get();
+    let mut session = r503_session_before_a_wall("r523_meal");
+    r523_settle(&mut session);
+    let beef = ItemKind::Food(FoodKind::CookedBeef);
+    *session.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(beef, 1, c));
+    session.player.food.level = 10;
+    assert_eq!(session.sound_count, 0, "no sound before the meal");
+    r503_press_and_hold(&mut session);
+    assert_eq!(r503_count(&session, Hand::Main), 0, "the beef is eaten");
+    assert_eq!(session.sound_count, 8, "7 bites and the burp");
+  }
+
+  #[test]
+  fn r523_mining_sounds_its_strikes_and_the_break_and_a_place_sounds() {
+    // A wooden pickaxe breaks stone 23 ticks of progress after the tick
+    // that starts the break. Every fourth tick of progress is a strike
+    // that is heard (4, 8, 12, 16 and 20), and the break is one sound
+    // more.
+    let c = Content::get();
+    let mut session = r503_session_before_a_wall("r523_mine");
+    r523_settle(&mut session);
+    let wall = BlockPos::new(0, 65, 3);
+    use haiku_content::{ToolKind, ToolMaterial};
+    let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Wood);
+    *session.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(pick, 1, c));
+    let mine = PlayerInput {
+      mine: true,
+      ..PlayerInput::default()
+    };
+    let air = Content::get().blocks.default_state(BlockKind::Air);
+    let mut ticks = 0;
+    while session.world.block(wall) != Some(air) {
+      session.tick(&mine).expect("the tick runs");
+      ticks += 1;
+      assert!(ticks < 100, "the wall did not break");
+    }
+    assert_eq!(ticks, 24, "the start tick and 23 ticks of progress");
+    assert_eq!(session.sound_count, 6, "5 strikes and the break");
+    // A placed block is one sound.
+    let stone = BlockKind::Rock(RockKind::Stone);
+    put_block(&mut session, wall, stone);
+    *session.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(ItemKind::Block(stone), 1, c));
+    let press = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    session.tick(&press).expect("the tick runs");
+    assert!(r503_wall_cell_is_stone(&session), "the block was placed");
+    assert_eq!(session.sound_count, 7, "the place");
+  }
+
+  #[test]
+  fn r523_a_hurt_is_heard_once_and_healing_is_silent() {
+    let mut session = r503_session_before_a_wall("r523_hurt");
+    r523_settle(&mut session);
+    let idle = PlayerInput::default();
+    session.player.health -= 3.0;
+    session.tick(&idle).expect("the tick runs");
+    assert_eq!(session.sound_count, 1, "the hurt");
+    session.tick(&idle).expect("the tick runs");
+    assert_eq!(session.sound_count, 1, "no new hurt, no new sound");
+    session.player.health += 2.0;
+    session.tick(&idle).expect("the tick runs");
+    assert_eq!(session.sound_count, 1, "healing is silent");
   }
 
   #[test]

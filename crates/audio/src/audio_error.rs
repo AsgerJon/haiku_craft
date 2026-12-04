@@ -34,6 +34,14 @@ pub enum AudioError {
     /// Why it did not load, for example that it is missing.
     reason: String,
   },
+  /// The clips of a sound effect were not found (R523). The path names
+  /// the folder, and the reason names the sound.
+  SoundBank {
+    /// The folder that holds no clip of the sound, or cannot be listed.
+    path: PathBuf,
+    /// Which sound has no clip, or why the folder cannot be listed.
+    reason: String,
+  },
 }
 
 // --------------------------------------------------------------------------
@@ -48,6 +56,9 @@ impl fmt::Display for AudioError {
       }
       AudioError::StepPack { path, reason } => {
         write!(f, "footstep sound {} did not load: {reason}", path.display())
+      }
+      AudioError::SoundBank { path, reason } => {
+        write!(f, "sound folder {} has {reason}", path.display())
       }
     }
   }

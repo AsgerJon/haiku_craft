@@ -21,6 +21,9 @@ haiku_content.workspace = true
 # (checked 2026-12-01, R379). The playback feature plays the footsteps.
 # The vorbis decoder reads the footstep clips of textures/sounds, and
 # nothing else: the game makes no other sound (R461).
+# The owner's sound table, textures/sounds/sound_volumes.json, lists the
+# clip files and volumes of every sound event (R524).
+serde_json.workspace = true
 [dependencies.rodio]
 version = "0.23.0"
 default-features = false

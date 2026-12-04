@@ -17,8 +17,13 @@ use rodio::{
 };
 
 use crate::audio_error::AudioError;
+use crate::block_action::BlockAction;
+use crate::block_sound::BlockSound;
 use crate::footstep::Footstep;
 use crate::listener::Listener;
+use crate::sound::Sound;
+use crate::sound_bank::SoundBank;
+use crate::sound_clip::SoundClip;
 use crate::step_pack::StepPack;
 use crate::SAMPLE_RATE_HZ;
 
@@ -48,6 +53,9 @@ pub struct DeviceOutput {
   sink: MixerDeviceSink,
   /// The footstep clips, decoded once when the device opens (R452).
   steps: StepPack,
+  /// The clips of every other sound, decoded as they are first played
+  /// (R523).
+  effects: SoundBank,
 }
 
 // --------------------------------------------------------------------------
@@ -62,14 +70,18 @@ impl DeviceOutput {
   /// device (L6259 names the default as the device). Two channels are
   /// requested, not negotiated: a device that refuses them fails to open
   /// with its error, and no other layout is tried. The clips load first,
-  /// so a missing folder fails before the device is touched (R452).
+  /// so a missing folder fails before the device is touched (R452). The
+  /// same folder holds the clips of the other sounds, whose files are
+  /// found now and decoded when they first play (R523).
   ///
   /// # Errors
   ///
   /// `AudioError::StepPack` when a footstep clip does not load, and
   /// `AudioError::DeviceOpen` when the default device does not open.
   pub fn open_default(steps: &Path) -> Result<DeviceOutput, AudioError> {
-    let steps = StepPack::open(steps)?;
+    let folder = steps;
+    let steps = StepPack::open(folder)?;
+    let effects = SoundBank::open(folder)?;
     let builder = DeviceSinkBuilder::from_default_device()
       .map_err(device_error)?
       .with_channels(channel_count());
@@ -77,7 +89,63 @@ impl DeviceOutput {
     // APPROX: rodio prints a line when a sink drops; the game ends with
     // that drop, so the line is turned off (our choice, R379).
     sink.log_on_drop(false);
-    Ok(DeviceOutput { sink, steps })
+    Ok(DeviceOutput {
+      sink,
+      steps,
+      effects,
+    })
+  }
+
+  /// Starts the sound of `action` on a block of `group` at `source`, as
+  /// heard by `listener` (R523). `pick` is the count of sounds played so
+  /// far, which picks the clip. The silent group, and a source beyond
+  /// the audible range, play nothing.
+  pub fn play_block_at(
+    &self,
+    (group, action): (BlockSound, BlockAction),
+    pick: u64,
+    source: Vec3,
+    listener: &Listener,
+  ) {
+    let Some((clip, samples)) =
+      self.effects.render_block(group, action, pick)
+    else {
+      return;
+    };
+    let play = action.volume(group.volume());
+    self.mix_clip(&clip, &samples, play, source, listener);
+  }
+
+  /// Starts `sound` at `source`, as heard by `listener` (R523). `pick`
+  /// is the count of sounds played so far, which picks the clip. A
+  /// source beyond the audible range plays nothing.
+  pub fn play_sound_at(
+    &self,
+    sound: Sound,
+    pick: u64,
+    source: Vec3,
+    listener: &Listener,
+  ) {
+    let (clip, samples) = self.effects.render(sound, pick);
+    self.mix_clip(&clip, &samples, sound.volume(), source, listener);
+  }
+
+  /// Mixes `samples`, the decoded `clip`, played at the volume `play`
+  /// at `source`, as heard by `listener` (R524): the clip's gain at its
+  /// source, and the stereo levels within the clip's range. Beyond the
+  /// range nothing is mixed.
+  fn mix_clip(
+    &self,
+    clip: &SoundClip,
+    samples: &[f32],
+    play: f32,
+    source: Vec3,
+    listener: &Listener,
+  ) {
+    if let Some(levels) = listener.gains_within(source, clip.range(play)) {
+      let scaled = levels.scaled(clip.gain(play));
+      self.mix_stereo(scaled.interleave(samples));
+    }
   }
 
   /// Starts the footstep `step` at `source`, as heard by `listener` (R385).

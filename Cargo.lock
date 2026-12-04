@@ -785,6 +785,7 @@ dependencies = [
  "haiku_content",
  "haiku_core",
  "rodio",
+ "serde_json",
 ]
 
 [[package]]

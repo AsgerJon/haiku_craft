@@ -208,7 +208,7 @@ fn clip_files(
 ///
 /// `AudioError::StepPack` when the file cannot be read or decoded, or
 /// when it decodes to no samples.
-fn decode_clip(path: &Path) -> Result<Vec<f32>, AudioError> {
+pub(crate) fn decode_clip(path: &Path) -> Result<Vec<f32>, AudioError> {
   let file = File::open(path)
     .map_err(|e| step_error(path, format!("cannot be read: {e}")))?;
   let decoder = Decoder::try_from(file)

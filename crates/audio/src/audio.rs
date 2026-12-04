@@ -11,9 +11,12 @@ use std::path::Path;
 use haiku_core::Vec3;
 
 use crate::audio_error::AudioError;
+use crate::block_action::BlockAction;
+use crate::block_sound::BlockSound;
 use crate::device_output::DeviceOutput;
 use crate::footstep::Footstep;
 use crate::listener::Listener;
+use crate::sound::Sound;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -94,6 +97,43 @@ impl Audio {
       }
     }
   }
+
+  /// Starts the sound of `action` on a block of `group` at `source`, as
+  /// heard by `listener` (R523). `pick` is the count of sounds played so
+  /// far, which picks the clip. The silent handle accepts it and does
+  /// nothing.
+  pub fn play_block_at(
+    &self,
+    block: (BlockSound, BlockAction),
+    pick: u64,
+    source: Vec3,
+    listener: &Listener,
+  ) {
+    match self {
+      Audio::Silent => {}
+      Audio::Device(output) => {
+        output.play_block_at(block, pick, source, listener);
+      }
+    }
+  }
+
+  /// Starts `sound` at `source`, as heard by `listener` (R523). `pick`
+  /// is the count of sounds played so far, which picks the clip. The
+  /// silent handle accepts it and does nothing.
+  pub fn play_sound_at(
+    &self,
+    sound: Sound,
+    pick: u64,
+    source: Vec3,
+    listener: &Listener,
+  ) {
+    match self {
+      Audio::Silent => {}
+      Audio::Device(output) => {
+        output.play_sound_at(sound, pick, source, listener);
+      }
+    }
+  }
 }
 
 // The device sink has no useful text, so the handle names only its
@@ -171,6 +211,17 @@ mod tests {
       Err(e) => panic!("the wrong error: {e}"),
       Ok(_) => panic!("a missing folder must not open"),
     }
+  }
+
+  #[test]
+  fn r523_the_silent_handle_accepts_block_sounds_and_effects() {
+    let audio = Audio::silent();
+    let listener = Listener::new(Vec3::ZERO, 0.0);
+    let at = Vec3::new(0.0, 0.0, 2.0);
+    let block = (BlockSound::Stone, BlockAction::Break);
+    audio.play_block_at(block, 1, at, &listener);
+    audio.play_sound_at(Sound::Eat, 2, at, &listener);
+    assert!(audio.is_silent());
   }
 
   #[test]
