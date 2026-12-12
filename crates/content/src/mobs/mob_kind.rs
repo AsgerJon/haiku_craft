@@ -19,8 +19,8 @@
 /// (Spec 8.3, 8.7), Wolf, Cat, and Horse by R433 (Spec 8.5.2), Rabbit by
 /// R440 (Spec 8.3.1), Fox by R441 (Spec 8.3.1), Armadillo by R442 (Spec
 /// 8.3.1), Llama by R444 (Spec 8.3.1), and Camel by R445 (Spec 8.3.1).
-/// The Wither Skeleton is the last kind, from the four-creatures spec
-/// section 8, and its save slot is the last one.
+/// The Wither Skeleton came from the four-creatures spec section 8. The
+/// Vex is the last kind (R540), and its save slot is the last one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MobKind {
   /// Pig, a passive animal (Spec 8.3.1).
@@ -63,6 +63,9 @@ pub enum MobKind {
   /// Wither Skeleton, a hostile monster of the Nether fortress, with a
   /// withering blow (four-creatures spec 8.1 to 8.5).
   WitherSkeleton,
+  /// Vex, a small hostile flying spirit that passes through solid cells
+  /// (game description 8.3.3; stronghold design 4; R540).
+  Vex,
 }
 
 // --------------------------------------------------------------------------
@@ -72,7 +75,7 @@ pub enum MobKind {
 impl MobKind {
   /// Every live member in declaration order. Saves do not index this
   /// table: they index `SAVE_SLOTS`, which keeps the old positions.
-  pub const ALL: [MobKind; 17] = [
+  pub const ALL: [MobKind; 18] = [
     MobKind::Pig,
     MobKind::Cow,
     MobKind::Sheep,
@@ -90,6 +93,7 @@ impl MobKind {
     MobKind::Llama,
     MobKind::Camel,
     MobKind::WitherSkeleton,
+    MobKind::Vex,
   ];
 
   /// The save slot of each kind: a chunk blob writes a mob as its index
@@ -99,7 +103,7 @@ impl MobKind {
   /// Slot 7 held the Spider until it was removed (Cleanroom spec four
   /// hostile creatures, section 1). A saved mob in that slot is dropped
   /// when its chunk loads (see `Mob::decode`).
-  pub const SAVE_SLOTS: [Option<MobKind>; 18] = [
+  pub const SAVE_SLOTS: [Option<MobKind>; 19] = [
     Some(MobKind::Pig),
     Some(MobKind::Cow),
     Some(MobKind::Sheep),
@@ -120,6 +124,8 @@ impl MobKind {
     Some(MobKind::Camel),
     // Added by the four-creatures spec (section 8): the last slot.
     Some(MobKind::WitherSkeleton),
+    // Added by R540: the last slot.
+    Some(MobKind::Vex),
   ];
 
   /// The snake_case name used in block and item names.
@@ -142,6 +148,7 @@ impl MobKind {
       MobKind::Llama => "llama",
       MobKind::Camel => "camel",
       MobKind::WitherSkeleton => "wither_skeleton",
+      MobKind::Vex => "vex",
     }
   }
 
@@ -185,7 +192,8 @@ impl MobKind {
       MobKind::Zombie
       | MobKind::Skeleton
       | MobKind::Creeper
-      | MobKind::WitherSkeleton => 0.5,
+      | MobKind::WitherSkeleton
+      | MobKind::Vex => 0.5,
       // [L3611] A baby fox, camel and armadillo is 0.6 of its grown size.
       MobKind::Fox | MobKind::Camel | MobKind::Armadillo => 0.6,
       // APPROX: the spec gives no baby size for a rabbit or a llama.
@@ -259,11 +267,21 @@ mod tests {
   fn wither_skeleton_is_the_last_slot_and_named_wither_skeleton() {
     // Saves index `SAVE_SLOTS`, so the new kind goes after the camel and
     // no older slot moves (four-creatures spec 8).
-    assert_eq!(MobKind::SAVE_SLOTS.len(), 18, "the eighteen slots");
+    // R540 added the vex after it, so the table is one longer now.
     assert_eq!(MobKind::SAVE_SLOTS[17], Some(MobKind::WitherSkeleton));
-    assert_eq!(MobKind::ALL.len(), 17, "the seventeen live kinds of v1");
     assert_eq!(MobKind::ALL[16], MobKind::WitherSkeleton);
     assert_eq!(MobKind::WitherSkeleton.name(), "wither_skeleton");
+  }
+
+  #[test]
+  fn r540_the_vex_is_the_last_slot_and_named_vex() {
+    // Saves index `SAVE_SLOTS`, so the vex goes after the wither skeleton
+    // and no older slot moves (R540).
+    assert_eq!(MobKind::SAVE_SLOTS.len(), 19, "the nineteen slots");
+    assert_eq!(MobKind::SAVE_SLOTS[18], Some(MobKind::Vex));
+    assert_eq!(MobKind::ALL.len(), 18, "the eighteen live kinds");
+    assert_eq!(MobKind::ALL[17], MobKind::Vex);
+    assert_eq!(MobKind::Vex.name(), "vex");
   }
 
   #[test]

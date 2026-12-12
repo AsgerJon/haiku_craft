@@ -66,6 +66,8 @@ pub enum DamageType {
   Explosion,
   /// A blast a player caused (L4633).
   PlayerExplosion,
+  /// Crashing while gliding (L4586; R558).
+  FlyIntoWall,
 }
 
 // --------------------------------------------------------------------------
@@ -74,7 +76,7 @@ pub enum DamageType {
 
 impl DamageType {
   /// Every member in declaration order.
-  pub const ALL: [DamageType; 24] = [
+  pub const ALL: [DamageType; 25] = [
     DamageType::Generic,
     DamageType::GenericKill,
     DamageType::OutOfWorld,
@@ -99,6 +101,7 @@ impl DamageType {
     DamageType::Thrown,
     DamageType::Explosion,
     DamageType::PlayerExplosion,
+    DamageType::FlyIntoWall,
   ];
 
   /// The type's row of catalog/combat/damage_types.rs.

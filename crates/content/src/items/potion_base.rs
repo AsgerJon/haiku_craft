@@ -100,6 +100,38 @@ impl PotionBase {
     PotionBase::Oozing,
     PotionBase::Infested,
   ];
+
+  /// The registry id of this base without any tier prefix, as the potion
+  /// spec's table writes it, such as `night_vision` (potion spec, Potion
+  /// table; R547).
+  pub fn registry_name(self) -> &'static str {
+    match self {
+      PotionBase::Water => "water",
+      PotionBase::Mundane => "mundane",
+      PotionBase::Thick => "thick",
+      PotionBase::Awkward => "awkward",
+      PotionBase::NightVision => "night_vision",
+      PotionBase::Invisibility => "invisibility",
+      PotionBase::Leaping => "leaping",
+      PotionBase::FireResistance => "fire_resistance",
+      PotionBase::Swiftness => "swiftness",
+      PotionBase::Slowness => "slowness",
+      PotionBase::TurtleMaster => "turtle_master",
+      PotionBase::WaterBreathing => "water_breathing",
+      PotionBase::Healing => "healing",
+      PotionBase::Harming => "harming",
+      PotionBase::Poison => "poison",
+      PotionBase::Regeneration => "regeneration",
+      PotionBase::Strength => "strength",
+      PotionBase::Weakness => "weakness",
+      PotionBase::SlowFalling => "slow_falling",
+      PotionBase::Luck => "luck",
+      PotionBase::WindCharged => "wind_charged",
+      PotionBase::Weaving => "weaving",
+      PotionBase::Oozing => "oozing",
+      PotionBase::Infested => "infested",
+    }
+  }
 }
 
 // --------------------------------------------------------------------------

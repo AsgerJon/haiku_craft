@@ -7,8 +7,8 @@
 
 use haiku_content::{
   Biome, BlockKind, BlockModel, BlockStateId, Content, FluidKind, FluidState,
-  GrassModifier, PropertyKey, RailShape, RenderLayer, StateFlags, StateInfo,
-  TintKind,
+  GrassModifier, PropertyKey, RailShape, RenderLayer, RockKind, StateFlags,
+  StateInfo, TallFlower, TintKind,
 };
 use haiku_core::{mix64, Aabb, Axis, BlockPos, Direction, Rgb, SECTION_SIZE};
 
@@ -18,12 +18,14 @@ use crate::section_snapshot::SectionSnapshot;
 use crate::texture_atlas::TextureAtlas;
 use crate::texture_id::{
   has_six_way_front, Front, TextureId, ROLE_BASE, ROLE_BOTTOM, ROLE_FRONT,
-  ROLE_INNER, ROLE_LIT, ROLE_RAIL_CORNER, ROLE_SIDE, ROLE_TOP,
+  ROLE_INNER, ROLE_LIT, ROLE_RAIL_CORNER, ROLE_SIDE, ROLE_STAGE_FIRST,
+  ROLE_TOP,
 };
 use crate::vertex::Vertex;
 
 mod cactus_fire;
 mod coarse;
+mod face_picture;
 mod hanging;
 mod plants;
 
@@ -204,6 +206,27 @@ const WALL_TORCH_LENGTH: f32 = 0.8;
 /// (own placement, R167).
 const WALL_TORCH_LEAN: f32 = 22.5;
 
+/// How far east the flower of a Sunflower stands in its cell, in blocks
+/// (APPROX, R556).
+const FLOWER_HEAD_X: f32 = 10.0 / 16.0;
+
+/// The height of the leaf of a Big Dripleaf and of the two leaves of a Small
+/// Dripleaf in their cells, in blocks (APPROX, R556).
+const BIG_LEAF_Y: f32 = 15.0 / 16.0;
+const SMALL_LEAF_Y: [f32; 2] = [8.0 / 16.0, 12.0 / 16.0];
+
+/// How high the flames of a campfire start, in blocks (APPROX, R556).
+const CAMPFIRE_FLAME_Y: f32 = 1.0 / 16.0;
+
+/// The thickness of a lever's handle, in blocks (`block_shapes.rs`).
+const LEVER_HANDLE_WIDTH: f32 = 2.0 / 16.0;
+
+/// The height at which a potted plant starts and the width of its planes,
+/// in blocks (APPROX, R556: the plant stands in the earth of the pot and is
+/// narrower than one on the ground).
+const POTTED_BASE: f32 = 4.0 / 16.0;
+const POTTED_WIDTH: f32 = 11.0 / 16.0;
+
 /// Corners of a face as (`u`, `v`) offsets of 0 or 1 (structural, R123).
 const FACE_CORNERS: [(usize, usize); 4] = [(0, 0), (1, 0), (1, 1), (0, 1)];
 
@@ -252,6 +275,9 @@ pub struct MeshBuilder<'a> {
   /// The padded cells that hold a sign, whose text is drawn on its front
   /// face apart from the mesh (R439).
   signs: Vec<[usize; 3]>,
+  /// The padded cells that hold a pedestal or a keystone pedestal, whose
+  /// item is drawn apart from the mesh (R537).
+  pedestals: Vec<[usize; 3]>,
 }
 
 // --------------------------------------------------------------------------
@@ -276,6 +302,7 @@ impl<'a> MeshBuilder<'a> {
       translucent: Vec::new(),
       chests: Vec::new(),
       signs: Vec::new(),
+      pedestals: Vec::new(),
     }
   }
 
@@ -304,6 +331,8 @@ impl<'a> MeshBuilder<'a> {
     let origin = pos.min_block();
     let chests = self.chests.iter().map(|c| cell_pos(origin, *c)).collect();
     let signs = self.signs.iter().map(|c| cell_pos(origin, *c)).collect();
+    let pedestals =
+      self.pedestals.iter().map(|c| cell_pos(origin, *c)).collect();
     SectionMesh::new(
       pos,
       revision,
@@ -314,6 +343,7 @@ impl<'a> MeshBuilder<'a> {
       chests,
     )
     .with_signs(signs)
+    .with_pedestals(pedestals)
   }
 
   /// Meshes the section at level `lod` (R365).
@@ -348,6 +378,9 @@ impl<'a> MeshBuilder<'a> {
     ) {
       self.signs.push(cell);
     }
+    if model == BlockModel::Pedestal {
+      self.pedestals.push(cell);
+    }
     match model {
       BlockModel::Cube => self.cube(cell, info, None, front),
       BlockModel::Column => {
@@ -365,23 +398,32 @@ impl<'a> MeshBuilder<'a> {
         self.shaped(cell, info, None);
       }
       // R372: a door is its panel, drawn with the outline box of its state
-      // (block_shapes.rs) and the built-in tiles (gap, R372).
+      // (block_shapes.rs).
       BlockModel::Door => self.shaped(cell, info, None),
       // R373: a trapdoor is its panel, drawn with the outline box of its
       // state (block_shapes.rs) and the pack's picture for its name.
       BlockModel::Trapdoor => self.shaped(cell, info, None),
       // R374: a sign is its board, with its post when standing, drawn with
-      // the outline boxes of its state (block_shapes.rs) and the built-in
-      // tile (gap, R374).
+      // the outline boxes of its state (block_shapes.rs).
       BlockModel::StandingSign
       | BlockModel::WallSign
       | BlockModel::HangingSign
       | BlockModel::WallHangingSign => self.shaped(cell, info, None),
       // R375: a banner is its board, with its post when standing, drawn
-      // with the outline boxes of its state (block_shapes.rs) and the
-      // built-in tile (gap, R375).
+      // with the outline boxes of its state (block_shapes.rs).
+      // The pole of a standing banner is drawn up to the cloth only, as
+      // its faces lie in those of the cloth (R556).
       BlockModel::StandingBanner | BlockModel::WallBanner => {
-        self.shaped(cell, info, None)
+        let content = self.content;
+        let shape = content.blocks.shape(info.outline);
+        let cloth = shape.last().map_or(0.0, |b| b.min.y as f32);
+        let boxes = shape.iter().map(cell_box).map(|mut b| {
+          if b[0][1] < cloth {
+            b[1][1] = cloth;
+          }
+          b
+        });
+        self.boxed(cell, info, None, None, boxes);
       }
       // R376: a coral plant, fan, or wall fan is its outline boxes (APPROX
       // shapes, block_shapes.rs), drawn with the pack's own file for it.
@@ -437,20 +479,28 @@ impl<'a> MeshBuilder<'a> {
       | BlockModel::ShulkerBox
       | BlockModel::Cake
       | BlockModel::CandleCake
-      | BlockModel::FlowerPot
       | BlockModel::Anvil
       | BlockModel::EnchantingTable
       | BlockModel::Cauldron
       | BlockModel::BrewingStand
       | BlockModel::Hopper
       | BlockModel::Lectern
+      | BlockModel::Pedestal
+      | BlockModel::Brazier
       | BlockModel::Bell
       | BlockModel::NetherPortal
       | BlockModel::EndPortal
       | BlockModel::Pointed
       | BlockModel::ChorusPost
-      | BlockModel::Campfire
       | BlockModel::DecoratedPot => self.shaped(cell, info, front),
+      BlockModel::Campfire => {
+        self.shaped(cell, info, front);
+        self.campfire_flames(cell, info);
+      }
+      BlockModel::FlowerPot => {
+        self.shaped(cell, info, front);
+        self.potted_plant(cell, info);
+      }
       BlockModel::Crop
       | BlockModel::Stem
       | BlockModel::Cocoa
@@ -511,6 +561,7 @@ impl<'a> MeshBuilder<'a> {
     // around them hold (R254).
     let glows =
       self.content.blocks.def(info.block).kind == BlockKind::NetherPortal;
+    let state = self.state_at(cell);
     for b in boxes {
       for face in Direction::ALL {
         let (a, u, v) = plane_axes(face);
@@ -531,6 +582,8 @@ impl<'a> MeshBuilder<'a> {
         };
         let texture = self.face_texture(cell, info, face, &b, axis, front);
         let tint = self.face_tint(info.tint, texture, cell);
+        let picture = self.face_picture(state, info, face, &b);
+        let layer = self.layer_for(info.render_layer, texture);
         for corner in quad_order(face) {
           let (cu, cv) = FACE_CORNERS[corner];
           let mut p = [0.0_f32; 3];
@@ -539,13 +592,33 @@ impl<'a> MeshBuilder<'a> {
           p[v] = b[cv][v];
           let mut vertex =
             self.corner(face, cell, outside, p, texture, tint);
+          if let Some(picture) = picture {
+            vertex.uv = picture.uv(face, &b, p);
+          }
           if glows {
             vertex.block_light = FULL_LIGHT;
             vertex.sky_light = FULL_LIGHT;
           }
-          self.layer_mut(info.render_layer).push(vertex);
+          self.layer_mut(layer).push(vertex);
         }
       }
+    }
+  }
+
+  /// The layer a face with the tile `texture` is drawn in, for a block of
+  /// layer `own` (R556). A solid block whose picture has holes, such as a
+  /// door with its window, is cut out, or the holes would be black. A
+  /// translucent block whose picture hides what is behind it, such as a
+  /// beacon, is cut out too, or its far sides would show through.
+  fn layer_for(&self, own: RenderLayer, texture: TextureId) -> RenderLayer {
+    match own {
+      RenderLayer::Solid if self.atlas.is_holed(texture) => {
+        RenderLayer::Cutout
+      }
+      RenderLayer::Translucent if !self.atlas.is_veiled(texture) => {
+        RenderLayer::Cutout
+      }
+      _ => own,
     }
   }
 
@@ -563,7 +636,12 @@ impl<'a> MeshBuilder<'a> {
     axis: Option<Axis>,
     front: Option<Front>,
   ) -> TextureId {
-    if self.inside_face_in(cell, info, face) {
+    if self.is_lever_plate(info, b) {
+      // The plate of a lever is cobblestone; its file shows the handle only
+      // (R556).
+      let stone = BlockKind::Rock(RockKind::Cobblestone);
+      TextureId::for_face(self.content.blocks.id(stone), face, None)
+    } else if self.inside_face_in(cell, info, face) {
       TextureId::for_inside(info.block)
     } else if face == Direction::Up && self.filled_top_in(cell, info) {
       TextureId::for_filled_top(info.block)
@@ -740,7 +818,7 @@ impl<'a> MeshBuilder<'a> {
     texture: TextureId,
     tint: Rgb,
   ) -> Vertex {
-    let (axis, u, v) = plane_axes(face);
+    let (_, u, v) = plane_axes(face);
     let mut along_u = [0; 3];
     along_u[u] = edge_step(p[u]);
     let mut along_v = [0; 3];
@@ -764,11 +842,14 @@ impl<'a> MeshBuilder<'a> {
       let (b, s) = self.light_at(outside);
       (f32::from(b), f32::from(s), 1.0)
     };
-    let uv = if axis == 1 {
-      [p[0], p[2]]
-    } else {
-      let across = if axis == 0 { p[2] } else { p[0] };
-      [across, 1.0 - p[1]]
+    // The left edge of a picture is at the left of one who looks at the
+    // face from outside, so no face shows it mirrored (R556).
+    let uv = match face {
+      Direction::Up | Direction::Down => [p[0], p[2]],
+      Direction::North => [1.0 - p[0], 1.0 - p[1]],
+      Direction::South => [p[0], 1.0 - p[1]],
+      Direction::West => [p[2], 1.0 - p[1]],
+      Direction::East => [1.0 - p[2], 1.0 - p[1]],
     };
     Vertex {
       position: local_position(cell, p),
@@ -802,13 +883,126 @@ impl<'a> MeshBuilder<'a> {
 
   /// Emits the two crossed planes of a plant at `cell` (Spec 13.2.1).
   fn cross(&mut self, cell: [usize; 3], info: StateInfo) {
-    // A lit Redstone Torch shows its lit tile (R303).
+    let value = |key| self.content.blocks.value(self.state_at(cell), key);
+    let kind = self.content.blocks.def(info.block).kind;
+    let bush = kind == BlockKind::SweetBerryBush;
+    // A lit Redstone Torch shows its lit tile (R303), the halves of a tall
+    // plant show their own (R556), and a berry bush that of its age.
     let texture = if self.lit_as_a_whole_in(cell) {
       TextureId::for_lit(info.block)
+    } else if bush {
+      let age = value(PropertyKey::Age).expect("a berry bush has an age");
+      TextureId::for_part(info.block, ROLE_STAGE_FIRST + usize::from(age))
+    } else if kind == BlockKind::BigDripleaf {
+      // The leaf lies on the top of its stem (R556).
+      let stem = self.content.blocks.id(BlockKind::BigDripleafStem);
+      TextureId::for_face(stem, Direction::North, None)
     } else {
-      TextureId::for_face(info.block, Direction::North, None)
+      let face = match value(PropertyKey::DoubleBlockHalf) {
+        Some(1) => Direction::Up,
+        Some(_) => Direction::Down,
+        None => Direction::North,
+      };
+      TextureId::for_face(info.block, face, None)
     };
     self.cross_with(cell, info, texture);
+    self.flower_head(cell, info);
+    self.dripleaf(cell, info);
+  }
+
+  /// The flower of a Sunflower's upper half: its front picture on an upright
+  /// plane that looks east, seen from both sides (R556, APPROX: the spec
+  /// says only that it always faces east).
+  fn flower_head(&mut self, cell: [usize; 3], info: StateInfo) {
+    let blocks = &self.content.blocks;
+    let sunflower = BlockKind::TallFlower(TallFlower::Sunflower);
+    let state = self.state_at(cell);
+    let half = blocks.value(state, PropertyKey::DoubleBlockHalf);
+    if blocks.def(info.block).kind != sunflower || half != Some(1) {
+      return;
+    }
+    let texture = TextureId::for_part(info.block, ROLE_FRONT);
+    let plane = [
+      [FLOWER_HEAD_X, 0.0, 1.0],
+      [FLOWER_HEAD_X, 0.0, 0.0],
+      [FLOWER_HEAD_X, 1.0, 0.0],
+      [FLOWER_HEAD_X, 1.0, 1.0],
+    ];
+    self.planes(cell, info, texture, &[plane], WHITE);
+  }
+
+  /// The flat leaves of a dripleaf: the one of a Big Dripleaf over the whole
+  /// cell, and two of the upper half of a Small Dripleaf, whose file shows a
+  /// leaf in one quarter (R556, APPROX heights).
+  fn dripleaf(&mut self, cell: [usize; 3], info: StateInfo) {
+    let blocks = &self.content.blocks;
+    let state = self.state_at(cell);
+    let half = blocks.value(state, PropertyKey::DoubleBlockHalf);
+    let flat = |y: f32| {
+      [[0.0, y, 1.0], [1.0, y, 1.0], [1.0, y, 0.0], [0.0, y, 0.0]]
+    };
+    match blocks.def(info.block).kind {
+      BlockKind::BigDripleaf => {
+        let texture = TextureId::for_part(info.block, ROLE_TOP);
+        self.planes(cell, info, texture, &[flat(BIG_LEAF_Y)], WHITE);
+      }
+      BlockKind::SmallDripleaf if half == Some(1) => {
+        let texture = TextureId::for_part(info.block, ROLE_FRONT);
+        let [a, b] = SMALL_LEAF_Y;
+        let [p, q, r, s] = flat(b);
+        let leaves = [flat(a), [r, s, p, q]];
+        self.planes(cell, info, texture, &leaves, WHITE);
+      }
+      _ => {}
+    }
+  }
+
+  /// The flames of a lit campfire: two crossed planes over it (R556).
+  fn campfire_flames(&mut self, cell: [usize; 3], info: StateInfo) {
+    if !self.lit_as_a_whole_in(cell) {
+      return;
+    }
+    let flames = StateInfo {
+      render_layer: RenderLayer::Cutout,
+      ..info
+    };
+    let texture = TextureId::for_part(info.block, ROLE_INNER);
+    let planes = CROSS_PLANES.map(|plane| {
+      plane.map(|[x, y, z]| [x, y + CAMPFIRE_FLAME_Y, z])
+    });
+    self.planes(cell, flames, texture, &planes, WHITE);
+  }
+
+  /// Whether the box `b` of `info` is the plate of a lever, which is wider
+  /// than its handle is thick.
+  fn is_lever_plate(&self, info: StateInfo, b: &CellBox) -> bool {
+    self.content.blocks.def(info.block).model == BlockModel::Lever
+      && (0..3).all(|axis| b[1][axis] - b[0][axis] > LEVER_HANDLE_WIDTH)
+  }
+
+  /// The plant in a flower pot: two crossed planes over the pot with the
+  /// plant's own tile (R556).
+  fn potted_plant(&mut self, cell: [usize; 3], info: StateInfo) {
+    let kind = self.content.blocks.def(info.block).kind;
+    let BlockKind::Potted(potted) = kind else {
+      return;
+    };
+    let plant = self.content.blocks.id(potted.plant());
+    let texture = TextureId::for_face(plant, Direction::North, None);
+    let state = self.content.blocks.def(plant).default_state;
+    let plant_info = *self.content.blocks.info(state);
+    let tint = self.face_tint(plant_info.tint, texture, cell);
+    let cutout = StateInfo {
+      render_layer: RenderLayer::Cutout,
+      ..info
+    };
+    let planes = CROSS_PLANES.map(|plane| {
+      plane.map(|[x, y, z]| {
+        let across = |c: f32| 0.5 + (c - 0.5) * POTTED_WIDTH;
+        [across(x), POTTED_BASE + y * (1.0 - POTTED_BASE), across(z)]
+      })
+    });
+    self.planes(cell, cutout, texture, &planes, tint);
   }
 
   /// Emits the two crossed planes at `cell`, drawn with the tile `texture`
@@ -820,9 +1014,22 @@ impl<'a> MeshBuilder<'a> {
     texture: TextureId,
   ) {
     let tint = self.face_tint(info.tint, texture, cell);
+    self.planes(cell, info, texture, &CROSS_PLANES, tint);
+  }
+
+  /// Emits `planes`, each given by its corners in the order of `CROSS_UV`
+  /// in cell units, with the tile `texture` on both sides.
+  fn planes(
+    &mut self,
+    cell: [usize; 3],
+    info: StateInfo,
+    texture: TextureId,
+    planes: &[[[f32; 3]; 4]],
+    tint: Rgb,
+  ) {
     let (block_light, sky_light) = self.light_at(cell);
     let local = local_position(cell, [0.0; 3]);
-    for plane in &CROSS_PLANES {
+    for plane in planes {
       for order in CROSS_SIDES {
         for k in order {
           let p = plane[k];
@@ -997,6 +1204,7 @@ impl<'a> MeshBuilder<'a> {
       BlockKind::WallTorch => BlockKind::Torch,
       BlockKind::SoulWallTorch => BlockKind::SoulTorch,
       BlockKind::CopperWallTorch => BlockKind::CopperTorch,
+      BlockKind::RedstoneWallTorch => BlockKind::RedstoneTorch,
       other => other,
     };
     // A lit Redstone Torch shows its lit tile (R303).
@@ -1158,8 +1366,9 @@ impl<'a> MeshBuilder<'a> {
   /// Whether the block at snapshot cell `cell` is lit as a whole, so that
   /// every face shows its lit tile: a lit Redstone Lamp (R233), a
   /// lit Candle of any colour (R235), a Cave Vines with berries (R251), a
-  /// lit Campfire or Soul Campfire (R253), or a lit Redstone Torch (R303).
-  /// A Repeater or Comparator is lit while powered (R304).
+  /// lit Campfire or Soul Campfire (R253), a lit Redstone Torch (R303), or a
+  /// lit Brazier (R528) or Warded Lamp (R531). A Repeater or Comparator is
+  /// lit while powered (R304).
   fn lit_as_a_whole_in(&self, cell: [usize; 3]) -> bool {
     let state = self.state_at(cell);
     if self.content.blocks.kind_of(state).is_diode() {
@@ -1178,6 +1387,8 @@ impl<'a> MeshBuilder<'a> {
         | BlockKind::SoulCampfire
         | BlockKind::RedstoneTorch
         | BlockKind::RedstoneWallTorch
+        | BlockKind::Brazier
+        | BlockKind::WardedLamp
     );
     lit_kind && self.content.blocks.value(state, PropertyKey::Lit) == Some(1)
   }
@@ -1301,6 +1512,9 @@ impl<'a> MeshBuilder<'a> {
     face: Direction,
   ) -> Option<usize> {
     let model = self.content.blocks.def(info.block).model;
+    if let Some(role) = self.state_role(self.state_at(cell), model, face) {
+      return Some(role);
+    }
     match model {
       // R309: a piston's front is its top picture, the face opposite its
       // front is its bottom, and the other four are its sides (APPROX).
@@ -1341,7 +1555,7 @@ impl<'a> MeshBuilder<'a> {
       BlockModel::CandleCake if b[0][1] == CANDLE_CAKE_TOP => {
         let state = self.state_at(cell);
         let lit = self.content.blocks.value(state, PropertyKey::Lit);
-        Some(if lit == Some(1) { ROLE_LIT } else { ROLE_TOP })
+        Some(if lit == Some(1) { ROLE_LIT } else { ROLE_INNER })
       }
       BlockModel::Hopper
         if face == Direction::Up
@@ -2209,6 +2423,25 @@ mod tests {
   }
 
   #[test]
+  fn r537_each_pedestal_is_listed_for_its_item() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    for kind in [BlockKind::Pedestal, BlockKind::KeystonePedestal] {
+      let state = content.blocks.default_state(kind);
+      let snap = snapshot_with(&[([9, 9, 9], state)]);
+      let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+      assert_eq!(mesh.pedestals(), &[BlockPos::new(8, 8, 8)], "{kind:?}");
+      assert!(mesh.chests().is_empty() && mesh.signs().is_empty());
+      assert!(mesh.triangle_count() > 0, "the plinth itself is meshed");
+    }
+    // A section with other blocks lists none.
+    let chest = content.blocks.default_state(BlockKind::Chest);
+    let snap = snapshot_with(&[([9, 9, 9], chest)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    assert!(mesh.pedestals().is_empty());
+  }
+
+  #[test]
   fn r439_each_sign_form_is_listed_for_its_text() {
     let content = Content::get();
     let atlas = TextureAtlas::build(content);
@@ -2724,6 +2957,38 @@ mod tests {
     let faces = solid.iter().filter(|v| v.tile == lit_tile).count();
     assert_eq!(faces, 36, "six faces of six vertices show the lit tile");
     assert_eq!(faces, solid.len(), "no other tile is drawn");
+  }
+
+  #[test]
+  fn r528_a_lit_brazier_draws_its_lit_tile_and_an_unlit_one_does_not() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let unlit = content.blocks.default_state(BlockKind::Brazier);
+    let lit = content.blocks.with_value(unlit, PropertyKey::Lit, 1);
+    let block = content.blocks.id(BlockKind::Brazier).index();
+    let lit_tile = (block * crate::texture_id::ROLES_PER_BLOCK
+      + crate::texture_id::ROLE_LIT) as u32;
+    let snap = snapshot_with(&[([9, 9, 9], lit)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let solid = mesh.layer(RenderLayer::Solid);
+    assert!(!solid.is_empty(), "the bowl is drawn");
+    assert!(solid.iter().all(|v| v.tile == lit_tile), "every face lit");
+    let snap = snapshot_with(&[([9, 9, 9], unlit)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let solid = mesh.layer(RenderLayer::Solid);
+    assert!(!solid.is_empty(), "the bowl is drawn");
+    assert!(solid.iter().all(|v| v.tile != lit_tile), "no lit tile");
+  }
+
+  #[test]
+  fn r528_a_pedestal_is_meshed_as_boxes_and_not_as_a_cube() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let pedestal = content.blocks.default_state(BlockKind::Pedestal);
+    let snap = snapshot_with(&[([9, 9, 9], pedestal)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let faces = mesh.layer(RenderLayer::Solid).len() / 6;
+    assert!(faces > 6, "three boxes show more than the faces of a cube");
   }
 
   #[test]

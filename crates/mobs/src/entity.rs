@@ -4,8 +4,9 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockStateId, Content, DecodeContext};
-use haiku_content::ThrownKind;
+use haiku_content::{
+  BlockStateId, Content, DecodeContext, ThrownKind, WoodType,
+};
 use haiku_core::{
   BinReader, BinWriter, BlockPos, ChunkPos, Codec, CodecError, EntityId,
   Vec3,
@@ -14,7 +15,10 @@ use haiku_items::ItemStack;
 use haiku_player::{Body, BodyParams};
 
 use crate::arrow::Arrow;
+use crate::boat::Boat;
+use crate::defender::Defender;
 use crate::ender_pearl::EnderPearl;
+use crate::eye_flight::EyeFlight;
 use crate::entity_kind::EntityKind;
 use crate::experience_orb::ExperienceOrb;
 use crate::falling_block::FallingBlock;
@@ -55,11 +59,33 @@ const TAG_PEARL: u8 = 6;
 const TAG_THROWN: u8 = 7;
 
 /// The tag of a mob with the breeding, taming, and saddle state
-/// (structural, R447). Every mob is written with it. Its layout is the
+/// (structural, R447). Every mob but those of `TAG_MOB_GEAR` is written
+/// with it. Its layout is the
 /// `TAG_MOB` fields, then `Mob::encode_state`. The data version is
 /// unchanged, so a build from before R447 refuses this tag with an
 /// unknown entity tag rather than reading the mob wrong.
 const TAG_MOB_STATE: u8 = 8;
+
+/// The tag of a zombie, skeleton or wither skeleton, with what it carries
+/// and wears (structural, R527). Its layout is the `TAG_MOB_STATE`
+/// fields, then `Mob::encode_gear`; every other mob is still written with
+/// `TAG_MOB_STATE`. A record of either older tag reads as a creature with
+/// no gear, except that a skeleton gets its bow and a wither skeleton its
+/// sword back (`Mob::restore_legacy_gear`), so the data version is
+/// unchanged. A build from before R527 refuses this tag with an unknown
+/// entity tag rather than reading the mob wrong.
+const TAG_MOB_GEAR: u8 = 9;
+
+/// The tag of a defender of a stronghold fight (structural, R534). Its
+/// layout is the `TAG_MOB_STATE` fields, then the gear of
+/// `Mob::encode_gear` for the kinds that carry things (`Mob::has_gear`),
+/// then the `Defender` mark. Every other mob is written as before, so an
+/// old save loads unchanged. A build from before R534 refuses this tag
+/// with an unknown entity tag rather than reading the mob wrong.
+const TAG_MOB_DEFENDER: u8 = 10;
+
+/// The tag of a boat, with the index of its wood (R554).
+const TAG_BOAT: u8 = 11;
 
 // --------------------------------------------------------------------------
 // Types
@@ -102,10 +128,22 @@ impl Entity {
   pub(crate) fn encode(&self, w: &mut BinWriter, c: &Content) {
     match &self.kind {
       EntityKind::Mob(mob) => {
-        w.u8(TAG_MOB_STATE);
+        w.u8(if mob.is_defender() {
+          TAG_MOB_DEFENDER
+        } else if mob.has_gear() {
+          TAG_MOB_GEAR
+        } else {
+          TAG_MOB_STATE
+        });
         w.u32(self.age);
         mob.encode(w);
         mob.encode_state(w);
+        if mob.has_gear() {
+          mob.encode_gear(w, c);
+        }
+        if let Some(tag) = mob.defender() {
+          tag.encode(w);
+        }
       }
       EntityKind::Item(item) => {
         w.u8(TAG_ITEM);
@@ -157,6 +195,18 @@ impl Entity {
         w.u8(TAG_THROWN);
         w.u32(self.age);
         w.u8(encode_index(&ThrownKind::ALL, &thrown.kind));
+        // R536: a thrown eye adds its flight after the kind byte. Every
+        // older kind writes nothing more, so old saves read as before.
+        if let Some(flight) = &thrown.eye {
+          w.f64(flight.target_x);
+          w.f64(flight.target_z);
+          w.u32(flight.ticks);
+        }
+      }
+      EntityKind::Boat(boat) => {
+        w.u8(TAG_BOAT);
+        w.u32(self.age);
+        w.u8(encode_index(&WoodType::ALL, &boat.wood));
       }
       EntityKind::LightningBolt(_) => {
         panic!("a lightning bolt is never saved (Spec 8.10.7)");
@@ -187,17 +237,36 @@ impl Entity {
     let tag = r.u8()?;
     let age = r.u32()?;
     let (kind, params) = match tag {
-      TAG_MOB | TAG_MOB_STATE => {
+      TAG_MOB | TAG_MOB_STATE | TAG_MOB_GEAR | TAG_MOB_DEFENDER => {
         let Some(mut mob) = Mob::decode(r)? else {
           // A retired slot: the record is read to its end, then dropped.
-          if tag == TAG_MOB_STATE {
+          // No defender was ever written in a retired slot.
+          if tag == TAG_MOB_DEFENDER {
+            return Err(CodecError::InvalidValue {
+              what: "defender in a retired slot",
+              value: u64::from(tag),
+            });
+          }
+          if tag != TAG_MOB {
             Mob::skip_state(r)?;
+          }
+          if tag == TAG_MOB_GEAR {
+            Mob::skip_gear(r, ctx)?;
           }
           skip_body(r)?;
           return Ok(None);
         };
-        if tag == TAG_MOB_STATE {
+        if tag != TAG_MOB {
           mob.decode_state(r)?;
+        }
+        if tag == TAG_MOB_GEAR || (tag == TAG_MOB_DEFENDER && mob.has_gear())
+        {
+          mob.decode_gear(r, ctx)?;
+        } else {
+          mob.restore_legacy_gear(content);
+        }
+        if tag == TAG_MOB_DEFENDER {
+          mob.make_defender(Defender::decode(r)?);
         }
         let params =
           Mob::body_params(content.mob(mob.kind), mob.is_baby());
@@ -268,8 +337,29 @@ impl Entity {
       }
       TAG_THROWN => {
         let kind = decode_index(&ThrownKind::ALL, r.u8()?)?;
-        let thrown = Thrown::new(kind);
+        let thrown = if kind == ThrownKind::EyeOfEnder {
+          let target_x = r.f64()?;
+          let target_z = r.f64()?;
+          let ticks = r.u32()?;
+          if !target_x.is_finite() || !target_z.is_finite() {
+            return Err(CodecError::InvalidValue {
+              what: "thrown eye target",
+              value: 0,
+            });
+          }
+          Thrown::eye_resumed(EyeFlight {
+            target_x,
+            target_z,
+            ticks,
+          })
+        } else {
+          Thrown::new(kind)
+        };
         (EntityKind::Thrown(thrown), Thrown::body_params(kind))
+      }
+      TAG_BOAT => {
+        let wood = decode_index(&WoodType::ALL, r.u8()?)?;
+        (EntityKind::Boat(Boat::new(wood)), Boat::body_params())
       }
       other => {
         return Err(CodecError::InvalidValue {
@@ -411,8 +501,11 @@ fn skip_body(r: &mut BinReader<'_>) -> Result<(), CodecError> {
 mod tests {
   use super::*;
   use crate::lightning_bolt::LightningBolt;
-  use haiku_content::MobKind;
+  use haiku_content::{
+    ArmorMaterial, ArmorPiece, ItemKind, MobKind, ToolKind, ToolMaterial,
+  };
   use haiku_core::{Rng, Vec3};
+  use haiku_items::EquipmentSlot;
   use haiku_player::BodyParams;
 
   fn bolt_at(feet: Vec3) -> Entity {
@@ -609,5 +702,167 @@ mod tests {
     assert_eq!(mob_state(&second), (120, 3000, -9000, true, 40, true));
     assert_eq!(second.body, horse.body);
     assert_eq!(second.age, 9);
+  }
+
+  /// A zombie with an iron sword, a golden helmet, a worn sword and the
+  /// left hand (R527).
+  fn armed_zombie(content: &Content) -> Mob {
+    let mut zombie = Mob::new(MobKind::Zombie, content, &mut Rng::new(70));
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let mut held = ItemStack::of(sword, 1, content);
+    held.damage = 12;
+    zombie.equip(EquipmentSlot::Mainhand, Some(held), content);
+    let cap = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Golden);
+    let helmet = ItemStack::of(cap, 1, content);
+    zombie.equip(EquipmentSlot::Head, Some(helmet), content);
+    zombie.set_left_handed(true);
+    zombie
+  }
+
+  /// The record of `mob` as an entity at (2.5, 64, 2.5).
+  fn record_of(mob: Mob, content: &Content) -> (Vec<u8>, Entity) {
+    let params = Mob::body_params(content.mob(mob.kind), mob.is_baby());
+    let entity = Entity {
+      id: EntityId(1),
+      body: Body::new(Vec3::new(2.5, 64.0, 2.5), params),
+      kind: EntityKind::Mob(mob),
+      age: 7,
+    };
+    let mut w = BinWriter::new();
+    entity.encode(&mut w, content);
+    (w.into_bytes(), entity)
+  }
+
+  fn load(bytes: &[u8], content: &'static Content) -> Entity {
+    let mut r = BinReader::new(bytes);
+    let mut ctx = DecodeContext::new(content);
+    let loaded = Entity::decode(&mut r, &mut ctx, EntityId(2))
+      .expect("decodes")
+      .expect("a live kind");
+    r.finish().expect("the record is read in full");
+    loaded
+  }
+
+  fn gear_of(entity: &Entity) -> &Mob {
+    match &entity.kind {
+      EntityKind::Mob(mob) => mob,
+      _ => panic!("the entity is not a mob"),
+    }
+  }
+
+  #[test]
+  fn r527_a_creature_keeps_its_gear_and_hand_through_the_blob() {
+    let content = Content::get();
+    let (bytes, entity) = record_of(armed_zombie(content), content);
+    assert_eq!(bytes[0], TAG_MOB_GEAR, "the new tag");
+    let loaded = load(&bytes, content);
+    let mob = gear_of(&loaded);
+    assert_eq!(mob.equipment(), gear_of(&entity).equipment());
+    assert!(mob.equipment().left_handed());
+    let held = mob.equipped(EquipmentSlot::Mainhand).expect("a sword");
+    assert_eq!(held.damage, 12, "its wear is kept");
+    assert!(mob.equipped(EquipmentSlot::Head).is_some());
+    assert_eq!(loaded.body, entity.body);
+  }
+
+  #[test]
+  fn r527_a_bow_less_skeleton_stays_bow_less_through_the_blob() {
+    let content = Content::get();
+    let mut skeleton =
+      Mob::new(MobKind::Skeleton, content, &mut Rng::new(71));
+    skeleton.equip(EquipmentSlot::Mainhand, None, content);
+    let (bytes, _) = record_of(skeleton, content);
+    let loaded = load(&bytes, content);
+    assert!(gear_of(&loaded).equipment().is_empty());
+  }
+
+  #[test]
+  fn r527_a_creature_that_carries_nothing_keeps_the_state_tag() {
+    let content = Content::get();
+    let creeper = Mob::new(MobKind::Creeper, content, &mut Rng::new(72));
+    let (bytes, _) = record_of(creeper, content);
+    assert_eq!(bytes[0], TAG_MOB_STATE);
+  }
+
+  #[test]
+  fn r527_an_old_record_without_the_tag_loads_with_no_gear() {
+    // A save from before R527 holds `TAG_MOB_STATE` or `TAG_MOB` for a
+    // zombie, a skeleton and a wither skeleton alike.
+    let content = Content::get();
+    for tag in [TAG_MOB, TAG_MOB_STATE] {
+      for kind in
+        [MobKind::Zombie, MobKind::Skeleton, MobKind::WitherSkeleton]
+      {
+        let mut mob = Mob::new(kind, content, &mut Rng::new(73));
+        mob.equip(EquipmentSlot::Mainhand, None, content);
+        let params = Mob::body_params(content.mob(kind), mob.is_baby());
+        let body = Body::new(Vec3::new(2.5, 64.0, 2.5), params);
+        let mut w = BinWriter::new();
+        w.u8(tag);
+        w.u32(7);
+        mob.encode(&mut w);
+        if tag == TAG_MOB_STATE {
+          mob.encode_state(&mut w);
+        }
+        write_body(&body, &mut w);
+        let loaded = load(&w.into_bytes(), content);
+        let got = gear_of(&loaded);
+        assert_eq!(got.kind, kind);
+        assert!(got.equipped(EquipmentSlot::Head).is_none());
+        assert!(!got.equipment().left_handed());
+        let hand = got
+          .equipped(EquipmentSlot::Mainhand)
+          .map(|s| s.def(content).kind);
+        let want = match kind {
+          MobKind::Skeleton => Some(ItemKind::Bow),
+          MobKind::WitherSkeleton => {
+            Some(ItemKind::Tool(ToolKind::Sword, ToolMaterial::Stone))
+          }
+          _ => None,
+        };
+        assert_eq!(hand, want, "{kind:?} under tag {tag}");
+      }
+    }
+  }
+
+  #[test]
+  fn r527_gear_on_a_creature_that_carries_nothing_is_refused() {
+    let content = Content::get();
+    let (mut bytes, _) = record_of(armed_zombie(content), content);
+    // The tag is one byte and the age four, so the slot is byte five.
+    let creeper = Some(MobKind::Creeper);
+    bytes[5] = encode_index(&MobKind::SAVE_SLOTS, &creeper);
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(content);
+    assert!(Entity::decode(&mut r, &mut ctx, EntityId(2)).is_err());
+  }
+
+  #[test]
+  fn r527_a_retired_record_with_gear_keeps_the_next_record_aligned() {
+    let content = Content::get();
+    let (mut bytes, _) = record_of(armed_zombie(content), content);
+    let retired = bytes[5];
+    assert_ne!(retired, 7, "the zombie is not in the retired slot");
+    bytes[5] = 7;
+    let horse = Entity {
+      id: EntityId(1),
+      body: Body::new(
+        Vec3::new(2.5, 64.0, 2.5),
+        Mob::body_params(content.mob(MobKind::Horse), false),
+      ),
+      kind: EntityKind::Mob(saddled_horse(content)),
+      age: 9,
+    };
+    let mut w = BinWriter::new();
+    horse.encode(&mut w, content);
+    bytes.extend(w.into_bytes());
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(content);
+    let first = Entity::decode(&mut r, &mut ctx, EntityId(2));
+    assert!(first.expect("decodes").is_none(), "the mob is dropped");
+    let second = Entity::decode(&mut r, &mut ctx, EntityId(3));
+    let second = second.expect("decodes").expect("a live kind");
+    r.finish().expect("nothing follows the horse");
+    assert_eq!(mob_state(&second), (120, 3000, -9000, true, 40, true));
   }
 }

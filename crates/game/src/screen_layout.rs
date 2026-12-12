@@ -16,6 +16,8 @@ use haiku_world::Difficulty;
 
 use crate::action::Action;
 use crate::create_world_options::CreateWorldOptions;
+use crate::debug_option::DebugOption;
+use crate::debug_options::DebugOptions;
 use crate::key::Key;
 use crate::key_bindings::KeyBindings;
 use crate::settings::{
@@ -96,15 +98,30 @@ const BUTTON_GAP: i32 = 4;
 /// The pitch of stacked buttons (R113).
 const BUTTON_STEP: i32 = BUTTON_H + BUTTON_GAP;
 
+/// The space between the edge of the Debug window and its rows (R545).
+const DEBUG_PAD: i32 = 8;
+
+/// The height of the heading of the Debug window, in canvas units.
+const DEBUG_HEADING_H: i32 = 16;
+
+/// The highest the Debug window may start, so that the target readout
+/// at the top centre (up to six lines of 9 units) stays in view above
+/// it (R545).
+const DEBUG_TOP: i32 = 64;
+
 /// The pitch of a line of text (R113).
 const LINE_H: i32 = 12;
 
 /// The width of a list, a search box, and a dialog column (own
 /// tunable, R113).
-const LIST_W: i32 = 220;
+const LIST_W: i32 = 300;
 
 /// The height of one world row (R113).
-const ROW_H: i32 = 36;
+const ROW_H: i32 = 40;
+
+/// The top of the world details on the Edit World screen, under its
+/// buttons (R550). Own value.
+const DETAILS_TOP: i32 = 126;
 
 /// The top of the world list (R113).
 const LIST_TOP: i32 = 52;
@@ -421,6 +438,9 @@ const PREVIEW_W: i32 = 50;
 /// The height of the player model (R113).
 const PREVIEW_H: i32 = 70;
 
+/// The second line of the tooltip of an issued item (design 10.4; R535).
+const ISSUED_LINE: &str = "Issued";
+
 /// The distance of a tooltip from the cursor (R113).
 const TOOLTIP_OFFSET: i32 = 8;
 
@@ -641,8 +661,14 @@ impl ScreenLayout {
     frame
   }
 
-  /// The Edit World screen, which renames a world (12.2.3).
-  pub fn edit_world(&self, name: &TextEdit) -> UiFrame {
+  /// The Edit World screen, which renames a world (12.2.3), with the
+  /// lines of `details` about the world under the buttons (R550). When
+  /// they do not all fit, the last line shown counts the ones left out.
+  pub fn edit_world(
+    &self,
+    name: &TextEdit,
+    details: &[String],
+  ) -> UiFrame {
     let mut frame = UiFrame::new();
     self.background(&mut frame);
     self.centered(&mut frame, HEADING_Y, "Edit World", TEXT, 1);
@@ -653,6 +679,20 @@ impl ScreenLayout {
     let row = self.button_row(96, WIDE_W, 2);
     self.button(&mut frame, row[0], "Save", true);
     self.button(&mut frame, row[1], "Cancel", true);
+    let room = rows_in(self.canvas_h - DETAILS_TOP, LINE_H);
+    let shown = if details.len() > room {
+      room - 1
+    } else {
+      details.len()
+    };
+    let mut lines: Vec<String> = details[..shown].to_vec();
+    if shown < details.len() {
+      lines.push(format!("... and {} more", details.len() - shown));
+    }
+    for (index, line) in lines.iter().enumerate() {
+      let y = DETAILS_TOP + index as i32 * LINE_H;
+      self.label(&mut frame, left, y, line, MUTED, 1);
+    }
     frame
   }
 
@@ -887,6 +927,38 @@ impl ScreenLayout {
     frame
   }
 
+  /// The Debug window: a panel with a row for each option of
+  /// `DebugOption::ALL` and a Done button (R545).
+  ///
+  /// The rows are buttons, drawn as `[x] Label` when ticked and
+  /// `[ ] Label` when not, in the order of the table, then Done. The
+  /// window dims nothing, and sits low enough that the readout at the
+  /// top centre stays in view.
+  pub fn debug(&self, options: &DebugOptions) -> UiFrame {
+    let mut frame = UiFrame::new();
+    let rows = DebugOption::ALL.len() as i32 + 1;
+    let width = BUTTON_W + 2 * DEBUG_PAD;
+    let height =
+      2 * DEBUG_PAD + DEBUG_HEADING_H + rows * BUTTON_STEP - BUTTON_GAP;
+    let x0 = (self.canvas_w - width) / 2;
+    let y0 = DEBUG_TOP.min(self.canvas_h - height);
+    frame.push(UiPrim::Panel {
+      rect: UiRect::new(x0, y0, width, height),
+    });
+    let title_y = y0 + DEBUG_PAD;
+    self.centered(&mut frame, title_y, "Debug", TEXT, 1);
+    let top = title_y + DEBUG_HEADING_H;
+    for (index, option) in DebugOption::ALL.into_iter().enumerate() {
+      let mark = if options.get(option) { "[x]" } else { "[ ]" };
+      let label = format!("{mark} {}", option.label());
+      let rect = self.column_rect(top, index as i32);
+      self.button(&mut frame, rect, &label, true);
+    }
+    let done = self.column_rect(top, DebugOption::ALL.len() as i32);
+    self.button(&mut frame, done, "Done", true);
+    frame
+  }
+
   /// The Skin menu: the main hand button and the Done footer (R211).
   ///
   /// The button names the side the arm and held item are drawn on. The
@@ -992,8 +1064,9 @@ impl ScreenLayout {
 
   /// The chat screen: history, the input, and the suggestions (12.7).
   ///
-  /// `history` holds each line with whether it is a system message.
-  /// `highlight` indexes `suggestions`.
+  /// `history` holds the rows to show, oldest first. All are white: the
+  /// replies of commands were grey, which the owner found hard to read
+  /// (issue chat_font; R552). `highlight` indexes `suggestions`.
   ///
   /// # Panics
   ///
@@ -1003,7 +1076,7 @@ impl ScreenLayout {
     input: &str,
     cursor: usize,
     selection: Option<(usize, usize)>,
-    history: &[(String, bool)],
+    history: &[String],
     suggestions: &[(String, Rgb)],
     highlight: Option<usize>,
   ) -> UiFrame {
@@ -1033,10 +1106,9 @@ impl ScreenLayout {
         argb: CHAT_BACKGROUND_ARGB,
       });
     }
-    for (index, (text, system)) in shown.iter().enumerate() {
+    for (index, text) in shown.iter().enumerate() {
       let y = input_y - (count - index as i32) * CHAT_LINE_H;
-      let color = if *system { MUTED } else { TEXT };
-      self.label(&mut frame, CHAT_MARGIN + 2, y, text, color, 1);
+      self.label(&mut frame, CHAT_MARGIN + 2, y, text, TEXT, 1);
     }
     let popup_h = suggestions.len() as i32 * SUGGESTION_H;
     if !suggestions.is_empty() {
@@ -1101,6 +1173,7 @@ impl ScreenLayout {
       self.trade_buttons(&mut frame, (x0, y0), list, c);
     }
     let mut hovered_name: Option<&str> = None;
+    let mut hovered_issued = false;
     for slot in menu.slots() {
       let (dx, dy) = slot_offset(kind, slot);
       let (x, y) = (x0 + dx, y0 + dy);
@@ -1109,6 +1182,7 @@ impl ScreenLayout {
       let hovered = item_rect.contains(self.cursor_x, self.cursor_y);
       if let Some(item) = stack.as_ref().filter(|_| hovered) {
         hovered_name = Some(item.def(c).display_name);
+        hovered_issued = item.issued;
       }
       frame.push(UiPrim::Slot {
         x,
@@ -1177,10 +1251,15 @@ impl ScreenLayout {
       let y = self.cursor_y - ITEM_SIZE / 2;
       frame.push(UiPrim::Item { x, y, stack: held });
     } else if let Some(name) = hovered_name {
+      let mut lines = vec![(name.to_string(), TEXT)];
+      if hovered_issued {
+        // R535 (design 10.4): the tooltip of an issued item says so.
+        lines.push((ISSUED_LINE.to_string(), MUTED));
+      }
       frame.push(UiPrim::Tooltip {
         x: self.cursor_x + TOOLTIP_OFFSET,
         y: self.cursor_y - TOOLTIP_OFFSET,
-        lines: vec![(name.to_string(), TEXT)],
+        lines,
       });
     }
     frame
@@ -1537,7 +1616,7 @@ fn main_top(kind: MenuKind) -> i32 {
     MenuKind::Chest { rows } => {
       GRID_TOP + SLOT_PITCH * i32::from(rows) + CHEST_GAP
     }
-    MenuKind::Barrel | MenuKind::ShulkerBox => {
+    MenuKind::Barrel | MenuKind::Provisions | MenuKind::ShulkerBox => {
       GRID_TOP + SLOT_PITCH * i32::from(CHEST_ROWS) + CHEST_GAP
     }
     MenuKind::Dispenser | MenuKind::Dropper | MenuKind::Crafter => {
@@ -1597,6 +1676,7 @@ fn container_title(kind: MenuKind) -> Option<&'static str> {
       "Chest"
     }),
     MenuKind::Barrel => Some("Barrel"),
+    MenuKind::Provisions => Some("Provisions"),
     MenuKind::ShulkerBox => Some("Shulker Box"),
     MenuKind::EnchantingTable => Some("Enchant"),
     MenuKind::Dispenser => Some("Dispenser"),
@@ -1798,7 +1878,7 @@ fn capitalise(word: &str) -> String {
 }
 
 /// The name of a game mode as the screens show it.
-fn mode_label(mode: GameMode) -> &'static str {
+pub(crate) fn mode_label(mode: GameMode) -> &'static str {
   match mode {
     GameMode::Survival => "Survival",
     GameMode::Creative => "Creative",
@@ -1816,7 +1896,7 @@ fn hand_label(hand: MainHand) -> &'static str {
 }
 
 /// The name of a difficulty as the screens show it.
-fn difficulty_label(difficulty: Difficulty) -> &'static str {
+pub(crate) fn difficulty_label(difficulty: Difficulty) -> &'static str {
   match difficulty {
     Difficulty::Peaceful => "Peaceful",
     Difficulty::Easy => "Easy",
@@ -1970,6 +2050,28 @@ mod tests {
       .collect();
     assert_eq!(shown.len(), screen.world_rows_visible());
     assert_eq!(shown[0], "row 4");
+  }
+
+  #[test]
+  fn r550_edit_world_shows_the_details_and_counts_what_does_not_fit() {
+    let texts = |details: &[String]| -> Vec<String> {
+      layout()
+        .edit_world(&blank(), details)
+        .prims
+        .iter()
+        .filter_map(|prim| match prim {
+          UiPrim::Label { text, .. } => Some(text.clone()),
+          _ => None,
+        })
+        .collect()
+    };
+    let few = vec!["Created: today".to_string()];
+    assert!(texts(&few).contains(&few[0]));
+    let many: Vec<String> = (0..100).map(|n| format!("line {n}")).collect();
+    let shown = texts(&many);
+    let kept = shown.iter().filter(|t| t.starts_with("line ")).count();
+    let rest = format!("... and {} more", 100 - kept);
+    assert!(kept > 0 && shown.contains(&rest), "{shown:?}");
   }
 
   #[test]
@@ -2592,5 +2694,69 @@ mod tests {
     assert_eq!(frame.button_at(x0 + LEFT + 2, top), Some(0));
     let right = x0 + LEFT + TRADE_BUTTON_W + TRADE_GAP + 2;
     assert_eq!(frame.button_at(right, top), Some(1));
+  }
+
+  #[test]
+  fn r545_the_debug_window_has_a_row_per_option_and_a_done_button() {
+    let frame = layout().debug(&DebugOptions::default());
+    let labels: Vec<String> =
+      buttons(&frame).into_iter().map(|(label, _)| label).collect();
+    assert_eq!(
+      labels,
+      [
+        "[ ] Target readout",
+        "[ ] State information",
+        "[ ] Coordinates",
+        "[ ] Creature health",
+        "[ ] Classic overlay",
+        "Done"
+      ]
+    );
+    assert!(label_texts(&frame).contains(&"Debug".to_string()));
+  }
+
+  #[test]
+  fn r545_a_ticked_row_shows_a_cross() {
+    let mut options = DebugOptions::default();
+    options.set(DebugOption::Coordinates, true);
+    let labels: Vec<String> = buttons(&layout().debug(&options))
+      .into_iter()
+      .map(|(label, _)| label)
+      .collect();
+    assert_eq!(labels[2], "[x] Coordinates");
+    assert_eq!(labels[1], "[ ] State information");
+  }
+
+  #[test]
+  fn r545_the_debug_window_fits_every_canvas_and_leaves_the_top_free() {
+    for canvas in [(320, 240), (427, 240), (640, 480), (960, 540)] {
+      let layout = ScreenLayout::new(canvas, (0, 0), true, 0.0);
+      let frame = layout.debug(&DebugOptions::default());
+      let panel = frame
+        .prims
+        .iter()
+        .find_map(|prim| match prim {
+          UiPrim::Panel { rect } => Some(*rect),
+          _ => None,
+        })
+        .expect("the window has a panel");
+      assert!(panel.x >= 0 && panel.x + panel.w <= canvas.0, "{canvas:?}");
+      assert!(panel.y >= 0 && panel.y + panel.h <= canvas.1, "{canvas:?}");
+      assert_eq!(panel.x + panel.w / 2, canvas.0 / 2, "{canvas:?}");
+      for rect in button_rects(&frame) {
+        assert!(rect.y >= panel.y && rect.y + rect.h <= panel.y + panel.h);
+      }
+      // The world is not dimmed, so the readout stays in view.
+      assert!(!frame.prims.iter().any(|p| matches!(p, UiPrim::Dim)));
+    }
+  }
+
+  #[test]
+  fn r545_a_click_on_a_row_finds_its_option_index() {
+    let frame = layout().debug(&DebugOptions::default());
+    for (index, rect) in button_rects(&frame).iter().enumerate() {
+      let (x, y) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+      assert_eq!(frame.button_at(x, y), Some(index));
+    }
   }
 }

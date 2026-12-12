@@ -12,8 +12,8 @@ use haiku_content::{
 use haiku_core::{Aabb, BlockPos, DimensionType, Direction, Rng, Vec3};
 use haiku_items::{
   counts_as_shelf, is_clear_middle, shelf_power, BlockEntities, BlockEntity,
-  BrewingStand, Container, Furnace, Hand, ItemStack, Menu, PlayerInventory,
-  SignSide,
+  BrewingStand, Container, Furnace, Hand, ItemStack, Menu, PedestalKind,
+  PlayerInventory, SignSide,
 };
 use haiku_world::{
   BlockHit, Explosion, ExplosionInteraction, PlaceContext, SetBlockFlags,
@@ -23,6 +23,9 @@ use haiku_world::{
 use crate::body::Body;
 use crate::player_event::PlayerEvent;
 use crate::player_tick_context::PlayerTickContext;
+use crate::respawn_anchor::use_anchor;
+use crate::respawn_point::RespawnPoint;
+use crate::ritual::{ritual_near, start_ritual_after_set};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -80,6 +83,8 @@ pub(crate) struct Interaction {
   /// The sign whose edit screen opens, with the side the player stands in
   /// front of (R424).
   pub sign: Option<(BlockPos, SignSide)>,
+  /// The respawn point the use set, for the player to keep (R539).
+  pub respawn: Option<RespawnPoint>,
 }
 
 // --------------------------------------------------------------------------
@@ -133,7 +138,27 @@ pub(crate) fn use_on_block(
       &mut out,
     )
     || open_sign(c, state, hit.pos, body, ctx.block_entities, &mut out)
+    || use_vault(c, state, hit.pos, hand, (&*inv, body), &mut out)
+    || use_pedestal(
+      c,
+      ctx.world,
+      state,
+      hit.pos,
+      (hand, infinite),
+      inv,
+      ctx.block_entities,
+      body,
+      &mut out,
+    )
     || frame_eye(hit, hand, inv, ctx.world, c, infinite)
+    || use_anchor(
+      ctx.world,
+      (hit.pos, state),
+      (hand, infinite),
+      inv,
+      body,
+      &mut out,
+    )
     || held_rule(hit, hand, inv, ctx, body, infinite, &mut out);
   if let Some(slots) = out.placed_contents.take() {
     let chest = Container::from_slots(slots);
@@ -188,6 +213,17 @@ fn open_block(
         blocks.insert(pos, BlockEntity::Chest(Container::new(CHEST_SLOTS)));
       }
       out.menu = Some(Menu::shulker_box(pos));
+    }
+    // R535: a provision chest opens its own screen; the session fills it
+    // with the kit of its place when one is due.
+    BlockKind::ProvisionChest => {
+      if blocks.get(pos).is_none() {
+        let entity = BlockEntity::empty_for(BlockKind::ProvisionChest)
+          .expect("a provision chest keeps a container");
+        blocks.insert(pos, entity);
+      }
+      out.menu = Some(Menu::provisions(pos));
+      out.events.push(PlayerEvent::ProvisionsOpened { pos });
     }
     // R307: a Dispenser, Dropper, or Crafter opens its 3 by 3 grid.
     kind if kind.is_triggered_block() => {
@@ -274,6 +310,113 @@ fn open_sign(
   );
   out.sign = Some((pos, sign_side(c, state, pos, body.pos)));
   true
+}
+
+/// The use of a hand on a Vault block at `pos` (design 12; R536): the
+/// event `VaultUsed` goes to the session, which knows whether this is the
+/// vault of a stronghold reward room. Returns false for any other block.
+///
+/// Only the main hand uses it, so one press is one event. A Vault block
+/// elsewhere, such as in a trial chamber, gets the event too and the
+/// session does nothing with it, as before. A sneaking player holding a
+/// block places it against the vault instead (APPROX, as at a pedestal).
+fn use_vault(
+  c: &Content,
+  state: BlockStateId,
+  pos: BlockPos,
+  hand: Hand,
+  (inv, body): (&PlayerInventory, &Body),
+  out: &mut Interaction,
+) -> bool {
+  if c.blocks.kind_of(state) != BlockKind::Vault || hand != Hand::Main {
+    return false;
+  }
+  let holds_block = inv
+    .hand(hand)
+    .is_some_and(|s| matches!(s.def(c).kind, ItemKind::Block(_)));
+  if body.is_sneaking() && holds_block {
+    return false;
+  }
+  out.events.push(PlayerEvent::VaultUsed { pos });
+  true
+}
+
+/// The use of a hand on the Pedestal or Keystone Pedestal at `pos`
+/// (design 6.1, 6.3; R533). Returns false for any other block.
+///
+/// An item in the hand sets one of it on an empty pedestal, and an empty
+/// hand takes the item back from a full one (the stack is split, so a
+/// held stack of eyes gives one per use). While a ritual runs on the
+/// figure the use is taken and does nothing. A full pedestal takes the
+/// use of any item that is not a block, so an eye is not thrown at it.
+/// APPROX: the design says only "an item" and "an empty hand". A sneaking
+/// player holding a block places it against the pedestal instead, since
+/// the pedestals of the figure stand side by side. After an eye is set
+/// the ritual starts when the figure is complete.
+///
+/// `held_by` is the hand and the infinite materials ability (Spec 9.10):
+/// under it the set item is a copy, as an eye in an End Portal Frame is.
+#[allow(clippy::too_many_arguments)]
+fn use_pedestal(
+  c: &Content,
+  world: &World,
+  state: BlockStateId,
+  pos: BlockPos,
+  held_by: (Hand, bool),
+  inv: &mut PlayerInventory,
+  blocks: &mut BlockEntities,
+  body: &Body,
+  out: &mut Interaction,
+) -> bool {
+  let kind = c.blocks.kind_of(state);
+  if PedestalKind::of_block(kind).is_none() {
+    return false;
+  }
+  let (hand, infinite) = held_by;
+  let holds_block = inv
+    .hand(hand)
+    .is_some_and(|s| matches!(s.def(c).kind, ItemKind::Block(_)));
+  if body.is_sneaking() && holds_block {
+    return false;
+  }
+  if ritual_near(world, blocks, pos).is_some() {
+    return true;
+  }
+  if blocks.get(pos).is_none() {
+    let entity = BlockEntity::empty_for(kind).expect("a pedestal keeps one");
+    blocks.insert(pos, entity);
+  }
+  let Some(BlockEntity::Pedestal(pedestal)) = blocks.get_mut(pos) else {
+    panic!("the pedestal at {pos:?} holds a pedestal entity (R533)");
+  };
+  let full = pedestal.item().is_some();
+  let hand_full = inv.hand(hand).is_some();
+  match (full, hand_full) {
+    (true, false) => {
+      let stack = pedestal.take().expect("the pedestal was full");
+      give(c, inv, stack, body.pos, out);
+      true
+    }
+    (true, true) => !holds_block,
+    (false, true) => {
+      let one = if infinite {
+        let held = inv.hand(hand).expect("the hand was full");
+        ItemStack {
+          count: 1,
+          ..held.clone()
+        }
+      } else {
+        take_one(inv, hand)
+      };
+      let eye = one.def(c).kind == ItemKind::EyeOfEnder;
+      pedestal.set(one);
+      if eye {
+        start_ritual_after_set(world, blocks, pos);
+      }
+      true
+    }
+    (false, false) => false,
+  }
 }
 
 /// The side of the sign in `state` at `pos` that a player at `from` stands
@@ -863,7 +1006,7 @@ fn spawn_egg(
 /// # Panics
 ///
 /// When the hand holds nothing.
-fn consume_held(inv: &mut PlayerInventory, hand: Hand) {
+pub(crate) fn consume_held(inv: &mut PlayerInventory, hand: Hand) {
   let slot = inv.hand_mut(hand);
   let stack = slot.as_mut().expect("the held item was read before use");
   if stack.count > 1 {
@@ -1090,6 +1233,40 @@ mod tests {
     let menu = out.menu.expect("the brewing stand screen opens");
     assert_eq!(menu.kind, MenuKind::BrewingStand);
     assert_eq!(menu.targets, vec![pos]);
+  }
+
+  #[test]
+  fn r535_right_click_on_a_provision_chest_opens_the_provisions_screen() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let pos = BlockPos::new(0, 10, 0);
+    let state = c.blocks.default_state(BlockKind::ProvisionChest);
+    w.set_block(pos, state, SetBlockFlags::RAW)
+      .expect("the chest lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(5.5, 11.0, 5.5), BodyParams::player());
+    let hit = BlockHit {
+      pos,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+    let menu = out.menu.expect("a provision chest opens a menu");
+    assert_eq!(menu.kind, MenuKind::Provisions);
+    assert_eq!(menu.targets, vec![pos]);
+    assert_eq!(out.events, vec![PlayerEvent::ProvisionsOpened { pos }]);
+    assert!(matches!(blocks.get(pos), Some(BlockEntity::Chest(_))));
   }
 
   #[test]
@@ -1610,5 +1787,86 @@ mod tests {
     assert!(open_sign(c, state, pos, &body, &mut blocks, &mut out));
     assert_eq!(blocks.get(pos), Some(&BlockEntity::Sign(Box::new(text))));
     assert_eq!(out.sign.map(|s| s.0), Some(pos));
+  }
+  /// Uses `hand_item` (or an empty hand) on the block of `kind` at the
+  /// cell (0, 10, 0) of the floor world, with the player sneaking or not.
+  fn use_on(
+    kind: BlockKind,
+    hand_item: Option<ItemKind>,
+    sneak: bool,
+    hand: Hand,
+  ) -> Interaction {
+    let c = Content::get();
+    let mut w = floor_world();
+    let at = BlockPos::new(0, 10, 0);
+    w.set_block(at, c.blocks.default_state(kind), SetBlockFlags::RAW)
+      .expect("the cell lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    *inv.hand_mut(hand) = hand_item.map(|k| ItemStack::of(k, 1, c));
+    let mut blocks = BlockEntities::new();
+    let mut body =
+      Body::new(Vec3::new(0.5, 11.0, 3.5), BodyParams::player());
+    body.set_movement(false, sneak);
+    let hit = BlockHit {
+      pos: at,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    use_on_block(hit, hand, &mut inv, &mut ctx, &body, false)
+  }
+
+  #[test]
+  fn r536_using_a_vault_tells_the_session_and_takes_the_use() {
+    let out = use_on(BlockKind::Vault, None, false, Hand::Main);
+    assert!(out.applied);
+    let at = BlockPos::new(0, 10, 0);
+    assert_eq!(out.events, vec![PlayerEvent::VaultUsed { pos: at }]);
+  }
+
+  #[test]
+  fn r536_a_vault_is_used_by_the_main_hand_once_per_press() {
+    let out = use_on(BlockKind::Vault, None, false, Hand::Off);
+    assert!(!out.applied);
+    assert!(out.events.is_empty());
+  }
+
+  #[test]
+  fn r536_a_sneaking_player_places_a_block_against_a_vault() {
+    let stone = Some(ItemKind::Block(BlockKind::Rock(RockKind::Stone)));
+    let out = use_on(BlockKind::Vault, stone, true, Hand::Main);
+    assert!(out.applied, "the stone is placed");
+    assert!(matches!(out.events[0], PlayerEvent::BlockPlaced { .. }));
+  }
+
+  #[test]
+  fn r536_an_eye_used_on_a_frame_goes_in_and_is_not_thrown() {
+    let eye = Some(ItemKind::EyeOfEnder);
+    let out = use_on(BlockKind::EndPortalFrame, eye, false, Hand::Main);
+    assert!(out.applied, "the use is the frame's");
+  }
+
+  #[test]
+  fn r536_an_eye_used_on_a_pedestal_is_set_and_is_not_thrown() {
+    let eye = Some(ItemKind::EyeOfEnder);
+    let out = use_on(BlockKind::Pedestal, eye, false, Hand::Main);
+    assert!(out.applied, "the use is the pedestal's");
+  }
+
+  #[test]
+  fn r536_an_eye_used_on_plain_stone_is_left_to_be_thrown() {
+    let eye = Some(ItemKind::EyeOfEnder);
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let out = use_on(stone, eye, false, Hand::Main);
+    assert!(!out.applied, "no block takes the use");
+    assert!(out.events.is_empty());
   }
 }

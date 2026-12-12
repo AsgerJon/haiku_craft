@@ -9678,6 +9678,63 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::WoodHangingSign(WoodType::Warped)),
     count: 6,
   },
+  // [S6.1][R528] Pedestal: a column of a quartz slab, a quartz block, and a
+  // quartz slab. APPROX: the design says only "crafted from quartz", so the
+  // column and the yield of 1 are ours.
+  RecipeRow::Shaped {
+    pattern: &["S", "Q", "S"],
+    key: &[
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+          RockKind::QuartzBlock,
+        ))),
+      ),
+      (
+        'Q',
+        IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
+          RockKind::QuartzBlock,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::Pedestal),
+    count: 1,
+  },
+  // [S6.1][R528] Keystone Pedestal: the Pedestal's column with a Block of
+  // Diamond in the middle. APPROX: the design says only "a costlier
+  // material" (its section 16 leaves the choice to the host game), so the
+  // diamond block and the yield of 1 are ours.
+  RecipeRow::Shaped {
+    pattern: &["S", "D", "S"],
+    key: &[
+      (
+        'S',
+        IngredientRow::Item(ItemKind::Block(BlockKind::RockSlab(
+          RockKind::QuartzBlock,
+        ))),
+      ),
+      (
+        'D',
+        IngredientRow::Item(ItemKind::Block(BlockKind::MineralBlock(
+          MineralKind::Diamond,
+        ))),
+      ),
+    ],
+    result: ItemKind::Block(BlockKind::KeystonePedestal),
+    count: 1,
+  },
+  // [L2865][R547] Tipped Arrow: 8 Arrows around a Lingering Potion give 8
+  // Tipped Arrows with that potion. The crafting grid copies the potion
+  // type of the Lingering Potion onto the result (crafting_grid.rs).
+  RecipeRow::Shaped {
+    pattern: &["AAA", "ALA", "AAA"],
+    key: &[
+      ('A', IngredientRow::Item(ItemKind::Arrow)),
+      ('L', IngredientRow::Item(ItemKind::LingeringPotion)),
+    ],
+    result: ItemKind::TippedArrow,
+    count: 8,
+  },
 ];
 
 // --------------------------------------------------------------------------

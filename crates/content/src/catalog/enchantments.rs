@@ -750,8 +750,8 @@ pub(crate) const ENCHANTMENTS: &[EnchantmentDef] = &[
   // [L3042][L4829] Curse of Binding: anvil 8, weight 1, max level 1. Min 25;
   // max 50. Applies to armour, elytra, skulls and Carved Pumpkin [L4829]. No
   // exclusivity group. Treasure, so never offered by the table [L3091]. A
-  // curse [L4799]. Matches no v1 item yet: Elytra, skulls and Carved Pumpkin
-  // (gap, R330).
+  // curse [L4799]. The Elytra take it since R558; skulls and the Carved
+  // Pumpkin do not yet (gap, R330).
   EnchantmentDef {
     enchantment: Enchantment::CurseOfBinding,
     display_name: "Curse of Binding",

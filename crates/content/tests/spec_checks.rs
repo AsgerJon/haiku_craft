@@ -1524,7 +1524,7 @@ fn spec_6_8_4_food_effects() {
 
 // Section 7.4.2, fuel burn values (L2901-L2926). v1 items are checked
 // for their ticks; items v1 leaves out are checked as absent: the
-// Bamboo stalk (L2046, L2924), boats and rafts (R75), and the rest named
+// Bamboo stalk (L2046, L2924), the chest boats (R75), and the rest named
 // in R79. The wooden buttons are v1 now (R301), the wooden pressure
 // plates (R302), the wooden trapdoors (R373), and the signs and hanging
 // signs (R374), so they are checked as present.
@@ -1584,18 +1584,14 @@ fn spec_6_1_r257_plain_items_rarity_and_stacks() {
 
 #[test]
 fn spec_7_4_2_fuel_boats_and_hanging_signs() {
-  // Boats are SHOULD (8.10.4, R79), and the rafts are Bamboo (R75), so
-  // those lie outside v1.
-  let rows = [
-    fuel(&TREE_WOODS, |w| format!("{w} Boat"), 1200),
-    fuel(&TREE_WOODS, |w| format!("{w} Chest Boat"), 1200),
-    vec![
-      (by_name("Bamboo Raft"), 1200),
-      (by_name("Bamboo Chest Raft"), 1200),
-    ],
-  ]
-  .concat();
-  check_absent_fuel("L2912 (R75, R79)", &rows);
+  // R554: the boats and the raft are built, and burn 1200 ticks. Their
+  // chest variants are not built.
+  let mut built = fuel(&TREE_WOODS, |w| format!("{w} Boat"), 1200);
+  built.push((by_name("Bamboo Raft"), 1200));
+  check_fuel("L2912 (R554)", &built);
+  let mut absent = fuel(&TREE_WOODS, |w| format!("{w} Chest Boat"), 1200);
+  absent.push((by_name("Bamboo Chest Raft"), 1200));
+  check_absent_fuel("L2912 (R75, R79)", &absent);
   // R374: the hanging signs are v1 now (L2913), so they are checked as
   // present at 800 ticks, for every wood (APPROX: as the doors are).
   check_fuel(
@@ -2175,7 +2171,6 @@ fn spec_8_3_3_hostile_overworld_health() {
       ("Elder Guardian", 80.0),
       ("Breeze", 30.0),
       ("Shulker", 30.0),
-      ("Vex", 14.0),
       ("Giant", 100.0),
     ],
   );
@@ -2209,15 +2204,23 @@ fn four_creatures_wither_skeleton_health() {
   check_mobs("four-creatures spec 8.1", &[("Wither Skeleton", 20.0)]);
 }
 
+#[test]
+fn r540_vex_health() {
+  // L3550: 14 points. The vex is built since R540, so it is no longer in
+  // the list of absent creatures of `spec_8_3_3_hostile_health`.
+  check_mobs("L3550 (R540)", &[("Vex", 14.0)]);
+}
+
 // Section 10.1, damage types (L4562-L4649).
 
 #[test]
 fn spec_10_1_1_damage_type_count() {
   // The game defines 51 (L4566); v1 holds the 23 types of its own
   // sources (section 3.2, coverage 10.1.1 to 10.1.3, R80). R367 adds
-  // Thrown (L4625) for the thrown items, so v1 now holds 24.
+  // Thrown (L4625) for the thrown items: 24. R558 adds Fly Into Wall
+  // (L4586) for a crash on wings: 25.
   let count = DamageType::ALL.len();
-  assert_eq!(count, 24, "L4566 (section 3.2): the v1 set of the 51");
+  assert_eq!(count, 25, "L4566 (section 3.2): the v1 set of the 51");
 }
 
 #[test]
@@ -2260,6 +2263,7 @@ fn spec_10_1_2_ignores_armor() {
       DamageType::GenericKill,
       DamageType::OutOfWorld,
       DamageType::Fall,
+      DamageType::FlyIntoWall,
       DamageType::InWall,
       DamageType::Cramming,
       DamageType::Drown,
@@ -2281,6 +2285,7 @@ fn spec_10_1_2_pierces_shield() {
       DamageType::GenericKill,
       DamageType::OutOfWorld,
       DamageType::Fall,
+      DamageType::FlyIntoWall,
       DamageType::InWall,
       DamageType::Cramming,
       DamageType::Drown,

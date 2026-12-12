@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::{ArmorPiece, FluidKind, MobKind, ThrownKind};
+use crate::{ArmorPiece, FluidKind, MobKind, ThrownKind, WoodType};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -54,6 +54,12 @@ pub enum ItemUse {
   Equip(ArmorPiece),
   /// A tool's secondary action (Spec 6.2.5) or shearing.
   ToolAction,
+  /// Sets a boat or raft of this wood on water or land (Spec 8.10.4;
+  /// R554).
+  PlaceBoat(WoodType),
+  /// Lights a firework rocket of this flight duration, which carries a
+  /// gliding player on (the elytra spec, "Firework rocket boost"; R558).
+  Rocket(u8),
   /// Summons a mob (Spec 8.2.10).
   SpawnEgg(MobKind),
 }

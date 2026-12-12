@@ -5,9 +5,12 @@
 //! the body parameters), the inventory, the game modes, the abilities,
 //! health, absorption, food, experience, effects, sleep, respawn,
 //! pose, sprinting, sneaking, perspective, ticks since a swing, the
-//! death state, the score, and the last death position. Numbers are
-//! big-endian, booleans and presence flags are one byte (0 or 1), and
-//! enums are one-byte tags.
+//! death state, the score, and the last death position, and then, only
+//! when a respawn point is saved, its dimension code and its kind code
+//! (R539). A record that ends before them is an older record, and its
+//! point is a bed of the Overworld. Numbers are big-endian, booleans
+//! and presence flags are one byte (0 or 1), and enums are one-byte
+//! tags.
 //!
 //! Not saved, with the reason for each:
 //! - `menu`, `damage_window`, `mining`, and `using`: the record list of
@@ -32,7 +35,9 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{Content, ContentCodec, DecodeContext, StatusEffect};
-use haiku_core::{BinReader, BinWriter, BlockPos, Codec, CodecError, Vec3};
+use haiku_core::{
+  BinReader, BinWriter, BlockPos, Codec, CodecError, DimensionId, Vec3,
+};
 use haiku_items::PlayerInventory;
 
 use crate::abilities::Abilities;
@@ -46,6 +51,7 @@ use crate::game_mode::GameMode;
 use crate::perspective::Perspective;
 use crate::player::Player;
 use crate::pose::Pose;
+use crate::respawn_kind::RespawnKind;
 use crate::respawn_point::RespawnPoint;
 use crate::sleep_state::SleepState;
 
@@ -76,7 +82,9 @@ const HIDDEN_DEPTH_MAX: u32 = 256;
 impl ContentCodec for Player {
   /// Writes the record in the field order of the module docs.
   fn encode(&self, w: &mut BinWriter, content: &Content) {
-    encode_body(&self.body, w);
+    let mut body = self.body.clone();
+    body.pos = self.saved_feet();
+    encode_body(&body, w);
     ContentCodec::encode(&self.inventory, w, content);
     w.u8(self.game_mode.id());
     match self.previous_game_mode {
@@ -116,6 +124,11 @@ impl ContentCodec for Player {
       }
       None => w.bool(false),
     }
+    // R539: the guarded tail; old records end before it.
+    if let Some(point) = self.respawn {
+      Codec::encode(&point.dimension, w);
+      w.u8(point.kind.code());
+    }
   }
 
   /// Reads the record that `encode` wrote.
@@ -151,7 +164,7 @@ impl ContentCodec for Player {
     let respawn = if r.bool()? {
       let pos = <BlockPos as Codec>::decode(r)?;
       let angle = finite_f32(r, "respawn angle")?;
-      Some(RespawnPoint { pos, angle })
+      Some(RespawnPoint::bed(pos, angle))
     } else {
       None
     };
@@ -167,6 +180,12 @@ impl ContentCodec for Player {
       Some(<BlockPos as Codec>::decode(r)?)
     } else {
       None
+    };
+    // R539: a point is read as an Overworld bed until its tail says
+    // otherwise, and a record that ends here is an older one.
+    let respawn = match respawn {
+      Some(point) if r.remaining() > 0 => Some(decode_point_tail(r, point)?),
+      other => other,
     };
 
     let mut player = Player::new(body.pos, game_mode, ctx.content);
@@ -186,6 +205,8 @@ impl ContentCodec for Player {
     player.sleep = sleep;
     player.respawn = respawn;
     player.pose = pose;
+    // A saved glide goes on where it was (R558).
+    player.gliding = pose == Pose::Gliding;
     player.sprinting = sprinting;
     player.sneaking = sneaking;
     player.perspective = perspective;
@@ -197,6 +218,33 @@ impl ContentCodec for Player {
     player.set_death_reported(dead);
     Ok(player)
   }
+}
+
+/// Reads the dimension and the kind that follow a saved respawn point
+/// and puts them on `point`.
+///
+/// # Errors
+///
+/// `InvalidValue` for a dimension or kind code that names nothing, or a
+/// pair that no device works in: a bed outside the Overworld, an anchor
+/// outside the Nether (R539).
+fn decode_point_tail(
+  r: &mut BinReader<'_>,
+  point: RespawnPoint,
+) -> Result<RespawnPoint, CodecError> {
+  let dimension = <DimensionId as Codec>::decode(r)?;
+  let code = r.u8()?;
+  let kind = RespawnKind::from_code(code)
+    .ok_or_else(|| invalid("respawn kind", u64::from(code)))?;
+  let point = RespawnPoint {
+    dimension,
+    kind,
+    ..point
+  };
+  if !point.is_consistent() {
+    return Err(invalid("respawn dimension", u64::from(dimension.code())));
+  }
+  Ok(point)
 }
 
 /// A `CodecError::InvalidValue` for field `what` holding `value`.
@@ -562,6 +610,7 @@ fn encode_pose(pose: Pose, w: &mut BinWriter) {
     Pose::Swimming => 2,
     Pose::Sleeping => 3,
     Pose::Dying => 4,
+    Pose::Gliding => 5,
   };
   w.u8(tag);
 }
@@ -574,6 +623,7 @@ fn decode_pose(r: &mut BinReader<'_>) -> Result<Pose, CodecError> {
     2 => Ok(Pose::Swimming),
     3 => Ok(Pose::Sleeping),
     4 => Ok(Pose::Dying),
+    5 => Ok(Pose::Gliding),
     other => Err(invalid("player pose", u64::from(other))),
   }
 }
@@ -699,10 +749,7 @@ mod tests {
       elapsed: 299,
     });
     p.sleep = SleepState::Waking { ticks: 5 };
-    p.respawn = Some(RespawnPoint {
-      pos: BlockPos::new(5, 64, -2),
-      angle: 1.5,
-    });
+    p.respawn = Some(RespawnPoint::anchor(BlockPos::new(5, 64, -2), 1.5));
     p.pose = Pose::Swimming;
     p.sprinting = true;
     p.perspective = Perspective::ThirdPersonBack;
@@ -798,5 +845,60 @@ mod tests {
       value: 9,
     };
     assert_eq!(err, Some(expected));
+  }
+
+  #[test]
+  fn r539_a_record_without_the_tail_loads_as_an_overworld_bed() {
+    let mut p = busy_player();
+    let at = BlockPos::new(5, 64, -2);
+    p.respawn = Some(RespawnPoint::bed(at, 1.5));
+    let bytes = encode_bytes(&p);
+    // An older file ends where the tail begins: two bytes before the end.
+    let old = &bytes[..bytes.len() - 2];
+    let after = decode_bytes(old).expect("an old record still loads");
+    assert_eq!(after.respawn, Some(RespawnPoint::bed(at, 1.5)));
+  }
+
+  #[test]
+  fn r539_a_record_with_no_point_has_no_tail_and_loads() {
+    let mut p = busy_player();
+    p.respawn = None;
+    let bytes = encode_bytes(&p);
+    let after = decode_bytes(&bytes).expect("decodes");
+    assert_eq!(after.respawn, None);
+  }
+
+  #[test]
+  fn r539_an_anchor_point_keeps_its_dimension_and_kind() {
+    let mut p = busy_player();
+    let point = RespawnPoint::anchor(BlockPos::new(7, 130, 9), 2.0);
+    p.respawn = Some(point);
+    let after = decode_bytes(&encode_bytes(&p)).expect("decodes");
+    assert_eq!(after.respawn, Some(point));
+    assert_eq!(after.respawn_dimension(), DimensionId::Nether);
+  }
+
+  #[test]
+  fn r539_a_point_no_device_works_in_is_refused() {
+    let mut p = busy_player();
+    p.respawn = Some(RespawnPoint::anchor(BlockPos::new(1, 2, 3), 0.0));
+    let mut bytes = encode_bytes(&p);
+    let n = bytes.len();
+    // The dimension byte of the tail names the Overworld: an anchor
+    // there is no point.
+    bytes[n - 2] = DimensionId::Overworld.code();
+    assert!(matches!(
+      decode_bytes(&bytes),
+      Err(CodecError::InvalidValue { .. })
+    ));
+    bytes[n - 2] = DimensionId::Nether.code();
+    bytes[n - 1] = 9;
+    assert_eq!(
+      decode_bytes(&bytes).err(),
+      Some(CodecError::InvalidValue {
+        what: "respawn kind",
+        value: 9
+      })
+    );
   }
 }

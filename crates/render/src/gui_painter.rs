@@ -11,11 +11,13 @@ use haiku_items::ItemStack;
 use haiku_player::Player;
 
 use crate::bitmap_font::{BitmapFont, GLYPH_COLUMNS, GLYPH_ROWS};
+use crate::compass_needle::{NeedleView, REST_FRAME};
 use crate::entity_model::{preview_camera, EntityModel};
 use crate::flat_batch::FlatBatch;
 use crate::framebuffer::Framebuffer;
 use crate::overlay::Overlay;
 use crate::pack_image::PackImage;
+use crate::potion_look::{potion_look, tint_texel};
 use crate::sky_renderer::SkyRenderer;
 use crate::texture_atlas::TextureAtlas;
 use crate::texture_id::{Front, TextureId};
@@ -217,6 +219,9 @@ pub struct GuiPainter<'a> {
   models: &'a EntityModel,
   /// The texture sheet, for the faces of block icons (R148).
   atlas: &'a TextureAtlas,
+  /// The viewer whose reading the needle of an Ender Compass shows, or
+  /// None where no world is shown (R537).
+  needle: Option<NeedleView>,
 }
 
 // --------------------------------------------------------------------------
@@ -249,7 +254,14 @@ impl<'a> GuiPainter<'a> {
       sky,
       models,
       atlas,
+      needle: None,
     }
+  }
+
+  /// Sets the viewer whose reading an Ender Compass icon shows (R537).
+  /// Without one the icon shows its needle straight ahead.
+  pub(crate) fn set_needle(&mut self, needle: NeedleView) {
+    self.needle = Some(needle);
   }
 
   /// The canvas size in units, the framebuffer divided by the scale.
@@ -339,18 +351,28 @@ impl<'a> GuiPainter<'a> {
     columns: i32,
   ) {
     assert!(width > 0 && height > 0, "a fitted picture needs a size");
+    let scale = self.gui_scale as i32;
     let (pw, ph) = (i64::from(image.width()), i64::from(image.height()));
-    let (w, h) = (i64::from(width), i64::from(height));
-    let shown = columns.clamp(0, width);
-    for ty in 0..height {
+    let (w, h) = (i64::from(width * scale), i64::from(height * scale));
+    let shown = columns.clamp(0, width) * scale;
+    let (wide, high) =
+      (self.overlay.width() as i32, self.overlay.height() as i32);
+    for ty in 0..height * scale {
       // The centre of each source span, so a picture twice the size takes
-      // the middle texel of each two by two block.
+      // the middle texel of each two by two block. The picture is sampled
+      // at the pixels of the screen, so a larger scale shows more of it
+      // (R556).
       let sy = (2 * i64::from(ty) + 1) * ph / (2 * h);
       for tx in 0..shown {
+        let (px, py) = (x * scale + tx, y * scale + ty);
+        if !(0..wide).contains(&px) || !(0..high).contains(&py) {
+          continue;
+        }
         let sx = (2 * i64::from(tx) + 1) * pw / (2 * w);
         let argb = image.texel(sx as u32, sy as u32);
         if argb >> 24 != 0 {
-          self.fill((x + tx, y + ty, 1, 1), argb);
+          let at = py as usize * wide as usize + px as usize;
+          self.overlay.blend(at, argb);
         }
       }
     }
@@ -436,6 +458,24 @@ impl<'a> GuiPainter<'a> {
       self.glyphs(x + SHADOW_OFFSET, y + SHADOW_OFFSET, text, dim, scale);
     }
     self.glyphs(x, y, text, color, scale);
+  }
+
+  /// Draws `text` as `text` does, with its shadow at scale 1, at the
+  /// opacity `alpha` from 0 to 1, so that what is behind shows through
+  /// (R552).
+  pub fn faded_text(
+    &mut self,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: Rgb,
+    alpha: f32,
+  ) {
+    let cover = ((alpha.clamp(0.0, 1.0) * 255.0).round() as u32) << 24;
+    let dim = cover | color.scale(SHADOW_SCALE).to_u32();
+    let (sx, sy) = (x + SHADOW_OFFSET, y + SHADOW_OFFSET);
+    self.glyphs_argb(sx, sy, text, dim, 1);
+    self.glyphs_argb(x, y, text, cover | color.to_u32(), 1);
   }
 
   /// Draws a button with a centred label.
@@ -634,9 +674,28 @@ impl<'a> GuiPainter<'a> {
       _ => {
         let atlas = self.atlas;
         let id = self.content.items.id(def.kind);
-        match atlas.item_tile(id) {
-          Some(tile) => self.icon_sprite(x, y, tile),
-          None => self.icon_disc(x, y, hue),
+        // An Ender Compass shows the picture of its needle (R537).
+        // Wings that carry no more show their torn picture (R558).
+        let torn =
+          def.kind == ItemKind::Elytra && stack.is_worn_out(self.content);
+        let tile = match self.needle_frame(stack) {
+          Some(frame) => Some(atlas.compass_tile(frame)),
+          None if torn => atlas.torn_wings_tile().or(atlas.item_tile(id)),
+          None => atlas.item_tile(id),
+        };
+        // A potion bottle or a tipped arrow draws its coloured layer in
+        // the colour of the potion, and no glint (R547).
+        let look = potion_look(stack, self.content);
+        match (tile, look) {
+          (Some(tile), Some((layer, color))) => {
+            self.icon_sprite(x, y, tile);
+            if let Some((layer_tile, _)) = atlas.liquid(layer) {
+              self.icon_sprite_tinted(x, y, layer_tile, color);
+            }
+          }
+          (Some(tile), None) => self.icon_sprite(x, y, tile),
+          (None, Some((_, color))) => self.icon_disc(x, y, color),
+          (None, None) => self.icon_disc(x, y, hue),
         }
       }
     }
@@ -655,6 +714,16 @@ impl<'a> GuiPainter<'a> {
       let width = (DURABILITY_WIDTH * left).round() as i32;
       let colour = durability_colour(left as f32);
       self.fill((bar_x, bar_y, width, 2), colour);
+    }
+  }
+
+  /// The compass picture `stack` shows, or None when it is no Ender
+  /// Compass (R537).
+  fn needle_frame(&self, stack: &ItemStack) -> Option<usize> {
+    match self.needle {
+      Some(view) => view.frame(stack, self.content),
+      None => (stack.def(self.content).kind == ItemKind::EnderCompass)
+        .then_some(REST_FRAME),
     }
   }
 
@@ -854,7 +923,18 @@ impl<'a> GuiPainter<'a> {
   /// Writes the glyphs of `text` with their top left at (`x`, `y`),
   /// without a shadow.
   fn glyphs(&mut self, x: i32, y: i32, text: &str, colour: Rgb, scale: u32) {
-    let argb = 0xFF_00_00_00 | colour.to_u32();
+    self.glyphs_argb(x, y, text, 0xFF_00_00_00 | colour.to_u32(), scale);
+  }
+
+  /// `glyphs` in a colour with its alpha in the top byte (R552).
+  fn glyphs_argb(
+    &mut self,
+    x: i32,
+    y: i32,
+    text: &str,
+    argb: u32,
+    scale: u32,
+  ) {
     let step = GLYPH_ADVANCE * scale as i32;
     let s = scale as i32;
     for (i, ch) in text.chars().enumerate() {
@@ -885,32 +965,78 @@ impl<'a> GuiPainter<'a> {
     let shades = [SHADE_TOP, SHADE_LEFT, SHADE_RIGHT];
     let mut boxes = block_boxes(self.content, block).to_vec();
     boxes.sort_by(|a, b| icon_depth(a).total_cmp(&icon_depth(b)));
-    for py in 0..ICON_SIDE {
-      for px in 0..ICON_SIDE {
-        let cx = f64::from(px) + 0.5;
-        let cy = f64::from(py) + 0.5;
-        for b in boxes.iter().rev() {
-          let Some((face, u, v)) = icon_face(b, cx, cy) else {
-            continue;
-          };
-          let tile = tiles[face];
-          let texel = atlas.sample(tile, u as f32, v as f32);
-          if texel >> 24 == 0 {
-            continue;
-          }
-          let colour = Rgb::from_hex(texel & 0x00FF_FFFF);
-          let colour = colour.scale(shades[face]);
-          let colour = if atlas.is_tinted(tile) {
-            multiply(colour, Rgb::from_hex(GRASS_ICON_TINT))
-          } else {
-            colour
-          };
-          let argb = 0xFF_00_00_00 | colour.to_u32();
-          self.fill((x + px, y + py, 1, 1), argb);
-          break;
+    let scale = f64::from(self.gui_scale);
+    let coarse = self.gui_scale == 1;
+    self.icon(x, y, |px, py| {
+      let cx = (f64::from(px) + 0.5) / scale;
+      let cy = (f64::from(py) + 0.5) / scale;
+      for b in boxes.iter().rev() {
+        let Some((face, u, v)) = icon_face(b, cx, cy) else {
+          continue;
+        };
+        let tile = tiles[face];
+        let texel = if coarse {
+          let at = |c: f64| ((c.clamp(0.0, 1.0) * 16.0) as u32).min(15);
+          atlas.half_texel(tile, at(u), at(v))
+        } else {
+          atlas.sample(tile, u as f32, v as f32)
+        };
+        if texel >> 24 == 0 {
+          continue;
+        }
+        let colour = Rgb::from_hex(texel & 0x00FF_FFFF);
+        let colour = colour.scale(shades[face]);
+        let colour = if atlas.is_tinted(tile) {
+          multiply(colour, Rgb::from_hex(GRASS_ICON_TINT))
+        } else {
+          colour
+        };
+        return 0xFF_00_00_00 | colour.to_u32();
+      }
+      0
+    });
+  }
+
+  /// Paints an icon of 16 by 16 units at (`x`, `y`) pixel by pixel: the
+  /// pixel (`px`, `py`) of the icon, which is 16 times the scale wide, is
+  /// blended as `argb_at(px, py)` (R556).
+  fn icon<F>(&mut self, x: i32, y: i32, argb_at: F)
+  where
+    F: Fn(u32, u32) -> u32,
+  {
+    let scale = self.gui_scale as i32;
+    let (wide, high) =
+      (self.overlay.width() as i32, self.overlay.height() as i32);
+    for py in 0..ICON_SIDE * scale {
+      for px in 0..ICON_SIDE * scale {
+        let (sx, sy) = (x * scale + px, y * scale + py);
+        if !(0..wide).contains(&sx) || !(0..high).contains(&sy) {
+          continue;
+        }
+        let argb = argb_at(px as u32, py as u32);
+        if argb >> 24 != 0 {
+          let at = sy as usize * wide as usize + sx as usize;
+          self.overlay.blend(at, argb);
         }
       }
     }
+  }
+
+  /// The texel of `tile` at pixel (`px`, `py`) of an icon. At scale 1 an
+  /// icon has half the pixels of a tile on each side, so it takes the
+  /// averaged texels (R556).
+  fn icon_texel(
+    atlas: &TextureAtlas,
+    scale: u32,
+    tile: TextureId,
+    (px, py): (u32, u32),
+  ) -> u32 {
+    if scale == 1 {
+      return atlas.half_texel(tile, px, py);
+    }
+    let side = (ICON_SIDE as u32 * scale) as f32;
+    let (u, v) = (px as f32 + 0.5, py as f32 + 0.5);
+    atlas.sample(tile, u / side, v / side)
   }
 
   /// The texture of one face of a block, with no biome tint applied.
@@ -923,19 +1049,33 @@ impl<'a> GuiPainter<'a> {
     TextureId::for_oriented(block, face, None, Some(front))
   }
 
-  /// Draws the 16 by 16 sprite on atlas tile `tile`, leaving its holes
+  /// Draws the sprite on atlas tile `tile` as an icon, leaving its holes
   /// (texels with alpha 0) as they are.
   fn icon_sprite(&mut self, x: i32, y: i32, tile: TextureId) {
-    let atlas = self.atlas;
-    for py in 0..ICON_SIDE {
-      for px in 0..ICON_SIDE {
-        let argb = atlas.texel(tile, px as u32, py as u32);
-        if argb >> 24 == 0 {
-          continue;
-        }
-        self.fill((x + px, y + py, 1, 1), argb);
+    let (atlas, scale) = (self.atlas, self.gui_scale);
+    self.icon(x, y, |px, py| {
+      Self::icon_texel(atlas, scale, tile, (px, py))
+    });
+  }
+
+  /// A sprite from `tile` with each colour channel multiplied by the
+  /// same channel of `color`, as an icon (R547).
+  fn icon_sprite_tinted(
+    &mut self,
+    x: i32,
+    y: i32,
+    tile: TextureId,
+    color: Rgb,
+  ) {
+    let (atlas, scale) = (self.atlas, self.gui_scale);
+    self.icon(x, y, |px, py| {
+      let texel = Self::icon_texel(atlas, scale, tile, (px, py));
+      if texel >> 24 == 0 {
+        0
+      } else {
+        tint_texel(texel, color)
       }
-    }
+    });
   }
 
   /// A flat disc of `hue` with a darker rim in a 16 by 16 icon.
@@ -1052,6 +1192,7 @@ fn icon_face(b: &Aabb, cx: f64, cy: f64) -> Option<(usize, f64, f64)> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::texture_atlas::TILE_SIDE;
   use haiku_content::{BlockKind, RockKind, WoodType};
   use haiku_core::Vec3;
   use haiku_items::ItemStack;
@@ -1148,6 +1289,87 @@ mod tests {
     assert_eq!(icon[8 * 16 + 8] & OPAQUE, OPAQUE, "the centre is opaque");
   }
 
+  /// The icon of `stack` painted for the viewer `view`, as texels.
+  fn compass_icon(stack: &ItemStack, view: Option<NeedleView>) -> Vec<u32> {
+    let atlas = TextureAtlas::build(Content::get());
+    painted_with(&atlas, (TILE_SIDE, TILE_SIDE), 2, |painter| {
+      if let Some(view) = view {
+        painter.set_needle(view);
+      }
+      painter.item(0, 0, stack);
+    })
+  }
+
+  /// The texels of compass picture `frame` of the built-in sheet.
+  fn compass_texels_of(frame: usize) -> Vec<u32> {
+    let atlas = TextureAtlas::build(Content::get());
+    let tile = atlas.compass_tile(frame);
+    (0..TILE_SIDE * TILE_SIDE)
+      .map(|i| atlas.texel(tile, i % TILE_SIDE, i / TILE_SIDE))
+      .collect()
+  }
+
+  #[test]
+  fn r537_a_compass_icon_shows_the_needle_picture_of_its_reading() {
+    use haiku_core::{BlockPos, DimensionId};
+    use haiku_items::CompassTarget;
+    let content = Content::get();
+    let target = CompassTarget {
+      door: BlockPos::new(0, 70, 500),
+      dimension: DimensionId::Overworld,
+    };
+    let bound = ItemStack::of(ItemKind::EnderCompass, 1, content)
+      .with_compass(target, content);
+    let at = |yaw: f32, dimension: DimensionId| {
+      NeedleView::new(Vec3::new(0.5, 70.0, 0.5), yaw, Some(dimension), 0.0)
+    };
+    // Facing the door, the needle is straight ahead: picture 16.
+    let ahead = compass_icon(&bound, Some(at(0.0, DimensionId::Overworld)));
+    assert_eq!(ahead, compass_texels_of(16));
+    // A quarter turn to the left puts the door on the right: picture 24.
+    let left = at(90.0, DimensionId::Overworld);
+    let turned = compass_icon(&bound, Some(left));
+    assert_ne!(turned, ahead);
+    // In another dimension the needle spins: picture 0 at time 0.
+    let spin = compass_icon(&bound, Some(at(0.0, DimensionId::Nether)));
+    assert_ne!(spin, ahead);
+    // With no viewer the needle rests straight ahead.
+    assert_eq!(compass_icon(&bound, None), ahead);
+  }
+
+  #[test]
+  fn r537_an_unbound_compass_icon_spins_with_the_game_time() {
+    use haiku_core::DimensionId;
+    let content = Content::get();
+    let unbound = ItemStack::of(ItemKind::EnderCompass, 1, content);
+    let at = |time: f64| {
+      NeedleView::new(
+        Vec3::ZERO,
+        0.0,
+        Some(DimensionId::Overworld),
+        time,
+      )
+    };
+    let first = compass_icon(&unbound, Some(at(3.0)));
+    let second = compass_icon(&unbound, Some(at(4.0)));
+    let again = compass_icon(&unbound, Some(at(35.0)));
+    assert_ne!(first, second, "the needle did not move");
+    assert_eq!(first, again, "a turn is 32 ticks");
+  }
+
+  #[test]
+  fn r537_another_item_icon_is_not_affected_by_the_viewer() {
+    use haiku_core::DimensionId;
+    let stick = ItemStack::of(ItemKind::Stick, 1, Content::get());
+    let view = NeedleView::new(
+      Vec3::ZERO,
+      0.0,
+      Some(DimensionId::Overworld),
+      9.0,
+    );
+    assert_eq!(compass_icon(&stick, Some(view)), compass_icon(&stick, None));
+  }
+
   #[test]
   fn a_pack_sprite_is_drawn_in_the_item_icon() {
     let content = Content::get();
@@ -1187,6 +1409,78 @@ mod tests {
     let hole = icon[8 * 16];
     assert_eq!(centre, 0xFF_00_00_FF, "the icon is not the sprite");
     assert_eq!(hole, 0, "the sprite's hole was painted over");
+  }
+
+  /// The PNG of a 16 by 16 sprite that is white where `lit` says and clear
+  /// elsewhere.
+  fn half_sprite(lit: impl Fn(usize) -> bool) -> Vec<u8> {
+    let data: Vec<u8> = (0..256)
+      .flat_map(|i| {
+        if lit(i % 16) {
+          [0xFF, 0xFF, 0xFF, 0xFF]
+        } else {
+          [0, 0, 0, 0]
+        }
+      })
+      .collect();
+    crate::texture_pack_image::encode_png(
+      16,
+      16,
+      png::ColorType::Rgba,
+      &data,
+    )
+  }
+
+  #[test]
+  fn r547_a_potion_icon_tints_its_liquid_and_leaves_the_glass() {
+    use haiku_content::{CustomPotion, ItemKind};
+    let content = Content::get();
+    // The bottle is the left half, the liquid layer the right half.
+    let files = vec![
+      ("potion.png".to_string(), half_sprite(|x| x < 8)),
+      ("potion_overlay.png".to_string(), half_sprite(|x| x >= 8)),
+    ];
+    let pack = crate::texture_pack::TexturePack::from_files(
+      content,
+      Vec::new(),
+      files,
+    )
+    .expect("the sprites load");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let red = haiku_core::Rgb::from_hex(0xFF0000);
+    let stack = ItemStack::of(ItemKind::Potion, 1, content)
+      .with_custom_potion(
+        CustomPotion {
+          color: Some(red),
+          effects: Vec::new(),
+        },
+        content,
+      );
+    let icon = painted_with(&atlas, (16, 16), 1, |painter| {
+      painter.item(0, 0, &stack);
+    });
+    assert_eq!(icon[8 * 16 + 4], 0xFF_FF_FF_FF, "the glass is untinted");
+    assert_eq!(icon[8 * 16 + 12], 0xFF_FF_00_00, "the liquid is red");
+    // Without a custom colour the liquid takes the colour of the potion.
+    let water = ItemStack::of(ItemKind::Potion, 1, content);
+    let icon = painted_with(&atlas, (16, 16), 1, |painter| {
+      painter.item(0, 0, &water);
+    });
+    let base = haiku_content::PotionType::BASE_COLOR;
+    assert_eq!(icon[8 * 16 + 12] & 0x00FF_FFFF, base.to_u32());
+  }
+
+  #[test]
+  fn r547_a_potion_without_a_pack_picture_is_a_disc_of_its_colour() {
+    use haiku_content::ItemKind;
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let stack = ItemStack::of(ItemKind::Potion, 1, content);
+    let icon = painted_with(&atlas, (16, 16), 1, |painter| {
+      painter.item(0, 0, &stack);
+    });
+    let base = haiku_content::PotionType::BASE_COLOR;
+    assert_eq!(icon[8 * 16 + 8], 0xFF_00_00_00 | base.to_u32());
   }
 
   #[test]

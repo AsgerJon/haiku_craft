@@ -6,7 +6,9 @@
 
 pub(crate) mod blasting_and_smoking;
 pub(crate) mod brewing;
+pub(crate) mod boat_recipes;
 pub(crate) mod building_recipes;
+pub(crate) mod flight_recipes;
 pub(crate) mod fuels;
 pub(crate) mod smelting;
 pub(crate) mod stonecutting_recipes;

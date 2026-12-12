@@ -103,6 +103,18 @@ pub const ROLE_HYDRATION_FIRST: usize = 3;
 /// Hydration states of a dried ghast, 0 to 3 (L1520, L1687).
 const HYDRATION_STATES: usize = 4;
 
+/// First tile role of the states of a bed, of which each has its own
+/// picture: the top of the foot and of the head, the foot's east, west and
+/// south sides, and the head's east, west and north sides, for a bed whose
+/// head points north (R556). Its eight roles are 5 to 12; a bed draws none
+/// of the lid, lit, egg or other faces that share these numbers.
+pub const ROLE_BED_FIRST: usize = 5;
+
+/// First tile role of the growth stages of a Sweet Berry Bush (0 to 3) and
+/// of a Cocoa pod (0 to 2) (R556). Neither draws any of the faces that
+/// share these numbers.
+pub const ROLE_STAGE_FIRST: usize = 5;
+
 /// Tiles per block, one for each face role (structural, R123, R200, R223,
 /// R229, R233, R234, R238, R239, R245).
 pub const ROLES_PER_BLOCK: usize = 16;

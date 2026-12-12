@@ -115,6 +115,22 @@ impl WoodType {
     WoodType::Poplar,
   ];
 
+  /// Woods with a boat: the ten tree woods, and Bamboo, whose boat is a
+  /// raft (L3828; R554).
+  pub const WITH_BOAT: [WoodType; 11] = [
+    WoodType::Oak,
+    WoodType::Spruce,
+    WoodType::Birch,
+    WoodType::Jungle,
+    WoodType::Acacia,
+    WoodType::Cherry,
+    WoodType::DarkOak,
+    WoodType::PaleOak,
+    WoodType::Mangrove,
+    WoodType::Poplar,
+    WoodType::Bamboo,
+  ];
+
   /// Woods with a Wood and Stripped Wood shape (design rule): the ten
   /// tree woods plus Crimson and Warped (L1646, L1649, L1759). Bamboo
   /// has none (inferred from L1644).

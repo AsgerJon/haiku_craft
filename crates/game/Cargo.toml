@@ -21,3 +21,5 @@ haiku_items.workspace = true
 haiku_player.workspace = true
 haiku_mobs.workspace = true
 haiku_save.workspace = true
+# The time zone and the calendar for the world list (R550).
+jiff.workspace = true

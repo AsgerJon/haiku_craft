@@ -56,6 +56,27 @@ pub enum StatusEffect {
   /// Instant Damage, magic damage at once (Spec 10.9.2; the Harming
   /// potion).
   InstantDamage,
+  /// Water Breathing (potion spec, Potion table; R547). Carried, shown
+  /// and timed only: it has no behaviour of its own yet.
+  WaterBreathing,
+  /// Slow Falling (potion spec, Potion table; R547). Carried, shown and
+  /// timed only.
+  SlowFalling,
+  /// Luck (potion spec, Potion table; R547). Carried, shown and timed
+  /// only.
+  Luck,
+  /// Wind Charged (potion spec, Potion table; R547). Carried, shown and
+  /// timed only.
+  WindCharged,
+  /// Weaving (potion spec, Potion table; R547). Carried, shown and timed
+  /// only.
+  Weaving,
+  /// Oozing (potion spec, Potion table; R547). Carried, shown and timed
+  /// only.
+  Oozing,
+  /// Infested (potion spec, Potion table; R547). Carried, shown and
+  /// timed only.
+  Infested,
 }
 
 // --------------------------------------------------------------------------
@@ -65,7 +86,7 @@ pub enum StatusEffect {
 impl StatusEffect {
   /// Every member in declaration order. The save format keys effects by
   /// their index here, so new members are appended and never inserted.
-  pub const ALL: [StatusEffect; 16] = [
+  pub const ALL: [StatusEffect; 23] = [
     StatusEffect::Regeneration,
     StatusEffect::Absorption,
     StatusEffect::Resistance,
@@ -82,6 +103,13 @@ impl StatusEffect {
     StatusEffect::Invisibility,
     StatusEffect::InstantHealth,
     StatusEffect::InstantDamage,
+    StatusEffect::WaterBreathing,
+    StatusEffect::SlowFalling,
+    StatusEffect::Luck,
+    StatusEffect::WindCharged,
+    StatusEffect::Weaving,
+    StatusEffect::Oozing,
+    StatusEffect::Infested,
   ];
 
   /// Whether the effect acts once when applied and is never kept as an

@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use haiku_content::{
-  ArmorPiece, Content, ContentCodec, DecodeContext, ItemId,
+  ArmorPiece, Content, ContentCodec, DecodeContext, Enchantment, ItemId,
 };
 use haiku_core::{BinReader, BinWriter, CodecError};
 
@@ -105,6 +105,19 @@ impl PlayerInventory {
   pub fn hand_mut(&mut self, h: Hand) -> &mut Option<ItemStack> {
     let i = self.hand_index(h);
     self.slot_mut(i)
+  }
+
+  /// The slot that armour of `piece` is worn in (R558).
+  pub fn worn_mut(&mut self, piece: ArmorPiece) -> &mut Option<ItemStack> {
+    self.slot_mut(armor_slot(piece))
+  }
+
+  /// Whether what is worn as `piece` is under the Curse of Binding, so that
+  /// it cannot be taken off (L4829; R558).
+  pub fn is_bound(&self, piece: ArmorPiece) -> bool {
+    self
+      .slot(armor_slot(piece))
+      .is_some_and(|s| s.level_of(Enchantment::CurseOfBinding) > 0)
   }
 
   /// The stack in equipment slot `s` (Spec 6.5.1).
@@ -240,6 +253,13 @@ impl PlayerInventory {
   /// Empties every slot, returning the stacks in slot order.
   pub fn take_all(&mut self) -> Vec<ItemStack> {
     self.slots.iter_mut().filter_map(Option::take).collect()
+  }
+
+  /// Destroys every issued stack in every slot: hotbar, main, armor and
+  /// off-hand, and the issued stacks inside carried shulker boxes.
+  /// Returns how many were destroyed (design 10.4; R535).
+  pub fn destroy_issued(&mut self) -> u32 {
+    self.slots.iter_mut().map(ItemStack::strike_issued).sum()
   }
 
   /// The slot index of hand `h`.
@@ -546,5 +566,22 @@ mod tests {
         value: 9,
       })
     );
+  }
+
+  #[test]
+  fn r535_destroy_issued_clears_every_slot_form_and_keeps_the_rest() {
+    let mut inv = PlayerInventory::new();
+    let issued = |kind: ItemKind| stack(kind, 1).with_issued();
+    *inv.slot_mut(0) = Some(issued(ItemKind::Bow));
+    *inv.slot_mut(12) = Some(issued(ItemKind::Stick));
+    let helmet = ItemKind::Armor(
+      haiku_content::ArmorPiece::Helmet,
+      ArmorMaterial::Iron,
+    );
+    *inv.slot_mut(PlayerInventory::ARMOR.start) = Some(issued(helmet));
+    *inv.slot_mut(PlayerInventory::OFFHAND) = Some(issued(ItemKind::Stick));
+    *inv.slot_mut(5) = Some(stack(ItemKind::Coal, 4));
+    assert_eq!(inv.destroy_issued(), 4);
+    assert_eq!(inv.take_all().len(), 1, "only the coal is left");
   }
 }

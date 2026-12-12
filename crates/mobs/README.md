@@ -26,7 +26,17 @@ blocks, arrows, lightning bolts, and the per-chunk entity blob codec.
 `MobBrain`, `ItemEntity`, `ExperienceOrb`, `PrimedTnt`,
 `FallingBlock`, `Arrow`, `LightningBolt`, `NaturalSpawner`,
 `SpawnReason`, `EntityEvent`, `SummonError` (`KillContext` is
-`pub(crate)`, R64).
+`pub(crate)`, R64), and from R534 `Defender`, `DefenderSpec` and the
+defender methods of `EntityStore` (`summon_defender`, `defenders`,
+`living_defenders`, `remove_defenders_except`, `remove_hostiles_in`).
+From R540 the vex: `MobKind::Vex` (the last save slot, 18), its flight
+`VexFlight` (no collision, held to the world's height and to the loaded
+chunks), `SpawnReason::Spawner` and `EntityStore::count_living_in`. A
+new creature kind costs: a `MobKind` variant, its `ALL`, `SAVE_SLOTS`,
+`name` and `baby_scale` entries; a roster row and a spawn egg row in
+`haiku_content` and their pinned counts; arms in `Mob::hunt` (and its own
+step in `Mob::tick` when it moves unlike a walker); the model, region and
+colour arms of `entity_model.rs` and a line of `MOB_SKINS`.
 
 ## When done
 

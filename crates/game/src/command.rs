@@ -10,12 +10,13 @@ use crate::coord_arg::CoordArg;
 use crate::kill_target::KillTarget;
 use crate::permission_level::PermissionLevel;
 use crate::session::Session;
+use crate::stronghold_op::StrongholdOp;
 use crate::time_query::TimeQuery;
 use crate::xp_op::XpOp;
 use crate::xp_unit::XpUnit;
 use haiku_content::{
   BlockStateId, Content, DamageSource, DamageType, ItemId, MobKind,
-  StatusEffect,
+  PotionForm, PotionType, StatusEffect,
 };
 use haiku_core::{BlockPos, Vec3, TICKS_PER_DAY};
 use haiku_items::{ItemStack, PlayerInventory};
@@ -102,6 +103,17 @@ pub enum Command {
     /// How many, from 1 to `BULK_MAX`.
     count: u32,
   },
+  /// Gives the player `count` potion items of one potion type, as
+  /// `give <item>:<potion> [count]` writes it (R547).
+  GivePotion {
+    /// The potion item: a potion, splash potion, lingering potion or
+    /// tipped arrow.
+    item: ItemId,
+    /// The potion type, by the registry id of the potion spec.
+    potion: PotionType,
+    /// How many, from 1 to `BULK_MAX`.
+    count: u32,
+  },
   /// Removes matching items from the inventory (Spec 9.13.2 (L4304)).
   ///
   /// A `max` of 0 only counts the matching items, as the spec's
@@ -163,6 +175,12 @@ pub enum Command {
   /// Removes one status effect, or every effect when `None` (Spec
   /// 9.13.2 (L4307)).
   EffectClear(Option<StatusEffect>),
+  /// Prints where the nearest stronghold stands, or in the Nether the
+  /// nearest sanctuary (stronghold design 6.4, R532).
+  LocateStronghold,
+  /// Changes or prints the record of the stronghold the player is in
+  /// or nearest to (R532).
+  Stronghold(StrongholdOp),
 }
 
 // --------------------------------------------------------------------------
@@ -220,6 +238,8 @@ impl Command {
       "setblock" => parse_setblock(&args, content),
       "fill" => parse_fill(&args, content),
       "effect" => parse_effect(&args),
+      "locate" => parse_locate(&args),
+      "stronghold" => parse_stronghold(&args),
       other => Err(CommandError::Unknown(other.to_string())),
     }
   }
@@ -324,6 +344,11 @@ impl Command {
         Ok(CommandOutput::line(text))
       }
       Command::Give { item, count } => give(session, item, count),
+      Command::GivePotion {
+        item,
+        potion,
+        count,
+      } => give_potion(session, item, potion, count),
       Command::Clear { item, max } => clear(session, item, max),
       Command::Kill(target) => kill(session, target),
       Command::Xp { op, unit, amount } => xp(session, op, unit, amount),
@@ -340,6 +365,8 @@ impl Command {
         amplifier,
       } => effect_give(session, effect, duration, amplifier),
       Command::EffectClear(effect) => effect_clear(session, effect),
+      Command::LocateStronghold => session.locate_stronghold(),
+      Command::Stronghold(op) => session.stronghold_command(op),
     }
   }
 }
@@ -455,7 +482,7 @@ fn parse_give(
   args: &[&str],
   content: &Content,
 ) -> Result<Command, CommandError> {
-  let usage = "give <item> [count]";
+  let usage = "give <item>[:<potion>] [count]";
   let (item_text, count) = match args {
     [item] => (*item, 1),
     [item, count] => {
@@ -465,6 +492,21 @@ fn parse_give(
   };
   let count = u32::try_from(count)
     .expect("the count was bounded to 1 to BULK_MAX above");
+  if let Some((name, potion_id)) = item_text.split_once(':') {
+    let item = lookup_item(content, name)?;
+    let is_potion = PotionForm::of_item(content.items.def(item).kind);
+    if is_potion.is_none() {
+      return Err(CommandError::Failed(format!("{name} is not a potion")));
+    }
+    let potion = PotionType::from_registry_id(potion_id).ok_or_else(|| {
+      CommandError::Failed(format!("Unknown potion: {potion_id}"))
+    })?;
+    return Ok(Command::GivePotion {
+      item,
+      potion,
+      count,
+    });
+  }
   let item = lookup_item(content, item_text)?;
   Ok(Command::Give { item, count })
 }
@@ -688,6 +730,51 @@ fn parse_summon(args: &[&str]) -> Result<Command, CommandError> {
   }
 }
 
+/// Parses the arguments of `locate`.
+fn parse_locate(args: &[&str]) -> Result<Command, CommandError> {
+  match args {
+    ["stronghold"] => Ok(Command::LocateStronghold),
+    _ => Err(CommandError::Syntax {
+      usage: "locate stronghold",
+    }),
+  }
+}
+
+/// Parses the arguments of `stronghold`.
+fn parse_stronghold(args: &[&str]) -> Result<Command, CommandError> {
+  let usage = "stronghold <credit|uncredit> <level 1-5> \
+<first|second|champion|all> | reveal | renew | reset | status";
+  let level = |text: &str| -> Result<u8, CommandError> {
+    let value = parse_bounded(text, usage, "level", 1, 5)?;
+    Ok(u8::try_from(value).expect("the level was bounded to 1 to 5"))
+  };
+  let arena = |text: &str| -> Result<Option<u8>, CommandError> {
+    match text {
+      "first" | "1" => Ok(Some(0)),
+      "second" | "2" => Ok(Some(1)),
+      "champion" | "3" => Ok(Some(2)),
+      "all" => Ok(None),
+      _ => Err(CommandError::Syntax { usage }),
+    }
+  };
+  let op = match args {
+    ["credit", l, a] => StrongholdOp::Credit {
+      level: level(l)?,
+      arena: arena(a)?,
+    },
+    ["uncredit", l, a] => StrongholdOp::Uncredit {
+      level: level(l)?,
+      arena: arena(a)?,
+    },
+    ["reveal"] => StrongholdOp::Reveal,
+    ["renew"] => StrongholdOp::Renew,
+    ["reset"] => StrongholdOp::Reset,
+    ["status"] => StrongholdOp::Status,
+    _ => return Err(CommandError::Syntax { usage }),
+  };
+  Ok(Command::Stronghold(op))
+}
+
 /// Parses `say`, whose message is the rest of the line.
 fn parse_say(rest: &str) -> Result<Command, CommandError> {
   let message = rest.trim();
@@ -908,6 +995,38 @@ fn give(
   )))
 }
 
+/// Gives the player `count` potion items of the type `potion`, dropping
+/// what does not fit (R547).
+fn give_potion(
+  session: &mut Session,
+  item: ItemId,
+  potion: PotionType,
+  count: u32,
+) -> Result<CommandOutput, CommandError> {
+  let content = session.world.content();
+  let def = content.items.def(item);
+  let name = def.name;
+  let max = u32::from(def.max_stack);
+  let feet = session.player.body.pos;
+  let mut left = count;
+  while left > 0 {
+    let n = left.min(max);
+    left -= n;
+    let n = u8::try_from(n).expect("a stack holds at most max_stack");
+    let stack =
+      ItemStack::new(item, n, content).with_potion(potion, content);
+    if let Some(rest) = session.player.inventory.insert(stack, content) {
+      session
+        .entities
+        .drop_stacks(feet, vec![rest], &mut session.rng);
+    }
+  }
+  let id = potion.registry_id();
+  Ok(CommandOutput::line(format!(
+    "Gave {count} {name} of {id} to the player"
+  )))
+}
+
 /// Removes matching items, or only counts them when `max` is 0 (Spec
 /// 9.13.2 (L4304)).
 fn clear(
@@ -1063,6 +1182,7 @@ fn summon_failure(err: SummonError) -> CommandError {
     SummonError::Obstructed => "The mob would overlap a solid block",
     SummonError::ChunkNotLoaded => "The chunk at that place is not loaded",
     SummonError::OutOfWorld => "That place is outside the world",
+    SummonError::NoSpawnZone => "No hostile creature may appear there",
   };
   CommandError::Failed(text.to_string())
 }
@@ -1363,6 +1483,25 @@ mod tests {
         value: 0
       })
     ));
+  }
+
+  #[test]
+  fn r547_give_takes_a_potion_type_after_a_colon() {
+    let c = Content::get();
+    let want = PotionType::from_registry_id("strong_healing")
+      .expect("a potion type");
+    assert_eq!(
+      parse("give splash_potion:strong_healing 2"),
+      Ok(Command::GivePotion {
+        item: c.items.id(haiku_content::ItemKind::SplashPotion),
+        potion: want,
+        count: 2,
+      })
+    );
+    assert!(parse("give stick:healing").is_err(), "a stick is no potion");
+    assert!(parse("give potion:decay").is_err(), "no such potion");
+    let arrow = parse("give tipped_arrow:long_poison");
+    assert!(matches!(arrow, Ok(Command::GivePotion { count: 1, .. })));
   }
 
   #[test]

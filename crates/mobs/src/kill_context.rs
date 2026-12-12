@@ -20,13 +20,22 @@ use crate::mob::Mob;
 ///
 /// `by_player` holds when a player made the killing blow or hurt the
 /// mob within the credit window. `on_fire` holds when the mob was
-/// burning at its death. Internal: the store builds it at each death.
+/// burning at its death. `looting` is the Looting level of the weapon of
+/// the killing blow, and `charged_blast` holds when a charged creeper's
+/// explosion killed the mob (four-creatures spec 3.6, 7.5, 8.5; R530).
+/// Internal: the store builds it at each death.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KillContext {
   /// Whether a player gets the credit for the death.
   pub(crate) by_player: bool,
   /// Whether the mob was burning when it died.
   pub(crate) on_fire: bool,
+  /// The Looting level of the killer's weapon, 0 for none (R530).
+  pub(crate) looting: u8,
+  /// Whether a charged creeper's explosion made the kill. The head rule
+  /// of such a blast settles every head of the blast, so the chance of
+  /// a wither skeleton skull is not rolled again (spec 7.5; R530).
+  pub(crate) charged_blast: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -45,7 +54,27 @@ impl KillContext {
     on_fire: bool,
   ) -> KillContext {
     let by_player = src.attacker_is_player || mob.last_player_hit > 0;
-    KillContext { by_player, on_fire }
+    KillContext {
+      by_player,
+      on_fire,
+      looting: 0,
+      charged_blast: false,
+    }
+  }
+
+  /// This context with the Looting level of the killer's weapon (spec
+  /// 3.6; R530).
+  pub(crate) fn with_looting(self, looting: u8) -> KillContext {
+    KillContext { looting, ..self }
+  }
+
+  /// This context marked as the kill of a charged creeper's blast (spec
+  /// 7.5; R530).
+  pub(crate) fn with_charged_blast(self) -> KillContext {
+    KillContext {
+      charged_blast: true,
+      ..self
+    }
   }
 }
 
@@ -80,5 +109,17 @@ mod tests {
     let kill = KillContext::of(&zombie(), &src, true);
     assert!(kill.by_player);
     assert!(kill.on_fire);
+  }
+
+  #[test]
+  fn r530_looting_and_the_charged_blast_are_set_apart() {
+    let src = DamageSource::new(DamageType::Explosion);
+    let plain = KillContext::of(&zombie(), &src, false);
+    assert_eq!(plain.looting, 0);
+    assert!(!plain.charged_blast);
+    let kill = plain.with_looting(3).with_charged_blast();
+    assert_eq!(kill.looting, 3);
+    assert!(kill.charged_blast);
+    assert!(!kill.by_player, "the other fields stay");
   }
 }

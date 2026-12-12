@@ -357,6 +357,15 @@ pub enum BlockModel {
   /// A coral wall fan (L1753; R376): a plate against the wall behind its
   /// `HorizontalFacing` (APPROX, R376). Its collision is none.
   CoralWallFan,
+  /// A pedestal (stronghold spec 4, 6.1; R528): a base, a shaft, and a top
+  /// plate whose top is the full height of the cell, so an item can float
+  /// above it. The sizes are APPROX (the spec gives no shape). Its
+  /// collision is the same boxes.
+  Pedestal,
+  /// A brazier (stronghold spec 14.1; R528): a foot, a stem, and a bowl
+  /// with a low wall, centred in its cell. The sizes are APPROX (the spec
+  /// gives no shape). Its collision is the same boxes.
+  Brazier,
 }
 
 // --------------------------------------------------------------------------
@@ -433,6 +442,8 @@ impl BlockModel {
       BlockModel::Invisible
       | BlockModel::CoralPlant
       | BlockModel::CoralFan
+      | BlockModel::Pedestal
+      | BlockModel::Brazier
       | BlockModel::Cube
       | BlockModel::EndPortal
       | BlockModel::Cross
@@ -574,6 +585,12 @@ mod tests {
   #[test]
   fn r251_a_twisting_vine_strand_reads_no_key_for_its_shape() {
     assert!(BlockModel::Strand.required_keys().is_empty());
+  }
+
+  #[test]
+  fn r528_a_pedestal_and_a_brazier_read_no_key_for_their_shape() {
+    assert!(BlockModel::Pedestal.required_keys().is_empty());
+    assert!(BlockModel::Brazier.required_keys().is_empty());
   }
 
   #[test]

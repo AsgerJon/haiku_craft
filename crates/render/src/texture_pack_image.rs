@@ -18,6 +18,9 @@ use crate::texture_pack_error::TexturePackError;
 /// memory one texture can take.
 const MAX_SIDE: u32 = 512;
 
+/// The narrowest texture the loader reads, in texels (R149).
+const MIN_SIDE: u32 = 16;
+
 /// The number of colour channels of an RGBA texel.
 const RGBA: usize = 4;
 
@@ -34,53 +37,104 @@ const MAX_PICTURE_SIDE: u32 = 2048;
 // Implementation
 // --------------------------------------------------------------------------
 
-/// The 16 by 16 texels of the tile for the PNG `bytes`, as 0xAARRGGBB.
+/// The texels of the tile for the PNG `bytes`, as 0xAARRGGBB: the first of
+/// `decode_frames`.
 ///
-/// A texture of side `16 * k`, with `k` a power of two, is averaged down
-/// `k` by `k` texels at a time, so 32 texels become 16. A texture taller
-/// than it is wide is a strip of square frames, and its first frame is
-/// used (R149). Greyscale textures are read as grey, and the alpha of a
-/// texture without one is 255.
+/// # Errors
+///
+/// As `decode_frames`.
+pub(crate) fn decode_tile(
+  file: &str,
+  bytes: &[u8],
+) -> Result<Vec<u32>, TexturePackError> {
+  let mut frames = decode_frames(file, bytes)?;
+  Ok(frames.swap_remove(0))
+}
+
+/// The tiles of the PNG `bytes`, as 0xAARRGGBB, from the top down. A
+/// texture taller than it is wide is a strip of square frames, and each
+/// frame is one tile (R149, R556); any other texture is one tile.
+///
+/// A texture as wide as a tile is read texel by texel. A wider one, always
+/// by a power of two, is averaged down, and one 16 texels wide shows each
+/// texel as a square of `TILE_SIDE / 16` texels (R556). Greyscale textures
+/// are read as grey, and the alpha of a texture without one is 255.
 ///
 /// # Errors
 ///
 /// `Png` when the bytes are not a PNG, `Colour` for a colour type the
 /// loader does not read, and `Shape` when the size is not one it reads.
-pub(crate) fn decode_tile(
+pub(crate) fn decode_frames(
   file: &str,
   bytes: &[u8],
-) -> Result<Vec<u32>, TexturePackError> {
-  let mut decoder = png::Decoder::new(bytes);
-  decoder.set_transformations(png::Transformations::normalize_to_color8());
-  let mut reader =
-    decoder.read_info().map_err(|err| png_error(file, err))?;
-  let mut buf = vec![0_u8; reader.output_buffer_size()];
-  let info = reader
-    .next_frame(&mut buf)
-    .map_err(|err| png_error(file, err))?;
-  let (width, height) = (info.width, info.height);
+) -> Result<Vec<Vec<u32>>, TexturePackError> {
+  let picture = decode_image(file, bytes)?;
+  let (width, height) = (picture.width(), picture.height());
   check_shape(file, width, height)?;
-  let channels = channels_of(file, info.color_type)?;
-  let factor = width / TILE_SIDE;
+  Ok(
+    (0..height / width)
+      .map(|frame| tile_of(&picture, (0, frame * width, width, width)))
+      .collect(),
+  )
+}
+
+/// The tile that shows the part `(x, y, width, height)` of `picture`, in
+/// texels, stretched over the whole tile (R556). Each texel of the tile is
+/// the average of the texels it covers, or the one texel it lies in.
+///
+/// # Panics
+///
+/// When the part is empty or reaches outside the picture.
+pub(crate) fn tile_of(
+  picture: &PackImage,
+  part: (u32, u32, u32, u32),
+) -> Vec<u32> {
+  let (x0, y0, width, height) = part;
+  assert!(width > 0 && height > 0, "an empty part of a picture");
+  let span = |at: u32, size: u32| -> (u32, u32) {
+    let lo = at * size / TILE_SIDE;
+    let hi = ((at + 1) * size / TILE_SIDE).max(lo + 1);
+    (lo, hi)
+  };
   let mut out = Vec::with_capacity((TILE_SIDE * TILE_SIDE) as usize);
   for ty in 0..TILE_SIDE {
+    let (top, bottom) = span(ty, height);
     for tx in 0..TILE_SIDE {
-      let mut sums = [0_u32; RGBA];
-      for dy in 0..factor {
-        for dx in 0..factor {
-          let x = (tx * factor + dx) as usize;
-          let y = (ty * factor + dy) as usize;
-          let at = y * info.line_size + x * channels;
-          let texel = texel_of(&buf[at..at + channels]);
-          for (sum, value) in sums.iter_mut().zip(texel) {
-            *sum += u32::from(value);
-          }
-        }
-      }
-      out.push(average(sums, factor * factor));
+      let (left, right) = span(tx, width);
+      let covered = (top..bottom)
+        .flat_map(|y| (left..right).map(move |x| (x, y)))
+        .map(|(x, y)| picture.texel(x0 + x, y0 + y));
+      out.push(average(covered));
     }
   }
-  Ok(out)
+  out
+}
+
+/// The average of `texels`, each 0xAARRGGBB, rounded to the nearest. The
+/// colour of a texel counts by its alpha, so the colour under a hole does
+/// not darken the edge of a leaf (R556).
+///
+/// # Panics
+///
+/// When there are no texels.
+pub(crate) fn average(texels: impl Iterator<Item = u32>) -> u32 {
+  let mut sums = [0_u32; 3];
+  let (mut alpha, mut count) = (0, 0);
+  for texel in texels {
+    let weight = texel >> 24;
+    for (sum, shift) in sums.iter_mut().zip([16, 8, 0]) {
+      *sum += ((texel >> shift) & 0xFF) * weight;
+    }
+    alpha += weight;
+    count += 1;
+  }
+  assert!(count > 0, "the average of no texels");
+  if alpha == 0 {
+    return 0;
+  }
+  let [red, green, blue] = sums.map(|sum| (sum + alpha / 2) / alpha);
+  let mean = (alpha + count / 2) / count;
+  (mean << 24) | (red << 16) | (green << 8) | blue
 }
 
 /// The picture of the PNG `bytes` at the size of its file, as 0xAARRGGBB.
@@ -166,9 +220,9 @@ fn check_shape(
   width: u32,
   height: u32,
 ) -> Result<(), TexturePackError> {
-  let ratio = width / TILE_SIDE;
-  let square = (TILE_SIDE..=MAX_SIDE).contains(&width)
-    && width.is_multiple_of(TILE_SIDE)
+  let ratio = width / MIN_SIDE;
+  let square = (MIN_SIDE..=MAX_SIDE).contains(&width)
+    && width.is_multiple_of(MIN_SIDE)
     && ratio.is_power_of_two();
   let strip = height >= width && height.is_multiple_of(width);
   if square && strip {
@@ -214,17 +268,6 @@ fn texel_of(px: &[u8]) -> [u8; RGBA] {
   }
 }
 
-/// The averaged texel of `count` summed texels, rounded to the nearest,
-/// as 0xAARRGGBB.
-fn average(sums: [u32; RGBA], count: u32) -> u32 {
-  let mut channel = [0_u32; RGBA];
-  for (out, sum) in channel.iter_mut().zip(sums) {
-    *out = (sum + count / 2) / count;
-  }
-  let [red, green, blue, alpha] = channel;
-  (alpha << 24) | (red << 16) | (green << 8) | blue
-}
-
 /// A PNG of `width` by `height` texels with `data` as its pixels.
 ///
 /// `data` holds the channels of `color`, row by row.
@@ -268,7 +311,7 @@ mod tests {
       &solid_rgba(16, [0x10, 0x20, 0x30, 0xFF]),
     );
     let tile = decode_tile("a.png", &bytes).expect("the tile decodes");
-    assert_eq!(tile.len(), 256);
+    assert_eq!(tile.len(), (TILE_SIDE * TILE_SIDE) as usize);
     assert!(tile.iter().all(|&t| t == 0xFF10_2030));
   }
 
@@ -292,21 +335,60 @@ mod tests {
     assert!(tile.iter().all(|&t| t == 0xFF40_4040));
   }
 
-  #[test]
-  fn a_32_texel_tile_is_averaged_down_to_16() {
-    // Columns alternate white and black, so each 2 by 2 block averages to
-    // (255 + 0 + 255 + 0) / 4, which rounds to 128.
+  /// A square picture of `side` texels whose columns are white and black
+  /// by turns.
+  fn striped(side: u32) -> Vec<u8> {
     let mut data = Vec::new();
-    for _y in 0..32 {
-      for x in 0..32 {
+    for _y in 0..side {
+      for x in 0..side {
         let v = if x % 2 == 0 { 0xFF } else { 0x00 };
         data.extend_from_slice(&[v, v, v, 0xFF]);
       }
     }
-    let bytes = encode_png(32, 32, png::ColorType::Rgba, &data);
-    let tile = decode_tile("wide.png", &bytes).expect("the tile decodes");
-    assert_eq!(tile.len(), 256);
+    encode_png(side, side, png::ColorType::Rgba, &data)
+  }
+
+  #[test]
+  fn r556_a_32_texel_tile_keeps_every_texel() {
+    let tile = decode_tile("a.png", &striped(32)).expect("it decodes");
+    for (i, &texel) in tile.iter().enumerate() {
+      let white = i % 2 == 0;
+      let expected = if white { 0xFFFF_FFFF } else { 0xFF00_0000 };
+      assert_eq!(texel, expected, "texel {i}");
+    }
+  }
+
+  #[test]
+  fn r556_a_wider_tile_is_averaged_down() {
+    // Each 2 by 2 block holds two white and two black texels.
+    let tile = decode_tile("wide.png", &striped(64)).expect("it decodes");
+    assert_eq!(tile.len(), (TILE_SIDE * TILE_SIDE) as usize);
     assert!(tile.iter().all(|&t| t == 0xFF80_8080));
+  }
+
+  #[test]
+  fn r556_a_16_texel_tile_shows_each_texel_as_a_square() {
+    let tile = decode_tile("a.png", &striped(16)).expect("it decodes");
+    let at = |x: u32, y: u32| tile[(y * TILE_SIDE + x) as usize];
+    assert_eq!([at(0, 0), at(1, 0), at(0, 1), at(1, 1)], [0xFFFF_FFFF; 4]);
+    assert_eq!(at(2, 0), 0xFF00_0000);
+  }
+
+  #[test]
+  fn r556_a_hole_does_not_darken_the_average() {
+    let leaf = 0xFF20_8030;
+    assert_eq!(average([leaf, 0, 0, leaf].into_iter()), 0x8020_8030);
+    assert_eq!(average([0, 0].into_iter()), 0);
+  }
+
+  #[test]
+  fn r556_a_strip_gives_all_its_frames() {
+    let mut data = solid_rgba(16, [0xFF, 0x00, 0x00, 0xFF]);
+    data.extend(solid_rgba(16, [0x00, 0x00, 0xFF, 0xFF]));
+    let bytes = encode_png(16, 32, png::ColorType::Rgba, &data);
+    let frames = decode_frames("a.png", &bytes).expect("it decodes");
+    assert_eq!(frames.len(), 2);
+    assert!(frames[1].iter().all(|&t| t == 0xFF00_00FF));
   }
 
   #[test]

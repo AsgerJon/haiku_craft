@@ -2198,6 +2198,25 @@ mod tests {
   }
 
   #[test]
+  fn r528_water_beside_a_lit_brazier_does_not_put_it_out() {
+    let mut w = flat_world();
+    let pos = BlockPos::new(2, SURFACE + 1, 2);
+    let lit = w.state_of(BlockKind::Brazier);
+    let lit = w.with(lit, PropertyKey::Lit, 1);
+    w.set_block(pos, lit, SetBlockFlags::DEFAULT).expect("loaded");
+    put_kind(&mut w, BlockPos::new(3, SURFACE + 1, 2), BlockKind::Water);
+    put_kind(&mut w, BlockPos::new(2, SURFACE + 2, 2), BlockKind::Water);
+    let chunks = w.chunk_positions();
+    for _ in 0..60 {
+      w.tick_clock();
+      w.tick_blocks(&chunks, &[]);
+    }
+    let now = w.block(pos).expect("loaded");
+    assert_eq!(w.kind_of(now), BlockKind::Brazier, "it stands");
+    assert_eq!(w.value(now, PropertyKey::Lit), 1, "it is still lit");
+  }
+
+  #[test]
   fn r258_the_beacon_and_conduit_stand_in_air_with_no_support() {
     let w = flat_world();
     let high = BlockPos::new(2, SURFACE + 5, 2);

@@ -42,8 +42,10 @@ None directly; it wires the crates that own them.
 - `--screenshot <out.png> [--seed <s>] [--size WxH] [--time <t>]`
 - `--gen-bench <n> [--seed <s>]`
 - `--frame-bench <frames> [--seed <s>] [--size WxH] [--time <t>]
-  [--distance <chunks>] [--mobs <n>] [--cpu] [--shot <out.png>]
-  [--resource-pack <a;b>]`: times the parts of drawn frames on the GPU,
+  [--distance <chunks>] [--mobs <n>] [--cpu] [--gatehouse]
+  [--shot <out.png>] [--resource-pack <a;b>]`: times the parts of drawn
+  frames on the GPU, and with `--gatehouse` from a view point in front
+  of the nearest stronghold's Gatehouse (R542),
   with `--mobs` hostile mobs in view (R500, R506). A timed frame runs
   the steps of a frame the window shows: the composite at the size of
   the window, into an offscreen target, and a wait for the GPU in the

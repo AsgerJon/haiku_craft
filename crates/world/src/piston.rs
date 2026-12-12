@@ -483,6 +483,28 @@ mod tests {
   }
 
   #[test]
+  fn r528_no_stronghold_block_that_is_fixed_or_holds_an_item_moves() {
+    let mut fixed: Vec<BlockKind> = BlockKind::STRONGHOLD
+      .into_iter()
+      .filter(|k| k.is_stronghold_unbreakable())
+      .collect();
+    // A pedestal holds an item, so its block-entity flag stops the push.
+    fixed.push(BlockKind::Pedestal);
+    fixed.push(BlockKind::KeystonePedestal);
+    for block in fixed {
+      let mut w = flat_world();
+      put_kind(&mut w, BlockPos::new(0, 64, -1), stone());
+      put_kind(&mut w, BlockPos::new(0, 64, -2), block);
+      piston_at(&mut w, BlockPos::new(0, 64, 0), Direction::North, false);
+      put_kind(&mut w, BlockPos::new(0, 64, 1), source());
+      run_ticks(&mut w, MOVE_TICKS);
+      assert_eq!(kind(&w, 0, 64, -1), Some(stone()), "{block:?}: stays");
+      assert_eq!(kind(&w, 0, 64, -2), Some(block), "{block:?} is fixed");
+      assert_eq!(extended(&w, 0, 64, 0), 0, "{block:?}: no extension");
+    }
+  }
+
+  #[test]
   fn r309_a_sticky_piston_pulls_its_block_back_on_retract() {
     let mut w = flat_world();
     let src = BlockPos::new(0, 64, 1);

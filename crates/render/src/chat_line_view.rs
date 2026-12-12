@@ -22,7 +22,7 @@ pub struct ChatLineView {
   pub text: String,
   /// The line's opacity from 0 (hidden) to 1 (fully shown).
   pub alpha: f32,
-  /// Whether the line is a system message, drawn in grey.
+  /// Whether the line is a system message, drawn in white.
   pub system: bool,
 }
 

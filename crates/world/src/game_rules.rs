@@ -175,6 +175,16 @@ impl GameRules {
     }
   }
 
+  /// The rules whose value is not the default, in key order (R550).
+  pub fn changed(&self) -> Vec<(GameRuleKey, GameRuleValue)> {
+    let defaults = GameRules::new();
+    GameRuleKey::ALL
+      .into_iter()
+      .map(|k| (k, self.get(k)))
+      .filter(|&(k, v)| v != defaults.get(k))
+      .collect()
+  }
+
   /// Sets rule `k` to `v`.
   ///
   /// # Errors
@@ -421,5 +431,24 @@ mod tests {
         value: 9
       })
     ));
+  }
+
+  #[test]
+  fn r550_changed_names_only_the_rules_off_their_defaults() {
+    let mut rules = GameRules::new();
+    assert!(rules.changed().is_empty());
+    rules
+      .set(GameRuleKey::SpawnMobs, GameRuleValue::Bool(false))
+      .expect("an on/off rule");
+    rules
+      .set(GameRuleKey::RandomTickSpeed, GameRuleValue::Int(9))
+      .expect("a number rule");
+    assert_eq!(
+      rules.changed(),
+      [
+        (GameRuleKey::RandomTickSpeed, GameRuleValue::Int(9)),
+        (GameRuleKey::SpawnMobs, GameRuleValue::Bool(false)),
+      ]
+    );
   }
 }

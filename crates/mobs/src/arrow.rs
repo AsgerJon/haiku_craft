@@ -8,11 +8,13 @@
 //! in its block and `tick` only counts it. The store removes a stuck arrow
 //! once `expired` is true, and removes it when `try_pickup` returns true.
 //!
-//! The arrow point is the centre of its box. Power is applied from the
-//! `power` level the shot carries (R335), but no bow in the game fires
-//! yet, so every shot carries 0. Punch, Piercing, and Flame do not
-//! change the arrow (R335 gaps). Tipped arrows (potions) and the Breeze
-//! deflection are absent too, since neither is in v1 (R98).
+//! The arrow point is the centre of its box. The player's bow gives an
+//! arrow its Power (R335), its Punch, which adds to the push of a hit
+//! (R546), and its Flame, which is the `burning` flag (R553). Power and
+//! Punch are not saved, so a reloaded arrow has neither (APPROX).
+//! Piercing does not change the arrow (R335 gap).
+//! Tipped arrows (potions) and the Breeze deflection are absent too,
+//! since neither is in v1 (R98).
 //! Spec 6.6.2 says arrows vanish 1200 ticks after spawning, while 8.10.6
 //! says 1200 ticks after landing; we follow 8.10.6 (R99).
 
@@ -62,7 +64,7 @@ pub const BASE_DAMAGE: f64 = 2.0;
 pub const FLAME_TICKS: i32 = 100;
 
 /// Width and height of the arrow box, in blocks (R97).
-const ARROW_SIZE: f64 = 0.5;
+pub(crate) const ARROW_SIZE: f64 = 0.5;
 
 /// Eye height of the arrow, in blocks (R97).
 const ARROW_EYE: f64 = 0.25;
@@ -93,6 +95,10 @@ pub struct Arrow {
   pub burning: bool,
   /// The Power level the shot carries, 0 for none (L4854, R335).
   pub power: u8,
+  /// The Punch level the shot carries, 0 for none (L4742, L4855; R546).
+  /// Runtime only, like `rolled_damage`: the save does not hold it, so a
+  /// reloaded arrow pushes with the plain hurt (APPROX).
+  pub punch: u8,
   /// The damage a skeleton rolled for this arrow at its shot, in whole
   /// points (Spec 6.3), or None for the speed rule. Runtime only: the
   /// save does not hold it, so a reloaded arrow takes the speed rule.
@@ -121,8 +127,22 @@ impl Arrow {
       pickup,
       burning,
       power: 0,
+      punch: 0,
       rolled_damage: None,
     }
+  }
+
+  /// The arrow with the Punch level `level` (L4742, L4855; R546). Each
+  /// level adds half a block per tick to the push of a hit.
+  ///
+  /// # Panics
+  ///
+  /// When `level` is above the maximum of Punch, 2 (L4855).
+  pub fn with_punch(mut self, level: u8) -> Arrow {
+    let max = Enchantment::Punch.max_level();
+    assert!(level <= max, "Punch has levels 1 to {max}, not {level}");
+    self.punch = level;
+    self
   }
 
   /// The arrow with the Power level `level` (L4854, R335). A bow passes

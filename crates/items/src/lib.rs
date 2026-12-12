@@ -19,18 +19,23 @@ mod break_drops;
 mod cart_plan;
 mod click_action;
 mod click_result;
+mod compass_reading;
+mod compass_target;
 mod container;
 mod craft_match;
 mod crafting_grid;
 mod enchant_state;
 mod enchant_table;
 mod equipment_slot;
+mod figure_fault;
 mod furnace;
 mod furnace_tick;
 mod grind_plan;
 mod hand;
 mod hopper;
+mod hopper_face;
 mod item_stack;
+mod kit_table;
 mod loot_entry;
 mod loot_pool;
 mod loot_table;
@@ -41,6 +46,9 @@ mod menu_kind;
 mod offer_plan;
 mod offer_state;
 mod pair_state;
+mod pedestal;
+mod pedestal_figure;
+mod pedestal_kind;
 mod player_inventory;
 mod recipe_book_page;
 mod recipe_book_state;
@@ -50,6 +58,7 @@ mod sign_side;
 mod sign_text;
 mod slot_ref;
 mod smith_state;
+mod spawner_entity;
 mod stonecut_state;
 mod trade_done;
 mod trade_error;
@@ -62,11 +71,16 @@ pub use armor_stats::ArmorStats;
 pub use block_entities::BlockEntities;
 pub use block_entity::BlockEntity;
 pub use book_recipe::BookRecipe;
-pub use brewing_stand::{BrewingStand, BREW_TICKS, FUEL_USES_PER_POWDER};
+pub use brewing_stand::{
+  BrewingStand, BREW_SPEED, BREW_TICKS, FUEL_USES_PER_POWDER,
+};
+pub use hopper_face::HopperFace;
 pub use break_drops::drops_with_contents;
 pub use click_action::ClickAction;
 pub use cart_plan::{plan_cartography, CartPlan};
 pub use click_result::ClickResult;
+pub use compass_reading::{CompassReading, ARRIVED_CELLS};
+pub use compass_target::CompassTarget;
 pub use container::Container;
 pub use craft_match::CraftMatch;
 pub use crafting_grid::CraftingGrid;
@@ -77,12 +91,14 @@ pub use enchant_table::{
   OFFER_SLOTS,
 };
 pub use equipment_slot::EquipmentSlot;
+pub use figure_fault::FigureFault;
 pub use furnace::Furnace;
 pub use furnace_tick::FurnaceTick;
 pub use grind_plan::{grind_xp, plan_grindstone, GrindPlan};
 pub use hand::Hand;
 pub use hopper::Hopper;
 pub use item_stack::ItemStack;
+pub use kit_table::{kit, kit_of_place, KIT_COUNT, KIT_MAX_STACKS};
 pub use loot_entry::LootEntry;
 pub use loot_pool::LootPool;
 pub use loot_table::LootTable;
@@ -115,6 +131,11 @@ pub use menu_kind::MenuKind;
 pub use offer_plan::OfferPlan;
 pub use offer_state::OfferState;
 pub use pair_state::PairState;
+pub use pedestal::{Pedestal, RITUAL_TICKS};
+pub use pedestal_figure::{
+  check_figure, keystone_candidates, figure_cells, FIGURE_OFFSETS,
+};
+pub use pedestal_kind::PedestalKind;
 pub use player_inventory::PlayerInventory;
 pub use recipe_book_page::RecipeBookPage;
 pub use recipe_book_state::RecipeBookState;
@@ -124,6 +145,10 @@ pub use sign_side::SignSide;
 pub use sign_text::{SignText, SIGN_LINES, SIGN_LINE_UNITS};
 pub use slot_ref::SlotRef;
 pub use smith_state::SmithState;
+pub use spawner_entity::{
+  SpawnerEntity, ACTIVATION_RANGE, FIRST_DELAY, MAX_DELAY, MIN_DELAY,
+  NEARBY_CAP, NEARBY_RANGE, SPAWN_COUNT, SPAWN_RANGE,
+};
 pub use stonecut_state::StonecutState;
 pub use trade_done::TradeDone;
 pub use trade_error::TradeError;

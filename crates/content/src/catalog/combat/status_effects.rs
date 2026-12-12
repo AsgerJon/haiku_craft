@@ -1,4 +1,4 @@
-//! Spec 10.9.2 (L4907-L4953): expected rows 16.
+//! Spec 10.9.2 (L4907-L4953): expected rows 23 (16 and the 7 of R547).
 //!
 //! One `StatusEffectDef` per `StatusEffect`; colours are ours (R21).
 //!
@@ -145,6 +145,57 @@ pub(crate) const STATUS_EFFECTS: &[StatusEffectDef] = &[
     // APPROX: the spec lists no colour (L4909), own palette (R21).
     color: Rgb::from_hex(0x6E1F3A),
     display_name: "Instant Damage",
+  },
+  // [R547] Water Breathing: beneficial. APPROX: the potion spec lists
+  // no colour, so this is own palette.
+  StatusEffectDef {
+    effect: StatusEffect::WaterBreathing,
+    category: EffectCategory::Beneficial,
+    color: Rgb::from_hex(0x2E5299),
+    display_name: "Water Breathing",
+  },
+  // [R547] Slow Falling: beneficial. APPROX colour, own palette.
+  StatusEffectDef {
+    effect: StatusEffect::SlowFalling,
+    category: EffectCategory::Beneficial,
+    color: Rgb::from_hex(0xF7F8E0),
+    display_name: "Slow Falling",
+  },
+  // [R547] Luck: beneficial. APPROX colour, own palette.
+  StatusEffectDef {
+    effect: StatusEffect::Luck,
+    category: EffectCategory::Beneficial,
+    color: Rgb::from_hex(0x339900),
+    display_name: "Luck",
+  },
+  // [R547] Wind Charged: APPROX neutral (the potion spec gives no
+  // category); colour own palette.
+  StatusEffectDef {
+    effect: StatusEffect::WindCharged,
+    category: EffectCategory::Neutral,
+    color: Rgb::from_hex(0xBDC9FF),
+    display_name: "Wind Charged",
+  },
+  // [R547] Weaving: APPROX neutral; colour own palette.
+  StatusEffectDef {
+    effect: StatusEffect::Weaving,
+    category: EffectCategory::Neutral,
+    color: Rgb::from_hex(0x78695A),
+    display_name: "Weaving",
+  },
+  // [R547] Oozing: APPROX neutral; colour own palette.
+  StatusEffectDef {
+    effect: StatusEffect::Oozing,
+    category: EffectCategory::Neutral,
+    color: Rgb::from_hex(0x99FFA3),
+    display_name: "Oozing",
+  },
+  // [R547] Infested: APPROX neutral; colour own palette.
+  StatusEffectDef {
+    effect: StatusEffect::Infested,
+    category: EffectCategory::Neutral,
+    color: Rgb::from_hex(0x8C9B8C),
+    display_name: "Infested",
   },
 ];
 

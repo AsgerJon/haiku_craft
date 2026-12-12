@@ -5,6 +5,7 @@
 // --------------------------------------------------------------------------
 
 use crate::arrow::Arrow;
+use crate::boat::Boat;
 use crate::ender_pearl::EnderPearl;
 use crate::experience_orb::ExperienceOrb;
 use crate::falling_block::FallingBlock;
@@ -46,6 +47,8 @@ pub enum EntityKind {
   /// A thrown Snowball, Egg, Fire Charge, Wind Charge, or Experience
   /// Bottle in flight (L3841 to L3850; R367).
   Thrown(Thrown),
+  /// A boat or raft (Spec 8.10.4; R554).
+  Boat(Boat),
   /// A lightning bolt, never saved (Spec 8.10.7).
   LightningBolt(LightningBolt),
 }

@@ -39,6 +39,9 @@ arboard = "3"
 ureq = "3"
 serde_json = "1"
 base64 = "0.22"
+# Saved moments as local date and time in the world list, which the
+# standard library cannot do (docs/architecture.md, R550).
+jiff = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

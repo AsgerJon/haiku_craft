@@ -46,7 +46,7 @@ struct VertexOut {
 };
 
 // The texel size of one tile, in texels (TILE_SIDE in texture_atlas.rs).
-const TILE_SIDE: f32 = 16.0;
+const TILE_SIDE: f32 = 32.0;
 
 // The alpha at which a cutout texel is kept (CUTOUT_ALPHA in renderer.rs).
 const CUTOUT_ALPHA: f32 = 0.5;
@@ -71,12 +71,19 @@ fn vs_main(v: VertexIn) -> VertexOut {
 // The texel colour (rgb) and alpha, lit, shaded, and faded, before fog.
 fn shade_texel(in: VertexOut) -> vec4<f32> {
   let info = tiles[in.tile];
-  let tx = min(u32(clamp(in.uv.x, 0.0, 1.0) * TILE_SIDE), 15u);
-  let ty = min(u32(clamp(in.uv.y, 0.0, 1.0) * TILE_SIDE), 15u);
+  // Where a pixel covers more than one texel, the half sheet is read, so
+  // far tiles do not sparkle (SHEET_LEVELS in gpu_atlas.rs, R556).
+  let across = length(dpdx(in.uv)) * TILE_SIDE;
+  let down = length(dpdy(in.uv)) * TILE_SIDE;
+  let sheet = select(0u, 1u, max(across, down) > 1.0);
+  let side = TILE_SIDE / f32(1u << sheet);
+  let last = u32(side) - 1u;
+  let tx = min(u32(clamp(in.uv.x, 0.0, 1.0) * side), last);
+  let ty = min(u32(clamp(in.uv.y, 0.0, 1.0) * side), last);
   let texel = textureLoad(
     atlas,
-    vec2<i32>(i32(info.x + tx), i32(info.y + ty)),
-    0
+    vec2<i32>(i32((info.x >> sheet) + tx), i32((info.y >> sheet) + ty)),
+    i32(sheet)
   );
   var tint = vec3<f32>(1.0, 1.0, 1.0);
   if (info.z != 0u) {

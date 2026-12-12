@@ -6,12 +6,14 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  ArmorMaterial, ArmorPiece, Content, ItemKind, MobKind, ThrownKind,
+  ArmorMaterial, ArmorPiece, Content, DyeColor, ItemKind, MobKind,
+  ThrownKind,
 };
 use haiku_core::{mix64, Aabb, Rgb, Vec3};
 use haiku_items::{EquipmentSlot, ItemStack};
-use haiku_mobs::{Entity, EntityKind};
-use haiku_player::{Body, MainHand, Player};
+use haiku_mobs::{Entity, EntityKind, Mob};
+use haiku_player::{MainHand, Player, Pose};
+use haiku_world::World;
 
 use crate::armour_texture::armour_skin;
 use crate::camera::Camera;
@@ -20,15 +22,27 @@ use crate::display_pose::{
 };
 use crate::flat_batch::FlatBatch;
 use crate::gui_painter::name_hue;
+use crate::hand_frame::HandFrame;
 use crate::item_model::ItemModel;
+use crate::mob_held::push_mob_held;
+use crate::creature_model::{
+  creature_boxes, model_scale, pose, sheet_units, wool_boxes,
+};
 use crate::pack_image::PackImage;
+use crate::potion_look::tint_texel;
+use crate::texture_atlas::dye;
 use crate::renderer::{view_basis, Axes};
 use crate::skin::{Skin, SKIN_SIDE};
 use crate::skin_faces::push_faces;
 use crate::skin_key::SkinKey;
 use crate::skin_region::{SkinRegion, PLAYER_SKIN_REGIONS};
+use crate::texture_atlas::TextureAtlas;
 use crate::textured_batch::TexturedBatch;
 use crate::textured_triangle::TexturedTriangle;
+use crate::wing_model::{
+  fitted, lie_down, lying_turn, plain_wings, wing_box, wing_point,
+  LYING_MIDDLE, WING_NET, WING_SHEET, WING_SIZE,
+};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -46,6 +60,12 @@ const FLASH_ALPHA: f32 = 0.7;
 
 /// The ticks a creeper keeps each flash step (own art, R21).
 const SWELL_STEP: i32 = 3;
+
+/// How much larger a creeper is drawn when its fuse has run out, as a
+/// share of its size (four-creatures spec 7.2: "swells while it runs";
+/// R530). APPROX: the spec gives no size, so a quarter is ours. The size
+/// grows in step with `Mob::swell_factor`, from 1 to 1.25 times.
+const SWELL_GROWTH: f64 = 0.25;
 
 /// The dying fall in ticks, 20 (L6169).
 const DEATH_TICKS: f64 = 20.0;
@@ -94,7 +114,7 @@ const VANILLA_DENSITY: f64 = 16.0;
 
 /// The height of an upright two-legged mob in model units: legs of 12,
 /// a body of 12, and a head of 8 (own model, R511). One unit is one
-/// texel of a picture `SHEET_UNITS` wide.
+/// texel of a picture `sheet_units` wide.
 const BIPED_UNITS: f64 = 32.0;
 
 /// The height of the legs and of the body of a two-legged mob, in model
@@ -135,14 +155,11 @@ const CREEPER_LEG: u32 = 6;
 /// The thickness of a creeper's legs, in model units (own model, R511).
 const CREEPER_LEG_SIDE: u32 = 4;
 
-/// The width in texels of the layout that the pictures of the upright
-/// mobs follow (R511). The layout was read off the pictures of the pack
-/// in `textures/`: the head's net at (0, 0), the legs' at (0, 16), the
-/// body's at (16, 16), and the arms' at (40, 16).
-const SHEET_UNITS: u32 = 64;
-
 /// The place of the head of an upright mob in its picture: the origin of
 /// its net and its size as width, height, depth, in layout texels (R511).
+/// The layout was read off the pictures of the pack in `textures/`: the
+/// head's net at (0, 0), the legs' at (0, 16), the body's at (16, 16), and
+/// the arms' at (40, 16), in sheets of `sheet_units` texels.
 const HEAD_REGION: Region = ((0, 0), [8, 8, 8]);
 
 /// The place of the body of an upright mob in its picture (R511).
@@ -156,6 +173,39 @@ const LEG_ORIGIN: (u32, u32) = (0, 16);
 /// (R511).
 const ARM_ORIGIN: (u32, u32) = (40, 16);
 
+/// The height of a vex in model units: a tail of 5, a body of 4, and a
+/// head of 5 (own model, R540; the picture's boxes at half the texels of
+/// its 64 wide sheet, see `VEX_TAIL_REGION`).
+const VEX_UNITS: f64 = 14.0;
+
+/// The side of the vex's head in model units (own model, R540).
+const VEX_HEAD: f64 = 5.0;
+
+/// The width, height, and depth of the vex's body in model units (own
+/// model, R540).
+const VEX_BODY: (f64, f64, f64) = (3.0, 4.0, 2.0);
+
+/// The width, height, and depth of the vex's tail in model units (own
+/// model, R540).
+const VEX_TAIL: (f64, f64, f64) = (3.0, 5.0, 2.0);
+
+/// The place of the vex's head in the pack's picture of the vex (the
+/// `illager/vex.png`, 64 by 64): the net of a box 10 by 10 by 10 texels
+/// at the corner (R540; read off the picture: the head's top and bottom
+/// are 10 wide and 10 tall, the strip of its four sides is 40 wide and 10
+/// tall).
+const VEX_HEAD_REGION: Region = ((0, 0), [10, 10, 10]);
+
+/// The place of the vex's body in its picture: a net at (0, 20), the
+/// top 6 wide and 4 tall, the sides a strip 20 wide and 8 tall with a
+/// ragged lower edge (R540).
+const VEX_BODY_REGION: Region = ((0, 20), [6, 8, 4]);
+
+/// The place of the vex's tail in its picture: a net at (0, 32) whose top
+/// is empty and whose sides are a strip 20 wide and 10 tall in see-through
+/// texels (R540). Its texels are mostly holes, so the tail is faint.
+const VEX_TAIL_REGION: Region = ((0, 32), [6, 10, 4]);
+
 /// The indices of the player's boxes in `player_parts`, in the order it
 /// builds them (R162, R164).
 pub(crate) const PART_RIGHT_LEG: usize = 0;
@@ -164,6 +214,21 @@ pub(crate) const PART_BODY: usize = 2;
 pub(crate) const PART_RIGHT_ARM: usize = 3;
 pub(crate) const PART_LEFT_ARM: usize = 4;
 pub(crate) const PART_HEAD: usize = 5;
+
+/// The part index of each of the six boxes of the player, in the order
+/// of the `PART_` indices, as a part of the player model (R537).
+const PLAYER_LAYOUT: [usize; 6] = [0, 1, 2, 3, 4, 5];
+
+/// The part index in `biped_parts` of the box of each of the `PART_`
+/// indices: the legs and the body come first, then the head, then the two
+/// arms (R511, R537).
+const BIPED_LAYOUT: [usize; 6] = [0, 1, 2, 4, 5, 3];
+
+/// The index of the right arm among the boxes of `biped_parts` (R511).
+const BIPED_RIGHT_ARM: usize = 4;
+
+/// The index of the left arm among the boxes of `biped_parts` (R511).
+const BIPED_LEFT_ARM: usize = 5;
 
 /// How far worn armour stands off the body, in blocks: one texel (own
 /// art, R164).
@@ -235,7 +300,7 @@ const TNT_FLASH_BELOW: i32 = 40;
 const ARROW_RGB: Rgb = Rgb::from_hex(0x9A_7A_4A);
 
 /// The arrow half length and half thickness in blocks (own art, R21).
-const ARROW_HALF_LENGTH: f64 = 0.3;
+pub(crate) const ARROW_HALF_LENGTH: f64 = 0.45;
 
 /// The arrow half thickness in blocks (own art, R21).
 const ARROW_HALF_WIDTH: f64 = 0.03;
@@ -243,7 +308,7 @@ const ARROW_HALF_WIDTH: f64 = 0.03;
 /// How far the middle of a stuck arrow's shaft lies back from the point
 /// it hit, in blocks (own art, R510): two thirds of the half length, so
 /// that the tip is 0.1 blocks inside the block.
-const ARROW_STUCK_BACK: f64 = 0.2;
+const ARROW_STUCK_BACK: f64 = 0.35;
 
 /// The lightning bolt colour (own palette, R21).
 const BOLT_RGB: Rgb = Rgb::from_hex(0xDC_E6_FF);
@@ -475,10 +540,15 @@ pub struct EntityModel {
   skin: Option<Skin>,
   /// The armour texture of each piece in each material, built once (R172,
   /// R181).
-  armour: Vec<((ArmorPiece, ArmorMaterial), Skin)>,
+  armour: Vec<((ArmorPiece, ArmorMaterial), PackImage)>,
   /// The picture each mob kind is drawn with, for the kinds that have one
   /// (R437). A kind without an entry keeps its colours.
   mob_skins: Vec<(MobKind, PackImage)>,
+  /// The wool of a sheep in each colour, or nothing without a picture
+  /// (R557).
+  wool: Vec<(DyeColor, PackImage)>,
+  /// The picture of the wings on the player's back (R558).
+  wings: PackImage,
   /// A count that rises whenever a picture changes, so that the GPU
   /// knows when to rebuild its skin sheet (lag stage 16).
   skin_revision: u64,
@@ -495,13 +565,15 @@ impl EntityModel {
       content,
       skin: None,
       mob_skins: Vec::new(),
+      wool: Vec::new(),
+      wings: plain_wings(),
       skin_revision: 0,
       armour: ArmorPiece::ALL
         .iter()
         .flat_map(|p| {
           ArmorMaterial::ALL
             .iter()
-            .map(move |m| ((*p, *m), armour_skin(*p, *m)))
+            .map(move |m| ((*p, *m), built_in_armour(*p, *m)))
         })
         .collect(),
     }
@@ -524,6 +596,62 @@ impl EntityModel {
     self.skin_revision += 1;
   }
 
+  /// Sets the picture of a sheep's white wool, or None to draw it plain
+  /// (R557). Each channel is multiplied by that of the sheep's colour.
+  pub fn set_wool(&mut self, picture: Option<&PackImage>) {
+    self.wool = match picture {
+      None => Vec::new(),
+      Some(white) => DyeColor::ALL
+        .iter()
+        .map(|&colour| (colour, dyed(white, colour)))
+        .collect(),
+    };
+    self.skin_revision += 1;
+  }
+
+  /// Sets the picture of the wings, or None for the plain ones (R558).
+  ///
+  /// # Panics
+  ///
+  /// When the picture is not a whole number of times as wide as the wings'
+  /// sheet, or not twice as wide as it is high.
+  pub fn set_wings(&mut self, picture: Option<PackImage>) {
+    let picture = picture.unwrap_or_else(plain_wings);
+    let (width, height) = (picture.width(), picture.height());
+    assert!(
+      width > 0 && width.is_multiple_of(WING_SHEET) && width == 2 * height,
+      "wings of {width} by {height} texels are in no wing layout"
+    );
+    self.wings = fitted(&picture);
+    self.skin_revision += 1;
+  }
+
+  /// Sets the texture that worn armour of `piece` in `material` is drawn
+  /// with, or None for the built-in one (R556). The picture is in the
+  /// layout of a player skin, and a whole number of times its size.
+  ///
+  /// # Panics
+  ///
+  /// When the picture is not a square of that size.
+  pub fn set_armour(
+    &mut self,
+    piece: ArmorPiece,
+    material: ArmorMaterial,
+    picture: Option<PackImage>,
+  ) {
+    let picture =
+      picture.unwrap_or_else(|| built_in_armour(piece, material));
+    let side = picture.width();
+    assert!(
+      side == picture.height() && side > 0 && side.is_multiple_of(SKIN_SIDE),
+      "armour of {side} by {} texels is in no skin layout",
+      picture.height()
+    );
+    self.armour.retain(|(key, _)| *key != (piece, material));
+    self.armour.push(((piece, material), picture));
+    self.skin_revision += 1;
+  }
+
   /// A count that rises whenever a picture of the models changes (lag
   /// stage 16).
   pub(crate) fn skin_revision(&self) -> u64 {
@@ -540,7 +668,10 @@ impl EntityModel {
       .iter()
       .map(|((piece, material), _)| SkinKey::Armour(*piece, *material));
     let mobs = self.mob_skins.iter().map(|(kind, _)| SkinKey::Mob(*kind));
-    player.chain(armour).chain(mobs).collect()
+    let wool = self.wool.iter().map(|(colour, _)| SkinKey::Wool(*colour));
+    let wings = std::iter::once(SkinKey::Wings);
+    let worn = player.chain(armour).chain(wings);
+    worn.chain(mobs).chain(wool).collect()
   }
 
   /// The width and the height in texels of the picture of `key` (lag
@@ -551,10 +682,14 @@ impl EntityModel {
   /// When the models hold no picture of `key`.
   pub(crate) fn skin_size(&self, key: SkinKey) -> (u32, u32) {
     match key {
-      SkinKey::Player | SkinKey::Armour(..) => {
+      SkinKey::Player => {
         // Checks that the picture exists, as `skin_texel` does.
         self.skin_texel(key, 0, 0);
         (SKIN_SIDE, SKIN_SIDE)
+      }
+      SkinKey::Armour(piece, material) => {
+        let picture = self.armour_skin(piece, material);
+        (picture.width(), picture.height())
       }
       SkinKey::Mob(kind) => {
         let picture = self
@@ -562,6 +697,11 @@ impl EntityModel {
           .unwrap_or_else(|| panic!("no picture of the mob {kind:?}"));
         (picture.width(), picture.height())
       }
+      SkinKey::Wool(colour) => {
+        let picture = self.wool_picture(colour);
+        (picture.width(), picture.height())
+      }
+      SkinKey::Wings => (self.wings.width(), self.wings.height()),
     }
   }
 
@@ -586,7 +726,21 @@ impl EntityModel {
         .mob_skin(kind)
         .unwrap_or_else(|| panic!("no picture of the mob {kind:?}"))
         .texel(x, y),
+      SkinKey::Wool(colour) => self.wool_picture(colour).texel(x, y),
+      SkinKey::Wings => self.wings.texel(x, y),
     }
+  }
+
+  /// The picture of wool in `colour` (R557).
+  ///
+  /// # Panics
+  ///
+  /// When the models hold no picture of wool.
+  fn wool_picture(&self, colour: DyeColor) -> &PackImage {
+    let found = self.wool.iter().find(|(c, _)| *c == colour);
+    &found
+      .unwrap_or_else(|| panic!("no picture of {colour:?} wool"))
+      .1
   }
 
   /// The picture a mob of `kind` is drawn with, if it has one (R437).
@@ -617,14 +771,7 @@ impl EntityModel {
     let age = f64::from(entity.age) + f64::from(partial);
     match &entity.kind {
       EntityKind::Mob(mob) => {
-        let def = self.content.mob(mob.kind);
-        // A baby is drawn at its share of the grown size (L3611; R448).
-        let scale = if mob.is_baby() { mob.kind.baby_scale() } else { 1.0 };
-        let width = def.width * scale;
-        let height = def.height * scale;
-        let speed = entity.body.velocity.horizontal_length();
-        let swing = swing_amount(speed) * (age * SWING_RATE).sin();
-        let parts = mob_parts(mob.kind, width, height, swing);
+        let (width, height, parts) = self.mob_model(entity, mob, partial);
         let dying = mob.death_ticks > 0;
         let roll = if dying {
           let t = (f64::from(mob.death_ticks) + f64::from(partial))
@@ -651,6 +798,19 @@ impl EntityModel {
           ),
           None => draw_parts(batch, feet, yaw, roll, &parts, overlay),
         };
+        let stance = (feet, yaw, roll);
+        let body = body
+          + self.push_wool(batch, (entity, mob), partial, stance, overlay);
+        // Worn armour follows the body, over the boxes it covers (R537).
+        let unit = height / BIPED_UNITS;
+        let body = body
+          + self.mob_armour(
+            batch,
+            mob,
+            (feet, yaw, roll),
+            (&parts, unit),
+            overlay,
+          );
         // A dying mob shows no hearts, and only a mob in love shows them
         // (R448).
         let mut count = body;
@@ -671,9 +831,11 @@ impl EntityModel {
         cube(batch, centre, ITEM_CUBE, ORB_RGB, 0.0)
       }
       EntityKind::PrimedTnt(tnt) => {
-        let flash =
-          tnt.fuse < TNT_FLASH_BELOW && (tnt.fuse / TNT_FLASH_STEP) % 2 == 1;
-        let colour = if flash { TNT_FLASH_RGB } else { TNT_RGB };
+        let colour = if tnt_flashes(tnt.fuse) {
+          TNT_FLASH_RGB
+        } else {
+          TNT_RGB
+        };
         let centre = feet + Vec3::new(0.0, 0.5 * BLOCK_CUBE, 0.0);
         cube(batch, centre, BLOCK_CUBE, colour, 0.0)
       }
@@ -684,35 +846,10 @@ impl EntityModel {
         let centre = feet + Vec3::new(0.0, 0.5 * BLOCK_CUBE, 0.0);
         cube(batch, centre, BLOCK_CUBE, name_hue(name), 0.0)
       }
-      EntityKind::Arrow(arrow) => {
-        // A flying arrow points along its velocity. A stuck arrow has
-        // none, and its body keeps the direction of its flight (R510).
-        let v = entity.body.velocity;
-        let (yaw, pitch) = if v.length() > 0.0 {
-          ((-v.x).atan2(v.z), -v.y.atan2(v.x.hypot(v.z)))
-        } else {
-          let body = &entity.body;
-          (
-            f64::from(body.yaw).to_radians(),
-            f64::from(body.pitch).to_radians(),
-          )
-        };
-        // The arrow's point is the middle of its box. A stuck arrow is
-        // drawn back from there, so that its tip is in the block and its
-        // shaft stands out of it.
-        let aabb = entity.body.aabb();
-        let box_half = 0.5 * (aabb.max.y - aabb.min.y);
-        let middle = feet + Vec3::new(0.0, box_half, 0.0);
-        let centre = if arrow.stuck.is_some() {
-          let along = Vec3::new(
-            -yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-          );
-          middle - along * ARROW_STUCK_BACK
-        } else {
-          middle
-        };
+      EntityKind::Arrow(_) => {
+        let (centre, along) = arrow_pose(entity, partial);
+        let yaw = (-along.x).atan2(along.z);
+        let pitch = -along.y.atan2(along.x.hypot(along.z));
         let part: Part = (arrow_box(), ARROW_RGB, Vec3::ZERO, pitch);
         draw_parts(batch, centre, yaw, 0.0, &[part], None)
       }
@@ -732,16 +869,205 @@ impl EntityModel {
           ThrownKind::FireCharge => "fire_charge",
           ThrownKind::WindCharge => "wind_charge",
           ThrownKind::ExperienceBottle => "experience_bottle",
+          ThrownKind::EyeOfEnder => "ender_eye",
         };
         let centre = feet + Vec3::new(0.0, 0.5 * THROWN_CUBE, 0.0);
         cube(batch, centre, THROWN_CUBE, name_hue(name), 0.0)
       }
+      // A boat is drawn with the planks of its wood (boat_model.rs).
+      EntityKind::Boat(_) => 0,
       EntityKind::LightningBolt(bolt) => {
         let life = u64::from(bolt.life as u32);
         let seed = u64::from(entity.id.0) ^ (life << 32);
         draw_bolt(batch, feet, seed)
       }
     }
+  }
+
+  /// The size and the boxes of the mob `mob` of `entity` at `partial` of
+  /// the way to the next tick: its width and height in blocks, with a
+  /// baby's and a swelling creeper's growth, and the boxes `mob_parts`
+  /// poses by its walk (R448, R511, R530).
+  ///
+  /// # Panics
+  ///
+  /// When the catalog has no row for the mob's kind.
+  fn mob_model(
+    &self,
+    entity: &Entity,
+    mob: &Mob,
+    partial: f32,
+  ) -> (f64, f64, Vec<Part>) {
+    let def = self.content.mob(mob.kind);
+    // A baby is drawn at its share of the grown size (L3611; R448).
+    let scale = if mob.is_baby() { mob.kind.baby_scale() } else { 1.0 };
+    // A creeper whose fuse runs swells (four-creatures spec 7.2; R530).
+    let swell = f64::from(mob.swell_factor(self.content));
+    let scale = scale * (1.0 + SWELL_GROWTH * swell);
+    let width = def.width * scale;
+    let height = def.height * scale;
+    let swing = self.walk_swing(entity, partial);
+    let parts = mob_parts(mob.kind, (height, def.height), swing);
+    (width, height, parts)
+  }
+
+  /// Records the wool of a sheep that is not sheared, in its colour, over
+  /// the boxes of its body (R557): with the pack's picture of wool, or as
+  /// plain boxes without one. Other creatures record nothing. `stance` is
+  /// the feet, the yaw and the roll, and `overlay` the colour the body is
+  /// blended with. Returns the number of triangles recorded.
+  fn push_wool(
+    &self,
+    batch: &mut FlatBatch,
+    (entity, mob): (&Entity, &Mob),
+    partial: f32,
+    stance: (Vec3, f64, f64),
+    overlay: Overlay,
+  ) -> u32 {
+    let (Some(colour), false) = (mob.wool, mob.sheared) else {
+      return 0;
+    };
+    let def = self.content.mob(mob.kind);
+    let (_, height, _) = self.mob_model(entity, mob, partial);
+    let swing = self.walk_swing(entity, partial);
+    let model = wool_boxes();
+    let posed = pose(&model, height / def.height, swing);
+    let (feet, yaw, roll) = stance;
+    let picture = self.wool.iter().find(|(c, _)| *c == colour);
+    let mut count = 0;
+    for (b, (aabb, pivot, pitch)) in model.iter().zip(posed) {
+      let Some((_, picture)) = picture else {
+        let part = (aabb, Rgb::from_hex(dye(colour)), pivot, pitch);
+        count += draw_parts(batch, feet, yaw, roll, &[part], overlay);
+        continue;
+      };
+      let fine = picture.width() / sheet_units(mob.kind);
+      let net = (b.net.0 * fine, b.net.1 * fine);
+      count += push_faces(
+        batch,
+        (SkinKey::Wool(colour), overlay),
+        (aabb.min, aabb.max),
+        0.0,
+        (net, b.size.map(|s| s * fine)),
+        |p: Vec3| place(feet, yaw, roll, p, pivot, pitch),
+        light,
+      );
+    }
+    count
+  }
+
+  /// The swing of the legs of `entity` at `partial` of the way to the next
+  /// tick, in radians.
+  fn walk_swing(&self, entity: &Entity, partial: f32) -> f64 {
+    let age = f64::from(entity.age) + f64::from(partial);
+    let speed = entity.body.velocity.horizontal_length();
+    swing_amount(speed) * (age * SWING_RATE).sin()
+  }
+
+  /// Records the armour a creature wears over the boxes of its body, as
+  /// the player's armour is recorded (R537). `stance` is the feet, the
+  /// yaw and the roll, `model` the boxes of `mob_model` and the size of a
+  /// texel of the creature in blocks, and `overlay` the colour its body
+  /// is blended with. A creature that wears nothing records nothing.
+  /// Returns the number of triangles recorded.
+  fn mob_armour(
+    &self,
+    batch: &mut FlatBatch,
+    mob: &Mob,
+    stance: (Vec3, f64, f64),
+    model: (&[Part], f64),
+    overlay: Overlay,
+  ) -> u32 {
+    let equipment = mob.equipment();
+    if equipment.is_empty() {
+      return 0;
+    }
+    let worn = worn_pieces(self.content, |slot| equipment.get(slot));
+    let (parts, unit) = model;
+    let scale = unit / TEXEL;
+    push_armour(
+      (batch, self),
+      &worn,
+      parts,
+      &BIPED_LAYOUT,
+      stance,
+      (scale, BOOT_HEIGHT * scale),
+      overlay,
+    )
+  }
+
+  /// Records the item the mob of `entity` holds in its main hand into
+  /// `batches`, the textured and the flat one, at `partial` of the way to
+  /// the next tick (R537). `env` is the atlas and the world. Records
+  /// nothing for an entity that is no mob or holds nothing. Returns the
+  /// number of triangles recorded.
+  pub(crate) fn push_mob_held(
+    &self,
+    batches: (&mut TexturedBatch, &mut FlatBatch),
+    entity: &Entity,
+    partial: f32,
+    env: (&TextureAtlas, &World),
+  ) -> u32 {
+    match self.mob_hand(entity, partial) {
+      Some((hand, left, stack)) => {
+        push_mob_held(batches, &hand, left, stack, env)
+      }
+      None => 0,
+    }
+  }
+
+  /// The place of the hand that holds the main-hand item of the mob of
+  /// `entity` at `partial` of the way to the next tick, whether it is the
+  /// left hand, and the item, or None for an entity that is no mob or a
+  /// mob that holds nothing (R537).
+  ///
+  /// The hand is the middle of the lower end of the arm of the main hand,
+  /// the left arm for a left-handed creature, and its frame turns with the
+  /// arm, so the item follows the arm's swing.
+  fn mob_hand<'e>(
+    &self,
+    entity: &'e Entity,
+    partial: f32,
+  ) -> Option<(HandFrame, bool, &'e ItemStack)> {
+    let EntityKind::Mob(mob) = &entity.kind else {
+      return None;
+    };
+    let equipment = mob.equipment();
+    let stack = equipment.get(EquipmentSlot::Mainhand)?;
+    let (_, _, parts) = self.mob_model(entity, mob, partial);
+    let arm = if equipment.left_handed() {
+      BIPED_LEFT_ARM
+    } else {
+      BIPED_RIGHT_ARM
+    };
+    let (aabb, _, pivot, pitch) =
+      *parts.get(arm).expect("an upright mob has two arms");
+    let feet = entity.body.lerp_pos(partial);
+    let yaw = lerp_angle(entity.body.prev_yaw, entity.body.yaw, partial);
+    let roll = if mob.death_ticks > 0 {
+      let t = (f64::from(mob.death_ticks) + f64::from(partial))
+        .min(DEATH_TICKS)
+        / DEATH_TICKS;
+      -(DEATH_ANGLE_DEG * t).to_radians()
+    } else {
+      0.0
+    };
+    let hand = Vec3::new(
+      0.5 * (aabb.min.x + aabb.max.x),
+      aabb.min.y,
+      0.5 * (aabb.min.z + aabb.max.z),
+    );
+    let to_world = |p: Vec3| place(feet, yaw, roll, p, pivot, pitch);
+    let origin = to_world(hand);
+    let frame = HandFrame::new(
+      origin,
+      [
+        to_world(hand + Vec3::new(1.0, 0.0, 0.0)) - origin,
+        to_world(hand + Vec3::new(0.0, 1.0, 0.0)) - origin,
+        to_world(hand + Vec3::new(0.0, 0.0, 1.0)) - origin,
+      ],
+    );
+    Some((frame, equipment.left_handed(), stack))
   }
 
   /// Records the player in third person at its partial-tick position.
@@ -761,15 +1087,30 @@ impl EntityModel {
     }
     let feet = player.body.lerp_pos(partial);
     let yaw = lerp_angle(player.body.prev_yaw, player.body.yaw, partial);
-    let speed = player.body.velocity.horizontal_length();
-    let scale = player_scale(&player.body);
+    let scale = player_scale(player);
+    let spread = f64::from(player.wing_spread(partial));
     // The body's pitch is positive when looking down, and it is interpolated
     // with the partial tick like the camera's. The head's argument is
     // positive when looking up (R175).
     let body = &player.body;
     let pitch = body.prev_pitch + (body.pitch - body.prev_pitch) * partial;
-    let parts = player_parts(scale, time, speed, -pitch);
-    self.draw_model(batch, player, feet, yaw, &parts)
+    // A glider keeps its legs and arms still, and tips over as its wings
+    // open. A swimmer lies flat at once (R558).
+    let (lying, speed) = match player.pose {
+      Pose::Gliding => (spread, 0.0),
+      Pose::Swimming => (1.0, player.body.velocity.horizontal_length()),
+      _ => (0.0, player.body.velocity.horizontal_length()),
+    };
+    let look = f64::from(pitch);
+    let nod = lying_turn(lying, look) - look;
+    let mut parts = player_parts(scale, time, speed, nod as f32);
+    if lying > 0.0 {
+      lie_down(&mut parts, lying, look);
+    }
+    // A glider leans about the middle of its low box (R559).
+    let roll = -f64::from(player.bank(partial)).to_radians();
+    let stance = (leaning_feet(feet, yaw, roll), yaw, roll);
+    self.draw_model(batch, player, stance, spread, &parts)
   }
 
   /// Records the player for the inventory screen into `batch`.
@@ -785,10 +1126,11 @@ impl EntityModel {
     look_x: f64,
     look_y: f64,
   ) -> u32 {
-    let scale = player_scale(&player.body);
+    let scale = player_scale(player);
     let parts = player_parts(scale, 0.0, 0.0, (-look_y * 20.0) as f32);
     let yaw = (look_x.clamp(-1.0, 1.0) * PREVIEW_TURN_DEG).to_radians();
-    self.draw_model(batch, player, Vec3::ZERO, yaw, &parts)
+    let stance = (Vec3::ZERO, yaw, 0.0);
+    self.draw_model(batch, player, stance, 0.0, &parts)
   }
 
   /// Records the body of the player and its worn armour (R173).
@@ -796,20 +1138,22 @@ impl EntityModel {
   /// Each body part is drawn as the six faces of its box with their
   /// texels of the skin, or as a plain box when there is no skin. The
   /// armour follows, with the texels of its material's texture, over the
-  /// boxes it covers. Every part is placed at `feet`, turned by `yaw`,
-  /// and posed by `parts`.
+  /// boxes it covers. Every part is placed at `feet`, turned by `yaw` and
+  /// `roll`, and posed by `parts`. Worn wings are open by `spread`, from 0
+  /// to 1
+  /// (R558).
   fn draw_model(
     &self,
     batch: &mut FlatBatch,
     player: &Player,
-    feet: Vec3,
-    yaw: f64,
+    (feet, yaw, roll): (Vec3, f64, f64),
+    spread: f64,
     parts: &[Part],
   ) -> u32 {
     let mut count = 0;
     for (index, region) in PLAYER_SKIN_REGIONS.iter().enumerate() {
       let (aabb, _, pivot, pitch) = parts[index];
-      let to_world = |p: Vec3| place(feet, yaw, 0.0, p, pivot, pitch);
+      let to_world = |p: Vec3| place(feet, yaw, roll, p, pivot, pitch);
       match self.skin.as_ref() {
         Some(_) => {
           count += push_faces(
@@ -832,46 +1176,66 @@ impl EntityModel {
           );
         }
         None => {
-          count +=
-            draw_parts(batch, feet, yaw, 0.0, &parts[index..=index], None);
+          let part = &parts[index..=index];
+          count += draw_parts(batch, feet, yaw, roll, part, None);
         }
       }
     }
-    for (piece, material) in self.worn_armour(player) {
-      let key = SkinKey::Armour(piece, material);
-      let boots = matches!(piece, ArmorPiece::Boots);
-      for &(index, grow) in armour_boxes(piece) {
-        let (aabb, _, pivot, pitch) = parts[index];
-        let to_world = |p: Vec3| place(feet, yaw, 0.0, p, pivot, pitch);
-        // Boots stand from the feet to BOOT_HEIGHT; their growth goes on the
-        // sides, not below the feet (R177).
-        let (min, max) = if boots {
-          let top = aabb.min.y + BOOT_HEIGHT * player_scale(&player.body);
-          (
-            Vec3::new(aabb.min.x, aabb.min.y + grow, aabb.min.z),
-            Vec3::new(aabb.max.x, top - grow, aabb.max.z),
-          )
-        } else {
-          (aabb.min, aabb.max)
-        };
-        let region = PLAYER_SKIN_REGIONS[index];
-        // Boots cover the lowest texel rows of the leg, so they take those
-        // rows and no others (R177).
-        let texels = if boots {
-          boot_texels(region)
-        } else {
-          (region.base, region.size)
-        };
-        count += push_faces(
-          batch,
-          (key, None),
-          (min, max),
-          grow,
-          texels,
-          to_world,
-          light,
-        );
-      }
+    let worn = self.worn_armour(player);
+    // Boots stand from the feet to BOOT_HEIGHT (R177).
+    let scale = player_scale(player);
+    let boots = BOOT_HEIGHT * scale;
+    count += push_armour(
+      (batch, self),
+      &worn,
+      parts,
+      &PLAYER_LAYOUT,
+      (feet, yaw, roll),
+      (1.0, boots),
+      None,
+    );
+    let chest = player.inventory.equipment(EquipmentSlot::Chest);
+    let winged =
+      chest.is_some_and(|s| s.def(self.content).kind == ItemKind::Elytra);
+    if winged {
+      let body = &parts[PART_BODY];
+      let stance = (feet, yaw, roll);
+      count += self.push_wings(batch, stance, (body, scale), spread);
+    }
+    count
+  }
+
+  /// Records both wings on the back of `body`, the trunk of a player model
+  /// of `scale` at the feet, yaw and roll of `stance`, open by `spread`
+  /// (R558). Returns the number of triangles recorded.
+  fn push_wings(
+    &self,
+    batch: &mut FlatBatch,
+    (feet, yaw, roll): (Vec3, f64, f64),
+    (body, scale): (&Part, f64),
+    spread: f64,
+  ) -> u32 {
+    let fine = self.wings.width() / WING_SHEET;
+    let net = (WING_NET.0 * fine, WING_NET.1 * fine);
+    let size = WING_SIZE.map(|s| s * fine);
+    let &(_, _, pivot, pitch) = body;
+    let mut count = 0;
+    for left in [false, true] {
+      // The trunk of a standing player turns about the feet, so its pivot
+      // is also how far it was moved.
+      let to_world = |p: Vec3| {
+        let on_body = wing_point(p, spread, left) * (TEXEL * scale);
+        place(feet, yaw, roll, on_body + pivot, pivot, pitch)
+      };
+      count += push_faces(
+        batch,
+        (SkinKey::Wings, None),
+        wing_box(),
+        0.0,
+        (net, size),
+        to_world,
+        light,
+      );
     }
     count
   }
@@ -881,7 +1245,7 @@ impl EntityModel {
     &self,
     piece: ArmorPiece,
     material: ArmorMaterial,
-  ) -> &Skin {
+  ) -> &PackImage {
     self
       .armour
       .iter()
@@ -890,26 +1254,18 @@ impl EntityModel {
       .expect("every armour piece and material has a texture")
   }
 
+  /// The texels of the armour texture of `piece` in `material` for each
+  /// texel of a player skin (R556).
+  fn armour_scale(&self, piece: ArmorPiece, material: ArmorMaterial) -> u32 {
+    self.armour_skin(piece, material).width() / SKIN_SIDE
+  }
+
   /// The worn armour of `player`, head to feet, as (piece, material).
   fn worn_armour(
     &self,
     player: &Player,
   ) -> Vec<(ArmorPiece, ArmorMaterial)> {
-    [
-      EquipmentSlot::Head,
-      EquipmentSlot::Chest,
-      EquipmentSlot::Legs,
-      EquipmentSlot::Feet,
-    ]
-    .into_iter()
-    .filter_map(|slot| {
-      let stack = player.inventory.equipment(slot)?;
-      match stack.def(self.content).kind {
-        ItemKind::Armor(piece, material) => Some((piece, material)),
-        _ => None,
-      }
-    })
-    .collect()
+    worn_pieces(self.content, |slot| player.inventory.equipment(slot))
   }
 
   /// Records the first-person hand and the selected item in view space.
@@ -1009,6 +1365,23 @@ impl EntityModel {
     light: (f32, f32),
     swing: f64,
   ) {
+    let look = (swing, HELD_TINT);
+    self.push_held_tinted(batch, cam, side, model, light, look);
+  }
+
+  /// As `push_held_model`, with every triangle multiplied by `tint`
+  /// instead of left as it is: the coloured layer of a potion bottle or a
+  /// tipped arrow in the hand (R547). `look` is `(swing, tint)`.
+  pub(crate) fn push_held_tinted(
+    &self,
+    batch: &mut TexturedBatch,
+    cam: &Camera,
+    side: MainHand,
+    model: &ItemModel,
+    light: (f32, f32),
+    look: (f64, [f32; 3]),
+  ) {
+    let (swing, tint) = look;
     let axes = hand_axes(cam, side);
     let field = hand_field(cam);
     for tri in model.triangles() {
@@ -1020,7 +1393,7 @@ impl EntityModel {
         corners,
         block_light: light.0,
         sky_light: light.1,
-        tint: HELD_TINT,
+        tint,
         ..*tri
       });
     }
@@ -1075,9 +1448,13 @@ fn swing_amount(speed: f64) -> f64 {
   (speed / FULL_SWING_SPEED).min(1.0) * SWING_MAX
 }
 
-/// The player's size relative to its standing height (9.1.2).
-fn player_scale(body: &Body) -> f64 {
-  let aabb = body.aabb();
+/// The player's size relative to its standing height (9.1.2). A player that
+/// lies flat keeps its size (R558).
+fn player_scale(player: &Player) -> f64 {
+  if matches!(player.pose, Pose::Gliding | Pose::Swimming) {
+    return 1.0;
+  }
+  let aabb = player.body.aabb();
   (aabb.max.y - aabb.min.y) / PLAYER_HEIGHT
 }
 
@@ -1089,8 +1466,7 @@ fn player_scale(body: &Body) -> f64 {
 /// our own (R11, R21).
 fn mob_parts(
   kind: MobKind,
-  width: f64,
-  height: f64,
+  (height, full): (f64, f64),
   swing: f64,
 ) -> Vec<Part> {
   match kind {
@@ -1099,7 +1475,11 @@ fn mob_parts(
       biped_parts(kind, height, swing, SKELETON_LIMB, false)
     }
     MobKind::Creeper => creeper_parts(height, swing),
-    _ => animal_parts(kind, width, height, swing),
+    MobKind::Vex => vex_parts(height),
+    _ => {
+      let scale = model_scale(kind) * height / full;
+      creature_parts(kind, scale, swing)
+    }
   }
 }
 
@@ -1202,6 +1582,30 @@ fn upright_head(bottom: f64, unit: f64, colour: Rgb) -> Part {
   (aabb, colour, Vec3::ZERO, 0.0)
 }
 
+/// The boxes of a vex `height` blocks tall, in this order: the tail, the
+/// body, and the head (R540). The model is `VEX_UNITS` units tall and
+/// hangs upright in the air with no limbs: the wings and the sword of the
+/// pack's picture are not built, since the picture gives them no net that
+/// fits its sheet (the wing's net would end past the right edge).
+fn vex_parts(height: f64) -> Vec<Part> {
+  let (body_rgb, head_rgb, tail_rgb) = mob_colours(MobKind::Vex);
+  let unit = height / VEX_UNITS;
+  let boxed = |size: (f64, f64, f64), bottom: f64, rgb: Rgb| -> Part {
+    let half = (0.5 * size.0 * unit, 0.5 * size.2 * unit);
+    let aabb = Aabb::new(
+      Vec3::new(-half.0, bottom, -half.1),
+      Vec3::new(half.0, bottom + size.1 * unit, half.1),
+    );
+    (aabb, rgb, Vec3::ZERO, 0.0)
+  };
+  let head = (VEX_HEAD, VEX_HEAD, VEX_HEAD);
+  vec![
+    boxed(VEX_TAIL, 0.0, tail_rgb),
+    boxed(VEX_BODY, VEX_TAIL.1 * unit, body_rgb),
+    boxed(head, (VEX_TAIL.1 + VEX_BODY.1) * unit, head_rgb),
+  ]
+}
+
 /// The place of each box of `kind` in a picture of the upright layout,
 /// in the order `mob_parts` builds the boxes, in layout texels, or None
 /// for a mob that has no layout of its own (R511).
@@ -1221,14 +1625,21 @@ fn mob_regions(kind: MobKind) -> Option<Vec<Region>> {
       let leg = (LEG_ORIGIN, size);
       Some(vec![leg, leg, leg, leg, BODY_REGION, HEAD_REGION])
     }
-    _ => None,
+    // R540: the vex's own sheet, in the order of `vex_parts`.
+    MobKind::Vex => {
+      Some(vec![VEX_TAIL_REGION, VEX_BODY_REGION, VEX_HEAD_REGION])
+    }
+    _ => {
+      let model = creature_boxes(kind)?;
+      Some(model.iter().map(|b| (b.net, b.size)).collect())
+    }
   }
 }
 
 /// The regions of `mob_regions` in the texels of `picture`, or None when
 /// the mob has no layout or the picture does not hold it (R511).
 ///
-/// A picture `SHEET_UNITS` wide holds the layout as it is, and one that
+/// A picture `sheet_units` wide holds the layout as it is, and one that
 /// is a whole number of times as wide holds it that many times larger,
 /// as a pack of a higher resolution does. Any other width, or a picture
 /// too short for a region, gives None, and the picture is then laid over
@@ -1238,11 +1649,12 @@ fn picture_regions(
   picture: &PackImage,
 ) -> Option<Vec<Region>> {
   let regions = mob_regions(kind)?;
+  let units = sheet_units(kind);
   let (width, height) = (picture.width(), picture.height());
-  if width == 0 || !width.is_multiple_of(SHEET_UNITS) {
+  if width == 0 || !width.is_multiple_of(units) {
     return None;
   }
-  let scale = width / SHEET_UNITS;
+  let scale = width / units;
   let scaled: Vec<Region> = regions
     .iter()
     .map(|&((u, v), size)| ((u * scale, v * scale), size.map(|s| s * scale)))
@@ -1255,45 +1667,25 @@ fn picture_regions(
   fits.then_some(scaled)
 }
 
-/// The boxes of a four-legged animal standing on its feet, with its
-/// legs at `swing`: a body, a head at the front, and four legs. The
-/// proportions are our own (R11, R21).
-fn animal_parts(
-  kind: MobKind,
-  width: f64,
-  height: f64,
-  swing: f64,
-) -> Vec<Part> {
-  let (body_rgb, head_rgb, leg_rgb) = mob_colours(kind);
-  let leg_h = 0.4 * height;
-  let leg_w = 0.28 * width;
-  let body_top = leg_h + 0.5 * height;
-  let half_w = 0.5 * width;
-  let half_d = 0.35 * width;
-  let head_side = 0.6 * width.min(height);
-  let head_bottom = body_top - 0.6 * head_side;
-  let mut parts: Vec<Part> = Vec::new();
-  for (x, z, phase) in [
-    (-half_w + 0.5 * leg_w, half_d - 0.5 * leg_w, 1.0),
-    (half_w - 0.5 * leg_w, half_d - 0.5 * leg_w, -1.0),
-    (-half_w + 0.5 * leg_w, -half_d + 0.5 * leg_w, -1.0),
-    (half_w - 0.5 * leg_w, -half_d + 0.5 * leg_w, 1.0),
-  ] {
-    let min = Vec3::new(x - 0.5 * leg_w, 0.0, z - 0.5 * leg_w);
-    let max = Vec3::new(x + 0.5 * leg_w, leg_h, z + 0.5 * leg_w);
-    let pivot = Vec3::new(x, leg_h, z);
-    parts.push((Aabb::new(min, max), leg_rgb, pivot, phase * swing));
-  }
-  let body = Aabb::new(
-    Vec3::new(-half_w, leg_h, -half_d),
-    Vec3::new(half_w, body_top, half_d),
-  );
-  parts.push((body, body_rgb, Vec3::ZERO, 0.0));
-  let head_min = Vec3::new(-0.5 * head_side, head_bottom, half_d);
-  let head_max =
-    Vec3::new(0.5 * head_side, head_bottom + head_side, half_d + head_side);
-  parts.push((Aabb::new(head_min, head_max), head_rgb, Vec3::ZERO, 0.0));
-  parts
+/// The boxes of a friendly creature at `scale` of its grown size, with its
+/// legs at `swing` (R557). Their colours show where the pack has no picture
+/// of it.
+///
+/// # Panics
+///
+/// When the creature has no model in `creature_model.rs`.
+fn creature_parts(kind: MobKind, scale: f64, swing: f64) -> Vec<Part> {
+  let model = creature_boxes(kind)
+    .unwrap_or_else(|| panic!("{kind:?} has no creature model"));
+  let (body_rgb, _, leg_rgb) = mob_colours(kind);
+  model
+    .iter()
+    .zip(pose(&model, scale, swing))
+    .map(|(b, (aabb, pivot, pitch))| {
+      let colour = if b.is_leg() { leg_rgb } else { body_rgb };
+      (aabb, colour, pivot, pitch)
+    })
+    .collect()
 }
 
 /// The body, head, and leg colours of a mob (our own palette, R21).
@@ -1387,6 +1779,13 @@ fn mob_colours(kind: MobKind) -> (Rgb, Rgb, Rgb) {
       Rgb::from_hex(0xE6_D8_AE),
       Rgb::from_hex(0x6E_5A_3C),
     ),
+    // APPROX: a pale blue-grey spirit, a lighter head, and a fainter tail
+    // (R21, R540), read off the pack's picture of the vex.
+    MobKind::Vex => (
+      Rgb::from_hex(0x8D_A3_BD),
+      Rgb::from_hex(0x9D_B3_CC),
+      Rgb::from_hex(0x7B_5A_9E),
+    ),
     // APPROX: a sandy tan coat, a paler head, and brown legs (R21, R445).
     // The pack's camel picture is used when the pack has one.
     MobKind::Camel => (
@@ -1476,6 +1875,29 @@ fn player_parts(
   parts
 }
 
+/// The white picture `white` in `colour`: each channel multiplied by that
+/// of the dye (R557).
+fn dyed(white: &PackImage, colour: DyeColor) -> PackImage {
+  let (w, h) = (white.width(), white.height());
+  let tint = Rgb::from_hex(dye(colour));
+  let texels = (0..w * h)
+    .map(|i| tint_texel(white.texel(i % w, i / w), tint))
+    .collect();
+  PackImage::new(w, h, texels)
+}
+
+/// The built-in texture of `piece` in `material` as a picture (R172).
+fn built_in_armour(
+  piece: ArmorPiece,
+  material: ArmorMaterial,
+) -> PackImage {
+  let skin = armour_skin(piece, material);
+  let texels = (0..SKIN_SIDE * SKIN_SIDE)
+    .map(|i| skin.texel(i % SKIN_SIDE, i / SKIN_SIDE))
+    .collect();
+  PackImage::new(SKIN_SIDE, SKIN_SIDE, texels)
+}
+
 /// The texels of a leg region that boots cover: the lowest `BOOT_HEIGHT`
 /// texel rows of the leg, in the same layout (R177).
 fn boot_texels(leg: SkinRegion) -> ((u32, u32), [u32; 3]) {
@@ -1502,6 +1924,87 @@ fn armour_boxes(piece: ArmorPiece) -> &'static [(usize, f64)] {
       &[(PART_RIGHT_LEG, BOOT_GROW), (PART_LEFT_LEG, BOOT_GROW)]
     }
   }
+}
+
+/// The armour in the four armour slots, head to feet, as (piece,
+/// material), where `stack_in` gives the stack of a slot (R164, R537).
+fn worn_pieces<'a>(
+  content: &Content,
+  stack_in: impl Fn(EquipmentSlot) -> Option<&'a ItemStack>,
+) -> Vec<(ArmorPiece, ArmorMaterial)> {
+  [
+    EquipmentSlot::Head,
+    EquipmentSlot::Chest,
+    EquipmentSlot::Legs,
+    EquipmentSlot::Feet,
+  ]
+  .into_iter()
+  .filter_map(|slot| match stack_in(slot)?.def(content).kind {
+    ItemKind::Armor(piece, material) => Some((piece, material)),
+    _ => None,
+  })
+  .collect()
+}
+
+/// Records worn armour pieces over the boxes `parts` of a model with the
+/// armour's pictures (R164, R172, R177, R537). `layout` gives the box of
+/// each `PART_` index, `stance` the feet, the yaw and the roll, and
+/// `scales` the factor the growth of a piece is multiplied by and the
+/// height of boots in blocks. `overlay` is blended over every texel.
+/// Returns the number of triangles recorded.
+fn push_armour(
+  (batch, models): (&mut FlatBatch, &EntityModel),
+  worn: &[(ArmorPiece, ArmorMaterial)],
+  parts: &[Part],
+  layout: &[usize; 6],
+  stance: (Vec3, f64, f64),
+  scales: (f64, f64),
+  overlay: Overlay,
+) -> u32 {
+  let (feet, yaw, roll) = stance;
+  let (grow_scale, boot_height) = scales;
+  let mut count = 0;
+  for &(piece, material) in worn {
+    let key = SkinKey::Armour(piece, material);
+    let fine = models.armour_scale(piece, material);
+    let boots = matches!(piece, ArmorPiece::Boots);
+    for &(index, grow) in armour_boxes(piece) {
+      let grow = grow * grow_scale;
+      let (aabb, _, pivot, pitch) = parts[layout[index]];
+      let to_world = |p: Vec3| place(feet, yaw, roll, p, pivot, pitch);
+      // Boots stand from the feet to the boot height; their growth goes on
+      // the sides, not below the feet (R177).
+      let (min, max) = if boots {
+        let top = aabb.min.y + boot_height;
+        (
+          Vec3::new(aabb.min.x, aabb.min.y + grow, aabb.min.z),
+          Vec3::new(aabb.max.x, top - grow, aabb.max.z),
+        )
+      } else {
+        (aabb.min, aabb.max)
+      };
+      let region = PLAYER_SKIN_REGIONS[index];
+      // Boots cover the lowest texel rows of the leg, so they take those
+      // rows and no others (R177).
+      let texels = if boots {
+        boot_texels(region)
+      } else {
+        (region.base, region.size)
+      };
+      let ((u, v), size) = texels;
+      let texels = ((u * fine, v * fine), size.map(|s| s * fine));
+      count += push_faces(
+        batch,
+        (key, overlay),
+        (min, max),
+        grow,
+        texels,
+        to_world,
+        light,
+      );
+    }
+  }
+  count
 }
 
 /// The box of a view-space or model-space extent turned about `pivot`.
@@ -1592,6 +2095,14 @@ fn place(
   let right = Vec3::new(-c, 0.0, -s);
   // Model -X is the player's right (R178), so the model's x is negated.
   feet - right * r.x + Vec3::new(0.0, r.y, 0.0) + forward * r.z
+}
+
+/// The feet point from which a model rolled by `roll` radians keeps the
+/// middle of a lying body above `feet` (R559).
+fn leaning_feet(feet: Vec3, yaw: f64, roll: f64) -> Vec3 {
+  let middle = Vec3::new(0.0, LYING_MIDDLE, 0.0);
+  let moved = place(Vec3::ZERO, yaw, roll, middle, Vec3::ZERO, 0.0);
+  feet + middle - moved
 }
 
 /// Records every part of a model placed at `feet`.
@@ -1703,6 +2214,46 @@ fn cube(
     Aabb::new(Vec3::new(-half, -half, -half), Vec3::new(half, half, half));
   let part: Part = (aabb, colour, Vec3::ZERO, 0.0);
   draw_parts(batch, centre, yaw, 0.0, &[part], None)
+}
+
+/// Whether lit TNT with `fuse` ticks left shows its white flash.
+pub(crate) fn tnt_flashes(fuse: i32) -> bool {
+  fuse < TNT_FLASH_BELOW && (fuse / TNT_FLASH_STEP) % 2 == 1
+}
+
+/// The middle of the arrow `entity` at `partial` of the way to the next
+/// tick, and the unit vector it points along.
+///
+/// A flying arrow points along its velocity. A stuck arrow has none, and
+/// its body keeps the direction of its flight (R510). The arrow's point is
+/// the middle of its box. A stuck arrow is drawn back from there, so that
+/// its tip is in the block and its shaft stands out of it.
+pub(crate) fn arrow_pose(entity: &Entity, partial: f32) -> (Vec3, Vec3) {
+  let body = &entity.body;
+  let v = body.velocity;
+  let along = if v.length() > 0.0 {
+    v * (1.0 / v.length())
+  } else {
+    let yaw = f64::from(body.yaw).to_radians();
+    let pitch = f64::from(body.pitch).to_radians();
+    Vec3::new(
+      -yaw.sin() * pitch.cos(),
+      -pitch.sin(),
+      yaw.cos() * pitch.cos(),
+    )
+  };
+  let aabb = body.aabb();
+  let box_half = 0.5 * (aabb.max.y - aabb.min.y);
+  let middle = body.lerp_pos(partial) + Vec3::new(0.0, box_half, 0.0);
+  let stuck = match &entity.kind {
+    EntityKind::Arrow(arrow) => arrow.stuck.is_some(),
+    _ => false,
+  };
+  if stuck {
+    (middle - along * ARROW_STUCK_BACK, along)
+  } else {
+    (middle, along)
+  }
 }
 
 /// The thin shaft of an arrow along its local forward axis.
@@ -1846,7 +2397,11 @@ mod tests {
   use haiku_content::{BlockKind, WoodType};
   use haiku_core::{EntityId, Rng};
   use haiku_mobs::Mob;
-  use haiku_player::GameMode;
+  use haiku_player::{Body, GameMode};
+  use haiku_world::World;
+
+  use crate::texture_atlas::TextureAtlas;
+  use crate::textured_batch::TexturedBatch;
 
   use crate::flat_triangle::FlatTriangle;
 
@@ -2200,6 +2755,56 @@ mod tests {
   }
 
   #[test]
+  fn r558_wings_are_drawn_on_the_back_and_a_glider_lies_flat() {
+    let content = Content::get();
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    let model = EntityModel::new(content);
+    let mut bare = FlatBatch::new();
+    model.draw_player(&mut bare, &player, 0.0, 0.0);
+    let wings = ItemStack::of(ItemKind::Elytra, 1, content);
+    *player.inventory.slot_mut(37) = Some(wings);
+    let mut worn = FlatBatch::new();
+    model.draw_player(&mut worn, &player, 0.0, 0.0);
+    assert_eq!(bare.faces().len(), 0);
+    let faces = worn.faces();
+    assert!(faces.len() >= 8, "{} faces", faces.len());
+    for face in faces {
+      assert_eq!(face.key, SkinKey::Wings);
+      // The player looks along +z, so the back is at low z.
+      assert!(face.corners.iter().all(|c| c.z < 0.0), "{face:?}");
+    }
+    let picture = PackImage::new(64, 32, vec![0xFF_00_80_00; 64 * 32]);
+    let mut model = EntityModel::new(content);
+    model.set_wings(Some(picture));
+    assert_eq!(model.skin_texel(SkinKey::Wings, 40, 10), 0xFF_00_80_00);
+    player.pose = Pose::Swimming;
+    let mut flat = FlatBatch::new();
+    model.draw_player(&mut flat, &player, 0.0, 0.0);
+    let high = flat
+      .expanded(&model)
+      .iter()
+      .flat_map(|t| t.corners)
+      .map(|c| c.y)
+      .fold(f64::MIN, f64::max);
+    assert!(high < 1.0, "a lying player reaches {high} up");
+  }
+
+  #[test]
+  fn r559_a_roll_to_the_left_lowers_the_left_side_about_the_middle() {
+    let feet = Vec3::new(3.0, 70.0, 5.0);
+    let (yaw, roll) = (0.7, -0.5);
+    let stand = leaning_feet(feet, yaw, roll);
+    let at = |x: f64| {
+      let p = Vec3::new(x, LYING_MIDDLE, 0.0);
+      place(stand, yaw, roll, p, Vec3::ZERO, 0.0)
+    };
+    let middle = feet + Vec3::new(0.0, LYING_MIDDLE, 0.0);
+    assert!((at(0.0) - middle).length() < 1e-9, "the middle stays");
+    // Model +X is the player's left (R178).
+    assert!(at(1.0).y < middle.y - 0.4 && at(-1.0).y > middle.y + 0.4);
+  }
+
+  #[test]
   fn a_head_that_looks_down_nods_forward() {
     // A downward look is a positive pitch; the head turns forward, toward
     // +z, for a positive pitch (R175).
@@ -2447,7 +3052,7 @@ mod tests {
   #[test]
   fn r437_a_pig_box_face_has_uvs_inside_its_skin() {
     let def = Content::get().mob(MobKind::Pig);
-    let parts = mob_parts(MobKind::Pig, def.width, def.height, 0.0);
+    let parts = mob_parts(MobKind::Pig, (def.height, def.height), 0.0);
     for (width, height) in [(64, 32), (128, 128)] {
       let picture = solid_image(width, height, 0);
       let density = mob_density(&picture, &parts);
@@ -2480,7 +3085,7 @@ mod tests {
     let picture = solid_image(64, 32, 0);
     for kind in MobKind::ALL {
       let def = Content::get().mob(kind);
-      let parts = mob_parts(kind, def.width, def.height, 0.0);
+      let parts = mob_parts(kind, (def.height, def.height), 0.0);
       let density = mob_density(&picture, &parts);
       for (aabb, _, _, _) in parts {
         let [w, h, d] = mob_texels(aabb, density);
@@ -2623,13 +3228,6 @@ mod tests {
     high - low
   }
 
-  /// The vertical extent, in blocks, of the boxes of `parts`.
-  fn parts_height(parts: &[Part]) -> f64 {
-    let low = parts.iter().map(|p| p.0.min.y).fold(f64::MAX, f64::min);
-    let high = parts.iter().map(|p| p.0.max.y).fold(f64::MIN, f64::max);
-    high - low
-  }
-
   #[test]
   fn r448_a_baby_horse_is_drawn_at_seven_tenths() {
     let model = EntityModel::new(Content::get());
@@ -2648,15 +3246,15 @@ mod tests {
   }
 
   #[test]
-  fn r448_a_grown_horse_is_drawn_at_full_size() {
+  fn r557_a_grown_horse_stands_a_head_above_its_back() {
+    // The old model was the box of the roster, 1.6 blocks high in all.
     let model = EntityModel::new(Content::get());
     let def = Content::get().mob(MobKind::Horse);
-    let parts = mob_parts(MobKind::Horse, def.width, def.height, 0.0);
     let drawn = drawn_height(&model, &mob_entity(MobKind::Horse));
     assert!(
-      (drawn - parts_height(&parts)).abs() < 1e-9,
-      "the grown horse is {drawn} tall, not its full {}",
-      parts_height(&parts)
+      drawn > 1.2 * def.height && drawn < 1.5 * def.height,
+      "the grown horse is {drawn} tall over a box of {}",
+      def.height
     );
   }
 
@@ -2821,11 +3419,13 @@ mod tests {
   fn lag16b_the_keys_name_every_picture_the_models_hold() {
     let mut model = EntityModel::new(Content::get());
     let armour = ArmorPiece::ALL.len() * ArmorMaterial::ALL.len();
-    assert_eq!(model.skin_keys().len(), armour, "armour only at first");
+    // R558: the wings always have a picture, as the armour does.
+    let first = armour + 1;
+    assert_eq!(model.skin_keys().len(), first, "worn things only at first");
     model.set_skin(Some(solid_skin([1, 2, 3])));
     model.set_mob_skin(MobKind::Pig, Some(solid_image(64, 32, 0)));
     let keys = model.skin_keys();
-    assert_eq!(keys.len(), armour + 2);
+    assert_eq!(keys.len(), first + 2);
     assert_eq!(keys[0], SkinKey::Player);
     assert_eq!(keys[keys.len() - 1], SkinKey::Mob(MobKind::Pig));
     assert_eq!(model.skin_size(SkinKey::Mob(MobKind::Pig)), (64, 32));
@@ -2848,7 +3448,7 @@ mod tests {
     for kind in [MobKind::Zombie, MobKind::Skeleton, MobKind::WitherSkeleton]
     {
       let def = Content::get().mob(kind);
-      let parts = mob_parts(kind, def.width, def.height, 0.0);
+      let parts = mob_parts(kind, (def.height, def.height), 0.0);
       assert_eq!(parts.len(), 6, "{kind:?}: two legs, body, head, two arms");
       let (body, head) = (&parts[2], &parts[3]);
       assert!((span_y(head).0 - span_y(body).1).abs() < 1e-9, "{kind:?}");
@@ -2863,11 +3463,51 @@ mod tests {
     }
   }
 
+  /// The highest point `model` records for `entity`.
+  fn top_of(model: &EntityModel, entity: &Entity) -> f64 {
+    let mut batch = FlatBatch::new();
+    model.draw_entity(&mut batch, entity, 0.0);
+    batch
+      .expanded(model)
+      .iter()
+      .flat_map(|tri| tri.corners)
+      .map(|corner| corner.y)
+      .fold(f64::MIN, f64::max)
+  }
+
+  #[test]
+  fn r530_a_creeper_swells_with_its_fuse_and_other_mobs_do_not() {
+    let model = EntityModel::new(Content::get());
+    let content = Content::get();
+    let fuse = 30;
+    let mut creeper = mob_entity(MobKind::Creeper);
+    let rest = top_of(&model, &creeper);
+    let mut tops = Vec::new();
+    for swell in [0, fuse / 2, fuse] {
+      if let EntityKind::Mob(mob) = &mut creeper.kind {
+        mob.swell = swell;
+      }
+      tops.push(top_of(&model, &creeper));
+    }
+    assert!((tops[0] - rest).abs() < 1e-9, "no fuse, no swelling");
+    assert!(tops[1] > tops[0] + 1e-6, "half the fuse swells it");
+    assert!(tops[2] > tops[1] + 1e-6, "the full fuse swells it more");
+    let ratio = tops[2] / rest;
+    assert!((ratio - 1.0 - SWELL_GROWTH).abs() < 1e-6, "ratio {ratio}");
+    let mut zombie = mob_entity(MobKind::Zombie);
+    let calm = top_of(&model, &zombie);
+    if let EntityKind::Mob(mob) = &mut zombie.kind {
+      mob.swell = fuse;
+      assert_eq!(mob.swell_factor(content), 0.0, "a zombie has no fuse");
+    }
+    assert_eq!(top_of(&model, &zombie), calm);
+  }
+
   #[test]
   fn r511_a_skeleton_has_thinner_limbs_than_a_zombie() {
     let width = |kind: MobKind| {
       let def = Content::get().mob(kind);
-      let parts = mob_parts(kind, def.width, def.height, 0.0);
+      let parts = mob_parts(kind, (def.height, def.height), 0.0);
       let leg = parts[0].0;
       (leg.max.x - leg.min.x) / def.height
     };
@@ -2898,7 +3538,7 @@ mod tests {
   #[test]
   fn r511_a_creeper_stands_on_four_legs_with_its_head_on_top() {
     let def = Content::get().mob(MobKind::Creeper);
-    let parts = mob_parts(MobKind::Creeper, def.width, def.height, 0.0);
+    let parts = mob_parts(MobKind::Creeper, (def.height, def.height), 0.0);
     assert_eq!(parts.len(), 6, "four legs, body, head");
     let (body, head) = (&parts[4], &parts[5]);
     assert!((span_y(head).0 - span_y(body).1).abs() < 1e-9);
@@ -2915,8 +3555,8 @@ mod tests {
   #[test]
   fn r511_an_animal_keeps_its_four_legged_body() {
     let def = Content::get().mob(MobKind::Pig);
-    let parts = mob_parts(MobKind::Pig, def.width, def.height, 0.0);
-    assert_eq!(parts.len(), 6, "four legs, body, head");
+    let parts = mob_parts(MobKind::Pig, (def.height, def.height), 0.0);
+    assert_eq!(parts.len(), 7, "four legs, body, head, snout (R557)");
     // The head of an animal is at the front of its body.
     assert!(parts[5].0.min.z > 0.0);
   }
@@ -2938,7 +3578,7 @@ mod tests {
       let regions = picture_regions(kind, &picture)
         .unwrap_or_else(|| panic!("{kind:?} at {width} by {height}"));
       let def = Content::get().mob(kind);
-      let parts = mob_parts(kind, def.width, def.height, 0.0);
+      let parts = mob_parts(kind, (def.height, def.height), 0.0);
       assert_eq!(regions.len(), parts.len(), "{kind:?}");
       let scale = width / 64;
       // The head's net starts at the corner, and its side is 8 units.
@@ -2958,9 +3598,12 @@ mod tests {
       let picture = solid_image(width, height, 0);
       assert_eq!(picture_regions(MobKind::Zombie, &picture), None);
     }
-    // An animal has no layout of its own.
+    // A fox's sheet is 48 units wide, so one of 64 is no sheet of it
+    // (R557).
     let picture = solid_image(64, 32, 0);
-    assert_eq!(picture_regions(MobKind::Pig, &picture), None);
+    assert_eq!(picture_regions(MobKind::Fox, &picture), None);
+    let picture = solid_image(96, 64, 0);
+    assert!(picture_regions(MobKind::Fox, &picture).is_some());
   }
 
   #[test]
@@ -3027,5 +3670,244 @@ mod tests {
     // most of the shaft is above it.
     let hit = 64.0 + 0.25;
     assert!(low < hit && high > hit + 0.3, "{low} to {high}");
+  }
+
+  /// The zombie of `mob_entity`, with `slot` set to `kind` (R537).
+  fn with_gear(
+    mut entity: Entity,
+    gear: &[(EquipmentSlot, ItemKind)],
+  ) -> Entity {
+    let content = Content::get();
+    if let EntityKind::Mob(mob) = &mut entity.kind {
+      mob.clear_equipment();
+      for &(slot, kind) in gear {
+        mob.equip(slot, Some(ItemStack::of(kind, 1, content)), content);
+      }
+    }
+    entity
+  }
+
+  /// The skin faces `model` records for `entity`, by key (R537).
+  fn faces_of(
+    model: &EntityModel,
+    entity: &Entity,
+    key: SkinKey,
+  ) -> Vec<crate::skin_face::SkinFace> {
+    let mut batch = FlatBatch::new();
+    model.draw_entity(&mut batch, entity, 0.0);
+    batch.faces().iter().filter(|f| f.key == key).copied().collect()
+  }
+
+  fn armour(piece: ArmorPiece) -> ItemKind {
+    ItemKind::Armor(piece, ArmorMaterial::Iron)
+  }
+
+  #[test]
+  fn r537_a_creature_with_no_gear_records_no_armour_and_holds_nothing() {
+    let model = EntityModel::new(Content::get());
+    let bare = with_gear(mob_entity(MobKind::Zombie), &[]);
+    let mut batch = FlatBatch::new();
+    model.draw_entity(&mut batch, &bare, 0.0);
+    assert!(batch.faces().is_empty(), "no armour faces");
+    let triangles = batch.triangles().len();
+    assert_eq!(triangles, 6 * 12, "six boxes of twelve triangles");
+    let mut textured = TexturedBatch::new();
+    let mut flat = FlatBatch::new();
+    let atlas = TextureAtlas::build(Content::get());
+    let world = World::new(0, Rng::new(1), Content::get());
+    let held = model.push_mob_held(
+      (&mut textured, &mut flat),
+      &bare,
+      0.0,
+      (&atlas, &world),
+    );
+    assert_eq!(held, 0);
+    assert!(textured.triangles().is_empty() && flat.triangles().is_empty());
+  }
+
+  #[test]
+  fn r537_a_helmet_covers_the_head_of_a_zombie() {
+    let model = EntityModel::new(Content::get());
+    let head = with_gear(
+      mob_entity(MobKind::Zombie),
+      &[(EquipmentSlot::Head, armour(ArmorPiece::Helmet))],
+    );
+    let key = SkinKey::Armour(ArmorPiece::Helmet, ArmorMaterial::Iron);
+    let faces = faces_of(&model, &head, key);
+    assert_eq!(faces.len(), 6, "one box of six faces");
+    // The helmet stands over the head: its lowest corner is the head's
+    // bottom less the growth, and its top is above the zombie's height.
+    let def = Content::get().mob(MobKind::Zombie);
+    let unit = def.height / BIPED_UNITS;
+    let ys: Vec<f64> =
+      faces.iter().flat_map(|f| f.corners.map(|c| c.y)).collect();
+    let low = ys.iter().copied().fold(f64::MAX, f64::min);
+    let high = ys.iter().copied().fold(f64::MIN, f64::max);
+    let grow = ARMOUR_GROW * unit / TEXEL;
+    assert!((low - (24.0 * unit - grow)).abs() < 1e-9, "{low}");
+    assert!((high - (def.height + grow)).abs() < 1e-9, "{high}");
+    // Nothing else of the zombie is covered.
+    for piece in [
+      ArmorPiece::Chestplate,
+      ArmorPiece::Leggings,
+      ArmorPiece::Boots,
+    ] {
+      let other = SkinKey::Armour(piece, ArmorMaterial::Iron);
+      assert!(faces_of(&model, &head, other).is_empty());
+    }
+  }
+
+  #[test]
+  fn r537_every_piece_covers_the_boxes_the_players_does() {
+    let model = EntityModel::new(Content::get());
+    let slots = [
+      (EquipmentSlot::Head, ArmorPiece::Helmet, 6),
+      (EquipmentSlot::Chest, ArmorPiece::Chestplate, 18),
+      (EquipmentSlot::Legs, ArmorPiece::Leggings, 12),
+      (EquipmentSlot::Feet, ArmorPiece::Boots, 12),
+    ];
+    for (slot, piece, faces) in slots {
+      let zombie =
+        with_gear(mob_entity(MobKind::Zombie), &[(slot, armour(piece))]);
+      let key = SkinKey::Armour(piece, ArmorMaterial::Iron);
+      assert_eq!(faces_of(&model, &zombie, key).len(), faces, "{piece:?}");
+    }
+    // The boots stand no higher than four of the creature's texels.
+    let boots = with_gear(
+      mob_entity(MobKind::Zombie),
+      &[(EquipmentSlot::Feet, armour(ArmorPiece::Boots))],
+    );
+    let key = SkinKey::Armour(ArmorPiece::Boots, ArmorMaterial::Iron);
+    let unit = Content::get().mob(MobKind::Zombie).height / BIPED_UNITS;
+    for face in faces_of(&model, &boots, key) {
+      for c in face.corners {
+        assert!(c.y <= 4.0 * unit + 1e-9, "a boot reaches {}", c.y);
+      }
+    }
+  }
+
+  #[test]
+  fn r537_a_skeleton_and_a_wither_skeleton_wear_armour_too() {
+    let model = EntityModel::new(Content::get());
+    for kind in [MobKind::Skeleton, MobKind::WitherSkeleton] {
+      let creature = with_gear(
+        mob_entity(kind),
+        &[(EquipmentSlot::Head, armour(ArmorPiece::Helmet))],
+      );
+      let key = SkinKey::Armour(ArmorPiece::Helmet, ArmorMaterial::Iron);
+      assert_eq!(faces_of(&model, &creature, key).len(), 6, "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn r537_armour_takes_the_hurt_overlay_with_the_body() {
+    let model = EntityModel::new(Content::get());
+    let mut zombie = with_gear(
+      mob_entity(MobKind::Zombie),
+      &[(EquipmentSlot::Head, armour(ArmorPiece::Helmet))],
+    );
+    let key = SkinKey::Armour(ArmorPiece::Helmet, ArmorMaterial::Iron);
+    let calm = faces_of(&model, &zombie, key);
+    assert!(calm.iter().all(|f| f.overlay.is_none()));
+    if let EntityKind::Mob(mob) = &mut zombie.kind {
+      mob.damage_window.hurt_flash = 5;
+    }
+    let hurt = faces_of(&model, &zombie, key);
+    assert!(hurt.iter().all(|f| f.overlay.is_some()));
+  }
+
+  #[test]
+  fn r537_the_main_hand_is_the_right_arm_or_the_left_for_a_left_hander() {
+    let model = EntityModel::new(Content::get());
+    let sword = (
+      EquipmentSlot::Mainhand,
+      ItemKind::Tool(
+        haiku_content::ToolKind::Sword,
+        haiku_content::ToolMaterial::Iron,
+      ),
+    );
+    let mut zombie = with_gear(mob_entity(MobKind::Zombie), &[sword]);
+    let (right, left_flag, _) =
+      model.mob_hand(&zombie, 0.0).expect("the zombie holds a sword");
+    assert!(!left_flag);
+    if let EntityKind::Mob(mob) = &mut zombie.kind {
+      mob.set_left_handed(true);
+    }
+    let (left, left_flag, _) =
+      model.mob_hand(&zombie, 0.0).expect("the zombie holds a sword");
+    assert!(left_flag);
+    // The zombie faces +Z at the origin, so its right is -X.
+    assert!(right.origin().x < -0.1, "{:?}", right.origin());
+    assert!(left.origin().x > 0.1, "{:?}", left.origin());
+    assert!((right.origin().x + left.origin().x).abs() < 1e-9);
+    assert!((right.origin().y - left.origin().y).abs() < 1e-9);
+  }
+
+  #[test]
+  fn r537_a_zombie_holds_its_item_out_ahead_and_a_skeleton_at_its_side() {
+    let model = EntityModel::new(Content::get());
+    let sword = (
+      EquipmentSlot::Mainhand,
+      ItemKind::Tool(
+        haiku_content::ToolKind::Sword,
+        haiku_content::ToolMaterial::Iron,
+      ),
+    );
+    let zombie = with_gear(mob_entity(MobKind::Zombie), &[sword]);
+    let (hand, _, _) = model.mob_hand(&zombie, 0.0).expect("holds");
+    assert!(hand.origin().z > 0.5, "ahead: {:?}", hand.origin());
+    // A skeleton holds its bow with the arm hanging: the hand is low and
+    // close to the body.
+    let skeleton = mob_entity(MobKind::Skeleton);
+    let (hand, _, stack) = model.mob_hand(&skeleton, 0.0).expect("a bow");
+    assert_eq!(stack.def(Content::get()).kind, ItemKind::Bow);
+    assert!(hand.origin().z.abs() < 0.2, "{:?}", hand.origin());
+    assert!(hand.origin().y < 0.9, "{:?}", hand.origin());
+  }
+
+  #[test]
+  fn r537_the_held_item_follows_the_swing_of_the_arm() {
+    let model = EntityModel::new(Content::get());
+    let mut skeleton = mob_entity(MobKind::Skeleton);
+    skeleton.body.velocity = Vec3::new(0.0, 0.0, 0.2);
+    let at = |age: u32, entity: &mut Entity| {
+      entity.age = age;
+      model.mob_hand(entity, 0.0).expect("holds a bow").0.origin()
+    };
+    let rest = at(0, &mut skeleton);
+    let swung = at(3, &mut skeleton);
+    assert!((swung - rest).length() > 0.02, "the hand did not move");
+    // The hand swings about the shoulder: its distance to it is kept.
+    let unit = Content::get().mob(MobKind::Skeleton).height / BIPED_UNITS;
+    let shoulder = |hand: Vec3| {
+      let width = 0.5 * UPRIGHT_BODY.0 * unit + 0.5 * 2.0 * unit;
+      let pivot = Vec3::new(-width, 24.0 * unit - 0.5 * 2.0 * unit, 0.0);
+      (hand - pivot).length()
+    };
+    assert!((shoulder(rest) - shoulder(swung)).abs() < 1e-6);
+  }
+
+  #[test]
+  fn r537_a_held_item_is_recorded_beside_the_creature() {
+    let model = EntityModel::new(Content::get());
+    let atlas = TextureAtlas::build(Content::get());
+    let world = World::new(0, Rng::new(1), Content::get());
+    let skeleton = mob_entity(MobKind::Skeleton);
+    let mut textured = TexturedBatch::new();
+    let mut flat = FlatBatch::new();
+    let n = model.push_mob_held(
+      (&mut textured, &mut flat),
+      &skeleton,
+      0.0,
+      (&atlas, &world),
+    );
+    // No pack, so the bow is the plain bar of twelve triangles.
+    assert_eq!(n, 12);
+    let hand = model.mob_hand(&skeleton, 0.0).expect("a bow").0.origin();
+    for tri in flat.triangles() {
+      for p in tri.corners {
+        assert!((p - hand).length() < 1.0, "{p:?} is far from the hand");
+      }
+    }
   }
 }

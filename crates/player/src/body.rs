@@ -11,7 +11,7 @@
 use crate::body_params::BodyParams;
 use crate::travel_outcome::TravelOutcome;
 use haiku_content::{BlockKind, BlockStateId, FluidKind, StateFlags};
-use haiku_core::{Aabb, BlockPos, Vec3};
+use haiku_core::{Aabb, BlockPos, ChunkPos, Vec3};
 use haiku_world::World;
 
 // --------------------------------------------------------------------------
@@ -100,6 +100,19 @@ const LAVA_HOP_SPEED: f64 = 0.3;
 /// 0.04 is the upward nudge of a rideable float at L1954. Our own
 /// tunable, R469.
 const LAVA_SWIM_UP: f64 = 0.04;
+
+/// Upward velocity that a held jump adds in water each tick, after the
+/// drag and the sinking, while the water stands deeper on the body than
+/// the fluid jump threshold. APPROX: the spec names no swim-up rate
+/// for a swimmer (L1945 to L1954); 0.04 is the upward nudge of a
+/// rideable float at L1954 and the lava swim-up of R469. Our own
+/// tunable, R525.
+const WATER_SWIM_UP: f64 = 0.04;
+
+/// Cells of a water column that `water_depth` follows upward from the
+/// feet. Two cells measure every depth up to one block exactly. Our own
+/// value, R525.
+const DEPTH_SCAN_CELLS: usize = 2;
 
 /// Ticks of burning that lava sets: entering lava sets it here, and the
 /// player's heat rule sets it again on every tick of contact (L1909;
@@ -294,6 +307,12 @@ impl Body {
     self.sneaking = sneaking;
   }
 
+  /// Whether the body sneaks, as `set_movement` last set it (R533: a
+  /// sneaking player places a held block against a pedestal).
+  pub(crate) fn is_sneaking(&self) -> bool {
+    self.sneaking
+  }
+
   /// The feet position `partial` of the way from the last tick to this
   /// one, for drawing. `partial` runs from 0 to 1.
   pub fn lerp_pos(&self, partial: f32) -> Vec3 {
@@ -308,15 +327,17 @@ impl Body {
 
   /// Starts a jump and returns whether one started (Spec 9.6.1).
   ///
-  /// A jump needs ground underfoot and no water or lava around the body.
-  /// The launch is the jump strength times the jump factor of the block
-  /// underfoot (Spec 5.3.1).
+  /// A jump needs ground underfoot, no lava around the body, and no
+  /// water deeper on the body than the fluid jump threshold: in deeper
+  /// water a held jump is the swim-up of `travel` instead (APPROX,
+  /// R525). The launch is the jump strength times the jump factor of
+  /// the block underfoot (Spec 5.3.1).
   ///
   /// # Panics
   ///
   /// When the feet position is not finite.
   pub(crate) fn jump(&mut self, w: &World) -> bool {
-    if !self.on_ground || self.in_water || self.in_lava {
+    if !self.on_ground || self.in_lava || self.deep_in_water(w) {
       return false;
     }
     let (_, _, jump) = ground_factors(w, self.pos);
@@ -436,11 +457,12 @@ impl Body {
   /// Moves the body one tick under `input` and reports what happened.
   ///
   /// `input` holds the intent: `z` forward, `x` to the left (positive is
-  /// left), and `y` up, which flight reads and lava reads as a swim-up
-  /// (R469). Each part runs from -1 to 1, and an input longer than 1 is
-  /// scaled to length 1. `speed` is the walking speed, 0.1 for a player
-  /// times the sprint and sneak factors of Spec 9.6.1, or the flying
-  /// speed in flight. Fluids ignore `speed` (Spec 5.3.2, 5.3.3).
+  /// left), and `y` up, which flight reads, and which lava and deep
+  /// water read as a swim-up (R469, R525). Each part runs from -1 to 1,
+  /// and an input longer than 1 is scaled to length 1. `speed` is the
+  /// walking speed, 0.1 for a player times the sprint and sneak factors
+  /// of Spec 9.6.1, or the flying speed in flight. Fluids ignore `speed`
+  /// (Spec 5.3.2, 5.3.3).
   ///
   /// The move resolves collisions with `World::move_aabb`, climbs ledges
   /// up to the step height on the ground, and updates velocity, fall
@@ -486,8 +508,9 @@ impl Body {
     };
     let gravity = self.params.gravity;
     let mut vel = self.velocity;
+    let swimming = self.swims() && input.z > 0.0;
     if self.in_water {
-      vel = vel + intent(input, self.yaw, WATER_ACCEL, false);
+      vel = vel + self.water_intent(input, swimming);
     } else if self.in_lava {
       vel = vel + intent(input, self.yaw, LAVA_ACCEL, false);
     } else {
@@ -539,22 +562,11 @@ impl Body {
     if sweep.motion.y < 0.0 && !self.in_water {
       self.fall_distance += -sweep.motion.y;
     }
-    let mut landed = None;
-    let mut landed_on = None;
-    if self.on_ground && !was_on_ground {
-      let below = ground_state(w, self.pos);
-      let cancelled =
-        self.in_water || below.is_some_and(|s| cancels_fall(w, s));
-      if !cancelled && self.fall_distance > 0.0 {
-        landed = Some(self.fall_distance);
-      }
-      self.fall_distance = 0.0;
-      let bounce = below.map_or(0.0, |s| bounce_of(w, s));
-      if bounce > 0.0 && motion.y < 0.0 {
-        vel.y = -motion.y * bounce;
-      }
-      landed_on = below;
-    }
+    let (landed, landed_on) = if self.on_ground && !was_on_ground {
+      self.land(w, motion, &mut vel)
+    } else {
+      (None, None)
+    };
     if self.in_water {
       let f1 = if self.sprinting {
         WATER_DRAG_SPRINT
@@ -563,7 +575,17 @@ impl Body {
       };
       vel.x *= f1;
       vel.z *= f1;
-      vel.y = vel.y * FLUID_VERTICAL_DRAG - gravity / WATER_SINK_DIVISOR;
+      if swimming {
+        // A swimmer keeps the depth the look gives: the one drag on
+        // every axis and no sinking (APPROX, R525).
+        vel.y *= f1;
+      } else {
+        vel.y = vel.y * FLUID_VERTICAL_DRAG - gravity / WATER_SINK_DIVISOR;
+      }
+      // A held jump lifts the body to the surface (APPROX, R525).
+      if self.deep_in_water(w) {
+        vel.y += WATER_SWIM_UP * input.y.max(0.0);
+      }
       if self.horizontal_collision {
         if climbing {
           vel.y = CLIMB_SPEED;
@@ -630,6 +652,132 @@ impl Body {
       landed_on: None,
       moved: sweep.motion,
     }
+  }
+
+  /// One tick of a glide at `velocity`: the move collides, and the parts of
+  /// the velocity that met a block are lost. The fall counts as in the air
+  /// (the elytra spec, "Flight physics"; R558).
+  pub(crate) fn glide(
+    &mut self,
+    w: &World,
+    velocity: Vec3,
+  ) -> TravelOutcome {
+    self.prev_pos = self.pos;
+    self.flying = false;
+    let (mut vel, mut motion) = (velocity, velocity);
+    if let Some(k) = stuck_factor(w, self.aabb()) {
+      motion = Vec3::new(vel.x * k.x, vel.y * k.y, vel.z * k.z);
+      vel = Vec3::ZERO;
+    }
+    let sweep = w.move_aabb(self.aabb(), motion, 0.0);
+    self.pos = self.pos + sweep.motion;
+    self.on_ground = sweep.on_ground;
+    self.horizontal_collision = sweep.hit_x || sweep.hit_z;
+    if sweep.hit_x {
+      vel.x = 0.0;
+    }
+    if sweep.hit_y {
+      vel.y = 0.0;
+    }
+    if sweep.hit_z {
+      vel.z = 0.0;
+    }
+    self.fall_distance += (-sweep.motion.y).max(0.0);
+    let (landed, landed_on) = if self.on_ground {
+      self.land(w, motion, &mut vel)
+    } else {
+      (None, None)
+    };
+    self.velocity = vel;
+    TravelOutcome {
+      landed,
+      landed_on,
+      moved: sweep.motion,
+    }
+  }
+
+  /// Whether every chunk that the body is in, or comes to in the next two
+  /// ticks at its speed, is loaded (R558).
+  pub(crate) fn has_land_ahead(&self, w: &World) -> bool {
+    let to = self.pos + self.velocity * 2.0;
+    let half = 0.5 * self.params.width;
+    let chunks = |a: f64, b: f64| {
+      let low = (a.min(b) - half).floor() as i32;
+      let high = (a.max(b) + half).floor() as i32;
+      (low >> 4)..=(high >> 4)
+    };
+    chunks(self.pos.x, to.x).all(|x| {
+      chunks(self.pos.z, to.z)
+        .all(|z| w.chunk(ChunkPos::new(x, z)).is_some())
+    })
+  }
+
+  /// A tick in which the body stays where it is and keeps its velocity
+  /// (R558).
+  pub(crate) fn hang(&mut self) -> TravelOutcome {
+    self.prev_pos = self.pos;
+    self.horizontal_collision = false;
+    TravelOutcome {
+      landed: None,
+      landed_on: None,
+      moved: Vec3::ZERO,
+    }
+  }
+
+  /// Ends a fall on the ground: returns the fall distance that counts, if
+  /// any, and the block below. A block that bounces throws the body back
+  /// with a share of `motion`, into `vel` (Spec 9.5).
+  fn land(
+    &mut self,
+    w: &World,
+    motion: Vec3,
+    vel: &mut Vec3,
+  ) -> (Option<f64>, Option<BlockStateId>) {
+    let below = ground_state(w, self.pos);
+    let cancelled =
+      self.in_water || below.is_some_and(|s| cancels_fall(w, s));
+    let counts = !cancelled && self.fall_distance > 0.0;
+    let landed = counts.then_some(self.fall_distance);
+    self.fall_distance = 0.0;
+    let bounce = below.map_or(0.0, |s| bounce_of(w, s));
+    if bounce > 0.0 && motion.y < 0.0 {
+      vel.y = -motion.y * bounce;
+    }
+    (landed, below)
+  }
+
+  /// Whether the feet are at a ladder, vine or other climbable block.
+  pub(crate) fn on_climbable(&self, w: &World) -> bool {
+    climbable_at(w, BlockPos::containing(self.pos))
+  }
+
+  /// Whether the body swims: it sprints in water with the eyes under
+  /// the surface, which is the swim pose of the player (L1952, L4053).
+  fn swims(&self) -> bool {
+    self.sprinting && self.in_water && self.eyes_in_water
+  }
+
+  /// Whether water stands deeper on the body than the fluid jump
+  /// threshold, measured from the feet to the surface (L1954).
+  fn deep_in_water(&self, w: &World) -> bool {
+    self.in_water && water_depth(w, self.pos) > FLUID_JUMP_THRESHOLD
+  }
+
+  /// The velocity the input adds in water (L1948).
+  ///
+  /// A `swimming` body moves forward along its look, so a look upward
+  /// swims upward and a look downward dives (the owner, 2026-12-04;
+  /// APPROX: the spec gives the swim pose at L1952 but no direction
+  /// rule). The strafe part, and the whole input of a body that does
+  /// not swim, stay level.
+  fn water_intent(&self, input: Vec3, swimming: bool) -> Vec3 {
+    if !swimming {
+      return intent(input, self.yaw, WATER_ACCEL, false);
+    }
+    let strafe = Vec3::new(input.x, 0.0, 0.0);
+    let look = Vec3::from_angles(self.yaw, self.pitch);
+    intent(strafe, self.yaw, WATER_ACCEL, false)
+      + look * (input.z.min(1.0) * WATER_ACCEL)
   }
 
   /// Whether the body, raised by one step, has room to climb onto the
@@ -817,6 +965,30 @@ fn lava_depth(w: &World, feet: Vec3) -> f64 {
     .map_or(0.0, |f| f64::from(f.height()))
 }
 
+/// The depth of water over `feet`: the height from the feet to the top
+/// of the water column they stand in, 0 when the feet are not in water.
+///
+/// The column is followed up through `DEPTH_SCAN_CELLS` cells, so a
+/// deeper column reads as at least one block, which is all the fluid
+/// jump threshold asks.
+fn water_depth(w: &World, feet: Vec3) -> f64 {
+  let mut cell = BlockPos::containing(feet);
+  let mut top = None;
+  for _ in 0..DEPTH_SCAN_CELLS {
+    let Some(f) = w.fluid(cell).filter(|f| f.kind == FluidKind::Water)
+    else {
+      break;
+    };
+    let height = f64::from(f.height());
+    top = Some(f64::from(cell.y) + height);
+    if height < 1.0 {
+      break;
+    }
+    cell = cell.add(0, 1, 0);
+  }
+  top.map_or(0.0, |surface| (surface - feet.y).max(0.0))
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -825,7 +997,7 @@ fn lava_depth(w: &World, feet: Vec3) -> f64 {
 mod tests {
   use super::*;
   use haiku_content::{Content, RockKind};
-  use haiku_core::{ChunkPos, DimensionHeights, Rng};
+  use haiku_core::{DimensionHeights, Rng};
   use haiku_world::{Chunk, SetBlockFlags};
 
   /// Tolerance for comparisons of simulated values. Our own value,
@@ -1009,6 +1181,123 @@ mod tests {
     b.velocity = Vec3::new(0.5, 0.0, 0.0);
     b.travel(&w, Vec3::ZERO, 0.1, false);
     assert!((b.velocity.x - 0.4).abs() < EPS, "vx {}", b.velocity.x);
+  }
+
+  /// Runs `ticks` ticks of `input` on `b`, with the fluid update of
+  /// the owner before each move (R525).
+  fn r525_run(b: &mut Body, w: &World, input: Vec3, ticks: usize) {
+    for _ in 0..ticks {
+      b.update_fluids(w);
+      b.travel(w, input, 0.1, false);
+    }
+  }
+
+  /// A stone world with water over the whole chunk from y 1 to `top`
+  /// (R525).
+  fn r525_sea(top: i32) -> World {
+    let mut w = stone_world();
+    for x in 0..16 {
+      for z in 0..16 {
+        for y in 1..=top {
+          put(&mut w, x, y, z, BlockKind::Water);
+        }
+      }
+    }
+    w
+  }
+
+  #[test]
+  fn r525_a_held_jump_rises_from_the_sea_floor_to_the_surface() {
+    // The owner, 2026-12-04: "holding SPACE should bring you upwards".
+    // Six cells of water over the floor: the surface is at y 7.
+    let w = r525_sea(6);
+    let mut b = player_at(8.5, 8.5);
+    r525_run(&mut b, &w, Vec3::ZERO, 5);
+    assert!(b.on_ground && b.in_water, "the body rests on the sea floor");
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    r525_run(&mut b, &w, up, 200);
+    // The body floats: the feet stay near the fluid jump threshold
+    // under the surface, and the eyes are in the air.
+    let under = 7.0 - b.pos.y;
+    assert!(under > 0.0 && under < 0.6, "feet {under} under the surface");
+    assert!(b.in_water && !b.eyes_in_water);
+    // Letting go sinks the body again.
+    r525_run(&mut b, &w, Vec3::ZERO, 400);
+    assert!(b.on_ground, "the body sank back to the floor");
+  }
+
+  #[test]
+  fn r525_the_swim_up_holds_about_three_blocks_a_second() {
+    // 0.8 v + 0.035 settles at 0.175 blocks per tick (APPROX, R525).
+    let w = r525_sea(40);
+    let mut b = player_at(8.5, 8.5);
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    r525_run(&mut b, &w, up, 60);
+    assert!((b.velocity.y - 0.175).abs() < 1e-3, "vy {}", b.velocity.y);
+  }
+
+  #[test]
+  fn r525_a_swimmer_follows_the_look_up_and_down() {
+    // The owner, 2026-12-04: "swimming whilst aiming upwards should
+    // move you upwards". Pitch -90 looks straight up.
+    let w = r525_sea(40);
+    let swim = |pitch: f32| {
+      let mut b = Body::new(Vec3::new(8.5, 20.0, 8.5), BodyParams::player());
+      b.set_movement(true, false);
+      b.pitch = pitch;
+      r525_run(&mut b, &w, Vec3::new(0.0, 0.0, 1.0), 40);
+      b.pos - Vec3::new(8.5, 20.0, 8.5)
+    };
+    let up = swim(-60.0);
+    let level = swim(0.0);
+    let down = swim(60.0);
+    assert!(up.y > 3.0, "a look upward rose {}", up.y);
+    assert!(level.y.abs() < 1e-6, "a level look kept its depth");
+    assert!(down.y < -3.0, "a look downward dived {}", down.y);
+    assert!(level.z > up.z && up.z > 1.0, "the swim still goes forward");
+    let straight = swim(-90.0);
+    assert!(straight.y > 5.0 && straight.z.abs() < 1e-6);
+  }
+
+  #[test]
+  fn r525_a_body_that_does_not_sprint_moves_level_in_water() {
+    // Only the swim pose follows the look (L1952): a walker sinks at
+    // the same rate whatever the pitch.
+    let w = r525_sea(40);
+    let walk = |pitch: f32| {
+      let mut b = Body::new(Vec3::new(8.5, 20.0, 8.5), BodyParams::player());
+      b.pitch = pitch;
+      r525_run(&mut b, &w, Vec3::new(0.0, 0.0, 1.0), 20);
+      b.pos
+    };
+    assert!(near(walk(-60.0), walk(0.0)));
+    assert!(walk(0.0).y < 20.0, "the walker sinks");
+  }
+
+  #[test]
+  fn r525_shallow_water_still_allows_a_jump() {
+    // Water at or under the fluid jump threshold (0.4) does not turn a
+    // jump into a swim-up: level 6 of flowing water is 2/9 deep.
+    let mut w = stone_world();
+    let blocks = &Content::get().blocks;
+    let thin = blocks.with_value(
+      blocks.default_state(BlockKind::Water),
+      haiku_content::PropertyKey::Level,
+      6,
+    );
+    w.set_block(BlockPos::new(8, 1, 8), thin, SetBlockFlags::RAW)
+      .expect("the test chunk is loaded");
+    let mut b = player_at(8.5, 8.5);
+    r525_run(&mut b, &w, Vec3::ZERO, 5);
+    assert!(b.on_ground && b.in_water, "the body stands in the trickle");
+    assert!(b.jump(&w), "a jump starts in shallow water");
+    // A full cell of water refuses the jump: the held jump swims.
+    let mut deep = stone_world();
+    fill_pool(&mut deep, BlockKind::Water);
+    let mut b = player_at(8.5, 8.5);
+    r525_run(&mut b, &deep, Vec3::ZERO, 5);
+    assert!(b.on_ground && b.in_water);
+    assert!(!b.jump(&deep), "deep water has no ground jump");
   }
 
   #[test]

@@ -13,8 +13,10 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::ThrownKind;
+use haiku_core::BlockPos;
 use haiku_player::BodyParams;
 
+use crate::eye_flight::EyeFlight;
 use crate::projectile::Ballistics;
 
 // --------------------------------------------------------------------------
@@ -57,10 +59,13 @@ const CHARGE_DRAG: f64 = 1.0;
 // --------------------------------------------------------------------------
 
 /// A thrown item in flight, with the kind of item it is (L2610; R367).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Thrown {
   /// The item the projectile was thrown from.
   pub kind: ThrownKind,
+  /// The flight of a thrown eye of ender (design 6.5, R536). `Some`
+  /// exactly when `kind` is `ThrownKind::EyeOfEnder`.
+  pub eye: Option<EyeFlight>,
 }
 
 // --------------------------------------------------------------------------
@@ -77,6 +82,8 @@ pub(crate) fn rules_of(kind: ThrownKind) -> Ballistics {
     ThrownKind::FireCharge => (NO_GRAVITY, CHARGE_DRAG),
     ThrownKind::WindCharge => (NO_GRAVITY, CHARGE_DRAG),
     ThrownKind::ExperienceBottle => (BOTTLE_GRAVITY, SHELL_DRAG),
+    // The eye's flight is its own (eye_flight.rs); these are unused.
+    ThrownKind::EyeOfEnder => (NO_GRAVITY, CHARGE_DRAG),
   };
   Ballistics {
     gravity,
@@ -91,8 +98,35 @@ pub(crate) fn rules_of(kind: ThrownKind) -> Ballistics {
 
 impl Thrown {
   /// A thrown item of `kind` that has just been thrown.
+  ///
+  /// # Panics
+  ///
+  /// When `kind` is the eye of ender, which needs a door to drift toward:
+  /// use `Thrown::eye_toward`.
   pub fn new(kind: ThrownKind) -> Thrown {
-    Thrown { kind }
+    assert!(
+      kind != ThrownKind::EyeOfEnder,
+      "a thrown eye needs a door: use Thrown::eye_toward (R536)"
+    );
+    Thrown { kind, eye: None }
+  }
+
+  /// A thrown eye of ender that has just left the hand, drifting toward
+  /// `door` (design 6.5, R536).
+  pub fn eye_toward(door: BlockPos) -> Thrown {
+    Thrown {
+      kind: ThrownKind::EyeOfEnder,
+      eye: Some(EyeFlight::toward(door)),
+    }
+  }
+
+  /// A thrown eye of ender that comes back from a save with its flight
+  /// (R536).
+  pub fn eye_resumed(flight: EyeFlight) -> Thrown {
+    Thrown {
+      kind: ThrownKind::EyeOfEnder,
+      eye: Some(flight),
+    }
   }
 
   /// The flight rules of this item (R367).
@@ -144,6 +178,24 @@ mod tests {
       assert!(!rules.pickup_style, "{kind:?}");
       assert_eq!(rules.stuck_life, 0, "{kind:?}");
     }
+  }
+
+  #[test]
+  fn r536_only_the_eye_carries_a_flight() {
+    for kind in ThrownKind::ALL {
+      if kind != ThrownKind::EyeOfEnder {
+        assert_eq!(Thrown::new(kind).eye, None, "{kind:?}");
+      }
+    }
+    let eye = Thrown::eye_toward(BlockPos::new(1, 2, 3));
+    assert_eq!(eye.kind, ThrownKind::EyeOfEnder);
+    assert!(eye.eye.is_some());
+  }
+
+  #[test]
+  #[should_panic(expected = "needs a door")]
+  fn r536_an_eye_without_a_door_is_refused() {
+    let _ = Thrown::new(ThrownKind::EyeOfEnder);
   }
 
   #[test]

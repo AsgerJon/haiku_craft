@@ -7,8 +7,8 @@
 //! `MobKind`s (`ItemUse::SpawnEgg`), the Villager egg of R430, the Wolf,
 //! Cat, and Horse eggs of R433, the Rabbit egg of R440, the Fox egg of
 //! R441, the Armadillo egg of R442, the Llama egg of R444, and the Camel
-//! egg of R445 included; TotemOfUndying (stack 1, Uncommon); and Saddle
-//! (stack 1, R433).
+//! egg of R445 included; TotemOfUndying (stack 1, Uncommon); Saddle
+//! (stack 1, R433); and the Ender Compass (stack 1, R528).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -17,7 +17,7 @@
 // --------------------------------------------------------------------------
 
 use crate::items::item_row::ItemRow;
-use crate::{FluidKind, ItemKind, ItemUse, MobKind, Rarity};
+use crate::{FluidKind, HeadKind, ItemKind, ItemUse, MobKind, Rarity};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -158,6 +158,18 @@ pub(crate) const UTILITY: &[ItemRow] = &[
     max_stack: 1,
     ..ItemRow::BASE
   },
+  // [S4][S6.4] Ender Compass (R528): the item of the stronghold ritual.
+  // Stack 1, as the Saddle. APPROX: no rarity rank (the spec gives none).
+  // It has no recipe and no use yet: the ritual that makes it and the needle
+  // that points to a Gatehouse door are later work. Its picture is the
+  // pack's `compass_00.png`, through ITEM_FILE_ALIASES (texture_pack.rs).
+  ItemRow {
+    kind: ItemKind::EnderCompass,
+    name: "ender_compass",
+    display_name: "Ender Compass",
+    max_stack: 1,
+    ..ItemRow::BASE
+  },
   // [L2774][L3462] Wolf Spawn Egg (R433). The Faithful pack has
   // item/wolf_spawn_egg.png (checked with ls).
   ItemRow {
@@ -238,6 +250,45 @@ pub(crate) const UTILITY: &[ItemRow] = &[
     name: "wither_skeleton_spawn_egg",
     display_name: "Wither Skeleton Spawn Egg",
     use_kind: ItemUse::SpawnEgg(MobKind::WitherSkeleton),
+    ..ItemRow::BASE
+  },
+  // Four-creatures spec 3.2, 6.5, 7.6, 8.5 (R530): the four heads. Each
+  // is worn in the head slot (`ItemDef::worn_piece`) and gives no armour.
+  // APPROX: the spec names no stack size and no rarity, so each stacks to
+  // 64 and ranks Common. The pack has no head sprite (its item folder
+  // holds no skull or head picture for a creature), so each item shows
+  // the fallback picture, and placing a head as a block is not built.
+  ItemRow {
+    kind: ItemKind::Head(HeadKind::Zombie),
+    name: "zombie_head",
+    display_name: "Zombie Head",
+    ..ItemRow::BASE
+  },
+  ItemRow {
+    kind: ItemKind::Head(HeadKind::Skeleton),
+    name: "skeleton_skull",
+    display_name: "Skeleton Skull",
+    ..ItemRow::BASE
+  },
+  ItemRow {
+    kind: ItemKind::Head(HeadKind::Creeper),
+    name: "creeper_head",
+    display_name: "Creeper Head",
+    ..ItemRow::BASE
+  },
+  ItemRow {
+    kind: ItemKind::Head(HeadKind::WitherSkeleton),
+    name: "wither_skeleton_skull",
+    display_name: "Wither Skeleton Skull",
+    ..ItemRow::BASE
+  },
+  // [L3462] Vex Spawn Egg (R540), the last egg. The Faithful pack has
+  // item/vex_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Vex),
+    name: "vex_spawn_egg",
+    display_name: "Vex Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Vex),
     ..ItemRow::BASE
   },
 ];

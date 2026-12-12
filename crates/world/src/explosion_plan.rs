@@ -88,6 +88,9 @@ pub(crate) fn plan(w: &mut World, e: Explosion) -> ExplosionPlan {
       cast(w, &e, dir, &mut hit);
     }
   }
+  // R531: a portal framed by Warded Obsidian cannot be put out (design
+  // 13.3), though its portal blocks have blast resistance 0.
+  hit.retain(|&cell| !crate::nether_portal::is_warded_portal(w, cell));
   let mut blocks: Vec<BlockPos> = hit.into_iter().collect();
   blocks.sort_by_key(|b| (b.x, b.y, b.z));
   ExplosionPlan {
@@ -169,6 +172,67 @@ mod tests {
     let far = BlockPos::new(8, SURFACE, 0);
     assert!(!p.blocks.contains(&far));
     assert!(p.blocks.iter().all(|b| b.y > -64));
+  }
+
+  #[test]
+  fn r528_the_unbreakable_stronghold_blocks_survive_a_blast_as_bedrock() {
+    use crate::world::tests::put_kind;
+    use haiku_content::BlockKind;
+    let fixed: Vec<BlockKind> = BlockKind::STRONGHOLD
+      .into_iter()
+      .filter(|k| k.is_stronghold_unbreakable())
+      .collect();
+    for block in fixed {
+      let mut w = flat_world();
+      let beside = BlockPos::new(1, SURFACE + 1, 0);
+      put_kind(&mut w, beside, block);
+      let stone = BlockKind::Rock(haiku_content::RockKind::Stone);
+      let control = BlockPos::new(-1, SURFACE + 1, 0);
+      put_kind(&mut w, control, stone);
+      let p = w.plan_explosion(blast(4.0, ExplosionInteraction::Destroy));
+      assert!(p.blocks.contains(&control), "{block:?}: stone is hit");
+      assert!(!p.blocks.contains(&beside), "{block:?} resists the blast");
+    }
+  }
+
+  #[test]
+  fn r531_a_blast_leaves_a_warded_portal_and_clears_an_ordinary_one() {
+    use crate::world::tests::put_kind;
+    use haiku_content::BlockKind;
+    for (frame, stands) in [
+      (BlockKind::WardedObsidian, true),
+      (BlockKind::Obsidian, false),
+    ] {
+      let mut w = flat_world();
+      let portal = w.state_of(BlockKind::NetherPortal);
+      let centre = BlockPos::new(1, SURFACE + 3, 0);
+      // The frame first, then the opening, as generation writes it.
+      for dx in -2_i32..=2 {
+        for dy in -2_i32..=2 {
+          if dx.abs() == 2 || dy.abs() == 2 {
+            put_kind(&mut w, centre.add(dx, dy, 0), frame);
+          }
+        }
+      }
+      for dx in -1..=1 {
+        for dy in -1..=1 {
+          w.put_quiet(centre.add(dx, dy, 0), portal);
+        }
+      }
+      let aim = centre.add(0, 0, 3);
+      let mut e = blast(4.0, ExplosionInteraction::Destroy);
+      e.center = Vec3::new(
+        f64::from(aim.x) + 0.5,
+        f64::from(aim.y) + 0.5,
+        f64::from(aim.z) + 0.5,
+      );
+      let p = w.plan_explosion(e);
+      assert_eq!(
+        !p.blocks.contains(&centre),
+        stands,
+        "{frame:?} frame: the middle portal block"
+      );
+    }
   }
 
   #[test]

@@ -92,6 +92,10 @@ impl DebugOverlay {
     let biome = world.biome(block).map(|b| b.name());
     left.push(format!("Biome {}", describe(biome)));
     left.push(format!("Dimension {}", session.dimension().display_name()));
+    // R533: the reading of a held Ender Compass, until the needle is drawn.
+    if let Some(line) = session.compass_line() {
+      left.push(line);
+    }
     left.push(format!(
       "Light block {} sky {}",
       describe(world.block_light(block)),

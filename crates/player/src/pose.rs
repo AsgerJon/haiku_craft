@@ -31,8 +31,8 @@ const DYING: (f64, f64, f64) = (0.2, 0.2, 0.2);
 
 /// The pose of a body, which sets its box (Spec 9.1.2).
 ///
-/// The spec's gliding and riptide boxes equal the swimming box, and
-/// neither is a pose here: no v1 item uses them (section 1).
+/// The spec's riptide box equals the swimming box, and it is no pose here:
+/// no v1 item uses it (section 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pose {
   /// Upright, the normal pose.
@@ -45,6 +45,8 @@ pub enum Pose {
   Sleeping,
   /// Dying, over the 20 ticks before the body is removed (Spec 9.1.3).
   Dying,
+  /// Flat in the air on wings, as large as a swimmer (L3934; R558).
+  Gliding,
 }
 
 // --------------------------------------------------------------------------
@@ -57,7 +59,7 @@ impl Pose {
     match self {
       Pose::Standing => STANDING,
       Pose::Sneaking => SNEAKING,
-      Pose::Swimming => SWIMMING,
+      Pose::Swimming | Pose::Gliding => SWIMMING,
       Pose::Sleeping => SLEEPING,
       Pose::Dying => DYING,
     }

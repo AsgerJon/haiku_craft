@@ -51,6 +51,23 @@ pub(crate) const FUELS: &[FuelRow] = &[
     item: IngredientRow::Tag(ItemTag::Coals),
     ticks: 1600,
   },
+  // [L2912] Boats and rafts burn 1200 ticks (R554).
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Boat(WoodType::Oak),
+      ItemKind::Boat(WoodType::Spruce),
+      ItemKind::Boat(WoodType::Birch),
+      ItemKind::Boat(WoodType::Jungle),
+      ItemKind::Boat(WoodType::Acacia),
+      ItemKind::Boat(WoodType::Cherry),
+      ItemKind::Boat(WoodType::DarkOak),
+      ItemKind::Boat(WoodType::PaleOak),
+      ItemKind::Boat(WoodType::Mangrove),
+      ItemKind::Boat(WoodType::Poplar),
+      ItemKind::Boat(WoodType::Bamboo),
+    ]),
+    ticks: 1200,
+  },
   // [L2914] Wooden sword, shovel, pickaxe, axe, and hoe burn 200 ticks.
   // The spear has no variant. Signs follow below (R374).
   FuelRow {

@@ -20,6 +20,7 @@ pub(crate) mod signs;
 pub(crate) mod soil_sand_snow_ice;
 pub(crate) mod stairs_slabs_walls;
 pub(crate) mod stone_and_rock;
+pub(crate) mod stronghold;
 pub(crate) mod technical_and_fluids;
 pub(crate) mod tool_conversions;
 pub(crate) mod wood_families;

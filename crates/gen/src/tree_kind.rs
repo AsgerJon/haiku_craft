@@ -13,6 +13,8 @@ use haiku_content::{
 use haiku_core::{Axis, BlockPos, Direction, Rng, CHUNK_WIDTH};
 use haiku_world::{ChunkRegion, HeightmapKind};
 
+use crate::cell_box::CellBox;
+use crate::keep_out::KeepOut;
 use crate::tree_target::TreeTarget;
 
 // --------------------------------------------------------------------------
@@ -445,7 +447,8 @@ impl TreeKind {
 /// Plants trees in one chunk from the biome of its centre (2.10.2).
 ///
 /// Each attempt picks a random column of the chunk and plants on its
-/// motion-blocking top (2.10.1). Returns the number of trees placed.
+/// motion-blocking top (2.10.1). Returns the number of trees placed. A
+/// tree with a log or leaf in a column of `keep` is not placed (R531).
 ///
 /// # Panics
 ///
@@ -454,6 +457,7 @@ impl TreeKind {
 pub(crate) fn decorate_trees(
   region: &mut ChunkRegion,
   rng: &mut Rng,
+  keep: &[CellBox],
 ) -> u32 {
   let origin = region.center();
   let x0 = origin.min_block_x();
@@ -469,7 +473,8 @@ pub(crate) fn decorate_trees(
     let z = z0 + rng.range_i32(0, CHUNK_WIDTH - 1);
     let y = region.height(HeightmapKind::MotionBlocking, x, z);
     let kind = pick_weighted(species(biome), rng);
-    if kind.place(region, c, BlockPos::new(x, y, z), None, rng) {
+    let mut target = KeepOut::new(region, keep);
+    if kind.place(&mut target, c, BlockPos::new(x, y, z), None, rng) {
       placed += 1;
     }
   }

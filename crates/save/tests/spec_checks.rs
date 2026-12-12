@@ -104,9 +104,11 @@ fn sample_level(name: &str) -> LevelData {
     commands_allowed: false,
     rules: GameRules::new(),
     last_played_ms: 0,
+    created_ms: None,
     version_history: Vec::new(),
     dimension: haiku_core::DimensionId::Overworld,
     portals: Vec::new(),
+    strongholds: haiku_save::StrongholdRecord::new(),
   }
 }
 

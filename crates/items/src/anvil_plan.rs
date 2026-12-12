@@ -108,6 +108,17 @@ pub fn plan_anvil(
     name.chars().count() <= ITEM_NAME_CHARS,
     "an anvil name holds at most {ITEM_NAME_CHARS} characters (L5526)"
   );
+  // R535 (design 10.4): issued armour cannot be repaired, combined,
+  // renamed or enchanted. The anvil answers that the work is too
+  // expensive, whichever slot holds the piece.
+  if left.is_issued_armour(c) || right.is_some_and(|r| r.is_issued_armour(c))
+  {
+    return Some(AnvilPlan {
+      cost: TOO_EXPENSIVE,
+      result: None,
+      right_used: 0,
+    });
+  }
   let def = left.def(c);
   let damageable = def.max_damage > 0;
   let takes = left.takes_enchants(c) || def.kind == ItemKind::EnchantedBook;
@@ -186,7 +197,8 @@ pub fn plan_anvil(
 }
 
 /// Whether `material` repairs an item of `kind` at an anvil (Spec 6.2.1
-/// table, L2403; the armour table, L2561; 7.7.1, L2991). Spear, horse
+/// table, L2403; the armour table, L2561; Elytra, L2587; 7.7.1, L2991).
+/// Spear, horse
 /// armour, nautilus armour, mace, and the other repairable items are not
 /// in the catalog, so they are gaps (R401).
 fn repair_matches(kind: ItemKind, material: ItemKind, c: &Content) -> bool {
@@ -225,6 +237,7 @@ fn repair_matches(kind: ItemKind, material: ItemKind, c: &Content) -> bool {
     ItemKind::Armor(_, ArmorMaterial::TurtleShell) => {
       material == ItemKind::TurtleScute
     }
+    ItemKind::Elytra => material == ItemKind::PhantomMembrane,
     _ => false,
   }
 }
@@ -508,5 +521,46 @@ mod tests {
     let c = content();
     let stick = ItemStack::of(ItemKind::Stick, 1, c);
     assert_eq!(plan_anvil(&stick, None, "Name", c), None);
+  }
+
+  fn diamond_helmet(c: &Content) -> ItemStack {
+    use haiku_content::{ArmorMaterial, ArmorPiece};
+    let kind = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Diamond);
+    ItemStack::of(kind, 1, c)
+  }
+
+  #[test]
+  fn r535_issued_armour_is_too_expensive_for_every_operation() {
+    let c = content();
+    let worn = damaged(diamond_helmet(c).with_issued(), 100);
+    let ingot = ItemStack::of(ItemKind::Diamond, 4, c);
+    let twin = worn.clone();
+    let book = ItemStack::of(ItemKind::EnchantedBook, 1, c).with_enchants(
+      vec![(Enchantment::Protection, 4)],
+      c,
+    );
+    let cases = [
+      (worn.clone(), Some(ingot), ""),
+      (worn.clone(), Some(twin), ""),
+      (worn.clone(), Some(book.clone()), ""),
+      (worn.clone(), None, "Renamed"),
+      (diamond_helmet(c), Some(worn.clone()), ""),
+    ];
+    for (left, right, name) in cases {
+      let plan = plan_anvil(&left, right.as_ref(), name, c)
+        .expect("the anvil answers");
+      assert_eq!(plan.cost(), TOO_EXPENSIVE);
+      assert!(plan.result().is_none());
+      assert_eq!(plan.right_used(), 0);
+    }
+    // A free piece is worked as before, and an issued tool is too.
+    let free = damaged(diamond_helmet(c), 100);
+    let ingot = ItemStack::of(ItemKind::Diamond, 1, c);
+    let plan = plan_anvil(&free, Some(&ingot), "", c).expect("planned");
+    assert!(plan.result().is_some());
+    let sword = damaged(iron_sword(c).with_issued(), 100);
+    let iron = ItemStack::of(ItemKind::IronIngot, 1, c);
+    let plan = plan_anvil(&sword, Some(&iron), "", c).expect("planned");
+    assert!(plan.result().expect("a tool is repaired").issued);
   }
 }

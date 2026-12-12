@@ -43,6 +43,10 @@ pub struct SectionMesh {
   /// The signs of the section, whose text is drawn on their front faces
   /// apart from the mesh (R439). Empty until `with_signs` sets them.
   signs: Vec<BlockPos>,
+  /// The pedestals and keystone pedestals of the section, whose items are
+  /// drawn apart from the mesh (R537). Empty until `with_pedestals` sets
+  /// them.
+  pedestals: Vec<BlockPos>,
 }
 
 // --------------------------------------------------------------------------
@@ -84,12 +88,19 @@ impl SectionMesh {
       translucent,
       chests,
       signs: Vec::new(),
+      pedestals: Vec::new(),
     }
   }
 
   /// Sets the signs of this mesh, by block position (R439).
   pub fn with_signs(mut self, signs: Vec<BlockPos>) -> SectionMesh {
     self.signs = signs;
+    self
+  }
+
+  /// Sets the pedestals of this mesh, by block position (R537).
+  pub fn with_pedestals(mut self, pedestals: Vec<BlockPos>) -> SectionMesh {
+    self.pedestals = pedestals;
     self
   }
 
@@ -107,6 +118,11 @@ impl SectionMesh {
   /// The signs in this section, by block position (R439).
   pub fn signs(&self) -> &[BlockPos] {
     &self.signs
+  }
+
+  /// The pedestals in this section, by block position (R537).
+  pub fn pedestals(&self) -> &[BlockPos] {
+    &self.pedestals
   }
 
   /// The section this mesh belongs to.
@@ -140,6 +156,7 @@ impl SectionMesh {
       && self.translucent.is_empty()
       && self.chests.is_empty()
       && self.signs.is_empty()
+      && self.pedestals.is_empty()
   }
 }
 

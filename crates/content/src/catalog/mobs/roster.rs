@@ -2,7 +2,7 @@
 //! MUST creatures, the villager of R430, the wolf, cat, and horse of
 //! R433, the rabbit of R440, the fox of R441, the armadillo of R442, the
 //! llama of R444, and the camel of R445), and the wither skeleton of the
-//! four-creatures spec (section 8).
+//! four-creatures spec (section 8), and the vex of R540.
 //!
 //! One `MobDef` per `MobKind`; sizes are our own (R11).
 //!
@@ -475,8 +475,11 @@ pub(crate) const ROSTER: &[MobDef] = &[
     breed_foods: &[],
     tame: None,
     // Four-creatures spec 8.5: coal 0 or 1, on average 1 time in 3, which
-    // is one coal with chance 1/3; bone 0 to 2. Gaps: the skull (no skull
-    // item, and the Looting rule) and the stone sword (no mob equipment).
+    // is one coal with chance 1/3; bone 0 to 2. The skull is not a row: its
+    // chance of 2.5 percent plus 1 point in 100 per Looting level is
+    // rolled in `Mob::loot` (R530), and a charged creeper's blast gives it
+    // through the head rule of the store. The stone sword is carried
+    // gear (R527).
     loot: &[
       LootEntry {
         item: LootItem::Item(ItemKind::Coal),
@@ -918,10 +921,11 @@ pub(crate) const ROSTER: &[MobDef] = &[
     follow_range: 16.0,
     // APPROX: the spec gives no armor for animals, so 0.
     armor: 0.0,
-    // APPROX: our own size (R11, R444).
-    width: 1.0,
-    height: 1.5,
-    eye_height: 1.35,
+    // APPROX: our own size, that of its model up to the brow (R444, R557;
+    // 1.5 high until then).
+    width: 0.9,
+    height: 1.9,
+    eye_height: 1.8,
     // [L4583] Not immune to fall damage.
     fall_immune: false,
     // [L4904] Not undead.
@@ -972,10 +976,11 @@ pub(crate) const ROSTER: &[MobDef] = &[
     armor: 0.0,
     // APPROX: our own size, taller than the horse (R11, R445). The spec
     // gives the camel no box size.
-    width: 1.4,
-    height: 2.0,
+    // R557: that of its model up to the hump (2.0 high until then).
+    width: 1.7,
+    height: 2.3,
     // APPROX: our own eye height, 0.9 of the box height (R11, R445).
-    eye_height: 1.8,
+    eye_height: 2.07,
     // [L4583] Not immune to fall damage.
     fall_immune: false,
     // [L4904] Not undead.
@@ -995,6 +1000,58 @@ pub(crate) const ROSTER: &[MobDef] = &[
     breed_foods: &[ItemKind::Block(BlockKind::Cactus)],
     // [L3647] A camel is ridden by two players, not tamed by an item, so
     // no tame rule is listed.
+    tame: None,
+    // [L3730] No standard loot table drops.
+    loot: &[],
+  },
+  // [L3550] Vex (R540): health 14, flying, attack 4, follow 16. It passes
+  // through solid cells (`Mob::tick` moves it without collision), and
+  // only a spawner makes it (stronghold design 4, 13.4).
+  MobDef {
+    kind: MobKind::Vex,
+    name: "vex",
+    display_name: "Vex",
+    // [L3300] Hostile monster.
+    category: SpawnCategory::Monster,
+    max_health: 14.0,
+    // APPROX: the description gives the speed as "flying" and no number.
+    // 0.3 blocks a tick is the speed of its hunt and one third of that
+    // its drift (6 and 2 blocks a second, a little above a walking
+    // player, below a sprinting one).
+    movement_speed: 0.3,
+    // [L3550] The attack figure is 4, a blow of 4 on Normal. Easy and
+    // Hard scale it in Player::hurt.
+    attack: MobAttack::Melee { damage: 4.0 },
+    follow_range: 16.0,
+    // APPROX: the description gives no armour for it, so 0.
+    armor: 0.0,
+    // APPROX: the description calls it small and gives no box. 0.4 by
+    // 0.8 is our own size, a little under half the player's height.
+    width: 0.4,
+    height: 0.8,
+    // APPROX: our own eye height, 0.64 of the box height.
+    eye_height: 0.51,
+    // APPROX: it flies, so a fall does not hurt it.
+    fall_immune: true,
+    // [L4904] The undead list names skeletons, zombies, the Wither and
+    // the Phantom, so the vex is not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Not in the list of creatures that burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] The Vex is named as allowed in Peaceful. It has no natural
+    // spawning, and a spawner makes none on Peaceful, so this keeps only
+    // the vexes that already live.
+    allowed_in_peaceful: true,
+    // The description gives it no natural spawning ("summoned by Evoker"
+    // and, here, by the spawners of a sanctuary), so no biome list names
+    // it.
+    spawn_rule: SpawnRule::Structure,
+    // [L3734] Endermite, Vex and Magma Cube reward 3.
+    xp: XpReward::Fixed(3),
+    // [L3613] Hostile monsters are not in the breeding list.
+    breed_foods: &[],
     tame: None,
     // [L3730] No standard loot table drops.
     loot: &[],

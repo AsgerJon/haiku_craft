@@ -5,11 +5,13 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  enchantability, Content, DecodeContext, Enchantment, FoodKind, ItemDef,
-  ItemId, ItemKind, PotionBase, PotionForm, PotionTier, PotionType,
-  StatusEffect,
+  enchantability, Content, CustomPotion, DecodeContext, Enchantment,
+  FoodKind, ItemDef, ItemId, ItemKind, PotionBase, PotionEffect,
+  PotionForm, PotionTier, PotionType, StatusEffect,
 };
-use haiku_core::{BinReader, BinWriter, CodecError, Rng};
+use haiku_core::{BinReader, BinWriter, Codec, CodecError, Rgb, Rng};
+
+use crate::CompassTarget;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -96,6 +98,28 @@ const EFFECT_CODE_INSTANT_HEALTH: u8 = 14;
 /// (decision R83).
 const EFFECT_CODE_INSTANT_DAMAGE: u8 = 15;
 
+/// Disk code of the Water Breathing effect (R547). The codes 16 to 22
+/// follow the order of `StatusEffect::ALL` and are never reused.
+const EFFECT_CODE_WATER_BREATHING: u8 = 16;
+
+/// Disk code of the Slow Falling effect (R547).
+const EFFECT_CODE_SLOW_FALLING: u8 = 17;
+
+/// Disk code of the Luck effect (R547).
+const EFFECT_CODE_LUCK: u8 = 18;
+
+/// Disk code of the Wind Charged effect (R547).
+const EFFECT_CODE_WIND_CHARGED: u8 = 19;
+
+/// Disk code of the Weaving effect (R547).
+const EFFECT_CODE_WEAVING: u8 = 20;
+
+/// Disk code of the Oozing effect (R547).
+const EFFECT_CODE_OOZING: u8 = 21;
+
+/// Disk code of the Infested effect (R547).
+const EFFECT_CODE_INFESTED: u8 = 22;
+
 /// Number of slots a shulker box carries on its item (Spec 4.4.12,
 /// L1741; R247).
 const SHULKER_SLOTS: usize = 27;
@@ -118,6 +142,36 @@ const SLOT_TAG_ENCHANTED: u8 = 3;
 /// Slot tag of a potion stack, which carries its potion type after the
 /// other fields (R402). APPROX: our own tag, after the enchanted tag.
 const SLOT_TAG_POTION: u8 = 4;
+
+/// Slot tag of a bound Ender Compass (R533). APPROX: our own tag, after
+/// the potion tag. It carries the compass target after the other fields.
+/// No enchantment applies to the compass (the curse of vanishing's
+/// compass target matches no item yet), so none is written.
+const SLOT_TAG_COMPASS: u8 = 5;
+
+/// Slot tag of an issued stack (design 10.4; R535). APPROX: our own tag,
+/// after the compass tag. It is a wrapper: the tag is followed by the
+/// ordinary slot record of the same stack without the mark, whatever
+/// form that one takes, so the mark combines with every other property.
+const SLOT_TAG_ISSUED: u8 = 6;
+
+/// Slot tag of a potion stack with custom data (potion spec, Overview;
+/// R547). APPROX: our own tag, after the issued tag. It is written like
+/// the potion tag, and after the potion type it carries the custom colour
+/// and the custom effects.
+const SLOT_TAG_CUSTOM_POTION: u8 = 7;
+
+/// Field name for custom potion data that holds nothing, or sits on an
+/// item that is not a potion (R547).
+const CUSTOM_POTION_FIELD: &str = "custom potion data";
+
+/// Field name for an issued slot that holds no stack, or one that is
+/// issued again (R535).
+const ISSUED_FIELD: &str = "issued slot content";
+
+/// Field name for a compass target on an item that is not an Ender
+/// Compass (R533).
+const COMPASS_ITEM_FIELD: &str = "compass target on a non-compass item";
 
 /// Field name for a potion type code no potion type has (R402).
 const POTION_CODE_FIELD: &str = "potion type";
@@ -199,6 +253,21 @@ pub struct ItemStack {
   /// (Spec 10.11; R402). `None` for every other item. A potion item
   /// carries one, and `with_potion` and `decode_slot` check it.
   pub potion: Option<PotionType>,
+  /// The Gatehouse door a bound Ender Compass points to (design 6.4;
+  /// R533). `None` for every other item and for an unbound compass, such
+  /// as one given by command, whose needle spins. `with_compass` and
+  /// `decode_slot` check the item.
+  pub compass: Option<CompassTarget>,
+  /// Whether the stack came from a kit of a provision chest (design 4
+  /// Issued item, 10.4; R535). An issued stack vanishes when its holder
+  /// dies, issued armour cannot be worked, and issued stacks merge only
+  /// with issued stacks. `false` for every other stack.
+  pub issued: bool,
+  /// The extra effects and custom colour of a potion (potion spec,
+  /// Overview; R547). `None` for every other item and for a potion that
+  /// has none. The custom name is `name`. `with_custom_potion` and
+  /// `decode_slot` check the item.
+  pub custom_potion: Option<CustomPotion>,
 }
 
 // --------------------------------------------------------------------------
@@ -235,6 +304,9 @@ impl ItemStack {
       name: None,
       prior_work: 0,
       potion,
+      compass: None,
+      issued: false,
+      custom_potion: None,
     }
   }
 
@@ -287,6 +359,9 @@ impl ItemStack {
       && self.name == other.name
       && self.prior_work == other.prior_work
       && self.potion == other.potion
+      && self.compass == other.compass
+      && self.issued == other.issued
+      && self.custom_potion == other.custom_potion
   }
 
   /// Takes `n` items off this stack into a new stack with the same
@@ -383,6 +458,114 @@ impl ItemStack {
     self
   }
 
+  /// The same stack carrying the custom data `custom`, for a potion item
+  /// (potion spec, Overview; R547). Data that holds nothing leaves the
+  /// stack with none.
+  ///
+  /// # Panics
+  ///
+  /// When the item is not a potion item.
+  pub fn with_custom_potion(
+    mut self,
+    custom: CustomPotion,
+    c: &Content,
+  ) -> ItemStack {
+    let def = self.def(c);
+    assert!(
+      PotionForm::of_item(def.kind).is_some(),
+      "{} is not a potion item",
+      def.name
+    );
+    self.custom_potion = (!custom.is_empty()).then_some(custom);
+    self
+  }
+
+  /// The colour of the liquid of this potion item (potion spec, Effect
+  /// application, Colour; R547), or None when the stack is no potion.
+  pub fn potion_color(&self) -> Option<Rgb> {
+    self.potion.map(|p| p.color(self.custom_potion.as_ref()))
+  }
+
+  /// Every effect a potion stack delivers: those of its type, then its
+  /// custom ones (potion spec, Overview; R547). Empty for any other item.
+  pub fn potion_effects(&self) -> Vec<PotionEffect> {
+    let Some(potion) = self.potion else {
+      return Vec::new();
+    };
+    let mut all = potion.effects();
+    if let Some(custom) = &self.custom_potion {
+      all.extend(custom.effects.iter().copied());
+    }
+    all
+  }
+
+  /// The same stack bound to `target`, for an Ender Compass (design 6.4;
+  /// R533).
+  ///
+  /// # Panics
+  ///
+  /// When the item is not an Ender Compass.
+  pub fn with_compass(
+    mut self,
+    target: CompassTarget,
+    c: &Content,
+  ) -> ItemStack {
+    let def = self.def(c);
+    assert!(
+      def.kind == ItemKind::EnderCompass,
+      "{} is not an ender compass",
+      def.name
+    );
+    self.compass = Some(target);
+    self
+  }
+
+  /// The same stack marked as issued by a kit (design 10.4; R535).
+  pub fn with_issued(mut self) -> ItemStack {
+    self.issued = true;
+    self
+  }
+
+  /// Whether the stack is an armour piece that a kit issued (design
+  /// 10.4; R535). The anvil, the grindstone, the smithing table and the
+  /// enchanting table refuse it.
+  ///
+  /// # Panics
+  ///
+  /// When the item is not registered.
+  pub fn is_issued_armour(&self, c: &Content) -> bool {
+    self.issued && self.def(c).armor.is_some()
+  }
+
+  /// Whether the stack is destroyed when its holder dies instead of
+  /// dropping: an issued stack (design 10.4) or one with the Curse of
+  /// Vanishing (spec 7.7; R535).
+  pub fn vanishes_on_death(&self) -> bool {
+    self.issued || self.level_of(Enchantment::CurseOfVanishing) > 0
+  }
+
+  /// Destroys the issued stack in `slot`, or the issued stacks inside
+  /// the shulker contents of the stack there, and returns how many were
+  /// destroyed (design 10.4; R535).
+  pub fn strike_issued(slot: &mut Option<ItemStack>) -> u32 {
+    let Some(stack) = slot.as_mut() else {
+      return 0;
+    };
+    if stack.issued {
+      *slot = None;
+      return 1;
+    }
+    let Some(inner) = stack.contents.as_mut() else {
+      return 0;
+    };
+    let destroyed = inner.iter_mut().map(ItemStack::strike_issued).sum();
+    // Contents left with no stack match an empty shulker box (R247).
+    if inner.iter().all(Option::is_none) {
+      stack.contents = None;
+    }
+    destroyed
+  }
+
   /// The level of `e` on the stack, or 0 when the stack lacks it (L3001).
   pub fn level_of(&self, e: Enchantment) -> u8 {
     self
@@ -393,12 +576,14 @@ impl ItemStack {
   }
 
   /// Whether the stack may go in the enchanting table's item slot (Spec
-  /// 7.9.2): one item, of a kind with an enchantability rating (L2378,
+  /// 7.9.2; issued armour never does, design 10.4, R535): one item, of a
+  /// kind with an enchantability rating (L2378,
   /// L3080), and with no enchantment yet. APPROX: the spec does not say
   /// how the table treats an enchanted item, so one is refused (R333).
   pub fn takes_enchants(&self, c: &Content) -> bool {
     self.count == 1
       && self.enchants.is_empty()
+      && !self.is_issued_armour(c)
       && enchantability(self.def(c).kind).is_some()
   }
 
@@ -432,6 +617,14 @@ impl ItemStack {
     false
   }
 
+  /// Whether the next point of wear would break the item: wings in this
+  /// state carry no more (the elytra spec, "Item" and "Gliding state";
+  /// R558).
+  pub fn is_worn_out(&self, c: &Content) -> bool {
+    let most = self.def(c).max_damage;
+    most > 0 && self.damage + 1 >= most
+  }
+
   /// Writes one slot: a tag (0 empty, 1 stack, 2 stack with shulker
   /// contents, 3 stack with enchantments), then the item name, count,
   /// damage, and stew effect. Tag 2 then writes the contents as a length
@@ -453,13 +646,34 @@ impl ItemStack {
       w.u8(SLOT_TAG_EMPTY);
       return;
     };
+    if stack.issued {
+      // R535: the mark wraps the ordinary record of the same stack.
+      w.u8(SLOT_TAG_ISSUED);
+      let inner = ItemStack {
+        issued: false,
+        ..stack.clone()
+      };
+      ItemStack::encode_slot(&Some(inner), w, c);
+      return;
+    }
     let potion_item = PotionForm::of_item(stack.def(c).kind).is_some();
     assert!(
       stack.potion.is_some() == potion_item,
       "{} holds a potion type only when it is a potion item",
       stack.def(c).name
     );
-    let tag = if stack.contents.is_some() {
+    let tag = if stack.compass.is_some() {
+      assert!(
+        stack.def(c).kind == ItemKind::EnderCompass,
+        "{} carries a compass target but is not an ender compass",
+        stack.def(c).name
+      );
+      assert!(
+        stack.enchants.is_empty(),
+        "an ender compass takes no enchantment"
+      );
+      SLOT_TAG_COMPASS
+    } else if stack.contents.is_some() {
       assert!(
         stack.is_shulker_box(c),
         "{} carries contents but is not a shulker box",
@@ -476,8 +690,19 @@ impl ItemStack {
       expect_valid_enchants(def.name, def.kind, &stack.enchants);
       SLOT_TAG_ENCHANTED
     } else if stack.potion.is_some() {
-      SLOT_TAG_POTION
+      match &stack.custom_potion {
+        Some(custom) => {
+          assert!(!custom.is_empty(), "custom potion data holds nothing");
+          SLOT_TAG_CUSTOM_POTION
+        }
+        None => SLOT_TAG_POTION,
+      }
     } else {
+      assert!(
+        stack.custom_potion.is_none(),
+        "{} carries custom potion data but holds no potion type",
+        stack.def(c).name
+      );
       SLOT_TAG_PLAIN
     };
     w.u8(tag);
@@ -512,6 +737,9 @@ impl ItemStack {
         ItemStack::encode_slot(slot, w, c);
       }
     }
+    if let Some(target) = &stack.compass {
+      target.encode(w);
+    }
     if tag == SLOT_TAG_ENCHANTED {
       let n = u8::try_from(stack.enchants.len())
         .expect("at most 43 enchantments fit a u8");
@@ -523,6 +751,23 @@ impl ItemStack {
     }
     if let Some(potion) = stack.potion {
       w.u8(potion.code());
+    }
+    if let Some(custom) = &stack.custom_potion {
+      match custom.color {
+        None => w.bool(false),
+        Some(color) => {
+          w.bool(true);
+          color.encode(w);
+        }
+      }
+      let n = u8::try_from(custom.effects.len())
+        .expect("at most 255 custom effects fit a u8");
+      w.u8(n);
+      for fx in &custom.effects {
+        w.u8(effect_code(fx.effect));
+        w.u8(fx.amplifier);
+        w.u32(fx.ticks);
+      }
     }
   }
 
@@ -537,7 +782,7 @@ impl ItemStack {
   ///
   /// # Errors
   ///
-  /// Any reader error; `InvalidValue` for a tag outside 0 to 4, a
+  /// Any reader error; `InvalidValue` for a tag outside 0 to 7, a
   /// count of 0 or above the max stack, damage the item cannot carry
   /// (a broken or non-durable item), a stew effect that is unknown or
   /// on an item other than Suspicious Stew, shulker contents that do
@@ -554,7 +799,12 @@ impl ItemStack {
     if tag == SLOT_TAG_EMPTY {
       return Ok(None);
     }
-    if !(SLOT_TAG_PLAIN..=SLOT_TAG_POTION).contains(&tag) {
+    if tag == SLOT_TAG_ISSUED {
+      return ItemStack::decode_issued(r, ctx);
+    }
+    let known = (SLOT_TAG_PLAIN..=SLOT_TAG_COMPASS).contains(&tag)
+      || tag == SLOT_TAG_CUSTOM_POTION;
+    if !known {
       return Err(CodecError::InvalidValue {
         what: SLOT_TAG_FIELD,
         value: u64::from(tag),
@@ -607,6 +857,11 @@ impl ItemStack {
     } else {
       None
     };
+    let compass = if tag == SLOT_TAG_COMPASS {
+      Some(CompassTarget::decode(r)?)
+    } else {
+      None
+    };
     let raw_enchants = if tag == SLOT_TAG_ENCHANTED {
       let n = r.u8()?;
       if n == 0 {
@@ -625,7 +880,8 @@ impl ItemStack {
     } else {
       Vec::new()
     };
-    let potion = if tag == SLOT_TAG_POTION {
+    let potion = if tag == SLOT_TAG_POTION || tag == SLOT_TAG_CUSTOM_POTION
+    {
       let code = r.u8()?;
       let potion = PotionType::from_code(code).ok_or(
         CodecError::InvalidValue {
@@ -634,6 +890,11 @@ impl ItemStack {
         },
       )?;
       Some(potion)
+    } else {
+      None
+    };
+    let custom_potion = if tag == SLOT_TAG_CUSTOM_POTION {
+      Some(ItemStack::decode_custom_potion(r)?)
     } else {
       None
     };
@@ -677,6 +938,12 @@ impl ItemStack {
         value: u64::from(tag),
       });
     }
+    if compass.is_some() && def.kind != ItemKind::EnderCompass {
+      return Err(CodecError::InvalidValue {
+        what: COMPASS_ITEM_FIELD,
+        value: u64::from(tag),
+      });
+    }
     let enchants = enchants_from_codes(&raw_enchants)?;
     check_enchants(def.kind, &enchants)?;
     let contents = slots.filter(|s| s.iter().any(Option::is_some));
@@ -690,7 +957,80 @@ impl ItemStack {
       name: custom,
       prior_work,
       potion,
+      compass,
+      issued: false,
+      custom_potion,
     }))
+  }
+
+  /// Reads the custom data that follows the potion type of a custom
+  /// potion record (R547).
+  ///
+  /// # Errors
+  ///
+  /// Any reader error; `InvalidValue` for an effect code no effect has,
+  /// or for data that holds neither a colour nor an effect.
+  fn decode_custom_potion(
+    r: &mut BinReader<'_>,
+  ) -> Result<CustomPotion, CodecError> {
+    let color = if r.bool()? {
+      Some(Rgb::decode(r)?)
+    } else {
+      None
+    };
+    let n = r.u8()?;
+    let mut effects = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+      let code = r.u8()?;
+      let amplifier = r.u8()?;
+      let ticks = r.u32()?;
+      let effect =
+        effect_from_code(code).ok_or(CodecError::InvalidValue {
+          what: EFFECT_FIELD,
+          value: u64::from(code),
+        })?;
+      effects.push(PotionEffect {
+        effect,
+        amplifier,
+        ticks,
+      });
+    }
+    let custom = CustomPotion { color, effects };
+    if custom.is_empty() {
+      return Err(CodecError::InvalidValue {
+        what: CUSTOM_POTION_FIELD,
+        value: u64::from(n),
+      });
+    }
+    Ok(custom)
+  }
+
+  /// Reads the record that follows an issued tag: one ordinary slot
+  /// record, which is marked issued (R535). A record whose item the
+  /// catalog lacks comes back empty and is noted in `ctx.unknown_items`,
+  /// as any slot's is.
+  ///
+  /// # Errors
+  ///
+  /// Any reader error; `InvalidValue` when the record is an empty slot or
+  /// an issued slot again.
+  fn decode_issued(
+    r: &mut BinReader<'_>,
+    ctx: &mut DecodeContext,
+  ) -> Result<Option<ItemStack>, CodecError> {
+    let unknown_before = ctx.unknown_items.len();
+    match ItemStack::decode_slot(r, ctx)? {
+      Some(inner) if !inner.issued => Ok(Some(inner.with_issued())),
+      Some(_) => Err(CodecError::InvalidValue {
+        what: ISSUED_FIELD,
+        value: u64::from(SLOT_TAG_ISSUED),
+      }),
+      None if ctx.unknown_items.len() > unknown_before => Ok(None),
+      None => Err(CodecError::InvalidValue {
+        what: ISSUED_FIELD,
+        value: u64::from(SLOT_TAG_EMPTY),
+      }),
+    }
   }
 }
 
@@ -722,6 +1062,13 @@ fn effect_code(effect: StatusEffect) -> u8 {
     StatusEffect::Invisibility => EFFECT_CODE_INVISIBILITY,
     StatusEffect::InstantHealth => EFFECT_CODE_INSTANT_HEALTH,
     StatusEffect::InstantDamage => EFFECT_CODE_INSTANT_DAMAGE,
+    StatusEffect::WaterBreathing => EFFECT_CODE_WATER_BREATHING,
+    StatusEffect::SlowFalling => EFFECT_CODE_SLOW_FALLING,
+    StatusEffect::Luck => EFFECT_CODE_LUCK,
+    StatusEffect::WindCharged => EFFECT_CODE_WIND_CHARGED,
+    StatusEffect::Weaving => EFFECT_CODE_WEAVING,
+    StatusEffect::Oozing => EFFECT_CODE_OOZING,
+    StatusEffect::Infested => EFFECT_CODE_INFESTED,
   }
 }
 
@@ -1365,11 +1712,13 @@ mod tests {
 
   #[test]
   fn r247_an_unknown_tag_is_rejected() {
+    // Tag 7 is the custom potion tag since R547, so 8 is the first tag
+    // no slot uses.
     assert_eq!(
-      decode(&[7]).0,
+      decode(&[8]).0,
       Err(CodecError::InvalidValue {
         what: SLOT_TAG_FIELD,
-        value: 7,
+        value: 8,
       })
     );
   }
@@ -1793,5 +2142,332 @@ mod tests {
     let mut worked = plain.clone();
     worked.prior_work = 3;
     assert!(!plain.stacks_with(&worked), "prior work keeps them apart");
+  }
+
+  fn compass_target() -> CompassTarget {
+    CompassTarget {
+      door: haiku_core::BlockPos::new(1200, 68, -3400),
+      dimension: haiku_core::DimensionId::Overworld,
+    }
+  }
+
+  #[test]
+  fn r533_a_bound_compass_round_trips_as_tag_5() {
+    let c = content();
+    let bound = ItemStack::of(ItemKind::EnderCompass, 1, c)
+      .with_compass(compass_target(), c);
+    let mut w = BinWriter::new();
+    ItemStack::encode_slot(&Some(bound.clone()), &mut w, c);
+    assert_eq!(w.into_bytes()[0], SLOT_TAG_COMPASS);
+    assert_eq!(round_trip(&Some(bound.clone())), Some(bound));
+  }
+
+  #[test]
+  fn r533_an_unbound_compass_stays_a_plain_tag_1_record() {
+    let c = content();
+    let bare = ItemStack::of(ItemKind::EnderCompass, 1, c);
+    assert_eq!(bare.compass, None);
+    let mut w = BinWriter::new();
+    ItemStack::encode_slot(&Some(bare.clone()), &mut w, c);
+    assert_eq!(w.into_bytes()[0], SLOT_TAG_PLAIN);
+    assert_eq!(round_trip(&Some(bare.clone())), Some(bare));
+  }
+
+  #[test]
+  fn r533_a_target_keeps_compasses_apart_and_survives_a_split_clone() {
+    let c = content();
+    let bare = ItemStack::of(ItemKind::EnderCompass, 1, c);
+    let bound = bare.clone().with_compass(compass_target(), c);
+    assert!(!bare.stacks_with(&bound), "bound and bare do not merge");
+    assert!(bound.stacks_with(&bound.clone()));
+    assert_eq!(bound.clone().compass, Some(compass_target()));
+  }
+
+  #[test]
+  #[should_panic(expected = "not an ender compass")]
+  fn r533_a_stick_takes_no_target() {
+    let c = content();
+    let _ = ItemStack::of(ItemKind::Stick, 1, c)
+      .with_compass(compass_target(), c);
+  }
+
+  #[test]
+  fn r533_a_target_on_another_item_is_refused_on_decode() {
+    let mut w = raw_head(SLOT_TAG_COMPASS, "stick");
+    compass_target().encode(&mut w);
+    assert!(decode(&w.into_bytes()).0.is_err());
+  }
+
+  #[test]
+  fn r533_tags_0_to_4_still_decode_with_no_target() {
+    let bytes = raw_head(SLOT_TAG_PLAIN, "stick").into_bytes();
+    let out = decode(&bytes).0.expect("decodes").expect("a stack");
+    assert_eq!(out.compass, None);
+  }
+
+  fn diamond_helmet(c: &Content) -> ItemStack {
+    let kind = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Diamond);
+    ItemStack::of(kind, 1, c)
+  }
+
+  #[test]
+  fn r535_an_issued_stack_round_trips_in_every_form_as_tag_6() {
+    let c = content();
+    let plain = ItemStack::of(ItemKind::Stick, 3, c).with_issued();
+    let enchanted = diamond_helmet(c)
+      .with_enchants(vec![(Enchantment::Protection, 3)], c)
+      .with_issued();
+    let potion = ItemStack::of(ItemKind::Potion, 1, c)
+      .with_potion(
+        PotionType::new(PotionBase::Healing, PotionTier::Strong),
+        c,
+      )
+      .with_issued();
+    let compass = ItemStack::of(ItemKind::EnderCompass, 1, c)
+      .with_compass(compass_target(), c)
+      .with_issued();
+    for stack in [plain, enchanted, potion, compass] {
+      let mut w = BinWriter::new();
+      ItemStack::encode_slot(&Some(stack.clone()), &mut w, c);
+      assert_eq!(w.into_bytes()[0], SLOT_TAG_ISSUED);
+      let back = round_trip(&Some(stack.clone())).expect("a stack");
+      assert_eq!(back, stack);
+      assert!(back.issued);
+    }
+  }
+
+  #[test]
+  fn r535_old_records_decode_as_not_issued() {
+    let c = content();
+    let stick = ItemStack::of(ItemKind::Stick, 2, c);
+    let mut w = BinWriter::new();
+    ItemStack::encode_slot(&Some(stick.clone()), &mut w, c);
+    assert_eq!(w.into_bytes()[0], SLOT_TAG_PLAIN, "no mark, no wrapper");
+    let back = round_trip(&Some(stick)).expect("a stack");
+    assert!(!back.issued);
+    let bytes = raw_head(SLOT_TAG_PLAIN, "stick").into_bytes();
+    let old = decode(&bytes).0.expect("decodes").expect("a stack");
+    assert!(!old.issued);
+  }
+
+  #[test]
+  fn r535_a_mark_keeps_stacks_apart_and_survives_split_and_clone() {
+    let c = content();
+    let free = ItemStack::of(ItemKind::Arrow, 10, c);
+    let mut issued = free.clone().with_issued();
+    assert!(!free.stacks_with(&issued), "issued and free do not merge");
+    assert!(issued.stacks_with(&issued.clone()));
+    let half = issued.split(4);
+    assert!(half.issued && issued.issued, "a split keeps the mark");
+    assert!(issued.clone().issued);
+  }
+
+  #[test]
+  fn r535_an_issued_record_with_no_stack_or_a_second_mark_is_refused() {
+    let mut empty = BinWriter::new();
+    empty.u8(SLOT_TAG_ISSUED);
+    empty.u8(SLOT_TAG_EMPTY);
+    assert!(decode(&empty.into_bytes()).0.is_err());
+    let mut twice = BinWriter::new();
+    twice.u8(SLOT_TAG_ISSUED);
+    twice.u8(SLOT_TAG_ISSUED);
+    twice.u8(SLOT_TAG_PLAIN);
+    twice.str("stick");
+    twice.u8(1);
+    twice.u16(0);
+    twice.bool(false);
+    twice.bool(false);
+    twice.u32(0);
+    assert!(decode(&twice.into_bytes()).0.is_err());
+  }
+
+  #[test]
+  fn r535_an_issued_record_of_an_unknown_item_is_reported_and_empty() {
+    let mut w = BinWriter::new();
+    w.u8(SLOT_TAG_ISSUED);
+    w.u8(SLOT_TAG_PLAIN);
+    w.str("netherrack_wand");
+    w.u8(1);
+    w.u16(0);
+    w.bool(false);
+    w.bool(false);
+    w.u32(0);
+    let (out, unknown) = decode(&w.into_bytes());
+    assert_eq!(out, Ok(None));
+    assert_eq!(unknown, vec!["netherrack_wand".to_string()]);
+  }
+
+  #[test]
+  fn r535_issued_armour_is_told_from_issued_tools_and_free_armour() {
+    let c = content();
+    let helmet = diamond_helmet(c);
+    assert!(!helmet.is_issued_armour(c));
+    assert!(helmet.clone().with_issued().is_issued_armour(c));
+    let sword = ItemStack::of(
+      ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron),
+      1,
+      c,
+    );
+    assert!(!sword.with_issued().is_issued_armour(c));
+    assert!(
+      !helmet.with_issued().takes_enchants(c),
+      "the enchanting table takes no issued armour"
+    );
+  }
+
+  #[test]
+  fn r535_issued_and_vanishing_stacks_vanish_on_death() {
+    let c = content();
+    let stick = ItemStack::of(ItemKind::Stick, 1, c);
+    assert!(!stick.vanishes_on_death());
+    assert!(stick.clone().with_issued().vanishes_on_death());
+    let cursed = diamond_helmet(c)
+      .with_enchants(vec![(Enchantment::CurseOfVanishing, 1)], c);
+    assert!(cursed.vanishes_on_death());
+  }
+
+  #[test]
+  fn r535_strike_issued_takes_issued_stacks_and_those_in_a_shulker() {
+    let c = content();
+    let mut slot = Some(ItemStack::of(ItemKind::Stick, 1, c).with_issued());
+    assert_eq!(ItemStack::strike_issued(&mut slot), 1);
+    assert_eq!(slot, None);
+    let mut kept = Some(ItemStack::of(ItemKind::Stick, 1, c));
+    assert_eq!(ItemStack::strike_issued(&mut kept), 0);
+    assert!(kept.is_some());
+    let mut inner = empty_slots();
+    inner[0] = Some(ItemStack::of(ItemKind::Stick, 1, c).with_issued());
+    inner[1] = Some(ItemStack::of(ItemKind::Coal, 2, c));
+    let shulker =
+      ItemStack::of(shulker_kind(), 1, c).with_contents(inner, c);
+    let mut slot = Some(shulker);
+    assert_eq!(ItemStack::strike_issued(&mut slot), 1);
+    let left = slot.expect("the box stays").contents.expect("coal stays");
+    assert_eq!((left[0].is_none(), left[1].is_some()), (true, true));
+    let mut only = empty_slots();
+    only[3] = Some(ItemStack::of(ItemKind::Stick, 1, c).with_issued());
+    let mut slot = Some(ItemStack::of(shulker_kind(), 1, c)
+      .with_contents(only, c));
+    assert_eq!(ItemStack::strike_issued(&mut slot), 1);
+    assert_eq!(slot.expect("the box stays").contents, None);
+  }
+
+  /// A potion record written the way a save of R402 wrote it: the plain
+  /// layout, then the type code.
+  fn old_potion_record(name: &str, code: u8) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u8(SLOT_TAG_POTION);
+    w.str(name);
+    w.u8(1);
+    w.u16(0);
+    w.bool(false);
+    w.bool(false);
+    w.u32(0);
+    w.u8(code);
+    w.into_bytes()
+  }
+
+  #[test]
+  fn r547_an_old_potion_save_keeps_its_meaning() {
+    // Code 4 * 3 + 1 was the long Night Vision potion in R402.
+    let (out, _) = decode(&old_potion_record("potion", 13));
+    let stack = out.expect("decodes").expect("a stack");
+    let want = PotionType::new(PotionBase::NightVision, PotionTier::Long);
+    assert_eq!(stack.potion, Some(want));
+    assert_eq!(stack.custom_potion, None);
+    // The splash form of the same type, and Slowness (code 9 * 3).
+    let (out, _) = decode(&old_potion_record("splash_potion", 27));
+    let stack = out.expect("decodes").expect("a stack");
+    let slow = PotionType::new(PotionBase::Slowness, PotionTier::Normal);
+    assert_eq!(stack.potion, Some(slow));
+  }
+
+  #[test]
+  fn r547_a_custom_potion_round_trips_with_its_name() {
+    let c = content();
+    let custom = CustomPotion {
+      color: Some(Rgb::from_hex(0x123456)),
+      effects: vec![
+        PotionEffect {
+          effect: StatusEffect::Luck,
+          amplifier: 2,
+          ticks: 1234,
+        },
+        PotionEffect {
+          effect: StatusEffect::Oozing,
+          amplifier: 0,
+          ticks: 20,
+        },
+      ],
+    };
+    let mut potion = ItemStack::of(ItemKind::SplashPotion, 1, c)
+      .with_potion(
+        PotionType::new(PotionBase::Healing, PotionTier::Strong),
+        c,
+      )
+      .with_custom_potion(custom, c);
+    potion.name = Some("Odd brew".to_string());
+    assert_eq!(round_trip(&Some(potion.clone())), Some(potion));
+  }
+
+  #[test]
+  fn r547_custom_data_blocks_stacking_and_empty_data_is_none() {
+    let c = content();
+    let plain = ItemStack::of(ItemKind::TippedArrow, 8, c);
+    let tinted = plain.clone().with_custom_potion(
+      CustomPotion {
+        color: Some(Rgb::from_hex(0xFF00FF)),
+        effects: Vec::new(),
+      },
+      c,
+    );
+    assert!(!plain.stacks_with(&tinted));
+    let empty = plain.clone().with_custom_potion(
+      CustomPotion {
+        color: None,
+        effects: Vec::new(),
+      },
+      c,
+    );
+    assert_eq!(empty.custom_potion, None);
+    assert!(plain.stacks_with(&empty));
+  }
+
+  #[test]
+  fn r547_a_tipped_arrow_stacks_to_64_and_keeps_its_type() {
+    let c = content();
+    assert_eq!(max_of(ItemKind::TippedArrow), 64);
+    let poison = PotionType::new(PotionBase::Poison, PotionTier::Long);
+    let arrows = ItemStack::of(ItemKind::TippedArrow, 40, c)
+      .with_potion(poison, c);
+    assert_eq!(round_trip(&Some(arrows.clone())), Some(arrows));
+  }
+
+  #[test]
+  fn r547_the_new_effects_have_their_own_disk_codes() {
+    let mut seen = Vec::new();
+    for e in StatusEffect::ALL {
+      let code = effect_code(e);
+      assert!(!seen.contains(&code), "{e:?} repeats a code");
+      assert_eq!(effect_from_code(code), Some(e));
+      seen.push(code);
+    }
+    assert_eq!(effect_code(StatusEffect::InstantDamage), 15, "unchanged");
+    assert_eq!(effect_code(StatusEffect::WaterBreathing), 16);
+    assert_eq!(effect_code(StatusEffect::Infested), 22);
+  }
+
+  #[test]
+  fn r547_a_potion_stack_gives_its_colour_and_effects() {
+    let c = content();
+    let healing = PotionType::new(PotionBase::Healing, PotionTier::Normal);
+    let bottle = ItemStack::of(ItemKind::Potion, 1, c)
+      .with_potion(healing, c);
+    let want = StatusEffect::InstantHealth.color();
+    assert_eq!(bottle.potion_color(), Some(want));
+    assert_eq!(bottle.potion_effects().len(), 1);
+    let stick = ItemStack::of(ItemKind::Stick, 1, c);
+    assert_eq!(stick.potion_color(), None);
+    assert!(stick.potion_effects().is_empty());
   }
 }

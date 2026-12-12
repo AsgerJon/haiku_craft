@@ -29,6 +29,7 @@ use crate::catalog::blocks::signs::SIGN_ROWS;
 use crate::catalog::blocks::soil_sand_snow_ice::SOIL_SAND_SNOW_ICE;
 use crate::catalog::blocks::stairs_slabs_walls::STAIRS_SLABS_WALLS;
 use crate::catalog::blocks::stone_and_rock::STONE_AND_ROCK;
+use crate::catalog::blocks::stronghold::STRONGHOLD;
 use crate::catalog::blocks::technical_and_fluids::TECHNICAL_AND_FLUIDS;
 use crate::catalog::blocks::tool_conversions::TOOL_CONVERSIONS;
 use crate::catalog::blocks::wood_families::WOOD_FAMILIES;
@@ -38,6 +39,8 @@ use crate::catalog::items::armor::ARMOR;
 use crate::catalog::items::armor_materials::ARMOR_MATERIALS;
 use crate::catalog::items::food::FOOD;
 use crate::catalog::items::materials::MATERIALS;
+use crate::catalog::items::boats::BOATS;
+use crate::catalog::items::flight::FLIGHT;
 use crate::catalog::items::shield_and_bow::SHIELD_AND_BOW;
 use crate::catalog::items::tool_materials::TOOL_MATERIALS;
 use crate::catalog::items::tools::TOOLS;
@@ -45,6 +48,8 @@ use crate::catalog::items::utility::UTILITY;
 use crate::catalog::mobs::roster::ROSTER;
 use crate::catalog::recipes::blasting_and_smoking::BLASTING_AND_SMOKING;
 use crate::catalog::recipes::brewing::BREWING;
+use crate::catalog::recipes::boat_recipes::BOAT_RECIPES;
+use crate::catalog::recipes::flight_recipes::FLIGHT_RECIPES;
 use crate::catalog::recipes::building_recipes::BUILDING_RECIPES;
 use crate::catalog::recipes::fuels::FUELS;
 use crate::catalog::recipes::smelting::SMELTING;
@@ -121,11 +126,14 @@ const BLOCK_TABLES: &[&[BlockRow]] = &[
   BANNER_ROWS,
   CORAL_ROWS,
   POTTED_ROWS,
+  STRONGHOLD,
 ];
 
 /// The non-block item tables; block items come from the block rows.
 const ITEM_TABLES: &[&[ItemRow]] =
-  &[TOOLS, ARMOR, SHIELD_AND_BOW, FOOD, MATERIALS, UTILITY];
+  &[
+    TOOLS, ARMOR, SHIELD_AND_BOW, FOOD, MATERIALS, UTILITY, BOATS, FLIGHT,
+  ];
 
 // --------------------------------------------------------------------------
 // Types
@@ -196,7 +204,12 @@ impl Content {
     let recipes = RecipeBook::build(
       &items,
       &tags,
-      &[TOOL_AND_ARMOR_RECIPES, BUILDING_RECIPES],
+      &[
+        TOOL_AND_ARMOR_RECIPES,
+        BUILDING_RECIPES,
+        BOAT_RECIPES,
+        FLIGHT_RECIPES,
+      ],
     );
     let cooking =
       CookingBook::build(&items, &tags, &[SMELTING, BLASTING_AND_SMOKING]);
@@ -776,8 +789,10 @@ mod tests {
     // R392 adds the End Portal (technical table): 1157. R420 adds the four
     // Copper Doors and the four Copper Trapdoors (metal table, one row each
     // per stage): 1165. R423 adds the four Waxed Copper Doors and the four
-    // Waxed Copper Trapdoors (metal table, after them): 1173.
-    assert_eq!(rows.len(), 1173);
+    // Waxed Copper Trapdoors (metal table, after them): 1173. R528 adds
+    // the 14 stronghold blocks (stronghold table, after the potted table):
+    // 1187. R531 adds the Warded Lamp to the stronghold table: 1188.
+    assert_eq!(rows.len(), 1188);
   }
 
   #[test]
@@ -804,8 +819,13 @@ mod tests {
     // of R444: 230. The Camel Spawn Egg row of R445: 231. The Spider
     // Spawn Egg row goes, since the Spider was removed (Cleanroom spec
     // four hostile creatures, section 1): 230. The Wither Skeleton Spawn
-    // Egg row of the four-creatures spec (section 8): 231.
-    assert_eq!(rows.len(), 231);
+    // Egg row of the four-creatures spec (section 8): 231. The Ender
+    // Compass row of R528 (stack 1): 232. The four head rows of R530
+    // (Zombie Head, Skeleton Skull, Creeper Head, Wither Skeleton Skull):
+    // 236. The Vex Spawn Egg row of R540: 237. The Tipped Arrow row of
+    // R547: 238. The eleven boat rows of R554: 249. Elytra and the three
+    // rockets of R558: 253.
+    assert_eq!(rows.len(), 253);
   }
 
   #[test]
@@ -816,8 +836,8 @@ mod tests {
     // 1 removed, the Villager of R430, the Wolf, Cat, and Horse of R433,
     // the Rabbit of R440, the Fox of R441, the Armadillo of R442, the
     // Llama of R444, the Camel of R445, and the Wither Skeleton of the
-    // four-creatures spec (section 8): 17.
-    assert_eq!(mobs.len(), 17);
+    // four-creatures spec (section 8): 17. The Vex of R540: 18.
+    assert_eq!(mobs.len(), 18);
     let biomes: Vec<Biome> = OVERWORLD_BIOMES
       .iter()
       .chain(NETHER_BIOMES)

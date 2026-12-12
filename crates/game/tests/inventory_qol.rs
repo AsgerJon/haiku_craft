@@ -232,6 +232,74 @@ fn a_right_drag_deposits_one_item_in_each_slot() {
   assert_eq!(cursor_count(&game), Some(61));
 }
 
+/// The counts the window draws: in slot `slot`, and on the cursor.
+fn drawn(game: &Game, slot: usize) -> (Option<u8>, Option<u8>) {
+  let session = game.session().expect("world");
+  let menu = session.player.menu.as_ref().expect("an open menu");
+  let index = menu
+    .slots()
+    .iter()
+    .position(|s| *s == SlotRef::Player(slot))
+    .expect("the menu has the slot");
+  let frame = game.ui_frame(CANVAS.0, CANVAS.1);
+  let in_slot = frame
+    .prims
+    .iter()
+    .filter_map(|prim| match prim {
+      UiPrim::Slot { stack, .. } => Some(stack.as_ref().map(|s| s.count)),
+      _ => None,
+    })
+    .nth(index)
+    .expect("the window draws every slot");
+  let carried = frame.prims.iter().rev().find_map(|prim| match prim {
+    UiPrim::Item { stack, .. } => Some(stack.count),
+    _ => None,
+  });
+  (in_slot, carried)
+}
+
+#[test]
+fn r551_a_held_drag_shows_the_items_before_the_release() {
+  // The owner (2026-12-12): the items of a right drag did not show until
+  // the button was released. The left drag had the same gap.
+  for (button, shares) in
+    [(Key::MouseRight, [1, 1, 1]), (Key::MouseLeft, [5, 2, 1])]
+  {
+    let mut game = open("preview");
+    *game
+      .session_mut()
+      .expect("world")
+      .player
+      .inventory
+      .slot_mut(9) = Some(stone(5));
+    open_inventory(&mut game);
+    let at = slot_point(&game, SlotRef::Player(9));
+    point_at(&mut game, at);
+    press(&mut game, Key::MouseLeft);
+    release(&mut game, Key::MouseLeft);
+    let at = slot_point(&game, SlotRef::Player(10));
+    point_at(&mut game, at);
+    press(&mut game, button);
+    for (n, slot) in [10_usize, 11, 12].into_iter().enumerate() {
+      let at = slot_point(&game, SlotRef::Player(slot));
+      point_at(&mut game, at);
+      let share = shares[n];
+      let held = 5 - share * u8::try_from(n + 1).expect("a few slots");
+      let carried = (held > 0).then_some(held);
+      for shown in 10..=slot {
+        assert_eq!(drawn(&game, shown), (Some(share), carried));
+      }
+      // Nothing has moved yet.
+      assert_eq!(inventory_count(&game, slot), None);
+      assert_eq!(cursor_count(&game), Some(5));
+    }
+    let before = drawn(&game, 12);
+    release(&mut game, button);
+    assert_eq!(drawn(&game, 12), before, "the release keeps the picture");
+    assert_eq!(inventory_count(&game, 12), Some(shares[2]));
+  }
+}
+
 #[test]
 fn a_double_click_gathers_the_matching_stacks() {
   let mut game = open("gather");

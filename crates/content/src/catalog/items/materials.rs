@@ -510,6 +510,9 @@ pub(crate) const MATERIALS: &[ItemRow] = &[
     kind: ItemKind::EyeOfEnder,
     name: "ender_eye",
     display_name: "Eye of Ender",
+    // R536: used in the air it is thrown toward the nearest Gatehouse
+    // (design 6.5). On a frame or a pedestal the block use comes first.
+    use_kind: ItemUse::Throw(ThrownKind::EyeOfEnder),
     ..ItemRow::BASE
   },
   // [L2364] Ghast Tear.
@@ -804,6 +807,18 @@ pub(crate) const MATERIALS: &[ItemRow] = &[
     name: "lingering_potion",
     display_name: "Lingering Potion",
     max_stack: 1,
+    ..ItemRow::BASE
+  },
+  // [R547] Tipped Arrow: the potion spec's fourth form (Overview and
+  // Forms). Stack 64 as the Arrow (older description, L2364). The potion
+  // type rides on the stack. Its pictures are the pack's
+  // `tipped_arrow_base.png` and the tinted `tipped_arrow_head.png`
+  // (texture_pack.rs ITEM_FILE_ALIASES). Shooting it is a gap: it is not
+  // in the arrow tag, so no bow takes it.
+  ItemRow {
+    kind: ItemKind::TippedArrow,
+    name: "tipped_arrow",
+    display_name: "Tipped Arrow",
     ..ItemRow::BASE
   },
 ];

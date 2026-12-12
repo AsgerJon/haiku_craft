@@ -102,10 +102,11 @@ const HOSTILE_NAMES: &[&str] = &[
 /// The hostile creatures v1 holds: the MUST row of 8.3.3 (coverage.md),
 /// less the Spider, which the owner had removed (Cleanroom spec four
 /// hostile creatures, section 1), and the Wither Skeleton of the same
-/// spec (section 8). The SHOULD rows (slime, cave spider) and the DEFER
-/// rows stay absent (R76, R79).
+/// spec (section 8), and the Vex of R540 (game description 8.3.3). The
+/// SHOULD rows (slime, cave spider) and the DEFER rows stay absent (R76,
+/// R79).
 const HOSTILE_MUST: &[&str] =
-  &["zombie", "skeleton", "creeper", "wither_skeleton"];
+  &["zombie", "skeleton", "creeper", "wither_skeleton", "vex"];
 
 // --------------------------------------------------------------------------
 // Types
@@ -378,6 +379,26 @@ fn spec_8_3_3_hostile_stats() {
     MobKind::WitherSkeleton,
     MobAttack::Melee { damage: 8.0 },
   );
+  settle(bad);
+}
+
+#[test]
+fn r540_vex_stats() {
+  // [L3550] Health 14, flying, attack 4, follow 16. The speed of a
+  // flier is no number in the description (APPROX 0.3), so it is not
+  // pinned here.
+  let mut bad = Vec::new();
+  let d = content_def(MobKind::Vex);
+  near(&mut bad, "vex health", f64::from(d.max_health), 14.0);
+  near(&mut bad, "vex follow", d.follow_range, 16.0);
+  check_attack(&mut bad, MobKind::Vex, MobAttack::Melee { damage: 4.0 });
+  check_spawn_health(&mut bad, MobKind::Vex, 14.0);
+  if d.undead {
+    bad.push("vex undead want false".to_string());
+  }
+  if !d.loot.is_empty() {
+    bad.push("vex loot want none (L3730)".to_string());
+  }
   settle(bad);
 }
 

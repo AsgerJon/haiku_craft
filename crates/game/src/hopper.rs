@@ -29,7 +29,9 @@
 
 use haiku_content::{BlockKind, PropertyKey};
 use haiku_core::{Aabb, BlockPos, Direction, Vec3};
-use haiku_items::{BlockEntities, BlockEntity, Container, ItemStack};
+use haiku_items::{
+  BlockEntities, BlockEntity, Container, HopperFace, ItemStack,
+};
 use haiku_mobs::{EntityKind, EntityStore};
 use haiku_world::World;
 
@@ -163,6 +165,9 @@ fn push(
     Some(state) => content.blocks.kind_of(state),
     None => return false,
   };
+  if kind == BlockKind::BrewingStand {
+    return push_to_stand(pos, front, world, blocks);
+  }
   if !keeps_store(kind) {
     return false;
   }
@@ -200,6 +205,9 @@ fn pull(
 ) -> bool {
   let content = world.content();
   match world.block(above).map(|s| content.blocks.kind_of(s)) {
+    Some(BlockKind::BrewingStand) => {
+      take_from_stand(pos, above, world, blocks)
+    }
     Some(kind) if is_container(kind) => {
       keeps_store(kind) && take_from_store(pos, above, world, blocks)
     }
@@ -234,6 +242,83 @@ fn take_from_store(
     .expect("the source keeps a store")
     .take_one(slot)
     .expect("the slot holds an item");
+  let rest = hopper_store_mut(blocks, pos).insert(taken, content);
+  assert!(rest.is_none(), "the hopper has room for the item");
+  true
+}
+
+/// Pushes one item from the hopper at `pos` into the brewing stand at
+/// `front`, by the table "Hopper access" of the potion spec (R547): a
+/// hopper above fills the ingredient slot, a hopper beside fills the
+/// bottle slots and the fuel slot. A stand with no entry yet gets an empty
+/// one. Returns whether an item moved.
+fn push_to_stand(
+  pos: BlockPos,
+  front: BlockPos,
+  world: &World,
+  blocks: &mut BlockEntities,
+) -> bool {
+  let content = world.content();
+  let face = if front.y < pos.y {
+    HopperFace::Above
+  } else {
+    HopperFace::Side
+  };
+  let store = hopper_store(blocks, pos);
+  let Some(slot) = first_filled(store) else {
+    return false;
+  };
+  let one = one_of(store, slot);
+  if blocks.get(front).is_none() {
+    let stand = BlockEntity::empty_for(BlockKind::BrewingStand)
+      .expect("a brewing stand keeps an entry");
+    blocks.insert(front, stand);
+  }
+  let target = match blocks.get(front) {
+    Some(BlockEntity::BrewingStand(stand)) => {
+      stand.hopper_slot_for(face, &one, content)
+    }
+    _ => None,
+  };
+  let Some(target) = target else {
+    return false;
+  };
+  hopper_store_mut(blocks, pos)
+    .take_one(slot)
+    .expect("the slot holds an item");
+  let Some(BlockEntity::BrewingStand(stand)) = blocks.get_mut(front) else {
+    panic!("the stand was found above");
+  };
+  stand.hopper_insert(target, &one, content);
+  true
+}
+
+/// Takes one item from the brewing stand at `above` into the hopper at
+/// `pos` below it: the first filled bottle slot, then the ingredient slot
+/// (potion spec, Brewing stand, "Hopper access"; R547). The hopper must
+/// have room. Returns whether an item moved.
+fn take_from_stand(
+  pos: BlockPos,
+  above: BlockPos,
+  world: &World,
+  blocks: &mut BlockEntities,
+) -> bool {
+  let content = world.content();
+  let Some(BlockEntity::BrewingStand(stand)) = blocks.get(above) else {
+    return false;
+  };
+  let Some(slot) = stand.hopper_slot_below() else {
+    return false;
+  };
+  let mut one = stand.slot(slot).cloned().expect("the slot holds an item");
+  one.count = 1;
+  if !hopper_store(blocks, pos).fits(&one, content) {
+    return false;
+  }
+  let Some(BlockEntity::BrewingStand(stand)) = blocks.get_mut(above) else {
+    panic!("the stand was found above");
+  };
+  let taken = stand.hopper_take(slot);
   let rest = hopper_store_mut(blocks, pos).insert(taken, content);
   assert!(rest.is_none(), "the hopper has room for the item");
   true

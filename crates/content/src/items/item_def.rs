@@ -54,6 +54,52 @@ pub struct ItemDef {
 // Implementation
 // --------------------------------------------------------------------------
 
+impl ItemDef {
+  /// The armour slot this item is worn in, or None when it is not worn.
+  ///
+  /// A piece of armour goes in its own slot. A creature's head goes in
+  /// the head slot, the helmet's, and gives no armour (four-creatures
+  /// spec 3.2; R530). Elytra go in the chest slot (L2587; R558).
+  pub fn worn_piece(&self) -> Option<ArmorPiece> {
+    match (self.armor, self.kind) {
+      (Some((piece, _)), _) => Some(piece),
+      (None, ItemKind::Head(_)) => Some(ArmorPiece::Helmet),
+      (None, ItemKind::Elytra) => Some(ArmorPiece::Chestplate),
+      _ => None,
+    }
+  }
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use crate::{
+    ArmorMaterial, ArmorPiece, Content, HeadKind, ItemKind, ToolKind,
+    ToolMaterial,
+  };
+
+  #[test]
+  fn r530_a_head_is_worn_as_a_helmet_and_gives_no_armour() {
+    let content = Content::get();
+    for head in HeadKind::ALL {
+      let def = content.items.def(content.items.id(ItemKind::Head(head)));
+      assert_eq!(def.worn_piece(), Some(ArmorPiece::Helmet), "{head:?}");
+      assert!(def.armor.is_none(), "{head:?} gives no armour points");
+      assert_eq!(def.max_damage, 0, "{head:?} does not wear");
+    }
+  }
+
+  #[test]
+  fn r530_armour_goes_in_its_own_slot_and_a_tool_is_not_worn() {
+    let content = Content::get();
+    let boots = ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Iron);
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let boots = content.items.def(content.items.id(boots));
+    let sword = content.items.def(content.items.id(sword));
+    assert_eq!(boots.worn_piece(), Some(ArmorPiece::Boots));
+    assert_eq!(sword.worn_piece(), None);
+  }
+}

@@ -21,7 +21,11 @@ pub struct RespawnOutcome {
   pub feet: Vec3,
   /// Whether the saved bed spawn was used (L4150).
   pub used_bed: bool,
-  /// Whether the "no home bed" message is due (L4154).
+  /// Whether the saved respawn anchor was used, and so lost a charge
+  /// (L4152; R539).
+  pub used_anchor: bool,
+  /// Whether the "no home bed or charged respawn anchor" message is due
+  /// (L4154): the point was missing or could not be used.
   pub bed_missing: bool,
 }
 

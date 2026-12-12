@@ -689,9 +689,11 @@ mod tests {
       commands_allowed: false,
       rules: GameRules::new(),
       last_played_ms: 0,
+      created_ms: None,
       version_history: Vec::new(),
       dimension: haiku_core::DimensionId::Overworld,
       portals: Vec::new(),
+      strongholds: crate::StrongholdRecord::new(),
     }
   }
 
@@ -719,6 +721,26 @@ mod tests {
     assert_eq!(back.world_name, "Alpha");
     assert_eq!(back.version_history.len(), 1);
     assert_eq!(check, VersionCheck::Current);
+    world.close().expect("closes");
+    remove_root(&l);
+  }
+
+  #[test]
+  fn r532_the_stronghold_record_survives_a_save_and_a_reopen() {
+    let c = content();
+    let l = layout("stronghold_record");
+    let mut data = level("Record");
+    data.strongholds.grant(64, 3, 2);
+    data.strongholds.pay(64, 3);
+    data.strongholds.reveal(12);
+    let mut created =
+      WorldSave::create(&l, "world", &data, c).expect("creates");
+    created.save_level(&data).expect("saves the level again");
+    drop(created);
+    let (world, back, _) = WorldSave::open(&l, "world", c).expect("opens");
+    assert_eq!(back.strongholds, data.strongholds);
+    assert!(back.strongholds.has_champion_credit(64, 3));
+    assert!(back.strongholds.paid(64, 3) && back.strongholds.revealed(12));
     world.close().expect("closes");
     remove_root(&l);
   }

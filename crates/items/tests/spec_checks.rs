@@ -835,6 +835,8 @@ fn spec_7_4_2_fuel_burn_values() {
     (2915, "Oak fence".into(), fence, 300),
     (2915, "Oak fence gate".into(), gate, 300),
     (2915, "Oak stairs".into(), stairs, 300),
+    (2912, "Oak boat".into(), ItemKind::Boat(WoodType::Oak), 1200),
+    (2912, "Raft".into(), ItemKind::Boat(WoodType::Bamboo), 1200),
     (2916, "Bow".into(), ItemKind::Bow, 300),
     (2917, "Mangrove roots".into(), roots, 300),
     (2918, "Oak slab".into(), slab, 150),
@@ -949,14 +951,10 @@ fn spec_7_4_2_fuel_burn_values() {
   // The Blaze Rod (L2910) leaves this list: R257 adds it on the user's
   // request, so its burn is checked as present in the burns list below.
   let absent: Vec<AbsentFuel> = vec![
-    (2912, "R79", forms(&tree, "boat"), 1200),
+    // R554: the boats and the raft are built and checked as present
+    // below; the chest variants are not.
     (2912, "R79", forms(&tree, "chest_boat"), 1200),
-    (
-      2912,
-      "R75",
-      names(&["Bamboo Raft", "Bamboo Chest Raft"]),
-      1200,
-    ),
+    (2912, "R75", names(&["Bamboo Chest Raft"]), 1200),
     (2914, "6.3.5 SHOULD, R79", names(&["Wooden Spear"]), 200),
     (2915, "R79", forms(&woods, "shelf"), 300),
     (2915, "R79", stations, 300),

@@ -31,6 +31,7 @@ pub fn hud_state(game: &Game, fps: f32) -> HudState {
     held_name: game.held_item_name(),
     debug_left,
     debug_right,
+    target_lines: game.target_lines(),
     hidden: game.hud_hidden(),
   }
 }

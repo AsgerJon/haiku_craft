@@ -142,6 +142,61 @@ impl Game {
     Ok(())
   }
 
+  /// Draws in `frame` what releasing `drag` would give: the items in the
+  /// slots passed over and the count left on the cursor (R551). Nothing
+  /// moves until the release, which follows the same plan. A quick drag
+  /// has already moved its stacks, so it shows nothing more.
+  pub(crate) fn show_drag(&self, frame: &mut UiFrame, drag: &ContainerDrag) {
+    if drag.quick() {
+      return;
+    }
+    let Some(session) = self.session.as_ref() else {
+      return;
+    };
+    let Some(menu) = session.player.menu.as_ref() else {
+      return;
+    };
+    let all = menu.slots();
+    let over: Vec<SlotRef> = drag
+      .slots()
+      .iter()
+      .filter_map(|&index| all.get(index).copied())
+      .collect();
+    let (placed, rest) = menu.drag_preview(
+      &over,
+      drag.button() == Key::MouseRight,
+      &session.player.inventory,
+      &session.block_entities,
+      self.content,
+    );
+    let mut drawn = all.iter();
+    for prim in &mut frame.prims {
+      if let UiPrim::Slot { stack, .. } = prim {
+        let slot = drawn.next().expect("the window draws only menu slots");
+        if let Some((_, after)) = placed.iter().find(|(s, _)| s == slot) {
+          *stack = Some(after.clone());
+        }
+      }
+    }
+    // The carried stack is the last item the window draws.
+    let carried = frame
+      .prims
+      .iter()
+      .rposition(|prim| matches!(prim, UiPrim::Item { .. }));
+    if let (Some(at), true) = (carried, menu.cursor.is_some()) {
+      match rest {
+        Some(left) => {
+          if let UiPrim::Item { stack, .. } = &mut frame.prims[at] {
+            *stack = left;
+          }
+        }
+        None => {
+          frame.prims.remove(at);
+        }
+      }
+    }
+  }
+
   /// The drop key over a slot: the whole stack with Control, one item
   /// otherwise (R174).
   pub(crate) fn container_drop_key(&mut self) -> Result<(), GameError> {

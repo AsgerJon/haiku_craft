@@ -35,6 +35,10 @@ pub enum SpawnReason {
   /// gives the breeding rule but no reason name, so this reason is ours
   /// (APPROX).
   Breed,
+  /// A creature made by a spawner block (R540). It is not natural
+  /// spawning: light, biome and the no-spawn zones do not refuse it. The
+  /// spawner itself obeys Peaceful. The reason is ours (APPROX).
+  Spawner,
 }
 
 // --------------------------------------------------------------------------

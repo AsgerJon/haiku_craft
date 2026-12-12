@@ -39,6 +39,10 @@ pub struct MeleeHit {
   pub smite: u8,
   /// The Bane of Arthropods level of the weapon, 0 for none (R335).
   pub bane: u8,
+  /// The Looting level of the weapon, 0 for none. A kill by this swing
+  /// raises the drops of the victim by it (four-creatures spec 3.6,
+  /// 8.5; R530).
+  pub looting: u8,
 }
 
 // --------------------------------------------------------------------------
@@ -90,6 +94,7 @@ mod tests {
       strength,
       smite,
       bane,
+      looting: 0,
     }
   }
 

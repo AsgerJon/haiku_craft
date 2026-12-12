@@ -26,6 +26,10 @@ pub enum ThrownKind {
   WindCharge,
   /// An Experience Bottle, the Bottle o' Enchanting (L2610, L3845).
   ExperienceBottle,
+  /// An Eye of Ender thrown in the air: it rises, drifts toward the
+  /// nearest Gatehouse door, then falls and lies as an item (design 6.5;
+  /// R536). It is last in the list so that saved indexes keep meaning.
+  EyeOfEnder,
 }
 
 // --------------------------------------------------------------------------
@@ -34,12 +38,13 @@ pub enum ThrownKind {
 
 impl ThrownKind {
   /// Every member in declaration order.
-  pub const ALL: [ThrownKind; 5] = [
+  pub const ALL: [ThrownKind; 6] = [
     ThrownKind::Snowball,
     ThrownKind::Egg,
     ThrownKind::FireCharge,
     ThrownKind::WindCharge,
     ThrownKind::ExperienceBottle,
+    ThrownKind::EyeOfEnder,
   ];
 }
 
@@ -52,7 +57,9 @@ mod tests {
   use super::*;
 
   #[test]
-  fn r367_there_are_five_thrown_kinds() {
-    assert_eq!(ThrownKind::ALL.len(), 5, "the five throwables (R367)");
+  fn r367_there_are_six_thrown_kinds() {
+    // Five from R367, and the thrown eye of R536 at the end.
+    assert_eq!(ThrownKind::ALL.len(), 6, "the six throwables (R536)");
+    assert_eq!(ThrownKind::ALL[5], ThrownKind::EyeOfEnder);
   }
 }

@@ -242,12 +242,25 @@ impl CraftingGrid {
     assign(&items, &r.ingredients, &mut used)
   }
 
-  /// One craft's output; a stew takes the effect of its flower.
+  /// One craft's output; a stew takes the effect of its flower, and a
+  /// Tipped Arrow the potion of its Lingering Potion (R547).
   fn result_of(&self, recipe: &Recipe, c: &Content) -> ItemStack {
     let (item, count) = recipe.result();
     let mut out = ItemStack::new(item, count, c);
     if out.def(c).kind == ItemKind::Food(FoodKind::SuspiciousStew) {
       out.stew_effect = Some(self.stew_effect(c));
+    }
+    if out.def(c).kind == ItemKind::TippedArrow {
+      // The arrows take the potion of the Lingering Potion between them
+      // (L2865, R547).
+      let source = self
+        .cells
+        .iter()
+        .flatten()
+        .find(|stack| stack.def(c).kind == ItemKind::LingeringPotion)
+        .expect("a tipped arrow recipe holds a lingering potion");
+      out.potion = source.potion;
+      out.custom_potion = source.custom_potion.clone();
     }
     if out.is_shulker_box(c) {
       // Dyeing a shulker box keeps the contents of the box put in (L2862,
@@ -321,6 +334,37 @@ mod tests {
     let c = content();
     g.find_match(c)
       .map(|m| (m.result.def(c).kind, m.result.count))
+  }
+
+  /// The quartz slab item, a Pedestal ingredient (R528).
+  const QUARTZ_SLAB: ItemKind = ItemKind::Block(BlockKind::RockSlab(
+    haiku_content::RockKind::QuartzBlock,
+  ));
+
+  #[test]
+  fn r528_a_column_of_quartz_slab_block_slab_crafts_one_pedestal() {
+    let quartz = ItemKind::Block(BlockKind::Rock(
+      haiku_content::RockKind::QuartzBlock,
+    ));
+    let mut g = CraftingGrid::new(3);
+    put(&mut g, 0, QUARTZ_SLAB, 1);
+    put(&mut g, 3, quartz, 1);
+    put(&mut g, 6, QUARTZ_SLAB, 1);
+    let want = ItemKind::Block(BlockKind::Pedestal);
+    assert_eq!(result_kind(&g), Some((want, 1)));
+  }
+
+  #[test]
+  fn r528_the_same_column_with_a_diamond_block_crafts_a_keystone_pedestal() {
+    let diamond = ItemKind::Block(BlockKind::MineralBlock(
+      haiku_content::MineralKind::Diamond,
+    ));
+    let mut g = CraftingGrid::new(3);
+    put(&mut g, 1, QUARTZ_SLAB, 1);
+    put(&mut g, 4, diamond, 1);
+    put(&mut g, 7, QUARTZ_SLAB, 1);
+    let want = ItemKind::Block(BlockKind::KeystonePedestal);
+    assert_eq!(result_kind(&g), Some((want, 1)));
   }
 
   #[test]
@@ -580,5 +624,25 @@ mod tests {
     put(&mut g, 8, ItemKind::Stick, 1);
     assert_eq!(g.take_all().len(), 2);
     assert_eq!(g, CraftingGrid::new(3));
+  }
+
+  #[test]
+  fn r547_eight_arrows_around_a_lingering_potion_make_tipped_arrows() {
+    let c = content();
+    let mut g = CraftingGrid::new(3);
+    for i in 0..9 {
+      put(&mut g, i, ItemKind::Arrow, 1);
+    }
+    let poison = haiku_content::PotionType::new(
+      haiku_content::PotionBase::Poison,
+      haiku_content::PotionTier::Long,
+    );
+    *g.cell_mut(4) = Some(
+      ItemStack::of(ItemKind::LingeringPotion, 1, c).with_potion(poison, c),
+    );
+    let m = g.find_match(c).expect("a tipped arrow recipe");
+    assert_eq!(m.result.def(c).kind, ItemKind::TippedArrow);
+    assert_eq!(m.result.count, 8);
+    assert_eq!(m.result.potion, Some(poison), "the potion carries over");
   }
 }

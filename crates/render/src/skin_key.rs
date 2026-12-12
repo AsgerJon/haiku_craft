@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{ArmorMaterial, ArmorPiece, MobKind};
+use haiku_content::{ArmorMaterial, ArmorPiece, DyeColor, MobKind};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -27,6 +27,10 @@ pub(crate) enum SkinKey {
   Armour(ArmorPiece, ArmorMaterial),
   /// The picture of a mob kind (R437).
   Mob(MobKind),
+  /// The wool of a sheep in a colour (R557).
+  Wool(DyeColor),
+  /// The wings on the player's back (R558).
+  Wings,
 }
 
 // --------------------------------------------------------------------------

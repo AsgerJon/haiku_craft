@@ -91,7 +91,7 @@ impl TexturedBatch {
 
   /// Adds the quad `corners` with the texture coordinates `uv` of each
   /// corner, in the same order.
-  fn push_quad_uv(
+  pub(crate) fn push_quad_uv(
     &mut self,
     corners: [Vec3; 4],
     uv: [[f32; 2]; 4],
@@ -187,16 +187,18 @@ pub(crate) fn box_corners(min: Vec3, max: Vec3) -> [Vec3; 8] {
 }
 
 /// The texture coordinates of point `p`, in cell units, on a face of
-/// direction `face`. Up and Down take x and z; East and West take z and
-/// 1 minus y; North and South take x and 1 minus y. This is the rule of
-/// the mesher, so a block reads the same in the world and in the hand
-/// (R183).
+/// direction `face`. Up and Down take x and z; a side takes 1 minus y, and
+/// x or z from the left as seen from outside. This is the rule of the
+/// mesher, so a block reads the same in the world and in the hand (R183,
+/// R556).
 fn cell_uv(face: Direction, p: Vec3) -> [f32; 2] {
   let (x, y, z) = (p.x as f32, p.y as f32, p.z as f32);
   let [u, v] = match face {
     Direction::Up | Direction::Down => [x, z],
-    Direction::East | Direction::West => [z, 1.0 - y],
-    Direction::North | Direction::South => [x, 1.0 - y],
+    Direction::North => [1.0 - x, 1.0 - y],
+    Direction::South => [x, 1.0 - y],
+    Direction::West => [z, 1.0 - y],
+    Direction::East => [1.0 - z, 1.0 - y],
   };
   [u, v]
 }

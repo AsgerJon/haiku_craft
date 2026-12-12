@@ -374,9 +374,8 @@ fn gather(
   menu.cursor = Some(cur);
 }
 
-/// A drag: spreads the cursor evenly (left button) or one per slot
-/// (right button) over the slots that can take it, at most one slot
-/// per cursor item; the rest stays on the cursor.
+/// A drag: gives the slots what `spread_plan` says and leaves the rest
+/// on the cursor.
 fn spread(
   menu: &mut Menu,
   slots: &[SlotRef],
@@ -385,11 +384,34 @@ fn spread(
   e: &mut BlockEntities,
   c: &Content,
 ) {
+  let (placed, rest) = spread_plan(menu, slots, one, inv, e, c);
+  for (s, stack) in placed {
+    menu.write(s, inv, e, Some(stack));
+  }
+  menu.cursor = rest;
+}
+
+/// What a drag over `slots` gives: each slot that takes part with the
+/// stack it then holds, and what stays on the cursor. Nothing is moved,
+/// so the window can show it while the button is held (R551).
+///
+/// The cursor is spread evenly (left button) or one per slot (`one`,
+/// right button) over the slots that can take it, at most one slot per
+/// cursor item.
+pub(crate) fn spread_plan(
+  menu: &Menu,
+  slots: &[SlotRef],
+  one: bool,
+  inv: &PlayerInventory,
+  e: &BlockEntities,
+  c: &Content,
+) -> (Vec<(SlotRef, ItemStack)>, Option<ItemStack>) {
   for &s in slots {
     menu.check(s);
   }
+  let mut plan = Vec::new();
   let Some(cur) = menu.cursor.clone() else {
-    return;
+    return (plan, None);
   };
   let mut eligible: Vec<SlotRef> = Vec::new();
   for &s in slots {
@@ -406,7 +428,7 @@ fn spread(
   }
   eligible.truncate(usize::from(cur.count));
   if eligible.is_empty() {
-    return;
+    return (plan, Some(cur));
   }
   let share = if one {
     1
@@ -428,10 +450,11 @@ fn spread(
         ..st
       },
     };
-    menu.write(s, inv, e, Some(placed));
+    plan.push((s, placed));
     left -= add;
   }
-  menu.cursor = (left > 0).then_some(ItemStack { count: left, ..cur });
+  let rest = (left > 0).then_some(ItemStack { count: left, ..cur });
+  (plan, rest)
 }
 
 /// A click outside the window: drops one item or the whole cursor.
@@ -996,7 +1019,7 @@ fn quick_targets(
     MenuKind::Inventory if !storage.contains(&i) => vec![to_player(false)],
     MenuKind::Inventory => {
       let mut stages = Vec::new();
-      if let Some((piece, _)) = st.def(c).armor {
+      if let Some(piece) = st.def(c).worn_piece() {
         let slot = armor_slot(piece);
         if inv.slot(slot).is_none() {
           stages.push(vec![SlotRef::Player(slot)]);
@@ -1034,7 +1057,7 @@ fn quick_targets(
       let kind = st.def(c).kind;
       if kind == ItemKind::BlazePowder {
         vec![vec![SlotRef::BrewFuel]]
-      } else if PotionForm::of_item(kind).is_some() {
+      } else if PotionForm::is_stand_bottle(kind) {
         vec![(0..BOTTLE_SLOTS).map(SlotRef::BrewBottle).collect()]
       } else if c.brewing.is_reagent(kind) {
         vec![vec![SlotRef::BrewIngredient]]
@@ -1070,6 +1093,7 @@ fn quick_targets(
     ],
     MenuKind::Chest { .. }
     | MenuKind::Barrel
+    | MenuKind::Provisions
     | MenuKind::ShulkerBox
     | MenuKind::Dispenser
     | MenuKind::Dropper
@@ -1546,6 +1570,54 @@ mod tests {
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(20)), Some(64));
     assert_eq!(count(&m, &inv, &e, SlotRef::Player(8)), Some(6));
+  }
+
+  #[test]
+  fn r530_a_head_goes_in_the_head_slot_by_click_and_by_shift_click() {
+    let head = ItemKind::Head(haiku_content::HeadKind::Creeper);
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::inventory();
+    // A click puts it in the head slot and in no other armour slot.
+    m.cursor = Some(stack(head, 1));
+    run(
+      &mut m,
+      &mut inv,
+      &mut e,
+      &mut rng,
+      ClickAction::Primary(SlotRef::Player(37)),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(37)), None);
+    run(
+      &mut m,
+      &mut inv,
+      &mut e,
+      &mut rng,
+      ClickAction::Primary(SlotRef::Player(36)),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(36)), Some(1));
+    // A shift click from the storage rows finds the head slot taken, so
+    // the head stays in the storage rows.
+    *inv.slot_mut(12) = Some(stack(head, 1));
+    run(
+      &mut m,
+      &mut inv,
+      &mut e,
+      &mut rng,
+      ClickAction::QuickMove(SlotRef::Player(12)),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(12)), None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(0)), Some(1));
+    // With the head slot free, the shift click fills it.
+    *inv.slot_mut(36) = None;
+    *inv.slot_mut(12) = Some(stack(head, 1));
+    run(
+      &mut m,
+      &mut inv,
+      &mut e,
+      &mut rng,
+      ClickAction::QuickMove(SlotRef::Player(12)),
+    );
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(36)), Some(1));
   }
 
   #[test]
@@ -2660,5 +2732,105 @@ mod tests {
       act(&mut m, &mut inv, &mut e, ClickAction::Trade { index: 0 });
     assert_eq!(result.xp, 0);
     assert_eq!(m, before);
+  }
+
+  fn issued_helmet() -> ItemStack {
+    use haiku_content::{ArmorMaterial, ArmorPiece};
+    stack(ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron), 1)
+      .with_issued()
+  }
+
+  #[test]
+  fn r535_the_anvil_refuses_issued_armour_in_either_slot() {
+    let mut m = anvil_menu();
+    let (mut inv, mut e, _) = fixture();
+    let mut worn = issued_helmet();
+    worn.damage = 50;
+    *inv.slot_mut(0) = Some(worn);
+    *inv.slot_mut(1) = Some(stack(ItemKind::IronIngot, 2));
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::AnvilLeft);
+    move_to(&mut m, &mut inv, &mut e, 1, SlotRef::AnvilRight);
+    assert_eq!(m.stack(SlotRef::AnvilResult, &inv, &e, content()), None);
+    let plan = m.anvil_plan(content()).expect("the anvil answers");
+    assert_eq!(plan.cost(), crate::TOO_EXPENSIVE, "too expensive");
+    m.set_anvil_name("Mine");
+    assert_eq!(m.stack(SlotRef::AnvilResult, &inv, &e, content()), None);
+  }
+
+  #[test]
+  fn r535_the_grindstone_and_the_smithing_table_give_no_issued_armour() {
+    use haiku_content::{ArmorMaterial, ArmorPiece, Enchantment};
+    let c = content();
+    let mut m = Menu::grindstone();
+    let (mut inv, mut e, _) = fixture();
+    let plain = stack(
+      ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron),
+      1,
+    );
+    let enchanted = plain
+      .clone()
+      .with_enchants(vec![(Enchantment::Protection, 2)], c)
+      .with_issued();
+    *inv.slot_mut(0) = Some(enchanted);
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::GrindTop);
+    assert_eq!(m.stack(SlotRef::GrindResult, &inv, &e, c), None, "strip");
+    *inv.slot_mut(1) = Some(issued_helmet());
+    move_to(&mut m, &mut inv, &mut e, 1, SlotRef::GrindBottom);
+    assert_eq!(m.stack(SlotRef::GrindResult, &inv, &e, c), None, "combine");
+    // A free piece beside an issued one is refused too.
+    let mut free = Menu::grindstone();
+    *inv.slot_mut(2) = Some(plain.clone());
+    *inv.slot_mut(3) = Some(issued_helmet());
+    move_to(&mut free, &mut inv, &mut e, 2, SlotRef::GrindTop);
+    move_to(&mut free, &mut inv, &mut e, 3, SlotRef::GrindBottom);
+    assert_eq!(free.stack(SlotRef::GrindResult, &inv, &e, c), None);
+  }
+
+  #[test]
+  fn r535_the_enchanting_table_takes_no_issued_armour() {
+    let c = content();
+    let mut m = Menu::enchanting(15, 7);
+    let (mut inv, mut e, _) = fixture();
+    *inv.slot_mut(0) = Some(issued_helmet());
+    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::EnchantItem);
+    assert_eq!(m.stack(SlotRef::EnchantItem, &inv, &e, c), None);
+    for slot in 1..=3 {
+      assert!(m.enchant_offer(slot).is_none(), "no offer {slot}");
+    }
+  }
+
+  #[test]
+  fn r535_issued_stacks_move_split_and_merge_only_with_issued() {
+    let mut m = Menu::inventory();
+    let (mut inv, mut e, _) = fixture();
+    *inv.slot_mut(0) = Some(stack(ItemKind::Arrow, 10).with_issued());
+    *inv.slot_mut(1) = Some(stack(ItemKind::Arrow, 10));
+    let lift = ClickAction::Secondary(SlotRef::Player(0));
+    act(&mut m, &mut inv, &mut e, lift);
+    let half = m.cursor.clone().expect("half is lifted");
+    assert!(half.issued && half.count == 5, "a split keeps the mark");
+    // Putting the issued half on the free stack does not merge: the
+    // click swaps them instead.
+    act(&mut m, &mut inv, &mut e, ClickAction::Primary(SlotRef::Player(1)));
+    let held = m.cursor.clone().expect("the free stack is lifted");
+    assert!(!held.issued, "the stacks did not merge");
+    assert!(inv.slot(1).expect("the half sits there").issued);
+  }
+
+  #[test]
+  fn r535_two_damaged_issued_pieces_in_a_grid_repair_nothing() {
+    let mut m = Menu::crafting_table();
+    let (mut inv, mut e, _) = fixture();
+    for (i, slot) in [0usize, 1].into_iter().enumerate() {
+      let mut piece = issued_helmet();
+      piece.damage = 30;
+      *inv.slot_mut(slot) = Some(piece);
+      move_to(&mut m, &mut inv, &mut e, slot, SlotRef::Grid(i));
+    }
+    assert_eq!(
+      m.stack(SlotRef::GridResult, &inv, &e, content()),
+      None,
+      "no recipe repairs by crafting, issued or not"
+    );
   }
 }

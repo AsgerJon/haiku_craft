@@ -9,7 +9,8 @@ use haiku_content::{BlockKind, Content, ContentCodec, DecodeContext};
 use haiku_core::{BinReader, BinWriter, CodecError};
 
 use crate::{
-  BrewingStand, Container, Furnace, Hopper, ItemStack, SignText,
+  BrewingStand, Container, Furnace, Hopper, ItemStack, Pedestal,
+  PedestalKind, SignText, SpawnerEntity,
 };
 
 // --------------------------------------------------------------------------
@@ -45,6 +46,15 @@ const BREWING_TAG: u8 = 6;
 /// Disk tag of a sign record: 7, after the brewing stand's tag (R424).
 /// Its layout is `SignText::encode`.
 const SIGN_TAG: u8 = 7;
+
+/// Disk tag of a pedestal record: 8, after the sign's tag (R533). Its
+/// layout is `Pedestal::encode`: one item slot, then the ritual clock.
+const PEDESTAL_TAG: u8 = 8;
+
+/// Disk tag of a spawner record: 9, after the pedestal's tag (R540). Its
+/// layout is `SpawnerEntity::encode`: the kind's save slot, the range,
+/// then the delay.
+const SPAWNER_TAG: u8 = 9;
 
 /// Field name for an unknown block entity tag (crate README, Disk
 /// layout; decision R83).
@@ -87,6 +97,13 @@ pub enum BlockEntity {
   /// A sign's four lines on each side (Spec 4.4.5, 12.6.2; R424). Boxed,
   /// since it holds eight strings.
   Sign(Box<SignText>),
+  /// A Pedestal's or Keystone Pedestal's one item, and the keystone's
+  /// ritual clock (design 6.1, 6.3; R533). Boxed, as the stack inside is
+  /// large.
+  Pedestal(Box<Pedestal>),
+  /// A Spawner's creature kind, wake range and clock (R540). Small, so
+  /// not boxed.
+  Spawner(SpawnerEntity),
 }
 
 // --------------------------------------------------------------------------
@@ -116,7 +133,15 @@ impl BlockEntity {
         Some(BlockEntity::BrewingStand(Box::default()))
       }
       kind if kind.is_sign() => Some(BlockEntity::Sign(Box::default())),
+      // R533: a pedestal of either kind keeps one item and a clock.
+      kind if PedestalKind::of_block(kind).is_some() => {
+        Some(BlockEntity::Pedestal(Box::default()))
+      }
+      // R535: a provision chest keeps its 27 slots in the chest's
+      // container entity, as a barrel does. It is not a `keeps_store`
+      // block, so no hopper or dropper reaches in.
       BlockKind::Barrel
+      | BlockKind::ProvisionChest
       | BlockKind::ShulkerBox
       | BlockKind::DyedShulkerBox(_) => {
         Some(BlockEntity::Chest(Container::new(CHEST_SLOTS)))
@@ -138,9 +163,13 @@ impl BlockEntity {
       | BlockEntity::Dropper(c)
       | BlockEntity::Crafter(c) => Some(c),
       BlockEntity::Hopper(h) => Some(h.store()),
+      // R533: a pedestal is not a container, so a hopper, a dropper or
+      // a comparator does not reach in: only the player's hands do.
       BlockEntity::Furnace(_)
       | BlockEntity::BrewingStand(_)
-      | BlockEntity::Sign(_) => None,
+      | BlockEntity::Sign(_)
+      | BlockEntity::Pedestal(_)
+      | BlockEntity::Spawner(_) => None,
     }
   }
 
@@ -152,9 +181,13 @@ impl BlockEntity {
       | BlockEntity::Dropper(c)
       | BlockEntity::Crafter(c) => Some(c),
       BlockEntity::Hopper(h) => Some(h.store_mut()),
+      // R533: a pedestal is not a container, so a hopper, a dropper or
+      // a comparator does not reach in: only the player's hands do.
       BlockEntity::Furnace(_)
       | BlockEntity::BrewingStand(_)
-      | BlockEntity::Sign(_) => None,
+      | BlockEntity::Sign(_)
+      | BlockEntity::Pedestal(_)
+      | BlockEntity::Spawner(_) => None,
     }
   }
 
@@ -183,6 +216,12 @@ impl BlockEntity {
       // A sign has no comparator reading: the spec's table of analog
       // blocks (L2153) lists no sign (R424).
       BlockEntity::Sign(_) => 0,
+      // APPROX (R533): the spec's table of analog blocks lists no
+      // pedestal, so it gives no reading.
+      BlockEntity::Pedestal(_) => 0,
+      // APPROX (R540): the spec's table of analog blocks lists no
+      // spawner.
+      BlockEntity::Spawner(_) => 0,
     }
   }
 }
@@ -222,6 +261,14 @@ impl ContentCodec for BlockEntity {
         w.u8(SIGN_TAG);
         text.encode(w, content);
       }
+      BlockEntity::Pedestal(p) => {
+        w.u8(PEDESTAL_TAG);
+        p.encode(w, content);
+      }
+      BlockEntity::Spawner(s) => {
+        w.u8(SPAWNER_TAG);
+        s.encode(w);
+      }
     }
   }
 
@@ -249,6 +296,11 @@ impl ContentCodec for BlockEntity {
         let text = SignText::decode(r, ctx)?;
         Ok(BlockEntity::Sign(Box::new(text)))
       }
+      PEDESTAL_TAG => {
+        let pedestal = Pedestal::decode(r, ctx)?;
+        Ok(BlockEntity::Pedestal(Box::new(pedestal)))
+      }
+      SPAWNER_TAG => Ok(BlockEntity::Spawner(SpawnerEntity::decode(r)?)),
       tag => Err(CodecError::InvalidValue {
         what: TAG_FIELD,
         value: u64::from(tag),
@@ -400,15 +452,15 @@ mod tests {
 
   #[test]
   fn decode_rejects_unknown_tags() {
-    // Tag 7 is the sign record (R424), so 8 is the first unknown tag.
-    let bytes = [8_u8];
+    // Tag 9 is the spawner record (R540), so 10 is the first unknown tag.
+    let bytes = [10_u8];
     let mut r = BinReader::new(&bytes);
     let mut ctx = DecodeContext::new(content());
     assert_eq!(
       BlockEntity::decode(&mut r, &mut ctx),
       Err(CodecError::InvalidValue {
         what: TAG_FIELD,
-        value: 8,
+        value: 10,
       })
     );
   }
@@ -606,5 +658,77 @@ mod tests {
     let mut w = BinWriter::new();
     BlockEntity::Sign(Box::default()).encode(&mut w, c);
     assert_eq!(w.into_bytes()[0], 7);
+  }
+
+  #[test]
+  fn r533_a_pedestal_of_either_kind_keeps_a_pedestal_entity() {
+    let c = content();
+    for kind in [BlockKind::Pedestal, BlockKind::KeystonePedestal] {
+      let e = BlockEntity::empty_for(kind).expect("a pedestal keeps one");
+      assert_eq!(e, BlockEntity::Pedestal(Box::default()));
+      // A hopper, a dropper or a comparator finds no container in it.
+      assert!(e.container().is_none());
+      assert_eq!(e.fullness(c), 0);
+    }
+  }
+
+  #[test]
+  fn r533_a_pedestal_item_comes_back_when_the_block_breaks() {
+    let c = content();
+    let mut p = Pedestal::new();
+    p.set(ItemStack::of(ItemKind::EyeOfEnder, 1, c));
+    let out = crate::drops_with_contents(
+      Vec::new(),
+      BlockEntity::Pedestal(Box::new(p)),
+      c,
+    );
+    assert_eq!(out, vec![ItemStack::of(ItemKind::EyeOfEnder, 1, c)]);
+  }
+
+  #[test]
+  fn r540_a_spawner_round_trips_under_tag_nine() {
+    let e = BlockEntity::Spawner(SpawnerEntity::with_range(
+      haiku_content::MobKind::Vex,
+      17,
+    ));
+    let mut w = BinWriter::new();
+    e.encode(&mut w, content());
+    let bytes = w.into_bytes();
+    assert_eq!(bytes[0], 9, "the tag follows the pedestal's 8");
+    assert_eq!(round_trip(&e), e);
+  }
+
+  #[test]
+  fn r540_a_spawner_has_no_container_no_reading_and_no_empty_form() {
+    let e = BlockEntity::Spawner(SpawnerEntity::new(
+      haiku_content::MobKind::Vex,
+    ));
+    assert!(e.container().is_none());
+    assert_eq!(e.fullness(content()), 0);
+    // A Spawner block made by a player or the generator has no entity
+    // until the session seeds one.
+    assert!(BlockEntity::empty_for(BlockKind::Spawner).is_none());
+  }
+
+  #[test]
+  fn r535_a_provision_chest_keeps_a_chest_container_with_issued_stacks() {
+    let c = content();
+    let e = BlockEntity::empty_for(BlockKind::ProvisionChest)
+      .expect("a provision chest keeps a container");
+    assert_eq!(e, BlockEntity::Chest(Container::new(27)));
+    let BlockEntity::Chest(mut chest) = e else {
+      panic!("a chest container");
+    };
+    *chest.slot_mut(2) =
+      Some(ItemStack::of(ItemKind::Arrow, 32, c).with_issued());
+    *chest.slot_mut(3) = Some(ItemStack::of(ItemKind::Arrow, 32, c));
+    let saved = BlockEntity::Chest(chest);
+    let back = round_trip(&saved);
+    assert_eq!(back, saved);
+    let BlockEntity::Chest(back) = back else {
+      panic!("a chest container");
+    };
+    assert!(back.slot(2).expect("issued arrows").issued);
+    assert!(!back.slot(3).expect("free arrows").issued);
   }
 }

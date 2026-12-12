@@ -78,7 +78,16 @@ impl EffectPulse {
       | StatusEffect::NightVision
       | StatusEffect::Invisibility
       | StatusEffect::InstantHealth
-      | StatusEffect::InstantDamage => {}
+      | StatusEffect::InstantDamage
+      // The seven effects of R547 are carried and timed only: they have
+      // no behaviour of their own yet.
+      | StatusEffect::WaterBreathing
+      | StatusEffect::SlowFalling
+      | StatusEffect::Luck
+      | StatusEffect::WindCharged
+      | StatusEffect::Weaving
+      | StatusEffect::Oozing
+      | StatusEffect::Infested => {}
     }
   }
 }

@@ -102,8 +102,13 @@ The spec is silent on these details; each rule is ours.
   level `u8`. Tag 4 is a potion (R402): the plain layout, then one
   `u8` potion type code (base index times 3 plus tier index, APPROX,
   `PotionType::code`) after any enchantments. A potion item needs tag 4
-  and a potion type, and no other item takes one. Decoding rejects a tag
-  outside 0 to 4, a count of 0 or
+  and a potion type, and no other item takes one. Tag 7 is a potion with
+  custom data (R547): the tag 4 layout, then an optional custom colour (a
+  `bool` and three `u8`), a `u8` count of extra effects and that many
+  triples of an effect code `u8` (the stew effect codes 0 to 22), an
+  amplifier `u8` and ticks `u32`. Tags 5 (compass) and 6 (issued) are
+  described with their rows. Decoding rejects a tag
+  outside 0 to 7, a count of 0 or
   above the max stack, damage on an item without durability or at its
   durability, a stew effect on any item but Suspicious Stew, contents
   on an item that is not a shulker box, and an enchanted slot that
@@ -113,8 +118,10 @@ The spec is silent on these details; each rule is ours.
   a `u32` slot count (at most 54) and its slots; a furnace is a
   station code, three slots, `burn_left`, `burn_total`, `progress`,
   and `xp_credit`; a block entity is a tag (0 chest, 1 furnace, 2
-  dispenser, 3 dropper, 4 crafter, 5 hopper, 6 brewing stand, 7 sign;
-  R307, R308, R402, R424) and its record. The three R307 tags hold a chest's
+  dispenser, 3 dropper, 4 crafter, 5 hopper, 6 brewing stand, 7 sign,
+  8 pedestal, 9 spawner; R307, R308, R402, R424, R533, R540) and its
+  record. A spawner is the creature's save slot (`u8`), the wake range
+  (`u8`, at least 1) and the delay (`u16`, at most 800). The three R307 tags hold a chest's
   container layout. A brewing stand is three bottle slots, the
   ingredient, the fuel, `fuel_uses` as a `u8`, the running brew's
   reagent (a slot, or none), and `brew_left` as a `u32`; it is refused

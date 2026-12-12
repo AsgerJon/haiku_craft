@@ -5,18 +5,19 @@
 // --------------------------------------------------------------------------
 
 use crate::{
-  ArmorMaterial, ArmorPiece, BlockKind, DyeColor, FoodKind, MobKind,
-  SeedKind, ToolKind, ToolMaterial,
+  ArmorMaterial, ArmorPiece, BlockKind, DyeColor, FoodKind, HeadKind,
+  MobKind, SeedKind, ToolKind, ToolMaterial, WoodType,
 };
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The plain items, in catalog file order (88 with the Saddle of R433,
+/// The plain items, in catalog file order (89 with the Saddle of R433,
 /// the Netherite Upgrade Smithing Template of R401, the three potion items
-/// of R402, and the Empty Map and Filled Map of R403).
-const PLAIN: [ItemKind; 88] = [
+/// of R402, the Empty Map and Filled Map of R403, and the Ender Compass of
+/// R528, and the Tipped Arrow of R547).
+const PLAIN: [ItemKind; 90] = [
   ItemKind::Stick,
   ItemKind::Coal,
   ItemKind::Charcoal,
@@ -105,6 +106,8 @@ const PLAIN: [ItemKind; 88] = [
   ItemKind::Potion,
   ItemKind::SplashPotion,
   ItemKind::LingeringPotion,
+  ItemKind::EnderCompass,
+  ItemKind::TippedArrow,
 ];
 
 // --------------------------------------------------------------------------
@@ -343,8 +346,28 @@ pub enum ItemKind {
   TotemOfUndying,
   /// Saddle, which equips a horse (Spec 6.11, L2590; R433).
   Saddle,
+  /// Ender Compass (stronghold spec 4, 6.4; R528): the item the ritual
+  /// makes, whose needle later points to a Gatehouse door. Stack 1. Here
+  /// only the item exists, with no recipe and no needle.
+  EnderCompass,
+  /// The Tipped Arrow item: an arrow of a potion type, which the type
+  /// carries on the stack (potion spec, Overview and Forms; R547). It
+  /// stacks to 64. Here only the item exists: shooting it is a later
+  /// unit's work.
+  TippedArrow,
   /// A spawn egg (Spec 8.2.10, R9).
   SpawnEgg(MobKind),
+  /// The head of a hostile creature, worn in the head slot (four
+  /// creatures spec 3.2, 6.5, 7.6, 8.5; R530). It gives no armour.
+  Head(HeadKind),
+  /// The boat of a tree wood, or the Bamboo Raft (Spec 8.10.4; R554).
+  Boat(WoodType),
+  /// Elytra, the wings worn in the chest slot (Spec 6.5.3 (L2587); R558).
+  Elytra,
+  /// Firework Rocket of a flight duration, 1 to 3: the gunpowder it was
+  /// made with (Spec 7.2.3 (L2869); R558). The duration is part of the
+  /// kind, as a stack holds no such value.
+  FireworkRocket(u8),
 }
 
 // --------------------------------------------------------------------------
@@ -373,6 +396,10 @@ impl ItemKind {
     out.extend(SeedKind::ALL.map(ItemKind::Seeds));
     out.extend(PLAIN);
     out.extend(MobKind::ALL.map(ItemKind::SpawnEgg));
+    out.extend(HeadKind::ALL.map(ItemKind::Head));
+    out.extend(WoodType::WITH_BOAT.map(ItemKind::Boat));
+    out.push(ItemKind::Elytra);
+    out.extend([1, 2, 3].map(ItemKind::FireworkRocket));
     out
   }
 }
@@ -393,7 +420,7 @@ mod tests {
     assert_eq!(wart, 1, "one Nether Wart item (L1687)");
     assert_eq!(
       all.len(),
-      231,
+      253,
       "204 before R256, plus the Nether Wart and the six of R257, plus \
        the Enchanted Book of R331, plus the three throwables of R367, plus \
        the Netherite Upgrade Smithing Template of R401, plus the three \
@@ -404,8 +431,18 @@ mod tests {
        Llama Spawn Egg of R444, and the Camel Spawn Egg of R445, less \
        the Spider Spawn Egg, which Cleanroom spec four hostile \
        creatures (section 1) removed, plus the Wither Skeleton Spawn \
-       Egg of the four-creatures spec (section 8)"
+       Egg of the four-creatures spec (section 8), plus the Ender \
+       Compass of R528, plus the four heads of R530, plus the Vex Spawn Egg \
+       of R540, plus the Tipped Arrow of R547, plus the eleven boats of \
+       R554"
     );
+  }
+
+  #[test]
+  fn r528_the_ender_compass_is_listed_once_among_the_plain_items() {
+    let all = ItemKind::all_without_blocks();
+    let count = all.iter().filter(|k| **k == ItemKind::EnderCompass).count();
+    assert_eq!(count, 1, "one Ender Compass (stronghold spec 6.4)");
   }
 
   #[test]

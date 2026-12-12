@@ -105,9 +105,10 @@ impl EnchantTarget {
           | ItemKind::Shield
           | ItemKind::FlintAndSteel
           | ItemKind::Shears
+          | ItemKind::Elytra
       ),
-      EnchantTarget::Elytra
-      | EnchantTarget::SkullOrPumpkin
+      EnchantTarget::Elytra => kind == ItemKind::Elytra,
+      EnchantTarget::SkullOrPumpkin
       | EnchantTarget::Spear
       | EnchantTarget::Mace
       | EnchantTarget::Trident
@@ -139,6 +140,9 @@ mod tests {
     assert!(EnchantTarget::Durability.matches(ItemKind::Shield));
     assert!(EnchantTarget::Durability.matches(ItemKind::Shears));
     assert!(!EnchantTarget::Shears.matches(ItemKind::Shield));
+    // R558: wings wear, and have the curse's group of their own.
+    assert!(EnchantTarget::Durability.matches(ItemKind::Elytra));
+    assert!(EnchantTarget::Elytra.matches(ItemKind::Elytra));
     // Spears, maces, and tridents are not built yet (L2505, L2524,
     // L2534), so no kind matches them.
     assert!(!EnchantTarget::Spear.matches(sword));

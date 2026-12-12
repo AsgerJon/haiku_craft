@@ -26,7 +26,8 @@ usage: haiku_craft [--help] [--no-audio] [--cpu-present]
        haiku_craft --gen-bench <n> [--seed <s>]
        haiku_craft --frame-bench <frames> [--seed <s>] [--size WxH]
                    [--time <t>] [--distance <chunks>] [--mobs <n>]
-                   [--cpu] [--shot <out.png>] [--resource-pack <a;b>]";
+                   [--cpu] [--gatehouse] [--shot <out.png>]
+                   [--resource-pack <a;b>]";
 
 /// The flag that prints the usage text. Own addition, R130.
 const HELP_FLAG: &str = "--help";
@@ -100,15 +101,20 @@ const SHOT_FLAG: &str = "--shot";
 /// flag, R133.
 const CPU_FLAG: &str = "--cpu";
 
+/// The switch that moves a frame bench in front of the nearest
+/// Gatehouse (R542). Own flag.
+const GATEHOUSE_FLAG: &str = "--gatehouse";
+
 /// The flags that take no value.
 /// Own flag list, R133.
-const SWITCH_FLAGS: [&str; 6] = [
+const SWITCH_FLAGS: [&str; 7] = [
   HELP_FLAG,
   HEADLESS_FLAG,
   GPU_FLAG,
   NO_AUDIO_FLAG,
   CPU_FLAG,
   CPU_PRESENT_FLAG,
+  GATEHOUSE_FLAG,
 ];
 
 /// The switches that go with the window, which no mode flag selects.
@@ -432,6 +438,7 @@ fn frame_bench_mode(
       DISTANCE_FLAG,
       MOBS_FLAG,
       CPU_FLAG,
+      GATEHOUSE_FLAG,
       SHOT_FLAG,
       RESOURCE_PACK_FLAG,
     ],
@@ -459,6 +466,7 @@ fn frame_bench_mode(
     distance,
     mobs,
     cpu: has(flags, CPU_FLAG),
+    gatehouse: has(flags, GATEHOUSE_FLAG),
     shot,
     resource_packs: value_of(flags, RESOURCE_PACK_FLAG).map(packs_of),
   }))
@@ -723,10 +731,26 @@ mod tests {
       distance: Some(6),
       mobs: 80,
       cpu: false,
+      gatehouse: false,
       shot: Some(PathBuf::from("last.png")),
       resource_packs: None,
     };
     assert_eq!(mode, CliMode::FrameBench(expected));
+  }
+
+  #[test]
+  fn r542_frame_bench_goes_to_the_gatehouse_when_asked() {
+    let mode = mode_of_args(&["--frame-bench", "1", "--gatehouse"])
+      .expect("the bench parses");
+    match mode {
+      CliMode::FrameBench(options) => assert!(options.gatehouse),
+      other => panic!("not a frame bench: {other:?}"),
+    }
+    let plain = mode_of_args(&["--frame-bench", "1"]).expect("parses");
+    match plain {
+      CliMode::FrameBench(options) => assert!(!options.gatehouse),
+      other => panic!("not a frame bench: {other:?}"),
+    }
   }
 
   #[test]

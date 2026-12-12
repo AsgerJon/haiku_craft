@@ -29,6 +29,9 @@ pub struct HudState {
   pub debug_left: Vec<String>,
   /// Debug overlay lines drawn at the top right (12.11.1).
   pub debug_right: Vec<String>,
+  /// The lines of the target readout, drawn at the top centre: the block
+  /// or creature in the crosshair (R545). Empty when nothing is shown.
+  pub target_lines: Vec<String>,
   /// Whether the whole HUD is hidden by the Toggle GUI key, F1 (12.5).
   pub hidden: bool,
 }
@@ -51,5 +54,6 @@ mod tests {
     assert!(!hud.hidden);
     assert!(hud.chat.is_empty());
     assert!(hud.held_name.is_none());
+    assert!(hud.target_lines.is_empty());
   }
 }

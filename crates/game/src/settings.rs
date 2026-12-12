@@ -12,6 +12,8 @@ use std::path::Path;
 use haiku_player::MainHand;
 
 use crate::action::Action;
+use crate::debug_option::DebugOption;
+use crate::debug_options::DebugOptions;
 use crate::game_error::GameError;
 use crate::key::Key;
 use crate::key_bindings::KeyBindings;
@@ -175,6 +177,9 @@ pub struct Settings {
   /// The side of the main hand, where the first-person arm and the held
   /// item are drawn (R211).
   pub main_hand: MainHand,
+  /// The ticks of the Debug window: the target readout and the classic
+  /// overlay (R545). The file holds one `debug_<key>` line each.
+  pub debug: DebugOptions,
 }
 
 // --------------------------------------------------------------------------
@@ -205,6 +210,7 @@ impl Settings {
       resource_packs: default_resource_packs(),
       skin_user: String::new(),
       main_hand: MainHand::Right,
+      debug: DebugOptions::default(),
     }
   }
 
@@ -291,6 +297,9 @@ impl Settings {
       ),
       format!("skin_user={}", self.skin_user),
     ];
+    lines.extend(DebugOption::ALL.iter().map(|option| {
+      format!("debug_{}={}", option.key(), self.debug.get(*option))
+    }));
     lines.extend(b.iter().map(|(action, key)| {
       let key_name = key.map_or(UNBOUND, Key::name);
       format!("key_{}={key_name}", action.name())
@@ -352,6 +361,12 @@ fn apply(
       )
     };
     bindings.set(action, key);
+    return Ok(());
+  }
+  if let Some(key) = name.strip_prefix("debug_") {
+    let option = DebugOption::from_key(key)
+      .ok_or_else(|| format!("unknown setting {name}"))?;
+    settings.debug.set(option, parse_bool(value)?);
     return Ok(());
   }
   match name {
@@ -783,5 +798,50 @@ mod tests {
       };
       assert_eq!(s.simulation_distance, value);
     }
+  }
+
+  #[test]
+  fn r545_the_debug_ticks_default_to_off() {
+    let s = Settings::defaults();
+    for option in DebugOption::ALL {
+      assert!(!s.debug.get(option), "{option:?} starts off");
+    }
+  }
+
+  #[test]
+  fn r545_the_debug_ticks_survive_save_and_load() {
+    let mut s = Settings::defaults();
+    s.debug.set(DebugOption::TargetReadout, true);
+    s.debug.set(DebugOption::Coordinates, true);
+    s.debug.set(DebugOption::ClassicOverlay, true);
+    let text = s.render(&KeyBindings::new());
+    assert!(text.contains("debug_target_readout=true\n"));
+    assert!(text.contains("debug_state_information=false\n"));
+    let (back, _) = match parse(&text) {
+      Ok(pair) => pair,
+      Err(_) => panic!("saved text must load"),
+    };
+    assert_eq!(back, s);
+    assert!(back.debug.get(DebugOption::Coordinates));
+    assert!(!back.debug.get(DebugOption::CreatureHealth));
+  }
+
+  #[test]
+  fn r545_an_old_file_without_the_debug_keys_loads_with_them_off() {
+    let old = "fov=80\nview_bobbing=false\nskin_user=steve\n";
+    let (s, _) = match parse(old) {
+      Ok(pair) => pair,
+      Err(_) => panic!("an old file must load"),
+    };
+    assert_eq!(s.fov_degrees, 80.0);
+    assert_eq!(s.debug, DebugOptions::default());
+  }
+
+  #[test]
+  fn r545_a_bad_debug_line_names_its_line() {
+    assert_eq!(rejected_line("fov=70\ndebug_nonsense=true\n"), 2);
+    assert_eq!(rejected_line("debug_coordinates=maybe\n"), 1);
+    let twice = "debug_coordinates=true\ndebug_coordinates=false\n";
+    assert_eq!(rejected_line(twice), 2);
   }
 }

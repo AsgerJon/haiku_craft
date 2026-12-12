@@ -7,6 +7,8 @@
 
 use haiku_core::{Axis, BlockPos};
 
+use crate::portal_link::PortalLink;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -24,9 +26,15 @@ pub(crate) enum Landing {
   /// An End Portal into the End: the arrival platform is built at the
   /// fixed point and the player lands on it (Spec 1.3.6, R392).
   EndPlatform,
-  /// An End Portal out of the End: the player lands at the world spawn
-  /// point. APPROX: the player's own respawn point is not read (a gap).
+  /// An End Portal out of the End: the player lands beside his bed or
+  /// respawn anchor, in its dimension, and at the world spawn point when
+  /// he has no respawn point (design 13.5, R539).
   Spawn,
+  /// A portal of a stronghold, paired with one other by the design: the
+  /// player lands on the fixed arrival point of the link, facing out of
+  /// the portal, whatever lies near; no portal is searched or built
+  /// (stronghold design 13.3, R538).
+  Paired(PortalLink),
 }
 
 /// A portal trip after the dimension changed and before the player stands
@@ -85,6 +93,24 @@ mod tests {
     assert_eq!(a.focus(), BlockPos::new(96, 64, 101));
     a.candidates.clear();
     assert_eq!(a.focus(), BlockPos::new(100, 70, 100));
+  }
+
+  #[test]
+  fn r538_a_paired_trip_waits_at_its_arrival_point() {
+    use haiku_core::{DimensionId, Direction};
+    let link = PortalLink {
+      to: DimensionId::Nether,
+      arrival: BlockPos::new(40, 130, 90),
+      facing: Direction::North,
+    };
+    let a = Arrival {
+      target: link.arrival,
+      axis: Axis::X,
+      candidates: Vec::new(),
+      landing: Landing::Paired(link),
+    };
+    assert_eq!(a.focus(), BlockPos::new(40, 130, 90));
+    assert_ne!(a.landing, Landing::NetherPortal, "no portal is searched");
   }
 
   #[test]

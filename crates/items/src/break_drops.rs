@@ -82,6 +82,14 @@ pub fn drops_with_contents(
     // R424: a sign's text goes with the sign, which drops its own item
     // through the block's loot rule, so the entity adds no stacks.
     BlockEntity::Sign(_) => drops,
+    // R533: a pedestal spills the item it holds after the block's own
+    // drop. A running ritual ends with the keystone, with nothing made.
+    BlockEntity::Pedestal(pedestal) => {
+      drops.extend(pedestal.into_item());
+      drops
+    }
+    // R540: a spawner holds no stacks, and its block drops nothing.
+    BlockEntity::Spawner(_) => drops,
   }
 }
 

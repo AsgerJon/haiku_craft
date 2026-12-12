@@ -644,6 +644,9 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     requires_tool: true,
     loot: BlockLoot::Nothing,
     xp: Some((15, 43)),
+    // R540: the block keeps a block entity (kind, range, clock) when a
+    // spawner works, so the world reports its loss and a piston leaves it.
+    flags: StateFlags::SOLID.union(StateFlags::HAS_BLOCK_ENTITY),
     ..BlockRow::SOLID
   },
   // [L1751] Observer 3 / 3. The CSV (min_tier any, hand 15.0) gives
@@ -1081,6 +1084,10 @@ mod tests {
     assert_eq!(spawner.loot, BlockLoot::Nothing);
     assert_eq!(spawner.model, BlockModel::Cube);
     assert_eq!(spawner.xp, Some((15, 43)));
+    assert!(
+      spawner.flags.contains(StateFlags::HAS_BLOCK_ENTITY),
+      "R540: a working spawner has a block entity"
+    );
   }
 
   #[test]

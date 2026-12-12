@@ -81,6 +81,11 @@ impl SmithState {
     if addition.def(c).kind != ItemKind::NetheriteIngot {
       return None;
     }
+    // R535 (design 10.4): issued armour is never upgraded to the top
+    // grade, and a worked issued tool or sword keeps the rule too.
+    if base.is_issued_armour(c) {
+      return None;
+    }
     let netherite = netherite_of(base.def(c).kind)?;
     let mut out = base.clone();
     out.item = c.items.id(netherite);
@@ -235,5 +240,19 @@ mod tests {
     assert_eq!(state.slot(SlotRef::SmithTemplate), None);
     assert_eq!(state.slot(SlotRef::SmithBase), None);
     assert_eq!(state.slot(SlotRef::SmithAddition), None);
+  }
+
+  #[test]
+  fn r535_issued_diamond_armour_is_never_upgraded_to_the_top_grade() {
+    use haiku_content::{ArmorMaterial, ArmorPiece};
+    let c = content();
+    let kind =
+      ItemKind::Armor(ArmorPiece::Chestplate, ArmorMaterial::Diamond);
+    let free = ItemStack::of(kind, 1, c);
+    let ok = table(Some(template(c)), Some(free.clone()), Some(ingot(c)));
+    assert!(ok.result(c).is_some(), "a free piece is upgraded");
+    let issued = free.with_issued();
+    let no = table(Some(template(c)), Some(issued), Some(ingot(c)));
+    assert_eq!(no.result(c), None);
   }
 }

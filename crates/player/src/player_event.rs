@@ -4,10 +4,14 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockKind, BlockStateId, MobKind, ThrownKind};
+use haiku_content::{
+  BlockKind, BlockStateId, ItemKind, MobKind, ThrownKind, WoodType,
+};
 use haiku_core::{BlockPos, EntityId, Vec3};
 use haiku_items::{Hand, ItemStack};
+use haiku_world::Explosion;
 
+use crate::bow_shot::BowShot;
 use crate::melee_hit::MeleeHit;
 
 // --------------------------------------------------------------------------
@@ -78,12 +82,32 @@ pub enum PlayerEvent {
   },
   /// A bow was shot.
   ArrowShot {
-    /// Where the arrow starts.
+    /// The arrow as it leaves the bow (R553).
+    shot: BowShot,
+  },
+  /// A boat was set on water or land (R554).
+  BoatPlaced {
+    /// The wood of the boat.
+    wood: WoodType,
+    /// The middle of its bottom.
+    feet: Vec3,
+    /// The yaw of its bow.
+    yaw: f32,
+  },
+  /// A rocket was lit to carry a glider on (R558).
+  RocketLit {
+    /// Where the glider is.
     pos: Vec3,
-    /// The arrow's launch velocity.
-    velocity: Vec3,
-    /// Whether the arrow is a critical shot.
-    critical: bool,
+  },
+  /// A fall or a crash in flight hurt the player (R558).
+  Fell {
+    /// Its points of damage, before the player's own rules.
+    points: f32,
+  },
+  /// Armour, a head or wings were put on from the hand (R558).
+  Equipped {
+    /// What was put on.
+    kind: ItemKind,
   },
   /// A stack was dropped from the hand.
   ItemDropped {
@@ -105,6 +129,13 @@ pub enum PlayerEvent {
   SleepRequested {
     /// The bed block.
     bed: BlockPos,
+  },
+  /// A provision chest was opened (design 10.2; R535). Its screen is
+  /// already open on the player and its block entity exists; the session
+  /// fills it with the kit of its place when one is due.
+  ProvisionsOpened {
+    /// The provision chest block.
+    pos: BlockPos,
   },
   /// A TNT block was ignited; the block is already removed.
   TntIgnited {
@@ -136,6 +167,26 @@ pub enum PlayerEvent {
   },
   /// A chat line for the player.
   Message(String),
+  /// The player used the Vault block at `pos` (design 12; R536). The
+  /// player crate knows no strongholds: the session decides whether the
+  /// block is the vault of a reward room, and what it pays.
+  VaultUsed {
+    /// The Vault block.
+    pos: BlockPos,
+  },
+  /// A used block blew up (Spec 5.6.1 (L2083); R539): a Respawn Anchor
+  /// used outside the Nether. The block is already removed, and the
+  /// session runs the blast like any explosion.
+  BlockBlast {
+    /// The blast to run.
+    explosion: Explosion,
+  },
+  /// The player set his respawn point at the anchor at `pos` (Spec 9.9.3
+  /// (L4150); R539). The point is already kept on the player.
+  RespawnSet {
+    /// The Respawn Anchor block.
+    pos: BlockPos,
+  },
 }
 
 // --------------------------------------------------------------------------

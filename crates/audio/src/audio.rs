@@ -134,6 +134,15 @@ impl Audio {
       }
     }
   }
+
+  /// Sets the loudness of the wind that the player hears in a glide, from
+  /// 0, which stops it, to 1 (R558). The silent handle does nothing.
+  pub fn set_wind(&self, level: f32) {
+    match self {
+      Audio::Silent => {}
+      Audio::Device(output) => output.set_wind(level),
+    }
+  }
 }
 
 // The device sink has no useful text, so the handle names only its

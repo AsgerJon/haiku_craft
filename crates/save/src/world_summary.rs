@@ -5,6 +5,7 @@
 // --------------------------------------------------------------------------
 
 use haiku_player::GameMode;
+use haiku_world::{Difficulty, GameRuleKey, GameRuleValue};
 
 use crate::version_check::VersionCheck;
 
@@ -27,6 +28,16 @@ pub struct WorldSummary {
   pub name: String,
   /// When the world was last played, in Unix milliseconds.
   pub last_played_ms: u64,
+  /// When the world was created, in Unix milliseconds, or `None` for a
+  /// world made before this was kept (R550).
+  pub created_ms: Option<u64>,
+  /// How long the world was played, in ticks: the game time, which only
+  /// counts ticks of the open, unpaused world (R550).
+  pub played_ticks: u64,
+  /// The difficulty (R550).
+  pub difficulty: Difficulty,
+  /// The game rules that differ from their defaults (R550).
+  pub changed_rules: Vec<(GameRuleKey, GameRuleValue)>,
   /// The default game mode, shown in the list.
   pub game_mode: GameMode,
   /// Whether commands are allowed, shown as the "Cheats" tag.

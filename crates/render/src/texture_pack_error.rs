@@ -55,6 +55,13 @@ pub enum TexturePackError {
     /// The height of the texture in texels.
     height: u32,
   },
+  /// The animation file of a moving texture does not read (R556).
+  Meta {
+    /// The file, from the root of the pack.
+    file: String,
+    /// The reason it could not be read.
+    reason: String,
+  },
   /// A texture uses a colour type the loader does not read.
   Colour {
     /// The file name in the block textures folder.
@@ -92,6 +99,9 @@ impl fmt::Display for TexturePackError {
            square of 16 times a power of two, up to 512 wide, or a \
            strip of such squares"
         )
+      }
+      TexturePackError::Meta { file, reason } => {
+        write!(f, "{file} is not an animation the loader reads: {reason}")
       }
       TexturePackError::Colour { file } => {
         write!(f, "{file} uses a colour type the loader does not read")

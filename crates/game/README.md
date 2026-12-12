@@ -30,6 +30,17 @@ Integration tests for the whole game live in `tests/` (section 9).
 `Game`, `GameConfig`, `GameError`, `Session`, `CreateWorldOptions`,
 `UiFrame`, `UiPrim`, `UiRect`, `InputEvent`, `Key`, `Settings`,
 `KeyBindings`, `CommandOutput`, `CommandError`, `PermissionLevel`.
+From R534, the fights of the stronghold: `Fight`, `WavePlan`,
+`DefenderUnit`, `FightTable` (all numbers and rosters, one file),
+`FightStrength`, `StrongholdCells`, `StrongholdSync`, and
+`Session::fight`. From R540 the spawners (`session/spawners.rs`): the
+ring of vex spawners of the sanctuary is seeded when its chunks load,
+and an awake spawner makes its creatures (`run_spawners`).
+From R538, the reveal and the paired portals: `RevealRun` (the sinking
+of the shrine, `SINK_TICKS`), `PortalLink` (where a portal of a
+stronghold leads), `Session::reveal_run`, `Session::take_facing` (the
+yaw a trip turned the player to; the game takes it into its look), and
+the End exit service (`session/end_exit.rs`).
 
 ## When done
 

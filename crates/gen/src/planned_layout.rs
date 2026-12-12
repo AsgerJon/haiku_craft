@@ -6,11 +6,6 @@
 //! box. The floor is the absolute height of the origin, so the world cell
 //! of a layout-local cell is `origin + local`.
 
-#![cfg_attr(
-  not(test),
-  expect(dead_code, reason = "no caller outside the tests yet")
-)]
-
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------

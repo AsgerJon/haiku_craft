@@ -16,6 +16,7 @@ use haiku_content::{Content, MobKind};
 use haiku_core::{BlockPos, Rng, Vec3};
 use haiku_game::{CreateWorldOptions, Game, GameConfig, GameError};
 use haiku_mobs::{SpawnReason, SummonError};
+use haiku_player::GameMode;
 use haiku_render::{write_png, Renderer};
 use haiku_world::Difficulty;
 
@@ -25,7 +26,9 @@ use crate::bench_report::BenchReport;
 use crate::frame_bench_options::FrameBenchOptions;
 use crate::headless::{new_world_options, scene_of, shot_settings};
 use crate::hud_bridge::hud_state;
-use crate::texture_setup::{apply_mob_skins, load_textures};
+use crate::texture_setup::{
+  apply_armour, apply_mob_skins, load_textures,
+};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -98,6 +101,22 @@ const MOB_SEED: u64 = 7;
 const GPU_STEPS: &str =
   "world, hud, overlay upload, composite at window size into an \
    offscreen Bgra8Unorm target, gpu wait; no readback, no present";
+
+/// How far south of the Gatehouse door the `--gatehouse` view point
+/// lies, in cells. Own value, R542.
+const GATEHOUSE_BACK: i32 = 44;
+
+/// How far above the plaza the `--gatehouse` view point lies, in cells.
+/// Own value, R542.
+const GATEHOUSE_UP: i32 = 14;
+
+/// The yaw of the `--gatehouse` view: north, toward the door, which
+/// faces south (R529). Yaw 0 looks south.
+const GATEHOUSE_YAW: f32 = 180.0;
+
+/// The pitch of the `--gatehouse` view, slightly downward. Own value,
+/// R542.
+const GATEHOUSE_PITCH: f32 = 4.0;
 
 /// The steps a timed frame runs on the CPU (`--cpu`), as the report says
 /// them. Own text.
@@ -204,13 +223,23 @@ fn bench(
     textures.sheet,
   );
   apply_mob_skins(&mut renderer, &textures.mob_skins);
+  apply_armour(&mut renderer, &textures.armour);
+  renderer.set_wool(textures.wool.as_ref());
+  renderer.set_wings(textures.wings.clone());
   if !options.cpu {
     renderer.use_gpu().map_err(|err| AppError::Bench {
       reason: format!("starting the GPU renderer failed: {err}"),
     })?;
   }
   let started = Instant::now();
-  let load_ticks = load_terrain(&mut game, &mut renderer, started)?;
+  let mut load_ticks = load_terrain(&mut game, &mut renderer, started)?;
+  if options.gatehouse {
+    // The move comes after the first load: the new world sets the
+    // player at its spawn once the chunks there are ready, which would
+    // undo an earlier move. The terrain at the Gatehouse then loads.
+    face_gatehouse(&mut game)?;
+    load_ticks += load_terrain(&mut game, &mut renderer, started)?;
+  }
   let load_seconds = started.elapsed().as_secs_f64();
   // The clock is set after the load, whose tick count differs from run
   // to run and between the GPU and the CPU path. So every run times and
@@ -304,6 +333,34 @@ fn load_terrain(
     }
     thread::sleep(LOAD_POLL);
   }
+}
+
+/// Moves the player in front of the Gatehouse nearest to the world
+/// origin, raised and looking at the tower, and lets him hang there in
+/// spectator flight while the terrain loads (R542).
+///
+/// The view point is `GATEHOUSE_BACK` cells south of the door, which
+/// faces south (R529), and `GATEHOUSE_UP` cells above the plaza.
+///
+/// # Errors
+///
+/// `GameError::NoSession` when no world is open.
+fn face_gatehouse(game: &mut Game) -> Result<(), AppError> {
+  let session = game.session_mut().ok_or(GameError::NoSession)?;
+  let door = session.generator.stronghold_site_nearest(0, 0).door();
+  let feet = Vec3::new(
+    f64::from(door.x) + 0.5,
+    f64::from(door.y + GATEHOUSE_UP),
+    f64::from(door.z + GATEHOUSE_BACK) + 0.5,
+  );
+  let player = &mut session.player;
+  player.set_game_mode(GameMode::Spectator);
+  player.body.pos = feet;
+  player.body.prev_pos = feet;
+  player.body.velocity = Vec3::ZERO;
+  // The game hands its own look to the player on every tick.
+  game.set_look(GATEHOUSE_YAW, GATEHOUSE_PITCH);
+  Ok(())
 }
 
 /// Places `count` mobs in rows in front of the player and returns the

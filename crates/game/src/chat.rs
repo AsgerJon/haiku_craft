@@ -128,7 +128,9 @@ impl Chat {
   ///
   /// `suggestions` are the valid continuations of the current input,
   /// computed by the caller (L5658). Up and Down move the highlight
-  /// through them, or recall sent lines when there are none. Tab moves
+  /// through them, or recall sent lines when there are none. Up on a bare
+  /// slash recalls too, so "/" and then Up gives the last command as T
+  /// and then Up does (R552; APPROX, the spec says only both). Tab moves
   /// the highlight forward and accepts that suggestion. The editing keys
   /// of `TextEdit` (the arrows, Home and End with Shift and Control,
   /// Backspace and Delete, Ctrl+A, Ctrl+Z, and redo) act on the input.
@@ -141,7 +143,8 @@ impl Chat {
   ) {
     match key {
       Key::Up => {
-        if suggestions.is_empty() {
+        let bare = self.edit.text() == "/" && self.highlight.is_none();
+        if suggestions.is_empty() || bare {
           self.recall_older();
         } else {
           self.step_highlight(suggestions.len(), false);
@@ -285,6 +288,12 @@ impl Chat {
   /// left and the kept index names none (issue chat_tab_crash).
   pub fn highlight_in(&self, count: usize) -> Option<usize> {
     self.highlight.filter(|&index| index < count)
+  }
+
+  /// Whether the input is a line recalled with Up or Down and not edited
+  /// since (R552).
+  pub fn browsing(&self) -> bool {
+    self.browse.is_some()
   }
 
   /// The input without surrounding whitespace.
@@ -606,6 +615,26 @@ mod tests {
     assert_eq!(chat.highlight(), Some(0), "the index is kept");
     assert_eq!(chat.highlight_in(0), None, "no suggestion is left");
     assert_eq!(chat.highlight_in(1), Some(0), "a suggestion still is");
+  }
+
+  #[test]
+  fn r552_up_on_a_bare_slash_recalls_and_down_opens_the_popup() {
+    let names = vec!["/time ".to_string(), "/tp ".to_string()];
+    let mut chat = Chat::new();
+    send(&mut chat, "/seed");
+    chat.open("/");
+    chat.key(Key::Up, &names);
+    assert_eq!(chat.input(), "/seed");
+    assert!(chat.browsing());
+    chat.key(Key::Down, &[]);
+    assert_eq!(chat.input(), "/", "the draft comes back");
+    assert!(!chat.browsing());
+    chat.key(Key::Down, &names);
+    assert_eq!(chat.highlight(), Some(0));
+    chat.key(Key::Down, &names);
+    chat.key(Key::Up, &names);
+    assert_eq!(chat.highlight(), Some(0), "now Up moves the highlight");
+    assert_eq!(chat.input(), "/");
   }
 
   #[test]

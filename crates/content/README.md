@@ -338,6 +338,22 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
   the ore). Quartz Block as four Nether Quartz gives 1 and Granite as
   Diorite plus Nether Quartz gives 1 (APPROX: L2841 and L2842 give no
   yield). The Nether Quartz picture is `quartz.png` (R255, APPROX).
+- Stronghold blocks (R528, the design specification "a better
+  stronghold", sections 4, 6, 8.6, 10, 14.1): 15 block rows in
+  `catalog/blocks/stronghold.rs` and the Ender Compass item. The warded
+  bricks, their two stairs, the Warded Obsidian, the Warded Grate, the
+  Ward, the Provision Chest, and the Warded Lamp (R531: only the `Lit`
+  state, off by default, light 15 while lit, the Redstone Lamp's
+  pictures) are unbreakable as Bedrock (hardness -1,
+  resistance 3,600,000, no drop, no item) and stand apart from the
+  `RockKind` families. They are not spawn floors (APPROX). The Ward gives
+  light 7 (APPROX). The Brazier is 3.5 / 3.5 with a pickaxe (APPROX), has
+  only the `Lit` state (off by default), and gives light 15 while lit.
+  The Pedestal and Keystone Pedestal are 0.8 / 0.8 with a pickaxe (APPROX,
+  as the Quartz Block), carry the block-entity flag (APPROX: it keeps a
+  piston off them), and have APPROX recipes (a quartz slab, a quartz
+  block or a Block of Diamond, and a quartz slab in a column). All
+  pictures are existing pack files (`BLOCK_FILE_ALIASES`).
 
 ## DEFER here
 

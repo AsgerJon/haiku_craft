@@ -500,6 +500,27 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     // APPROX: the spec gives no death message text.
     death_message: "{victim} was blown up by a player",
   },
+  // [L4586][L4637] Fly Into Wall: crashing while gliding. It ignores armor,
+  // pierces shields and does not push (R558).
+  DamageTypeDef {
+    kind: DamageType::FlyIntoWall,
+    exhaustion: 0.0,
+    scaling: DamageScaling::WhenCausedByLivingNonPlayer,
+    fixed_amount: None,
+    ignores_armor: true,
+    pierces_shield: true,
+    no_knockback: true,
+    bypasses_invulnerability: false,
+    bypasses_effects: false,
+    is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
+    hurts_helmet: false,
+    is_player_attack: false,
+    // APPROX: the spec gives no death message text.
+    death_message: "{victim} flew into a wall too fast",
+  },
 ];
 
 // --------------------------------------------------------------------------

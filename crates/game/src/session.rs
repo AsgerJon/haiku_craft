@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use haiku_audio::{Audio, BlockAction, BlockSound, Gait, Listener, Sound};
 use haiku_content::{
@@ -18,7 +18,7 @@ use haiku_core::{
   mix64, Aabb, BlockPos, ChunkPos, DimensionId, EntityId, Rng, Vec3,
   TICKS_PER_SECOND,
 };
-use haiku_gen::Generator;
+use haiku_gen::{FortressMap, Generator};
 use haiku_items::{
   drops_with_contents, BlockEntities, BlockEntity, Container, Hand,
   ItemStack, Menu, TradeList,
@@ -52,7 +52,8 @@ use haiku_player::{
   GameMode, Player, PlayerEvent, PlayerInput, PlayerTickContext, SleepState,
 };
 use haiku_save::{
-  ChunkLoad, ChunkRecord, LevelData, LoadedChunk, SaveError, WorldSave,
+  ChunkLoad, ChunkRecord, LevelData, LoadedChunk, RecordChange, SaveError,
+  WorldSave,
 };
 use haiku_world::{
   ArrowFill, BlockHit, ChestLoot, Chunk, ChunkRegion, ChunkStatus,
@@ -63,6 +64,7 @@ use crate::arrival::Arrival;
 use crate::chunk_budget::ChunkBudget;
 use crate::chunk_loader::ChunkLoader;
 use crate::container_readings::ContainerReadings;
+use crate::fight::Fight;
 use crate::footsteps::plan_footsteps;
 use crate::game_error::GameError;
 use crate::hopper;
@@ -72,10 +74,33 @@ use crate::perf_counts::Counts;
 use crate::perf_interval::Interval;
 use crate::perf_phase::Phase;
 use crate::portal_timer::PortalTimer;
+use crate::reveal_run::RevealRun;
+use crate::stronghold_sync::StrongholdSync;
+use crate::stronghold_watch::StrongholdWatch;
 use crate::tick_stats::TickStats;
 use crate::triggered;
+use crate::world_info::now_ms;
 
+mod end_exit;
+mod eye;
+mod fights;
+mod link;
+mod lore;
+mod pedestals;
+mod provisions;
+mod readout;
+mod respawn;
+mod reveal;
+#[cfg(test)]
+mod reward_tests;
+mod spawners;
+mod stronghold;
+mod stronghold_cmd;
+#[cfg(test)]
+mod stronghold_fixture;
 mod travel;
+mod vault;
+mod wards;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -108,6 +133,17 @@ const HIT_INTERVAL_TICKS: u32 = 4;
 /// (13.7.3) and no rhythm for them; 4 ticks gives 8 bites in a meal of
 /// 32 ticks.
 const CHEW_INTERVAL_TICKS: u32 = 4;
+
+/// The points of damage up to which a fall or a crash sounds light, as a
+/// fall of seven blocks does (APPROX: no document gives the limit; R558).
+const SMALL_FALL_POINTS: f32 = 4.0;
+
+/// The speed of a glide, in blocks per tick, at which its wind is loudest
+/// (own value, R558).
+const FULL_WIND_SPEED: f64 = 1.6;
+
+/// How much the loudness of the wind changes in a tick (own value, R558).
+const WIND_STEP: f32 = 0.08;
 
 /// Chunks requested beyond the larger of the render and simulation
 /// distances, so that the ring at that distance can decorate and reach
@@ -244,6 +280,8 @@ pub struct Session {
   pub spawner: NaturalSpawner,
   /// The terrain generator, shared with the workers.
   pub generator: Arc<Generator>,
+  /// Where the Nether fortresses stand, for the spawner (R526).
+  pub fortresses: FortressMap,
   /// The open world folder, its lock, and the unload queue.
   pub save: WorldSave,
   /// The level record that autosave writes.
@@ -323,8 +361,26 @@ pub struct Session {
   /// The player's health when the hurt sound was last looked at (R523):
   /// a lower health at the next look plays the sound.
   heard_health: f32,
+  /// The loudness of the wind of a glide, from 0 to 1 (R558).
+  wind: f32,
   /// The timers and counters of the tick, for the lag log (stage 10a).
   perf: PerfCounters,
+  /// Which stronghold or sanctuary the player is in (R532).
+  stronghold: StrongholdWatch,
+  /// The changes of the stronghold record that the last drain took, for
+  /// the later steps of the same tick to react to (R532).
+  record_changes: Vec<RecordChange>,
+  /// The fight that is running, if any (R534). Runtime only: a reload in
+  /// the middle of a fight is a loss on load.
+  fight: Option<Fight>,
+  /// The cells of the stronghold near the player, and when their blocks
+  /// are next made to agree with the record (R534).
+  sync: StrongholdSync,
+  /// The sinking of a shrine that is under way (R538). Runtime only.
+  reveal_run: Option<RevealRun>,
+  /// A yaw that a trip turned the player to, until the game takes it
+  /// into its look (R538). Runtime only.
+  facing: Option<f32>,
 }
 
 /// Chests waiting for their chunks to finish, by the chunk that holds
@@ -395,6 +451,7 @@ impl Session {
     let generator =
       Arc::new(Generator::for_dimension(dimension, level.seed, c));
     let loader = ChunkLoader::new(Arc::clone(&generator), threads);
+    let fortresses = FortressMap::new(Arc::clone(&generator));
     let session_rng =
       Rng::new(mix64(seed ^ level.game_time ^ SESSION_RNG_SALT));
     Ok(Session {
@@ -404,6 +461,7 @@ impl Session {
       block_entities: BlockEntities::new(),
       spawner: NaturalSpawner::new(),
       generator,
+      fortresses,
       save,
       level,
       rng: session_rng,
@@ -435,7 +493,14 @@ impl Session {
       footstep_mark,
       sound_count: 0,
       heard_health,
+      wind: 0.0,
       perf: PerfCounters::new(),
+      stronghold: StrongholdWatch::new(),
+      record_changes: Vec::new(),
+      fight: None,
+      sync: StrongholdSync::new(),
+      reveal_run: None,
+      facing: None,
     })
   }
 
@@ -480,6 +545,10 @@ impl Session {
     let mark = Instant::now();
     self.update_chunks()?;
     self.perf.record(Phase::ChunkLoad, mark.elapsed());
+    self.tick_stronghold();
+    self.tick_reveal();
+    self.tick_end_exit();
+    self.tick_stronghold_blocks();
     self.world.tick_clock();
     self.night_skip();
     self.world.tick_weather();
@@ -497,11 +566,14 @@ impl Session {
     self.perf.record(Phase::BlockTicks, mark.elapsed());
     let spawnable = self.spawnable_chunks();
     let mark = Instant::now();
-    let spawned = self.spawner.tick(
+    let fortresses = &self.fortresses;
+    let in_fortress = |w: &World, at: BlockPos| fortresses.is_place(w, at);
+    let spawned = self.spawner.tick_with_fortress(
       &mut self.entities,
       &self.world,
       &self.player,
       &spawnable,
+      &in_fortress,
       &mut self.rng,
     );
     self.perf.record(Phase::Spawner, mark.elapsed());
@@ -509,8 +581,10 @@ impl Session {
     let mark = Instant::now();
     self.tick_furnaces(&ticking);
     self.tick_brewing_stands(&ticking);
+    self.tick_pedestals(&ticking);
     self.tick_containers();
     self.tick_hoppers(&ticking);
+    self.tick_spawners(&ticking);
     self.perf.record(Phase::BlockEntities, mark.elapsed());
     // The player waits, frozen, while a portal trip's chunks load (R249).
     let events = if self.arrival.is_some() {
@@ -533,6 +607,7 @@ impl Session {
       self.explode(explosion, &ticking);
     }
     self.perf.record(Phase::EntityRoute, mark.elapsed());
+    self.tick_fights();
     let mark = Instant::now();
     self.tick_pressure_plates();
     self.tick_tripwires();
@@ -618,25 +693,31 @@ impl Session {
   /// screen stays open meanwhile, because the player is still dead.
   pub fn respawn(&mut self) {
     self.pending_respawn = true;
-    // A player who died in the Nether respawns in the Overworld: the next
-    // tick changes dimension first (R249).
-    if self.dimension == DimensionId::Overworld {
+    // A player who died in another dimension than his respawn point's
+    // wakes there: the next tick changes dimension first (R249, R539).
+    if self.dimension == self.player.respawn_dimension() {
       self.finish_respawn();
     }
   }
 
   /// Respawns the player if the chunks it reads are all `Full`.
   ///
-  /// A missing respawn point is announced in chat.
+  /// A missing respawn point is announced in chat. The respawn happens
+  /// in the dimension of the point (R539); a respawn anchor that cannot
+  /// be used is dropped first, which sends the respawn to the Overworld
+  /// on the next tick (`drop_unusable_anchor`).
   fn finish_respawn(&mut self) {
     if !self.pending_respawn {
+      return;
+    }
+    if self.dimension != self.player.respawn_dimension() {
       return;
     }
     let ready = self
       .respawn_chunks(RESPAWN_READY_RING)
       .iter()
       .all(|p| self.is_full(*p));
-    if !ready {
+    if !ready || self.drop_unusable_anchor() {
       return;
     }
     self.pending_respawn = false;
@@ -644,16 +725,30 @@ impl Session {
     if outcome.bed_missing {
       self.chat.push(NO_HOME_BED_MESSAGE.to_owned());
     }
+    // R535 (design 10.2): a respawn at a bed of a stronghold makes a fresh
+    // kit due at every provision chest of it. R539 (design 13.5): so does
+    // a respawn at an anchor of a sanctuary.
+    if outcome.used_bed || outcome.used_anchor {
+      if let Some(point) = self.player.respawn {
+        self.renew_kits_at_bed(point.pos);
+      }
+    }
   }
 
   /// The chunks a respawn reads, `reach` chunks out from the world spawn
-  /// and from the bed when one is set. Within one chunk of the spawn lie
-  /// the spawn columns of the respawn radius, and the bed's neighbours
-  /// (R166).
+  /// and from the respawn point when one is set. Within one chunk of the
+  /// spawn lie the spawn columns of the respawn radius, and the point's
+  /// neighbours (R166). Only the Overworld holds the world spawn, and a
+  /// point is read in its own dimension (R539).
   fn respawn_chunks(&self, reach: i32) -> Vec<ChunkPos> {
-    let mut centres = vec![self.world.spawn.chunk()];
+    let mut centres = Vec::new();
+    if self.dimension == DimensionId::Overworld {
+      centres.push(self.world.spawn.chunk());
+    }
     if let Some(point) = self.player.respawn {
-      centres.push(point.pos.chunk());
+      if point.dimension == self.dimension {
+        centres.push(point.pos.chunk());
+      }
     }
     let mut out = Vec::new();
     for c in centres {
@@ -845,11 +940,7 @@ impl Session {
     self.level.difficulty_locked = self.world.difficulty_locked;
     self.level.rules = self.world.rules.clone();
     self.level.dimension = self.dimension;
-    let now = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .expect("the clock is after the Unix epoch");
-    self.level.last_played_ms = u64::try_from(now.as_millis())
-      .expect("the time in milliseconds fits a u64");
+    self.level.last_played_ms = now_ms();
   }
 
   /// Step 2: takes finished terrain, decorates and finishes chunks, loads
@@ -861,8 +952,11 @@ impl Session {
   /// the budget cuts short keeps no list: the next tick finds what is
   /// left again.
   fn update_chunks(&mut self) -> Result<(), GameError> {
-    if self.pending_respawn && self.dimension != DimensionId::Overworld {
-      self.switch_dimension(DimensionId::Overworld)?;
+    // R539: a dead player wakes in the dimension of his respawn point,
+    // and in the Overworld when he has none.
+    let wake = self.player.respawn_dimension();
+    if self.pending_respawn && self.dimension != wake {
+      self.switch_dimension(wake)?;
     }
     let centre = self.player_chunk();
     let reach = self.load_radius();
@@ -880,7 +974,7 @@ impl Session {
     self.fill_missing(centre, reach, &mut budget)?;
     self.perf.record(Phase::ChunkRead, mark.elapsed());
     self.finish_respawn();
-    self.finish_arrival();
+    self.finish_arrival()?;
     let mark = Instant::now();
     self.unload_far(centre, reach, &mut budget);
     self.perf.record(Phase::ChunkUnload, mark.elapsed());
@@ -1013,12 +1107,17 @@ impl Session {
       entity_blob,
       unknown,
     } = loaded;
+    let chunk_pos = chunk.pos;
     self.world.insert_chunk(chunk);
     self.perf.add(Counter::ChunksLoaded, 1);
     self.world.restore_scheduled(ticks);
     for (at, entity) in block_entities {
       self.block_entities.insert(at, entity);
     }
+    // R536: a stronghold chunk saved before its lore signs existed gets
+    // them now; one that has them is left as it is.
+    self.place_lore(chunk_pos);
+    self.seed_ring_spawners(chunk_pos);
     let mut ctx = haiku_content::DecodeContext::new(self.world.content());
     let path = self.save.dir().to_path_buf();
     self
@@ -1181,6 +1280,9 @@ impl Session {
         break;
       }
       self.fill_pending_chests(pos);
+      // R536: the lore signs go in before the first light is made.
+      self.place_lore(pos);
+      self.seed_ring_spawners(pos);
       self.world.finish_chunk(pos);
       self.spawner.populate_chunk(
         &mut self.entities,
@@ -1391,12 +1493,26 @@ impl Session {
       .filter(|p| ticking.contains(&p.chunk()))
       .collect();
     let content = self.world.content();
+    let mut dropped = Vec::new();
     for pos in positions {
       if let Some(BlockEntity::BrewingStand(stand)) =
         self.block_entities.get_mut(pos)
       {
-        stand.tick(content);
+        let left = stand.tick(content);
+        if !left.is_empty() {
+          dropped.push((pos, left));
+        }
       }
+    }
+    // A crafting remainder with no room in the ingredient slot drops on
+    // top of the stand (potion spec, Brewing stand, step 5; R547).
+    for (pos, stacks) in dropped {
+      let on_top = Vec3::new(
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 1.0,
+        f64::from(pos.z) + 0.5,
+      );
+      self.entities.drop_stacks(on_top, stacks, &mut self.rng);
     }
   }
 
@@ -1481,16 +1597,18 @@ impl Session {
     let eye = self.player.eye_pos();
     let look = self.player.look();
     let entity_to = eye + look * self.player.entity_reach();
-    let target = self.entities.raycast(eye, entity_to);
+    let vehicle = self.player.vehicle;
+    let target = self.entities.raycast_past(eye, entity_to, vehicle);
     let mut input = *input;
     // A use on a villager opens its trades, and a use on an animal with
     // its breeding food feeds it. Either takes the use (R431; R432). A
     // use the animal does not take may tame it, saddle it, or ride it
-    // (R433).
+    // (R433). A use on a boat boards it (R554).
     if let Some(hit) = target {
       let nearer_block = self.block_nearer(eye, look, hit.distance);
       if input.use_item && !nearer_block {
-        let traded = self.open_trade(hit.id);
+        let traded = self.entities.board(hit.id, &mut self.player)
+          || self.open_trade(hit.id);
         let fed = !traded && self.feed_animal(hit.id, ticking);
         let used = !traded && !fed && self.use_on_animal(hit.id, ticking);
         input.use_item = !(traded || fed || used);
@@ -1516,6 +1634,7 @@ impl Session {
     };
     self.play_footsteps();
     self.play_player_sounds();
+    self.play_wind();
     let eye = self.player.eye_pos();
     let block_to = eye + self.player.look() * self.player.block_reach();
     self.target = self.world.raycast(eye, block_to, FluidMode::Ignore);
@@ -1593,6 +1712,31 @@ impl Session {
     self.heard_health = health;
   }
 
+  /// Sets the wind that a glider hears: it grows with the square of the
+  /// speed, and comes and goes over a few ticks (R558). APPROX: the
+  /// owner's table says only that a formula sets its volume.
+  fn play_wind(&mut self) {
+    let wanted = if self.player.is_gliding() && !self.player.dead {
+      let speed = self.player.body.velocity.length() / FULL_WIND_SPEED;
+      (speed * speed).min(1.0) as f32
+    } else {
+      0.0
+    };
+    self.wind = if wanted > self.wind {
+      (self.wind + WIND_STEP).min(wanted)
+    } else {
+      (self.wind - WIND_STEP).max(wanted)
+    };
+    self.audio.set_wind(self.wind);
+  }
+
+  /// Silences the wind, for a pause or the end of the session. It comes
+  /// back with the next tick of a glide (R558).
+  pub(crate) fn hush(&mut self) {
+    self.wind = 0.0;
+    self.audio.set_wind(0.0);
+  }
+
   /// Starts `sound` at `at`, as the player hears it (R523).
   fn play_sound(&mut self, sound: Sound, at: Vec3) {
     self.sound_count += 1;
@@ -1644,8 +1788,10 @@ impl Session {
   }
 
   /// Uses the main-hand item, or an empty hand, on the animal `id`: a
-  /// taming food, a saddle, or a ride (Spec 8.5.2, 8.5.4; R433). Returns
-  /// whether the animal took the use.
+  /// taming food, a saddle, or a ride (Spec 8.5.2, 8.5.4; R433), or
+  /// shears, a bucket, or a light (Spec 7.2, 8.3; R554: the rules were
+  /// built and nothing called them). Returns whether the animal took the
+  /// use.
   fn use_on_animal(&mut self, id: EntityId, ticking: &[ChunkPos]) -> bool {
     let live = self.live_chunks();
     let mut ctx = mob_context(
@@ -1658,6 +1804,7 @@ impl Session {
     self.entities.tame(id, Hand::Main, &mut ctx)
       || self.entities.saddle(id, Hand::Main, &mut ctx)
       || self.entities.ride(id, Hand::Main, &mut ctx)
+      || self.entities.use_on(id, Hand::Main, &mut ctx)
   }
 
   /// Opens the trading screen of the villager `id` (R431; Spec 7.11.5).
@@ -1763,8 +1910,13 @@ impl Session {
         self.entities.shoot_pearl(pos, velocity);
       }
       PlayerEvent::Thrown { kind, pos, velocity } => {
-        self.entities.shoot_thrown(kind, pos, velocity);
+        if kind == haiku_content::ThrownKind::EyeOfEnder {
+          self.throw_eye(pos);
+        } else {
+          self.entities.shoot_thrown(kind, pos, velocity);
+        }
       }
+      PlayerEvent::VaultUsed { pos } => self.use_vault(pos),
       PlayerEvent::Attacked { target, hit } => {
         let live = self.live_chunks();
         let mut ctx = mob_context(
@@ -1787,18 +1939,29 @@ impl Session {
         );
         self.entities.use_on(target, hand, &mut ctx);
       }
-      PlayerEvent::ArrowShot {
-        pos,
-        velocity,
-        critical,
-      } => {
-        self.entities.shoot_arrow(
-          pos,
-          velocity,
-          critical,
-          Some(EntityId::PLAYER),
-        );
-        self.play_sound(Sound::Bow, pos);
+      PlayerEvent::BoatPlaced { wood, feet, yaw } => {
+        self.entities.set_boat(wood, feet, yaw);
+      }
+      PlayerEvent::RocketLit { pos } => {
+        self.play_sound(Sound::Rocket, pos);
+      }
+      PlayerEvent::Fell { points } => {
+        let sound = if points > SMALL_FALL_POINTS {
+          Sound::BigFall
+        } else {
+          Sound::SmallFall
+        };
+        self.play_sound(sound, self.player.body.pos);
+      }
+      PlayerEvent::Equipped { kind } => {
+        // Armour has no sound of its own yet (gap).
+        if kind == ItemKind::Elytra {
+          self.play_sound(Sound::EquipWings, self.player.eye_pos());
+        }
+      }
+      PlayerEvent::ArrowShot { shot } => {
+        self.entities.shoot_bow(&shot, &mut self.rng);
+        self.play_sound(Sound::Bow, shot.pos);
       }
       PlayerEvent::ItemDropped {
         stack,
@@ -1823,6 +1986,14 @@ impl Session {
         self.spawn_egg(mob, feet, egg);
       }
       PlayerEvent::SleepRequested { bed } => self.sleep_in(bed),
+      PlayerEvent::ProvisionsOpened { pos } => self.provisions_opened(pos),
+      PlayerEvent::BlockBlast { explosion } => {
+        self.play_sound(Sound::Explode, explosion.center);
+        self.explode(explosion, ticking);
+      }
+      PlayerEvent::RespawnSet { .. } => {
+        self.chat.push(RESPAWN_SET_MESSAGE.to_owned());
+      }
       PlayerEvent::Died { message, drops, xp } => {
         self.player_died(message, drops, xp)
       }
@@ -1927,6 +2098,10 @@ impl Session {
         }
         EntityEvent::ItemPickedUp => {
           self.play_sound(Sound::Pop, self.player.body.pos);
+        }
+        EntityEvent::Hissed(at) => self.play_sound(Sound::Hiss, at),
+        EntityEvent::DefenderDied { tag, .. } => {
+          self.note_defender_died(tag);
         }
       }
     }
@@ -2138,6 +2313,11 @@ impl Session {
       }
       // R424: a sign's text is lost with its block; it holds no stacks.
       BlockEntity::Sign(_) => Vec::new(),
+      // R533: a pedestal's item spills when its block is replaced. A
+      // running ritual ends with its keystone, with nothing made.
+      BlockEntity::Pedestal(p) => p.into_item().into_iter().collect(),
+      // R540: a spawner holds no stacks.
+      BlockEntity::Spawner(_) => Vec::new(),
     };
     self
       .entities
@@ -2498,9 +2678,12 @@ mod tests {
   use super::*;
   use crate::arrival::Landing;
   use crate::command::Command;
-  use haiku_content::{BlockKind, FoodKind, ItemKind, RockKind};
+  use haiku_content::{
+    BlockKind, FoodKind, ItemKind, PotionBase, PotionTier, PotionType,
+    RockKind,
+  };
   use haiku_core::{Axis, DimensionHeights};
-  use haiku_items::Hopper;
+  use haiku_items::{BrewingStand, Hopper};
   use haiku_save::SaveLayout;
   use haiku_world::{
     Chunk, Clock, Difficulty, GameRules, SetBlockFlags, Weather,
@@ -2534,9 +2717,11 @@ mod tests {
       commands_allowed: false,
       rules: GameRules::new(),
       last_played_ms: 0,
+      created_ms: None,
       version_history: Vec::new(),
       dimension: haiku_core::DimensionId::Overworld,
       portals: Vec::new(),
+      strongholds: haiku_save::StrongholdRecord::new(),
     };
     let layout = SaveLayout::new(dir.join("saves"), dir.join("backups"));
     let save = WorldSave::create(&layout, "world", &level, c)
@@ -3857,6 +4042,100 @@ mod tests {
     run_hopper_ticks(&mut session, 1);
     assert_eq!(store_total(&session, hop), 1, "one item comes down");
     assert_eq!(store_total(&session, above), 1, "one item left above");
+  }
+
+  /// Gives the hopper at `pos` a store holding `stack` in its first slot
+  /// (R547).
+  fn hopper_holding(session: &mut Session, pos: BlockPos, stack: ItemStack) {
+    let mut hopper = Hopper::new();
+    *hopper.store_mut().slot_mut(0) = Some(stack);
+    session.block_entities.remove(pos);
+    session
+      .block_entities
+      .insert(pos, BlockEntity::Hopper(hopper));
+  }
+
+  #[test]
+  fn r547_a_hopper_above_a_stand_fills_its_ingredient_slot_only() {
+    let dir = scratch("hopper_stand_above");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let c = Content::get();
+    let hop = BlockPos::new(4, 65, 4);
+    let stand = BlockPos::new(4, 64, 4);
+    put_hopper(&mut session, hop, 0);
+    put_block(&mut session, stand, BlockKind::BrewingStand);
+    hopper_holding(&mut session, hop, ItemStack::of(ItemKind::Sugar, 2, c));
+    run_hopper_ticks(&mut session, 1);
+    let Some(BlockEntity::BrewingStand(entry)) =
+      session.block_entities.get(stand)
+    else {
+      panic!("the stand got its entry");
+    };
+    assert_eq!(entry.ingredient.as_ref().map(|s| s.count), Some(1));
+    assert_eq!(store_total(&session, hop), 1, "one item left above");
+    // A potion bottle does not go in from above.
+    let water = PotionType::new(PotionBase::Water, PotionTier::Normal);
+    let bottle =
+      ItemStack::of(ItemKind::Potion, 1, c).with_potion(water, c);
+    hopper_holding(&mut session, hop, bottle);
+    run_hopper_ticks(&mut session, 20);
+    assert_eq!(store_total(&session, hop), 1, "refused from above");
+  }
+
+  #[test]
+  fn r547_a_hopper_beside_a_stand_fills_bottles_and_fuel_not_ingredients() {
+    let dir = scratch("hopper_stand_side");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let c = Content::get();
+    let hop = BlockPos::new(4, 64, 4);
+    let stand = BlockPos::new(4, 64, 3);
+    put_hopper(&mut session, hop, 1);
+    put_block(&mut session, stand, BlockKind::BrewingStand);
+    let water = PotionType::new(PotionBase::Water, PotionTier::Normal);
+    let bottle =
+      ItemStack::of(ItemKind::Potion, 1, c).with_potion(water, c);
+    hopper_holding(&mut session, hop, bottle);
+    run_hopper_ticks(&mut session, 1);
+    let held = |session: &Session| match session.block_entities.get(stand) {
+      Some(BlockEntity::BrewingStand(entry)) => entry.clone(),
+      _ => panic!("the stand got its entry"),
+    };
+    assert!(held(&session).bottles[0].is_some(), "the bottle went in");
+    hopper_holding(&mut session, hop, ItemStack::of(ItemKind::Sugar, 1, c));
+    run_hopper_ticks(&mut session, 20);
+    assert!(held(&session).ingredient.is_none(), "not from the side");
+    assert_eq!(store_total(&session, hop), 1);
+    let powder = ItemStack::of(ItemKind::BlazePowder, 1, c);
+    hopper_holding(&mut session, hop, powder);
+    run_hopper_ticks(&mut session, 20);
+    assert!(held(&session).fuel.is_some(), "the fuel went in");
+  }
+
+  #[test]
+  fn r547_a_hopper_below_a_stand_takes_its_bottles() {
+    let dir = scratch("hopper_stand_below");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let c = Content::get();
+    let hop = BlockPos::new(4, 64, 4);
+    let stand = BlockPos::new(4, 65, 4);
+    put_hopper(&mut session, hop, 1);
+    put_block(&mut session, stand, BlockKind::BrewingStand);
+    let water = PotionType::new(PotionBase::Water, PotionTier::Normal);
+    let mut entry = BrewingStand::new();
+    let bottle =
+      ItemStack::of(ItemKind::Potion, 1, c).with_potion(water, c);
+    entry.bottles[0] = Some(bottle);
+    entry.fuel = Some(ItemStack::of(ItemKind::BlazePowder, 3, c));
+    session
+      .block_entities
+      .insert(stand, BlockEntity::BrewingStand(Box::new(entry)));
+    run_hopper_ticks(&mut session, 1);
+    assert_eq!(store_total(&session, hop), 1, "the bottle came down");
+    run_hopper_ticks(&mut session, 40);
+    assert_eq!(store_total(&session, hop), 1, "the fuel is not taken");
   }
 
   #[test]

@@ -42,6 +42,9 @@ pub enum MenuKind {
   /// A shulker box: 3 rows of nine slots, titled "Shulker Box", laid out
   /// as the barrel's (R237).
   ShulkerBox,
+  /// A provision chest of a staging hall: 3 rows of nine slots, titled
+  /// "Provisions", laid out as the barrel's (design 10.2; R535).
+  Provisions,
   /// A Dispenser: a 3 by 3 grid of nine slots, titled "Dispenser" (Spec
   /// 5.10, L5522; R307). The grid is laid out as the crafting grid's.
   Dispenser,

@@ -1,11 +1,12 @@
-//! TextureAtlas: procedural 16 by 16 tiles packed into one sheet (Spec
-//! 13.2.4).
+//! TextureAtlas: the tiles of every block and item packed into one sheet,
+//! from the resource packs or drawn by the game itself (Spec 13.2.4).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
 use std::f32::consts::TAU;
+use std::ops::RangeInclusive;
 
 use haiku_content::{
   BlockKind, Content, CopperStage, CoralKind, CropKind, DyeColor, ItemId,
@@ -14,8 +15,12 @@ use haiku_content::{
 };
 use haiku_core::{mix64, Direction};
 
+use crate::compass_art::compass_texels;
+use crate::compass_needle::{COMPASS_TILES, NEEDLE_FRAMES};
 use crate::item_model::ItemModel;
+use crate::moving_tile::MovingTile;
 use crate::pack_image::PackImage;
+use crate::sheet_builder::{put_slot, slot_origin, SheetBuilder};
 use crate::texture_id::{
   TextureId, ROLES_PER_BLOCK, ROLE_BASE, ROLE_CRACKED_SLIGHT,
   ROLE_CRACKED_VERY, ROLE_FILLED_SIDE, ROLE_FRONT, ROLE_FRONT_LIT,
@@ -23,6 +28,7 @@ use crate::texture_id::{
   ROLE_LID_SIDE, ROLE_LIT, ROLE_SIDE, ROLE_TOP, ROLE_TOP_FILLED,
 };
 use crate::texture_pack::TexturePack;
+use crate::texture_pack_image::average;
 use crate::textured_items::is_box_model;
 use crate::ui_sprite::UiSprite;
 
@@ -30,14 +36,19 @@ use crate::ui_sprite::UiSprite;
 // Constants
 // --------------------------------------------------------------------------
 
-/// Side of one tile in texels (architecture section 8).
-pub const TILE_SIDE: u32 = 16;
+/// Side of one tile in texels: the size of the Faithful pack's pictures
+/// (R556; 16 until then).
+pub const TILE_SIDE: u32 = 32;
 
-/// Tiles in one row of the sheet (own layout value, R122). Common GPUs
-/// refuse a texture side of 8192 texels or more, and 32 tiles per row
-/// made the sheet with the resource packs 9664 texels tall. At 64 tiles
-/// the sheet is 1024 texels wide and under 5000 texels tall (R450).
-const TILES_PER_ROW: usize = 64;
+/// Side of the game's own tile pictures, in their texels (architecture
+/// section 8). Each of their texels covers a square of the tile.
+const ART_SIDE: u32 = 16;
+
+/// Slots in one row of the sheet (own layout value, R122). Common GPUs
+/// refuse a texture side of 8192 texels or more (R450). At 64 slots of 32
+/// texels the sheet is 2048 texels wide, and tiles with equal pictures
+/// share a slot, which keeps it low enough (R556).
+pub(crate) const TILES_PER_ROW: usize = 64;
 
 /// Pattern code of a plain tile with speckle (structural, R123).
 pub const PAT_PLAIN: u8 = 0;
@@ -152,6 +163,18 @@ const GRASS_EDGE_ROWS: u32 = 3;
 /// Fully opaque alpha byte (structural, R123).
 const OPAQUE: u32 = 0xFF;
 
+/// The number of coloured layer tiles after the compass pictures: the
+/// liquid of a potion bottle and the head of a tipped arrow (R547).
+pub(crate) const LIQUID_TILES: usize = 2;
+
+/// The number of pictures of a drawn bow after the coloured layers, from
+/// the first pull to the full draw (L6101; R553).
+pub(crate) const BOW_TILES: usize = 3;
+
+/// The pictures of small entities after the drawn bows: the side of an
+/// arrow and an experience orb (R556).
+pub(crate) const ENTITY_TILES: usize = 3;
+
 /// The number of destroy stages a block passes through while it breaks,
 /// as in the pack's `destroy_stage_0` to `destroy_stage_9` (R155).
 pub const DESTROY_STAGES: usize = 10;
@@ -168,6 +191,13 @@ const CRACK_ALPHA: u32 = 0xC0;
 /// The seed of the crack pattern, shared by every stage (own art, R155).
 const CRACK_SEED: u64 = 0x5EED_CAFE;
 
+/// The lowest alpha that a cutout keeps, 0 to 255 (`CUTOUT_ALPHA`).
+const HALF_ALPHA: u32 = 0x80;
+
+/// The alphas of a texel that is neither clear nor opaque, with room for
+/// the rounding of an average (own value, R556).
+const VEIL_ALPHA: RangeInclusive<u32> = 0x08..=0xF7;
+
 /// Bits of one colour channel shift (structural, R123).
 const CHANNEL_BITS: [u32; 3] = [16, 8, 0];
 
@@ -183,8 +213,8 @@ pub type Look = (u32, u32, u8, bool);
 
 /// The procedural texture sheet, one tile per block and face role.
 ///
-/// Tiles are laid out in rows of `TILES_PER_ROW`, tile `i` at column
-/// `i % TILES_PER_ROW` and row `i / TILES_PER_ROW`. Each texel is
+/// The sheet holds slots in rows of `TILES_PER_ROW`, and tiles with the
+/// same picture share a slot (`SheetBuilder`, R556). Each texel is
 /// 0xAARRGGBB, where alpha 0 marks a hole that cutout drawing discards
 /// (Spec 13.1.6).
 #[derive(Clone, Debug, PartialEq)]
@@ -192,6 +222,14 @@ pub struct TextureAtlas {
   width: u32,
   height: u32,
   pixels: Vec<u32>,
+  /// The slot of the sheet that each tile shows, by tile index (R556).
+  slots: Vec<usize>,
+  /// Whether each tile has a texel that a cutout drops, by tile index, as
+  /// the sheet was put together (R556).
+  holed: Vec<bool>,
+  /// Whether each tile has a texel that the world shows through, by tile
+  /// index (R556).
+  veiled: Vec<bool>,
   tinted: Vec<bool>,
   /// The tile of each item's sprite, by item id, where the pack gives one.
   item_tiles: Vec<Option<TextureId>>,
@@ -201,11 +239,30 @@ pub struct TextureAtlas {
   destroy_base: usize,
   /// The index of the first crop stage tile (R468).
   crop_base: usize,
+  /// The index of the first compass picture tile: the 32 needle pictures
+  /// and the glowing one, in that order (R537).
+  compass_base: usize,
+  /// The extruded model of each compass picture, in tile order (R537).
+  compass_models: Vec<ItemModel>,
+  /// The index of the first coloured layer tile (R547).
+  liquid_base: usize,
+  /// The layer model of each coloured layer, in tile order, or None when
+  /// the pack gives none (R547). The tint is the potion's, set on use.
+  liquid_models: Vec<Option<ItemModel>>,
+  /// The model of each picture of a drawn bow, in order, or None when the
+  /// pack gives none (R553).
+  bow_models: Vec<Option<ItemModel>>,
+  /// The tiles of an arrow and of an experience orb, or None where the
+  /// pack gives none (R556).
+  entity_tiles: [Option<TextureId>; ENTITY_TILES],
   /// The interface pictures of the pack, by `UiSprite` index (R195).
   ui: Vec<Option<PackImage>>,
-  /// The tiles the Nether Portal's swirl repaints each frame, by index
-  /// (R254). A tile the pack replaces is not in the list.
-  portal_tiles: Vec<usize>,
+  /// The slot that the Nether Portal's swirl repaints each frame, or None
+  /// when the pack gives the portal its picture (R254).
+  portal: Option<usize>,
+  /// The moving pictures of the pack: the slot, the frame it shows, and
+  /// the frames (R556).
+  moving: Vec<(usize, usize, MovingTile)>,
 }
 
 // --------------------------------------------------------------------------
@@ -234,15 +291,10 @@ impl TextureAtlas {
     let blocks = content.blocks.defs();
     let block_tiles = blocks.len() * ROLES_PER_BLOCK;
     let sprites = item_sprites(content, pack);
-    let sprite_count = sprites.iter().flatten().count();
     let crop_count = crop_stage_count();
-    let tiles = block_tiles + DESTROY_STAGES + crop_count + sprite_count;
-    let rows = tiles.div_ceil(TILES_PER_ROW);
-    let width = TILES_PER_ROW as u32 * TILE_SIDE;
-    let height = rows as u32 * TILE_SIDE;
-    let mut pixels = vec![0_u32; (width * height) as usize];
-    let mut tinted = Vec::with_capacity(tiles);
-    let mut portal_tiles = Vec::new();
+    let mut sheet = SheetBuilder::default();
+    let mut tinted = Vec::new();
+    let mut portal = None;
     for index in 0..block_tiles {
       let kind = blocks[index / ROLES_PER_BLOCK].kind;
       let role = index % ROLES_PER_BLOCK;
@@ -265,43 +317,43 @@ impl TextureAtlas {
         _ => role,
       };
       let (base, accent, pattern, is_tinted) = look(kind, look_role);
-      let seed = mix64(index as u64 + 1);
+      // A role that looks like the side is the side's own picture, so the
+      // two share a slot of the sheet (R556).
+      let first = index - role;
+      let own = (base, accent, pattern, is_tinted);
+      let as_side = look(kind, ROLE_SIDE) == own;
+      let drawn = if as_side { first + ROLE_SIDE } else { index };
+      let seed = mix64(drawn as u64 + 1);
       let replaced = pack.and_then(|p| p.tile(index));
+      let picture = match replaced {
+        Some(texels) => texels.to_vec(),
+        None => art(|x, y| texel(pattern, base, accent, seed, x, y)),
+      };
       if kind == BlockKind::NetherPortal && replaced.is_none() {
-        portal_tiles.push(index);
+        portal = Some(picture.clone());
       }
-      put_tile(&mut pixels, width, index, |x, y| match replaced {
-        Some(texels) => texels[(y * TILE_SIDE + x) as usize],
-        None => texel(pattern, base, accent, seed, x, y),
-      });
+      sheet.push(picture);
       tinted.push(is_tinted);
     }
     for stage in 0..DESTROY_STAGES {
       let replaced = pack.and_then(|p| p.destroy_stage(stage));
-      put_tile(
-        &mut pixels,
-        width,
-        block_tiles + stage,
-        |x, y| match replaced {
-          Some(texels) => texels[(y * TILE_SIDE + x) as usize],
-          None => crack_texel(stage, x, y),
-        },
-      );
+      sheet.push(match replaced {
+        Some(texels) => texels.to_vec(),
+        None => art(|x, y| crack_texel(stage, x, y)),
+      });
       tinted.push(false);
     }
     // A crop's stage tiles take the pack's picture of the stage (R468). A
     // crop the pack has no picture for keeps its built-in colour.
     for kind in CropKind::ALL {
       for stage in 0..=kind.max_age() {
-        let index = block_tiles
-          + DESTROY_STAGES
-          + crop_stage_offset(kind)
-          + usize::from(stage);
         let replaced = pack.and_then(|p| p.crop_stage(kind, stage));
-        let seed = mix64(index as u64 + 1);
-        put_tile(&mut pixels, width, index, |x, y| match replaced {
-          Some(texels) => texels[(y * TILE_SIDE + x) as usize],
-          None => texel(PAT_BLADE, crop(kind), 0x000000, seed, x, y),
+        let seed = mix64(sheet.len() as u64 + 1);
+        sheet.push(match replaced {
+          Some(texels) => texels.to_vec(),
+          None => {
+            art(|x, y| texel(PAT_BLADE, crop(kind), 0x000000, seed, x, y))
+          }
         });
         tinted.push(false);
       }
@@ -313,29 +365,112 @@ impl TextureAtlas {
       let Some(texels) = sprite else {
         continue;
       };
-      put_tile(&mut pixels, width, next, |x, y| {
-        texels[(y * TILE_SIDE + x) as usize]
-      });
+      sheet.push(texels.clone());
       item_tiles[item] = Some(TextureId::from_index(next));
       item_models[item] = Some(ItemModel::from_texels(texels, next as u32));
       tinted.push(false);
       next += 1;
     }
+    // The pictures of the Ender Compass's needle follow the item sprites,
+    // so that no earlier tile moves (R537).
+    let compass_base = next;
+    let ahead = pack.and_then(|p| p.compass_frame(NEEDLE_FRAMES / 2));
+    let mut compass_models = Vec::with_capacity(COMPASS_TILES);
+    for frame in 0..COMPASS_TILES {
+      let own = if frame < NEEDLE_FRAMES {
+        pack.and_then(|p| p.compass_frame(frame))
+      } else {
+        None
+      };
+      let texels = compass_texels(frame, own, ahead);
+      let index = compass_base + frame;
+      sheet.push(texels.clone());
+      compass_models.push(ItemModel::from_texels(&texels, index as u32));
+      tinted.push(false);
+    }
+    // The coloured layers of the potion items follow the compass pictures
+    // (R547). A layer the pack lacks is a clear tile and has no model.
+    let liquid_base = next + COMPASS_TILES;
+    let mut liquid_models = Vec::with_capacity(LIQUID_TILES);
+    for layer in 0..LIQUID_TILES {
+      let own = pack.and_then(|p| p.liquid_layer(layer));
+      let index = liquid_base + layer;
+      sheet.push(match own {
+        Some(texels) => texels.to_vec(),
+        None => art(|_, _| 0),
+      });
+      liquid_models.push(
+        own.map(|texels| ItemModel::layer_from_texels(texels, index as u32)),
+      );
+      tinted.push(false);
+    }
+    // The pictures of a drawn bow follow the coloured layers (R553). One
+    // the pack lacks is a clear tile and has no model.
+    let bow_base = liquid_base + LIQUID_TILES;
+    let mut bow_models = Vec::with_capacity(BOW_TILES);
+    for pull in 0..BOW_TILES {
+      let own = pack.and_then(|p| p.bow_pull(pull));
+      let index = bow_base + pull;
+      sheet.push(match own {
+        Some(texels) => texels.to_vec(),
+        None => art(|_, _| 0),
+      });
+      let model =
+        own.map(|texels| ItemModel::from_texels(texels, index as u32));
+      bow_models.push(model);
+      tinted.push(false);
+    }
+    // The pictures of the small entities are last (R556). One the pack
+    // lacks is a clear tile.
+    let entity_base = bow_base + BOW_TILES;
+    let mut entity_tiles = [None; ENTITY_TILES];
+    for (place, tile) in entity_tiles.iter_mut().enumerate() {
+      let own = pack.and_then(|p| p.entity_tile(place));
+      if own.is_some() {
+        *tile = Some(TextureId::from_index(entity_base + place));
+      }
+      sheet.push(match own {
+        Some(texels) => texels.to_vec(),
+        None => art(|_, _| 0),
+      });
+      // An orb takes the colour it pulses in.
+      tinted.push(place == 1);
+    }
     let ui = match pack {
       Some(pack) => pack.ui_images().to_vec(),
       None => vec![None; UiSprite::ALL.len()],
     };
+    let mut moving = Vec::new();
+    for tile in pack.map_or(&[][..], TexturePack::moving) {
+      if let Some(slot) = sheet.slot_showing(tile.first()) {
+        moving.push((slot, 0, tile.clone()));
+      }
+    }
+    let portal = portal.and_then(|p| sheet.slot_showing(&p));
+    let holed = sheet.tiles_with(|alpha| alpha < HALF_ALPHA);
+    let veiled = sheet.tiles_with(|alpha| VEIL_ALPHA.contains(&alpha));
+    let (width, height, pixels, slots) = sheet.finish();
     TextureAtlas {
       width,
       height,
       pixels,
+      slots,
+      holed,
+      veiled,
       tinted,
       item_tiles,
       item_models,
       destroy_base: block_tiles,
       crop_base: block_tiles + DESTROY_STAGES,
+      compass_base,
+      compass_models,
+      liquid_base,
+      liquid_models,
+      bow_models,
+      entity_tiles,
       ui,
-      portal_tiles,
+      portal,
+      moving,
     }
   }
 
@@ -370,7 +505,7 @@ impl TextureAtlas {
       .and_then(Option::as_ref)
   }
 
-  /// The tile of the 16 by 16 sprite of `item`, when the pack gives one
+  /// The tile of the sprite of `item`, when the pack gives one
   /// (R152). Items without one draw as flat discs, or as blocks.
   pub fn item_tile(&self, item: ItemId) -> Option<TextureId> {
     self.item_tiles.get(item.0 as usize).copied().flatten()
@@ -402,6 +537,73 @@ impl TextureAtlas {
     TextureId::from_index(self.crop_base + offset)
   }
 
+  /// The tile of compass picture `frame`: 0 to 31 are the needle turned
+  /// a 32nd of a turn clockwise at a time from the tip down, and 32 is
+  /// the glowing picture of a needle that has arrived (R537).
+  ///
+  /// # Panics
+  ///
+  /// When `frame` is past the glowing picture.
+  pub fn compass_tile(&self, frame: usize) -> TextureId {
+    assert!(frame < COMPASS_TILES, "{frame} is not a compass picture");
+    TextureId::from_index(self.compass_base + frame)
+  }
+
+  /// The extruded model of compass picture `frame` (R537).
+  ///
+  /// # Panics
+  ///
+  /// When `frame` is past the glowing picture.
+  pub(crate) fn compass_model(&self, frame: usize) -> &ItemModel {
+    assert!(frame < COMPASS_TILES, "{frame} is not a compass picture");
+    &self.compass_models[frame]
+  }
+
+  /// The tile and the layer model of coloured layer `layer` (0 the potion
+  /// liquid, 1 the tipped arrow head), or None when the pack gives no
+  /// picture for it (R547).
+  ///
+  /// # Panics
+  ///
+  /// When `layer` is not 0 or 1.
+  pub(crate) fn liquid(
+    &self,
+    layer: usize,
+  ) -> Option<(TextureId, &ItemModel)> {
+    assert!(layer < LIQUID_TILES, "{layer} is not a coloured layer");
+    let model = self.liquid_models[layer].as_ref()?;
+    Some((TextureId::from_index(self.liquid_base + layer), model))
+  }
+
+  /// The model of picture `pull` of a drawn bow, 0 the first pull and 2
+  /// the full draw, or None when the pack has no picture of it (R553).
+  ///
+  /// # Panics
+  ///
+  /// When `pull` is above 2.
+  pub(crate) fn bow_model(&self, pull: usize) -> Option<&ItemModel> {
+    assert!(pull < BOW_TILES, "{pull} is not a picture of a drawn bow");
+    self.bow_models[pull].as_ref()
+  }
+
+  /// The tile of the side of an arrow, its feathers at the left, or None
+  /// when the pack has no picture of it (R556).
+  pub(crate) fn arrow_tile(&self) -> Option<TextureId> {
+    self.entity_tiles[0]
+  }
+
+  /// The tile of an experience orb, or None when the pack has no picture
+  /// of it (R556).
+  pub(crate) fn orb_tile(&self) -> Option<TextureId> {
+    self.entity_tiles[1]
+  }
+
+  /// The tile of the icon of wings that carry no more, or None when the
+  /// pack has no picture of them (R558).
+  pub(crate) fn torn_wings_tile(&self) -> Option<TextureId> {
+    self.entity_tiles[2]
+  }
+
   /// Number of tiles in the sheet.
   pub fn tile_count(&self) -> usize {
     self.tinted.len()
@@ -416,6 +618,28 @@ impl TextureAtlas {
     self.tinted[id.index()]
   }
 
+  /// Whether tile `id` has a hole: a texel that the cutout drops. A face
+  /// that shows it must be drawn with the cutout, or the hole is black
+  /// (R556).
+  ///
+  /// # Panics
+  ///
+  /// When `id` is not a tile of this sheet.
+  pub fn is_holed(&self, id: TextureId) -> bool {
+    self.holed[id.index()]
+  }
+
+  /// Whether tile `id` has a texel that the world shows through in part.
+  /// A face without one is opaque or cut out, whatever its block is, and
+  /// drawing it as a veil would show the faces behind it (R556).
+  ///
+  /// # Panics
+  ///
+  /// When `id` is not a tile of this sheet.
+  pub fn is_veiled(&self, id: TextureId) -> bool {
+    self.veiled[id.index()]
+  }
+
   /// The top-left texel of tile `id` in the sheet.
   ///
   /// # Panics
@@ -423,14 +647,14 @@ impl TextureAtlas {
   /// When `id` is not a tile of this sheet.
   pub fn tile_origin(&self, id: TextureId) -> (u32, u32) {
     assert!(id.index() < self.tinted.len(), "{id:?} is not in the sheet");
-    origin(id.index())
+    slot_origin(self.slots[id.index()])
   }
 
   /// The texel at (`x`, `y`) inside tile `id`, as 0xAARRGGBB.
   ///
   /// # Panics
   ///
-  /// When `x` or `y` is 16 or more, or `id` is not in the sheet.
+  /// When `x` or `y` is `TILE_SIDE` or more, or `id` is not in the sheet.
   pub fn texel(&self, id: TextureId, x: u32, y: u32) -> u32 {
     assert!(x < TILE_SIDE && y < TILE_SIDE, "texel {x}, {y} is outside");
     let (ox, oy) = self.tile_origin(id);
@@ -453,41 +677,65 @@ impl TextureAtlas {
     self.texel(id, x, y)
   }
 
-  /// Repaints the Nether Portal's tiles for the time `seconds`, so the
-  /// swirl moves (R254). The sheet is then uploaded again for those tiles.
-  pub fn animate_portal(&mut self, seconds: f64) {
-    let phase = (seconds * PORTAL_SPEED).rem_euclid(f64::from(TAU)) as f32;
-    for &index in &self.portal_tiles {
-      put_tile(&mut self.pixels, self.width, index, |x, y| {
-        portal_texel(PORTAL_BASE, PORTAL_ACCENT, x, y, phase)
-      });
-    }
+  /// The texel at (`x`, `y`) of tile `id` at half its size, as
+  /// 0xAARRGGBB: the average of the square of two by two texels there
+  /// (R556). It is the tile as a picture of 16 by 16 texels, for a place
+  /// where the whole tile would be too fine.
+  ///
+  /// # Panics
+  ///
+  /// When `x` or `y` is half of `TILE_SIDE` or more, or `id` is not in the
+  /// sheet.
+  pub fn half_texel(&self, id: TextureId, x: u32, y: u32) -> u32 {
+    let square = [(0, 0), (1, 0), (0, 1), (1, 1)];
+    let covered = square.map(|(dx, dy)| {
+      self.texel(id, 2 * x + dx, 2 * y + dy)
+    });
+    average(covered.into_iter())
   }
 
-  /// The tiles the Nether Portal's swirl repaints, one per face role
-  /// (R254).
-  pub fn portal_tiles(&self) -> Vec<TextureId> {
-    self
-      .portal_tiles
-      .iter()
-      .map(|&index| TextureId::from_index(index))
-      .collect()
+  /// Shows every moving tile as it is at `seconds`: the frames of the
+  /// pack's strips (R556) and the swirl of the built-in Nether Portal
+  /// (R254). Returns the top-left texels of the slots that changed, which
+  /// the GPU must be sent again.
+  pub(crate) fn animate(&mut self, seconds: f64) -> Vec<(u32, u32)> {
+    let mut changed = Vec::new();
+    for (slot, shown, tile) in &mut self.moving {
+      let frame = tile.frame_at(seconds);
+      if frame != *shown {
+        *shown = frame;
+        let picture = tile.frame(frame);
+        put_slot(&mut self.pixels, self.width, *slot, picture);
+        changed.push(slot_origin(*slot));
+      }
+    }
+    if let Some(slot) = self.portal {
+      let phase = (seconds * PORTAL_SPEED).rem_euclid(f64::from(TAU)) as f32;
+      let picture =
+        art(|x, y| portal_texel(PORTAL_BASE, PORTAL_ACCENT, x, y, phase));
+      put_slot(&mut self.pixels, self.width, slot, &picture);
+      changed.push(slot_origin(slot));
+    }
+    changed
   }
 }
 
-/// Writes the 16 by 16 texels of tile `index` as `texel_at(x, y)` gives
-/// them.
-fn put_tile<F>(pixels: &mut [u32], width: u32, index: usize, texel_at: F)
+/// The texels of a tile that shows the game's own picture: texel (`x`, `y`)
+/// of the picture, which is `ART_SIDE` wide, is `texel_at(x, y)`.
+fn art<F>(texel_at: F) -> Vec<u32>
 where
   F: Fn(u32, u32) -> u32,
 {
-  let (ox, oy) = origin(index);
-  for y in 0..TILE_SIDE {
-    for x in 0..TILE_SIDE {
-      let at = (oy + y) * width + ox + x;
-      pixels[at as usize] = texel_at(x, y);
-    }
-  }
+  let wide = TILE_SIDE / ART_SIDE;
+  let small: Vec<u32> = (0..ART_SIDE * ART_SIDE)
+    .map(|i| texel_at(i % ART_SIDE, i / ART_SIDE))
+    .collect();
+  (0..TILE_SIDE * TILE_SIDE)
+    .map(|i| {
+      let (x, y) = (i % TILE_SIDE / wide, i / TILE_SIDE / wide);
+      small[(y * ART_SIDE + x) as usize]
+    })
+    .collect()
 }
 
 /// The crack texel of destroy stage `stage` at (`x`, `y`), as 0xAARRGGBB.
@@ -539,13 +787,6 @@ fn block_sprite(
   }
   let tile = TextureId::for_face(block, Direction::North, None);
   pack.tile(tile.index()).map(<[u32]>::to_vec)
-}
-
-/// The top-left texel of the tile at index `index`.
-fn origin(index: usize) -> (u32, u32) {
-  let column = (index % TILES_PER_ROW) as u32;
-  let row = (index / TILES_PER_ROW) as u32;
-  (column * TILE_SIDE, row * TILE_SIDE)
 }
 
 /// One texel of a tile with pattern `pattern`, as 0xAARRGGBB.
@@ -610,7 +851,7 @@ fn texel(
       }
     }
     PAT_PANE => {
-      let last = TILE_SIDE - FRAME;
+      let last = ART_SIDE - FRAME;
       let edge = x < FRAME || y < FRAME || x >= last || y >= last;
       if edge {
         opaque(accent)
@@ -627,7 +868,7 @@ fn texel(
       let stem = x % 4;
       let top = (x * 5) % 7;
       if (stem == 1 || stem == 2) && y >= top {
-        let factor = 1.0 + (y as f32 / TILE_SIDE as f32 - 0.5) * 0.3;
+        let factor = 1.0 + (y as f32 / ART_SIDE as f32 - 0.5) * 0.3;
         opaque(modulate(base, factor))
       } else {
         0
@@ -664,7 +905,7 @@ fn texel(
 /// step. The lattice wraps at the tile edge, so tiles repeat without
 /// seams (R147).
 fn smooth(seed: u64, x: u32, y: u32, cell: u32) -> f32 {
-  let lattice = TILE_SIDE / cell;
+  let lattice = ART_SIDE / cell;
   let (x0, y0) = (x / cell, y / cell);
   let tx = (x % cell) as f32 / cell as f32;
   let ty = (y % cell) as f32 / cell as f32;
@@ -712,7 +953,7 @@ fn with_alpha(rgb: u32, alpha: u32) -> u32 {
 /// tiles without seams. Each wave uses a whole multiple of the phase, so
 /// the swirl stays continuous when the phase wraps at 2 pi.
 fn portal_texel(base: u32, accent: u32, x: u32, y: u32, phase: f32) -> u32 {
-  let side = TILE_SIDE as f32;
+  let side = ART_SIDE as f32;
   let a = TAU * x as f32 / side;
   let b = TAU * y as f32 / side;
   let wave = 0.5
@@ -758,7 +999,7 @@ fn coral_look(kind: CoralKind, dead: bool) -> Look {
 /// `ROLE_LIT` (R233, for a lit Redstone Lamp).
 /// Every block kind is listed, so a new kind fails to compile until it
 /// has a colour.
-fn look(kind: BlockKind, role: usize) -> Look {
+pub(crate) fn look(kind: BlockKind, role: usize) -> Look {
   match kind {
     BlockKind::Air => (0x000000, 0x000000, PAT_PLAIN, false),
     BlockKind::Water => (0xD0D0D0, 0x000000, PAT_WAVE, true),
@@ -1019,7 +1260,8 @@ fn look(kind: BlockKind, role: usize) -> Look {
       redstone_torch(role)
     }
     // APPROX (R300): the dot's base colour, before its power tint.
-    BlockKind::RedstoneWire => (0xB01E1E, 0x4B0000, PAT_PLAIN, false),
+    // Grey, as the mesh gives it the colour of its power (R300, R556).
+    BlockKind::RedstoneWire => (0xF2F2F2, 0x000000, PAT_PLAIN, true),
     // R301: the pack has a lever picture, which replaces these colours by
     // name (texture_pack.rs). APPROX: the built-in tile is a brown.
     BlockKind::Lever => (0x7B5B3A, 0x000000, PAT_PLAIN, false),
@@ -1296,6 +1538,45 @@ fn look(kind: BlockKind, role: usize) -> Look {
     // APPROX colours, own art (R306): the pack has the detector's top, side,
     // and inverted top, which replace these tiles by role (texture_pack.rs).
     BlockKind::DaylightDetector => daylight_detector(role),
+    // APPROX colours, own art (R528): the pack has the files these blocks
+    // alias (texture_pack.rs), so these are the built-in tiles for a pack
+    // without them. A warded block looks as its ordinary counterpart.
+    BlockKind::WardedStoneBricks | BlockKind::WardedStoneBrickStairs => {
+      rock(RockKind::StoneBricks)
+    }
+    BlockKind::WardedMossyStoneBricks => rock(RockKind::MossyStoneBricks),
+    BlockKind::WardedCrackedStoneBricks => {
+      rock(RockKind::CrackedStoneBricks)
+    }
+    BlockKind::WardedDeepslateBricks
+    | BlockKind::WardedDeepslateBrickStairs => {
+      rock(RockKind::DeepslateBricks)
+    }
+    BlockKind::WardedCrackedDeepslateBricks => {
+      rock(RockKind::CrackedDeepslateBricks)
+    }
+    BlockKind::WardedObsidian => (0x14101F, 0x2B2140, PAT_SPOTS, false),
+    BlockKind::WardedGrate => {
+      (copper(CopperStage::Unaffected), 0x4A4A4A, PAT_PANE, false)
+    }
+    // A violet glass, apart from the grate (R528).
+    BlockKind::Ward => (0x9B4DDB, 0xD7B0F5, PAT_PANE, false),
+    BlockKind::Brazier => brazier(role),
+    BlockKind::Pedestal => rock(RockKind::QuartzBlock),
+    BlockKind::KeystonePedestal => rock(RockKind::ChiseledQuartzBlock),
+    BlockKind::ProvisionChest => (0x8A6230, 0x6A4A22, PAT_GRAIN, false),
+    // The Warded Lamp looks as the Redstone Lamp (R531).
+    BlockKind::WardedLamp => redstone_lamp(role),
+  }
+}
+
+/// The look of a Brazier (R528): APPROX colours, own art. Its bowl is dark
+/// iron, and its lit role is a bright ember colour.
+fn brazier(role: usize) -> Look {
+  if role == ROLE_LIT {
+    (0xFF8A2A, 0xFFD15C, PAT_SPOTS, false)
+  } else {
+    (0x2E2E33, 0x55555C, PAT_SPOTS, false)
   }
 }
 
@@ -1776,7 +2057,7 @@ fn crop_stage_offset(kind: CropKind) -> usize {
 }
 
 /// The dye colour of a dyed block (Spec 4.4.9, R21).
-fn dye(d: DyeColor) -> u32 {
+pub(crate) fn dye(d: DyeColor) -> u32 {
   match d {
     DyeColor::White => 0xE9ECEC,
     DyeColor::Orange => 0xF07613,
@@ -1820,7 +2101,6 @@ mod tests {
   fn r254_the_portal_swirl_moves_and_is_translucent() {
     let content = Content::get();
     let mut atlas = TextureAtlas::build(content);
-    assert_eq!(atlas.portal_tiles().len(), ROLES_PER_BLOCK);
     let portal = content.blocks.id(BlockKind::NetherPortal);
     let id = TextureId::for_face(portal, Direction::North, None);
     let sheet = |atlas: &TextureAtlas| -> Vec<u32> {
@@ -1830,7 +2110,8 @@ mod tests {
         .collect()
     };
     let before = sheet(&atlas);
-    atlas.animate_portal(1.0);
+    let changed = atlas.animate(1.0);
+    assert_eq!(changed, vec![atlas.tile_origin(id)], "one slot moves");
     let after = sheet(&atlas);
     assert_ne!(before, after, "the swirl must move");
     assert!(
@@ -1844,12 +2125,87 @@ mod tests {
     let content = Content::get();
     let atlas = TextureAtlas::build(content);
     let tiles = content.blocks.defs().len() * ROLES_PER_BLOCK;
-    let sheet = tiles + DESTROY_STAGES + crop_stage_count();
+    // R537 adds the 33 compass pictures after the item sprites, of which
+    // a build without a pack has none.
+    let sheet =
+      tiles
+        + DESTROY_STAGES
+        + crop_stage_count()
+        + COMPASS_TILES
+        + LIQUID_TILES
+        + BOW_TILES
+        + ENTITY_TILES;
     assert_eq!(atlas.tile_count(), sheet);
     assert!(atlas.width() >= TILE_SIDE);
     assert!(atlas.height() >= TILE_SIDE);
     let len = atlas.pixels().len();
     assert_eq!(len, (atlas.width() * atlas.height()) as usize);
+  }
+
+  #[test]
+  fn r537_the_atlas_holds_the_32_needle_pictures_and_the_glow() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let mut seen = std::collections::BTreeSet::new();
+    for frame in 0..COMPASS_TILES {
+      let tile = atlas.compass_tile(frame);
+      assert!(tile.index() < atlas.tile_count(), "frame {frame}");
+      assert!(seen.insert(tile.index()), "frame {frame} shares a tile");
+      // The model draws the tile its picture is in.
+      let model = atlas.compass_model(frame);
+      assert!(
+        model.triangles().iter().all(|t| t.tile == tile.index() as u32),
+        "frame {frame}"
+      );
+    }
+    assert_eq!(seen.len(), 33);
+    // The needle pictures differ from one another, and the last tile is
+    // the brighter copy of picture 16.
+    let texels = |frame: usize| -> Vec<u32> {
+      let id = atlas.compass_tile(frame);
+      (0..TILE_SIDE * TILE_SIDE)
+        .map(|i| atlas.texel(id, i % TILE_SIDE, i / TILE_SIDE))
+        .collect()
+    };
+    for a in 0..NEEDLE_FRAMES {
+      for b in a + 1..NEEDLE_FRAMES {
+        assert_ne!(texels(a), texels(b), "pictures {a} and {b} match");
+      }
+    }
+    assert_ne!(texels(16), texels(32));
+  }
+
+  #[test]
+  fn r537_a_pack_gives_the_compass_pictures_its_own_files() {
+    let content = Content::get();
+    let files: Vec<(String, Vec<u8>)> = (0..NEEDLE_FRAMES)
+      .map(|frame| {
+        let grey = (frame * 8) as u8;
+        let count = (TILE_SIDE * TILE_SIDE) as usize;
+        let data = [grey, grey, grey, 0xFF].repeat(count);
+        let png =
+          crate::texture_pack_image::encode_png(
+            TILE_SIDE,
+            TILE_SIDE,
+            png::ColorType::Rgba,
+            &data,
+          );
+        (format!("compass_{frame:02}.png"), png)
+      })
+      .collect();
+    let pack = TexturePack::from_files(content, Vec::new(), files)
+      .expect("the pictures load");
+    assert!(
+      pack.item_unmatched().iter().all(|n| !n.starts_with("compass_")),
+      "the compass files are used, not left unmatched"
+    );
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let a = atlas.texel(atlas.compass_tile(4), 8, 8);
+    let b = atlas.texel(atlas.compass_tile(20), 8, 8);
+    assert_ne!(a, b, "each frame shows its own file");
+    // The built-in pictures are not in their place: the middle texel of
+    // a pack picture is the file's grey, tinted.
+    assert_eq!(a >> 24, 0xFF);
   }
 
   #[test]
@@ -1901,7 +2257,16 @@ mod tests {
       atlas.height()
     );
     let tiles = content.blocks.defs().len() * ROLES_PER_BLOCK;
-    let sheet = tiles + DESTROY_STAGES + crop_stage_count();
+    // R537 adds the 33 compass pictures after the item sprites, of which
+    // a build without a pack has none.
+    let sheet =
+      tiles
+        + DESTROY_STAGES
+        + crop_stage_count()
+        + COMPASS_TILES
+        + LIQUID_TILES
+        + BOW_TILES
+        + ENTITY_TILES;
     assert_eq!(atlas.tile_count(), sheet);
     for index in 0..atlas.tile_count() {
       let (x, y) = atlas.tile_origin(TextureId::from_index(index));
@@ -1996,6 +2361,26 @@ mod tests {
         assert_eq!(packed.texel(dirt_up, x, y), built.texel(dirt_up, x, y));
       }
     }
+  }
+
+  #[test]
+  fn r547_the_atlas_holds_the_liquid_and_arrow_head_layers_of_a_pack() {
+    let content = Content::get();
+    let data: Vec<u8> =
+      (0..256).flat_map(|_| [0x80_u8, 0x80, 0x80, 0xFF]).collect();
+    let png = encode_png(16, 16, png::ColorType::Rgba, &data);
+    let files = vec![("potion_overlay.png".to_string(), png)];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), files).expect("loads");
+    let built = TextureAtlas::build(content);
+    assert!(built.liquid(0).is_none(), "no pack, no layer");
+    let packed = TextureAtlas::with_pack(content, &pack);
+    let (tile, model) = packed.liquid(0).expect("the liquid layer");
+    assert_eq!(packed.texel(tile, 5, 5), 0xFF80_8080);
+    assert_eq!(model.triangles().len(), 4, "a front and a back");
+    let drawn = tile.index();
+    assert!(model.triangles().iter().all(|t| t.tile as usize == drawn));
+    assert!(packed.liquid(1).is_none(), "the pack has no arrow head");
   }
 
   #[test]
@@ -2436,5 +2821,39 @@ mod tests {
     let (_, sticky, _, _) = look(BlockKind::StickyPiston, ROLE_SIDE);
     let (_, plain, _, _) = look(BlockKind::Piston, ROLE_SIDE);
     assert_ne!(sticky, plain, "the sticky piston has its own accent");
+  }
+
+  #[test]
+  fn r556_the_sheet_holds_each_picture_once() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let mut seen = std::collections::BTreeSet::new();
+    for index in 0..atlas.tile_count() {
+      seen.insert(atlas.tile_origin(TextureId::from_index(index)));
+    }
+    let used = seen.len();
+    assert!(used * 4 < atlas.tile_count(), "{used} slots");
+    let slots = (atlas.width() / TILE_SIDE) * (atlas.height() / TILE_SIDE);
+    assert!(slots as usize - used < TILES_PER_ROW, "{slots} for {used}");
+  }
+
+  #[test]
+  fn r556_a_half_texel_is_the_average_of_its_square() {
+    let content = Content::get();
+    let mut data = Vec::new();
+    for _y in 0..32 {
+      for x in 0..32 {
+        let v = if x % 2 == 0 { 0xFF_u8 } else { 0x00 };
+        data.extend_from_slice(&[v, v, v, 0xFF]);
+      }
+    }
+    let png = encode_png(32, 32, png::ColorType::Rgba, &data);
+    let files = vec![("stone.png".to_string(), png)];
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let stone = content.blocks.id(BlockKind::Rock(RockKind::Stone));
+    let id = TextureId::for_face(stone, Direction::North, None);
+    assert_eq!(atlas.half_texel(id, 3, 4), 0xFF80_8080);
   }
 }

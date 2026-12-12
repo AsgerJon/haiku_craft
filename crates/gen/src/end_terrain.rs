@@ -15,6 +15,7 @@ use haiku_content::{BlockKind, Content, RockKind};
 use haiku_core::{ChunkPos, DimensionHeights, OctaveNoise, Rng, CHUNK_WIDTH};
 use haiku_world::Chunk;
 
+use crate::end_exit::EndExit;
 use crate::end_island::{EndIsland, CELL_WIDTH};
 
 // --------------------------------------------------------------------------
@@ -76,8 +77,9 @@ impl EndTerrain {
   ///
   /// The chunk has the End's height, 256 layers from 0, and holds End
   /// Stone only, in the layers below `NOISE_HEIGHT`. No liquid, bedrock
-  /// floor, or feature is placed (gaps, R391). The biome cells keep the
-  /// chunk's default biome, since the End biomes are not built (gap, R391).
+  /// floor, or feature is placed (gaps, R391), but the exit portal of the
+  /// central island (R538). The biome cells keep the chunk's default
+  /// biome, since the End biomes are not built (gap, R391).
   ///
   /// # Panics
   ///
@@ -100,6 +102,8 @@ impl EndTerrain {
         }
       }
     }
+    // R538: the way out of the End, on the central island.
+    EndExit::write(&mut chunk, c);
     chunk
   }
 
@@ -144,16 +148,27 @@ mod tests {
     let c = Content::get();
     let chunk = EndTerrain::new(1234).generate(ChunkPos::new(0, 0), c);
     let stone = end_stone(c);
-    assert_eq!(chunk.block(0, CENTRAL_TOP, 0), stone);
+    // R538: the middle of the top layer is the base of the exit portal,
+    // bedrock, with the portal on it; the rest of the layer is stone.
+    let bedrock = c.blocks.default_state(BlockKind::Bedrock);
+    let portal = c.blocks.default_state(BlockKind::EndPortal);
+    assert_eq!(chunk.block(0, CENTRAL_TOP, 0), bedrock);
+    assert_eq!(chunk.block(0, CENTRAL_TOP + 1, 0), portal);
+    assert_eq!(chunk.block(8, CENTRAL_TOP, 8), stone);
     assert_eq!(chunk.block(15, CENTRAL_TOP, 15), stone);
     assert_eq!(chunk.block(0, 30, 0), stone);
-    assert_eq!(chunk.block(0, CENTRAL_TOP + 1, 0), BlockStateId::AIR);
+    assert_eq!(chunk.block(8, CENTRAL_TOP + 1, 8), BlockStateId::AIR);
     assert_eq!(chunk.block(0, 4, 0), BlockStateId::AIR);
   }
 
   #[test]
-  fn r391_every_island_block_is_end_stone() {
+  fn r391_every_island_block_is_end_stone_but_the_exit() {
+    // R538: the cells of the exit portal are bedrock and End Portal.
     let c = Content::get();
+    let exit = [
+      c.blocks.default_state(BlockKind::Bedrock),
+      c.blocks.default_state(BlockKind::EndPortal),
+    ];
     let terrain = EndTerrain::new(1234);
     let stone = end_stone(c);
     let mut solid = 0;
@@ -164,7 +179,7 @@ mod tests {
           for lz in 0..16 {
             for lx in 0..16 {
               let b = chunk.block(lx, y, lz);
-              if b != BlockStateId::AIR {
+              if b != BlockStateId::AIR && !exit.contains(&b) {
                 assert_eq!(b, stone, "block at {lx}, {y}, {lz}");
                 solid += 1;
               }

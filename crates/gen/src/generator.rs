@@ -7,6 +7,7 @@
 // --------------------------------------------------------------------------
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use haiku_content::{
   Biome, BlockKind, Content, FluidKind, RockKind, WoodType,
@@ -18,6 +19,7 @@ use haiku_world::{Chunk, ChunkRegion, ChunkStatus, World};
 
 use crate::aquifer::Aquifer;
 use crate::biome_source::BiomeSource;
+use crate::cell_box::CellBox;
 use crate::climate_sample::ClimateSample;
 use crate::end_terrain::EndTerrain;
 use crate::feature_step::FeatureStep;
@@ -25,6 +27,11 @@ use crate::nether_features::decorate_nether;
 use crate::nether_terrain::NetherTerrain;
 use crate::noise_router::NoiseRouter;
 use crate::plant_patch::decorate_plants;
+use crate::site_book::SiteBook;
+use crate::site_fit::PLAZA_HALF;
+use crate::stronghold_plan::StrongholdPlan;
+use crate::stronghold_site::StrongholdSite;
+use crate::stronghold_writer::StrongholdWriter;
 use crate::structure_starts;
 use crate::surface_builder::SurfaceBuilder;
 use crate::terrain_shaper::{TerrainShaper, SEA_LEVEL};
@@ -92,6 +99,12 @@ pub struct Generator {
   /// The End's islands, used when `dimension` is the End (Spec 2.13,
   /// R391).
   end: EndTerrain,
+  /// The stronghold sites and their plans, shared between clones
+  /// (R529).
+  sites: SiteBook,
+  /// The blocks that the stronghold and the sanctuary are written with
+  /// (R531).
+  writer: StrongholdWriter,
 }
 
 // --------------------------------------------------------------------------
@@ -122,12 +135,20 @@ impl Generator {
       dimension,
       nether: NetherTerrain::new(seed),
       end: EndTerrain::new(seed),
+      sites: SiteBook::new(seed),
+      writer: StrongholdWriter::new(content),
     }
   }
 
   /// The dimension this generator fills.
   pub fn dimension(&self) -> DimensionId {
     self.dimension
+  }
+
+  /// The world seed, for the queries that derive structures from it
+  /// without a region (R526).
+  pub(crate) fn seed(&self) -> i64 {
+    self.seed
   }
 
   /// Panics when this generator fills the End, for a read that the End
@@ -216,6 +237,9 @@ impl Generator {
         &no_ground,
       );
       decorate_nether(region, self.seed);
+      // The sanctuary is built last, over whatever the Nether put there
+      // (R531, design 14.3).
+      self.build_sanctuaries(region);
       region.center_chunk_mut().status = ChunkStatus::Decorated;
       return;
     }
@@ -251,8 +275,11 @@ impl Generator {
         centre.min_block_x() + CHUNK_WIDTH / 2,
         centre.min_block_z() + CHUNK_WIDTH / 2,
       );
-      decorate_trees(region, &mut rng);
-      decorate_plants(region, grass, &mut rng);
+      // Nothing grows on a stronghold's plaza, and no canopy overhangs
+      // it, whichever chunk the tree or plant comes from (R531).
+      let keep = self.plaza_columns_near(region.center());
+      decorate_trees(region, &mut rng, &keep);
+      decorate_plants(region, grass, &mut rng, &keep);
     };
     // The starts are fixed from the raw ground before any step writes, so
     // every chunk a footprint reaches derives the same start (R351).
@@ -288,6 +315,9 @@ impl Generator {
         &fluid,
       );
     }
+    // The stronghold is built last, over caves, lakes, ores and every
+    // other structure (R531, design 14.3).
+    self.build_strongholds(region);
     region.center_chunk_mut().status = ChunkStatus::Decorated;
   }
 
@@ -518,6 +548,117 @@ fn cell_offset(index: u8) -> i32 {
   i32::from(index) * BIOME_CELL_WIDTH + BIOME_CELL_WIDTH / 2
 }
 
+// Stronghold sites and plans (R529). Each site is fitted once and cached;
+// see `site_fit::fit_site` for what one costs.
+impl Generator {
+  /// The ground height the site fit reads at column `(x, z)`.
+  fn fit_surface(&self, x: i32, z: i32) -> i32 {
+    self.shaper.preliminary_surface(&self.router, x, z)
+  }
+
+  /// The stronghold site whose axis lies nearest to `(x, z)`, for the
+  /// compass and the thrown eye (design 6.4, 6.5).
+  ///
+  /// Only the sites that could still be nearest after the fit to the land
+  /// are fitted, normally one or two. A site is fitted once per world and
+  /// kept, behind a `OnceLock`, so worker threads share it.
+  /// One fit reads at most about 1,000 columns of the preliminary
+  /// surface, each up to 360 density evaluations; measured on the build
+  /// machine it takes about 4 ms.
+  pub fn stronghold_site_nearest(&self, x: i32, z: i32) -> StrongholdSite {
+    self
+      .sites
+      .nearest((x, z), false, &|a, b| self.fit_surface(a, b))
+  }
+
+  /// The stronghold sites whose plan boxes meet the columns of `chunk`.
+  pub fn stronghold_sites_meeting(
+    &self,
+    chunk: ChunkPos,
+  ) -> Vec<StrongholdSite> {
+    self
+      .sites
+      .meeting(chunk, false, &|a, b| self.fit_surface(a, b))
+  }
+
+  /// The plan of the stronghold at `site`, built once and kept.
+  pub fn stronghold_plan(
+    &self,
+    site: &StrongholdSite,
+  ) -> Arc<StrongholdPlan> {
+    self.sites.plan(site, false)
+  }
+
+  /// The site whose sanctuary lies nearest to the Nether column
+  /// `(x, z)`.
+  pub fn sanctuary_site_nearest(&self, x: i32, z: i32) -> StrongholdSite {
+    self
+      .sites
+      .nearest((x, z), true, &|a, b| self.fit_surface(a, b))
+  }
+
+  /// The sites whose sanctuary plan boxes meet the Nether columns of
+  /// `chunk`.
+  pub fn sanctuaries_meeting(&self, chunk: ChunkPos) -> Vec<StrongholdSite> {
+    self
+      .sites
+      .meeting(chunk, true, &|a, b| self.fit_surface(a, b))
+  }
+
+  /// The plan of the sanctuary of `site`, in Nether coordinates.
+  pub fn sanctuary_plan(
+    &self,
+    site: &StrongholdSite,
+  ) -> Arc<StrongholdPlan> {
+    self.sites.plan(site, true)
+  }
+
+  /// Writes the cells of every stronghold that reaches the centre chunk
+  /// of `region` (R531). The plan is a function of the site, so each
+  /// chunk writes its own columns of the same stronghold.
+  fn build_strongholds(&self, region: &mut ChunkRegion) {
+    for site in self.stronghold_sites_meeting(region.center()) {
+      let plan = self.stronghold_plan(&site);
+      self
+        .writer
+        .write(region, &plan, DimensionHeights::OVERWORLD);
+    }
+  }
+
+  /// Writes the cells of every sanctuary that reaches the centre chunk
+  /// of the Nether `region` (R531).
+  fn build_sanctuaries(&self, region: &mut ChunkRegion) {
+    for site in self.sanctuaries_meeting(region.center()) {
+      let plan = self.sanctuary_plan(&site);
+      self.writer.write(region, &plan, DimensionHeights::NETHER);
+    }
+  }
+
+  /// The columns of the plazas that lie in the nine chunks around
+  /// `centre`, which trees and plants keep out of (R531).
+  fn plaza_columns_near(&self, centre: ChunkPos) -> Vec<CellBox> {
+    let mut seen: Vec<u32> = Vec::new();
+    let mut out = Vec::new();
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        let chunk = ChunkPos::new(centre.x + dx, centre.z + dz);
+        for site in self.stronghold_sites_meeting(chunk) {
+          if seen.contains(&site.index) {
+            continue;
+          }
+          seen.push(site.index);
+          let (ax, az) = site.axis;
+          out.push(CellBox::new(
+            [ax - PLAZA_HALF, site.g - 1, az - PLAZA_HALF],
+            [ax + PLAZA_HALF, site.g + 1, az + PLAZA_HALF],
+          ));
+        }
+      }
+    }
+    out
+  }
+}
+
 /// The centre column of the biome cell that holds `v`.
 fn cell_centre(v: i32) -> i32 {
   v.div_euclid(BIOME_CELL_WIDTH) * BIOME_CELL_WIDTH + BIOME_CELL_WIDTH / 2
@@ -591,7 +732,7 @@ mod tests {
     let pos = ChunkPos::new(0, 0);
     let chunk = g.generate_terrain(pos);
     let stone = c.blocks.default_state(BlockKind::Rock(RockKind::EndStone));
-    assert_eq!(chunk.block(0, 64, 0), stone);
+    assert_eq!(chunk.block(8, 64, 8), stone);
     assert_ne!(chunk, generator(7).generate_terrain(pos));
   }
 
@@ -620,11 +761,15 @@ mod tests {
     let decorated = world.chunk(centre).expect("centre is loaded");
     assert_eq!(decorated.status, ChunkStatus::Decorated);
     let stone = c.blocks.default_state(BlockKind::Rock(RockKind::EndStone));
+    let bedrock = c.blocks.default_state(BlockKind::Bedrock);
+    let portal = c.blocks.default_state(BlockKind::EndPortal);
     for y in 0..256 {
       for lz in 0..16 {
         for lx in 0..16 {
           let b = decorated.block(lx, y, lz);
-          let plain = b == BlockStateId::AIR || b == stone;
+          // R538: and the cells of the exit portal.
+          let exit = b == bedrock || b == portal;
+          let plain = b == BlockStateId::AIR || b == stone || exit;
           assert!(plain, "a feature block at {lx}, {y}, {lz}");
         }
       }

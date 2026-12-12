@@ -65,7 +65,6 @@ use crate::section_mesh::SectionMesh;
 use crate::shown::Shown;
 use crate::sky_input::SkyInput;
 use crate::texture_atlas::TextureAtlas;
-use crate::texture_id::TextureId;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -265,13 +264,14 @@ impl GpuWorld {
     self.sky.set_fancy_clouds(on);
   }
 
-  /// Rewrites the animated tiles `tiles` of `atlas` on the GPU (R254).
-  pub(crate) fn write_tiles(
+  /// Rewrites the slots `slots` of the sheet, the top-left texels that
+  /// `TextureAtlas::animate` gives, on the GPU (R254, R556).
+  pub(crate) fn write_slots(
     &mut self,
     atlas: &TextureAtlas,
-    tiles: &[TextureId],
+    slots: &[(u32, u32)],
   ) {
-    self.sheet.write_tiles(&self.device.queue, atlas, tiles);
+    self.sheet.write_slots(&self.device.queue, atlas, slots);
   }
 
   /// Rebuilds the skin sheet from the pictures of `models`, when they

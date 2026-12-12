@@ -4,7 +4,11 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_content::MobKind;
+use haiku_core::Vec3;
 use haiku_world::Explosion;
+
+use crate::defender::Defender;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -28,6 +32,21 @@ pub enum EntityEvent {
   /// The player took an item stack from an item entity, in whole or in
   /// part (L3816, R380). Arrows and hoppers do not report this.
   ItemPickedUp,
+  /// A creeper's fuse started, and it hisses at this point (four
+  /// creatures spec 7.2; R530). The session plays the sound.
+  Hissed(Vec3),
+  /// A defender of a stronghold fight died, by whatever cause (stronghold
+  /// design 11.1, R534). It is reported once, in the first tick that
+  /// finds the creature dead, with the mark it carried and the point
+  /// where it fell.
+  DefenderDied {
+    /// The fight it belonged to.
+    tag: Defender,
+    /// What it was.
+    kind: MobKind,
+    /// Where it fell.
+    pos: Vec3,
+  },
 }
 
 // --------------------------------------------------------------------------

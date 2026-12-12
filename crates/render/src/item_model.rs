@@ -18,9 +18,9 @@ use crate::textured_triangle::TexturedTriangle;
 /// block and is centred on the origin (structural, R161).
 const HALF_SIDE: f64 = 0.5;
 
-/// Half the thickness of the extruded sprite, in model blocks: one texel
-/// deep in all, so the sprite is 1/16 thick (R161).
-const HALF_DEPTH: f64 = 0.5 / TILE_SIDE as f64;
+/// Half the thickness of the extruded sprite, in model blocks: the sprite
+/// is 1/16 thick, whatever the size of its picture (R161, R556).
+const HALF_DEPTH: f64 = 0.5 / 16.0;
 
 /// The alpha a texel needs to count as solid, 0 to 255 (R161). The front
 /// and the back of the model are cut by the alpha cutout of the textured
@@ -52,6 +52,12 @@ const TOP_SHADE: f32 = 1.0;
 /// Face shade of the bottom edge (L6014).
 const BOTTOM_SHADE: f32 = 0.5;
 
+/// How far the front and back of a coloured layer stand outside those of
+/// the sprite under it, in model blocks, so the layer wins the depth test
+/// (R547). A fifth of a texel's depth: too small to see, enough to settle
+/// the order.
+const LAYER_LIFT: f64 = HALF_DEPTH / 16.0;
+
 /// The shade and tint of an item model, before lighting (R161).
 const UNIT_TINT: [f32; 3] = [1.0; 3];
 
@@ -59,7 +65,7 @@ const UNIT_TINT: [f32; 3] = [1.0; 3];
 // Types
 // --------------------------------------------------------------------------
 
-/// The triangles of an item sprite extruded into a solid one texel thick.
+/// The triangles of an item sprite extruded into a solid 1/16 thick.
 ///
 /// The model is centred on the origin in model blocks, so the sprite spans
 /// -0.5 to 0.5 across and up, and its front faces the positive z side. The
@@ -175,6 +181,52 @@ impl ItemModel {
     model
   }
 
+  /// The model of a coloured layer drawn over a sprite: the front and the
+  /// back of `texels` on atlas tile `tile`, a hair outside those of the
+  /// sprite model, and no side faces (R547). The layer is the liquid of a
+  /// potion bottle or the head of a tipped arrow, and its pixels are
+  /// grey, so that `tinted` gives them the potion's colour. A layer with
+  /// no solid texel has no triangles.
+  ///
+  /// # Panics
+  ///
+  /// When `texels` is not the texels of one tile.
+  pub(crate) fn layer_from_texels(texels: &[u32], tile: u32) -> ItemModel {
+    assert_eq!(
+      texels.len(),
+      (TILE_SIDE * TILE_SIDE) as usize,
+      "a layer is the texels of one tile"
+    );
+    let mut model = ItemModel {
+      triangles: Vec::new(),
+    };
+    if !texels.iter().copied().any(is_solid) {
+      return model;
+    }
+    for z in [HALF_DEPTH + LAYER_LIFT, -(HALF_DEPTH + LAYER_LIFT)] {
+      let face = [
+        (-HALF_SIDE, HALF_SIDE, z),
+        (HALF_SIDE, HALF_SIDE, z),
+        (HALF_SIDE, -HALF_SIDE, z),
+        (-HALF_SIDE, -HALF_SIDE, z),
+      ];
+      model.push_quad(face, FACE_UV, tile, FRONT_SHADE);
+    }
+    model
+  }
+
+  /// The same model with every triangle multiplied by `tint`, per channel
+  /// from 0 to 1 (R547).
+  pub(crate) fn tinted(&self, tint: [f32; 3]) -> ItemModel {
+    ItemModel {
+      triangles: self
+        .triangles
+        .iter()
+        .map(|tri| TexturedTriangle { tint, ..*tri })
+        .collect(),
+    }
+  }
+
   /// The triangles of the model, in model blocks, with no light yet.
   pub(crate) fn triangles(&self) -> &[TexturedTriangle] {
     &self.triangles
@@ -232,8 +284,8 @@ mod tests {
 
   /// The side of the frame of the picture tests, in pixels. Own choice:
   /// with the 90 degree field of `camera`, a sprite one block from the
-  /// eye is 32 pixels wide, two for each texel.
-  const FRAME_SIDE: u32 = 64;
+  /// eye is 64 pixels wide, two for each texel.
+  const FRAME_SIDE: u32 = 128;
 
   /// The pixels a texel of the nearest face covers across and down in
   /// the front and the back pictures (see `FRAME_SIDE`).
@@ -431,7 +483,7 @@ mod tests {
     } else {
       SOLID_ALPHA
     };
-    let (red, green, blue) = (0x10 + 15 * x, 0x10 + 15 * y, 0x40);
+    let (red, green, blue) = (0x10 + 7 * x, 0x10 + 7 * y, 0x40);
     (alpha << 24) | (red << 16) | (green << 8) | blue
   }
 
@@ -635,10 +687,10 @@ mod tests {
     let sprite = texels(|_, _| true);
     let model = ItemModel::from_texels(&sprite, 0);
     // Four triangles for the front and the back, and two for each of
-    // the 64 texel edges of the border: 132. The per-texel model had
-    // 1,152, with a front and a back quad for each of the 256 texels.
-    assert_eq!(model.triangles().len(), 132);
-    assert_eq!(per_texel_model(&sprite, 0).triangles().len(), 1152);
+    // the 128 texel edges of the border: 260. The per-texel model had
+    // 4,352, with a front and a back quad for each of the 1,024 texels.
+    assert_eq!(model.triangles().len(), 260);
+    assert_eq!(per_texel_model(&sprite, 0).triangles().len(), 4352);
   }
 
   #[test]
@@ -742,6 +794,39 @@ mod tests {
         painted >= SLANT_PIXELS_PER_TEXEL * solid,
         "sprite {index} paints only {painted} pixels"
       );
+    }
+  }
+
+  #[test]
+  fn r547_a_layer_is_a_front_and_a_back_just_outside_the_sprite() {
+    let layer = ItemModel::layer_from_texels(&texels(|x, y| x == y), 3);
+    assert_eq!(layer.triangles().len(), 4, "two quads, no sides");
+    let depth = HALF_DEPTH + LAYER_LIFT;
+    for tri in layer.triangles() {
+      assert!(tri.corners.iter().all(|p| p.z.abs() == depth));
+      assert_eq!(tri.tile, 3);
+    }
+    let sprite = ItemModel::from_texels(&texels(|x, y| x == y), 3);
+    let max_front = sprite
+      .triangles()
+      .iter()
+      .flat_map(|tri| tri.corners)
+      .map(|p| p.z)
+      .fold(f64::MIN, f64::max);
+    assert!(depth > max_front, "the layer stands in front");
+    let empty = ItemModel::layer_from_texels(&texels(|_, _| false), 3);
+    assert!(empty.triangles().is_empty(), "no solid texel, no layer");
+  }
+
+  #[test]
+  fn r547_a_tinted_model_keeps_its_triangles_and_changes_the_tint() {
+    let layer = ItemModel::layer_from_texels(&texels(|_, _| true), 1);
+    let tinted = layer.tinted([0.25, 0.5, 1.0]);
+    assert_eq!(tinted.triangles().len(), layer.triangles().len());
+    for (a, b) in tinted.triangles().iter().zip(layer.triangles()) {
+      assert_eq!(a.tint, [0.25, 0.5, 1.0]);
+      assert_eq!(a.corners, b.corners);
+      assert_eq!(b.tint, UNIT_TINT, "the original is untouched");
     }
   }
 }

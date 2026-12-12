@@ -33,6 +33,9 @@ pub struct FrameBenchOptions {
   /// Whether the frames are drawn on the CPU instead of the GPU, which
   /// gives the reference picture of the same scene.
   pub cpu: bool,
+  /// Whether the player is moved in front of the nearest Gatehouse, so
+  /// that the frames show a stronghold's tower and plaza (R542).
+  pub gatehouse: bool,
   /// A PNG of the last frame to write, or None to write no picture.
   pub shot: Option<PathBuf>,
   /// The resource packs whose textures the frames use, highest priority

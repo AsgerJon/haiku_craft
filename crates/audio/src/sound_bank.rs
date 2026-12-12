@@ -449,7 +449,8 @@ mod tests {
   #[test]
   fn r524_the_volume_of_each_sound_is_one_the_table_lists() {
     // Eating and drinking have no play site in the table; the sound
-    // volume spec gives 1.0 as the working value for them.
+    // volume spec gives 1.0 as the working value for them. The wind of a
+    // glide has a play site whose volume is a formula (R558).
     let table = real_table();
     for sound in Sound::ALL {
       let plays = table[sound.event()]["plays"].as_array().expect("plays");
@@ -457,7 +458,8 @@ mod tests {
         plays.iter().filter_map(|p| p["volume"].as_f64()).collect();
       let ours = f64::from(sound.volume());
       if listed.is_empty() {
-        assert!(matches!(sound, Sound::Eat | Sound::Drink), "{sound:?}");
+        let free = [Sound::Eat, Sound::Drink, Sound::Wind];
+        assert!(free.contains(&sound), "{sound:?}");
         assert_eq!(ours, 1.0, "{sound:?}");
       } else {
         let near = listed.iter().any(|v| (v - ours).abs() < 1e-6);

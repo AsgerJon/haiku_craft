@@ -116,7 +116,30 @@ pub(crate) fn collect_with<'a>(
   biome: &dyn Fn(BlockPos) -> Option<Biome>,
   types: &'a [StructureType],
 ) -> Vec<StructureStart<'a>> {
-  let centre = region.center();
+  collect_at(region.center(), seed, ground, biome, types, true)
+}
+
+/// The starts that reach the chunk `centre`, for `types` (R351, R526).
+///
+/// This is `collect_with` without a region: it reads nothing but the seed,
+/// so a query that holds no loaded chunk can derive the same starts that
+/// generation does. A layout start has the floor of its layout as the
+/// height of its origin when `floors` is true. With `floors` false the
+/// layout is not grown here and the origin's height is 0, which a caller
+/// that grows the layout once per start (`FortressMap`) uses to avoid
+/// growing it again for every chunk.
+///
+/// # Panics
+///
+/// As `collect_with`.
+pub(crate) fn collect_at<'a>(
+  centre: ChunkPos,
+  seed: i64,
+  ground: &dyn Fn(i32, i32) -> i32,
+  biome: &dyn Fn(BlockPos) -> Option<Biome>,
+  types: &'a [StructureType],
+  floors: bool,
+) -> Vec<StructureStart<'a>> {
   let mut out = Vec::new();
   for set in SetKind::ALL {
     let members: Vec<&'a StructureType> = types
@@ -156,7 +179,7 @@ pub(crate) fn collect_with<'a>(
           let plan = rng.next_u64();
           let origin = origin_of(&mut rng, k, size, ty, ground);
           if meets(origin, size, centre) {
-            let floor = rule(plan).floor();
+            let floor = if floors { rule(plan).floor() } else { 0 };
             out.push(StructureStart {
               ty,
               candidate: k,
@@ -1235,61 +1258,26 @@ mod tests {
     }
   }
 
-  /// The ring of the `index`th point of a stronghold layout, counting the
-  /// points ring by ring: 3 on the first ring, and 3 more on each ring
-  /// after it (R355, ring_layout.rs).
-  fn ring_of(index: usize) -> i32 {
-    let mut left = index;
-    let mut ring = 0;
-    let mut size = 3;
-    while left >= size {
-      left -= size;
-      size += 3;
-      ring += 1;
-    }
-    ring
-  }
-
   #[test]
-  fn r355_a_stronghold_ring_places_128_starts_in_its_bands() {
+  fn r531_the_old_stronghold_is_placed_at_no_ring_point() {
+    // R355 placed a 41 by 5 by 41 labyrinth at each of the 128 ring points
+    // and chose its chests with the stronghold tables. R531 retires that
+    // type: the stronghold is written from its own sites by
+    // `stronghold_writer.rs`, so no start of the old set is collected.
     let points = stronghold_points();
-    assert_eq!(points.len(), 128, "the rings hold 128 strongholds");
+    assert_eq!(points.len(), 128, "the rings still hold 128 points");
     let ground = |_: i32, _: i32| GROUND;
-    for (n, &k) in points.iter().enumerate() {
-      let region = biome_region(k, Biome::Plains);
-      let starts = collect_from(&region, SEED, &ground, &STRUCTURE_TYPES);
-      let mut holds =
-        starts.iter().filter(|s| s.ty.set == SetKind::Strongholds);
-      let start = holds
-        .next()
-        .unwrap_or_else(|| panic!("ring point {k:?} has no stronghold"));
-      assert!(holds.next().is_none(), "ring point {k:?} holds two");
-      assert_eq!(start.candidate, k, "point {n} keeps its place");
-      let radius = f64::from(k.x).hypot(f64::from(k.z));
-      let want = f64::from(32 * (ring_of(n) + 1));
-      assert!(
-        (radius - want).abs() <= 1.0,
-        "point {n} lies at {radius}, not at ring distance {want}"
-      );
+    for &k in points.iter().take(24) {
+      for biome in [Biome::Plains, Biome::NetherWastes] {
+        let region = biome_region(k, biome);
+        let starts =
+          collect_from(&region, SEED, &ground, &STRUCTURE_TYPES);
+        assert!(
+          starts.iter().all(|s| s.ty.set != SetKind::Strongholds),
+          "an old stronghold start at {k:?} in {biome:?}"
+        );
+      }
     }
-  }
-
-  #[test]
-  fn r355_a_stronghold_is_not_placed_in_the_nether() {
-    let k = stronghold_points()[0];
-    let ground = |_: i32, _: i32| GROUND;
-    let plains = biome_region(k, Biome::Plains);
-    let starts = collect_from(&plains, SEED, &ground, &STRUCTURE_TYPES);
-    assert!(
-      starts.iter().any(|s| s.ty.set == SetKind::Strongholds),
-      "the overworld ring point {k:?} has no stronghold"
-    );
-    let nether = biome_region(k, Biome::NetherWastes);
-    let starts = collect_from(&nether, SEED, &ground, &STRUCTURE_TYPES);
-    assert!(
-      starts.iter().all(|s| s.ty.set != SetKind::Strongholds),
-      "a stronghold was placed in the nether at {k:?}"
-    );
   }
 
   #[test]
@@ -1334,17 +1322,19 @@ mod tests {
 
   #[test]
   fn r355_a_planned_start_is_the_same_for_the_same_seed_and_place() {
-    let k = stronghold_points()[0];
+    // R355 used the first stronghold ring point; R531 retired that type,
+    // so the test takes the first Mineshaft candidate, which is planned.
+    let k = candidates_of(SetKind::Mineshafts, 200, 1)[0];
     let ground = |_: i32, _: i32| GROUND;
     let region = biome_region(k, Biome::Plains);
     let first = collect_from(&region, SEED, &ground, &STRUCTURE_TYPES);
     let again = collect_from(&region, SEED, &ground, &STRUCTURE_TYPES);
     assert_eq!(first, again, "the starts at {k:?} changed");
-    let stronghold = first
+    let mine = first
       .iter()
-      .find(|s| s.ty.set == SetKind::Strongholds)
-      .expect("the ring point holds a stronghold");
-    assert_ne!(stronghold.plan, 0, "a planned start draws its seed");
+      .find(|s| s.ty.set == SetKind::Mineshafts)
+      .expect("the candidate holds a mineshaft");
+    assert_ne!(mine.plan, 0, "a planned start draws its seed");
   }
 
   #[test]
@@ -1362,29 +1352,6 @@ mod tests {
       }
     }
     assert!(found > 0, "no mineshaft chest in the twelve centre chunks");
-  }
-
-  #[test]
-  fn r355_a_planned_stronghold_writes_its_chests_with_stronghold_tables() {
-    let ground = |_: i32, _: i32| GROUND;
-    let mut found = 0;
-    for k in stronghold_points().into_iter().take(40) {
-      let mut region = biome_region(k, Biome::Plains);
-      let starts = collect_from(&region, SEED, &ground, &STRUCTURE_TYPES);
-      let step = FeatureStep::SurfaceStructures;
-      write_step(&mut region, &starts, step, &ground);
-      for (_, loot) in region.take_pending_chests() {
-        let stronghold = matches!(
-          loot,
-          ChestLoot::StrongholdCorridor
-            | ChestLoot::StrongholdCrossing
-            | ChestLoot::StrongholdLibrary
-        );
-        assert!(stronghold, "a chest at {k:?} takes {loot:?}");
-        found += 1;
-      }
-    }
-    assert!(found > 0, "no stronghold chest in the first 40 points");
   }
 
   /// A region of empty Nether chunks of `biome`, around `centre`, held

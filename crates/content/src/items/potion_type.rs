@@ -4,7 +4,11 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::{PotionBase, PotionEffect, PotionTier, StatusEffect};
+use haiku_core::Rgb;
+
+use crate::{
+  CustomPotion, PotionBase, PotionEffect, PotionTier, StatusEffect,
+};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -50,6 +54,11 @@ pub struct PotionType {
 // --------------------------------------------------------------------------
 
 impl PotionType {
+  /// The fixed colour of a potion with no visible effect (potion spec,
+  /// Effect application, Colour; R547). APPROX: the spec gives the rule
+  /// and no value, so this is a water blue of our own choice.
+  pub const BASE_COLOR: Rgb = Rgb::from_hex(0x3F76E4);
+
   /// The type of `base` at `tier`. It may name no potion; see `exists`.
   pub const fn new(base: PotionBase, tier: PotionTier) -> PotionType {
     PotionType { base, tier }
@@ -170,32 +179,14 @@ impl PotionType {
     matches!(self.base, PotionBase::Healing | PotionBase::Harming)
   }
 
-  /// The built status effect of this potion and its amplifier (Spec
-  /// 10.11), or None when the effect is not built or the potion has
-  /// several effects.
+  /// The effects of this potion type, with amplifiers and durations in
+  /// ticks: the potion spec's Potion table, drinkable durations (R547).
+  /// A strong form is one level up. The four base potions (Water,
+  /// Mundane, Thick, Awkward) have none.
   ///
-  /// Built: Fire Resistance, Regeneration, and Poison. The strong
-  /// Regeneration and Poison are level II, amplifier 1. Turtle Master
-  /// (Slowness and Resistance), Night Vision, Swiftness, and the other
-  /// effects of Spec 10.9.2 are gaps, so they give None.
-  pub fn status(self) -> Option<(StatusEffect, u8)> {
-    let level = u8::from(self.tier == PotionTier::Strong);
-    match self.base {
-      PotionBase::FireResistance => Some((StatusEffect::FireResistance, 0)),
-      PotionBase::Regeneration => Some((StatusEffect::Regeneration, level)),
-      PotionBase::Poison => Some((StatusEffect::Poison, level)),
-      _ => None,
-    }
-  }
-
-  /// The effects a drunk potion of this type grants, with amplifiers and
-  /// durations (Spec 10.10, 10.11). A strong form is one level up.
-  ///
-  /// APPROX: the table gives no level for the plain and long forms of
-  /// Slowness, so they are level I, as are the other bases without a
-  /// stated level. The bases with no effect built in v1 (Water, Mundane,
-  /// Thick, Awkward, Water Breathing, Luck, Slow Falling, Wind Charged,
-  /// Weaving, Oozing, Infested) give no effect.
+  /// The spec gives no level for the plain and long forms of the other
+  /// bases, so they are level I (amplifier 0). Turtle Master is Slowness
+  /// IV and Resistance III, or Slowness VI and Resistance IV when strong.
   ///
   /// # Panics
   ///
@@ -227,13 +218,14 @@ impl PotionType {
         vec![timed(StatusEffect::Slowness, amplifier)]
       }
       PotionBase::TurtleMaster => {
-        // Slowness IV and Resistance III, or Slowness VI and Resistance
-        // IV for the strong form (Spec 10.11).
         let (slow, resist) = if strong { (5, 3) } else { (3, 2) };
         vec![
           timed(StatusEffect::Slowness, slow),
           timed(StatusEffect::Resistance, resist),
         ]
+      }
+      PotionBase::WaterBreathing => {
+        vec![timed(StatusEffect::WaterBreathing, 0)]
       }
       PotionBase::Strength => vec![timed(StatusEffect::Strength, level)],
       PotionBase::Weakness => vec![timed(StatusEffect::Weakness, 0)],
@@ -250,17 +242,78 @@ impl PotionType {
         vec![timed(StatusEffect::Regeneration, level)]
       }
       PotionBase::Poison => vec![timed(StatusEffect::Poison, level)],
+      PotionBase::SlowFalling => vec![timed(StatusEffect::SlowFalling, 0)],
+      PotionBase::Luck => vec![timed(StatusEffect::Luck, 0)],
+      PotionBase::WindCharged => {
+        vec![timed(StatusEffect::WindCharged, 0)]
+      }
+      PotionBase::Weaving => vec![timed(StatusEffect::Weaving, 0)],
+      PotionBase::Oozing => vec![timed(StatusEffect::Oozing, 0)],
+      PotionBase::Infested => vec![timed(StatusEffect::Infested, 0)],
       PotionBase::Water
       | PotionBase::Mundane
       | PotionBase::Thick
-      | PotionBase::Awkward
-      | PotionBase::WaterBreathing
-      | PotionBase::Luck
-      | PotionBase::SlowFalling
-      | PotionBase::WindCharged
-      | PotionBase::Weaving
-      | PotionBase::Oozing
-      | PotionBase::Infested => Vec::new(),
+      | PotionBase::Awkward => Vec::new(),
+    }
+  }
+
+  /// The registry id of this type, as the potion spec's table writes it:
+  /// the base's name with `long_` or `strong_` in front, such as
+  /// `strong_turtle_master` (R547).
+  ///
+  /// # Panics
+  ///
+  /// When the pair is not one of the 46 potion types.
+  pub fn registry_id(self) -> String {
+    assert!(self.exists(), "{self:?} is not a potion type");
+    let prefix = match self.tier {
+      PotionTier::Normal => "",
+      PotionTier::Long => "long_",
+      PotionTier::Strong => "strong_",
+    };
+    format!("{prefix}{}", self.base.registry_name())
+  }
+
+  /// The potion type whose registry id is `id`, or None for an id no
+  /// type has (R547).
+  pub fn from_registry_id(id: &str) -> Option<PotionType> {
+    PotionType::all()
+      .into_iter()
+      .find(|potion| potion.registry_id() == id)
+  }
+
+  /// The colour of this potion's liquid (potion spec, Effect application,
+  /// Colour; R547). A custom colour on `custom` wins. Otherwise it is the
+  /// average of the colours of the visible effects of the type and of the
+  /// custom effects, each weighted by its level (amplifier plus 1), each
+  /// channel rounded to the nearest value. With no visible effect it is
+  /// `PotionType::BASE_COLOR`.
+  ///
+  /// Every effect of a potion is visible: the spec names no hidden one.
+  /// The effect colours are the table of `StatusEffect::color`.
+  pub fn color(self, custom: Option<&CustomPotion>) -> Rgb {
+    if let Some(color) = custom.and_then(|c| c.color) {
+      return color;
+    }
+    let extra = custom.map_or(&[][..], |c| c.effects.as_slice());
+    let mut sum = [0_u64; 3];
+    let mut weights = 0_u64;
+    for fx in self.effects().iter().chain(extra) {
+      let weight = u64::from(fx.amplifier) + 1;
+      let color = fx.effect.color();
+      sum[0] += u64::from(color.r) * weight;
+      sum[1] += u64::from(color.g) * weight;
+      sum[2] += u64::from(color.b) * weight;
+      weights += weight;
+    }
+    if weights == 0 {
+      return PotionType::BASE_COLOR;
+    }
+    let mean = |total: u64| ((total + weights / 2) / weights) as u8;
+    Rgb {
+      r: mean(sum[0]),
+      g: mean(sum[1]),
+      b: mean(sum[2]),
     }
   }
 
@@ -334,18 +387,6 @@ mod tests {
   }
 
   #[test]
-  fn r402_only_fire_resistance_regeneration_and_poison_are_built() {
-    let fire = at(PotionBase::FireResistance, PotionTier::Long);
-    assert_eq!(fire.status(), Some((StatusEffect::FireResistance, 0)));
-    let strong_regen = at(PotionBase::Regeneration, PotionTier::Strong);
-    assert_eq!(strong_regen.status(), Some((StatusEffect::Regeneration, 1)));
-    let poison = at(PotionBase::Poison, PotionTier::Normal);
-    assert_eq!(poison.status(), Some((StatusEffect::Poison, 0)));
-    let night = at(PotionBase::NightVision, PotionTier::Normal);
-    assert_eq!(night.status(), None, "Night Vision is a gap");
-  }
-
-  #[test]
   fn spec_10_11_drunk_potion_effects_carry_level_and_duration() {
     let slow = at(PotionBase::Slowness, PotionTier::Strong);
     let want = vec![PotionEffect {
@@ -366,5 +407,205 @@ mod tests {
     assert_eq!(heal_effects[0].ticks, 0, "instant");
     let water = at(PotionBase::Water, PotionTier::Normal);
     assert!(water.effects().is_empty(), "Water has no effect");
+  }
+
+  /// One row of the potion spec's Potion table: the registry id, its
+  /// effects as (effect, amplifier) pairs and the duration in ticks, or
+  /// None for an instant potion.
+  type Row = (&'static str, &'static [(StatusEffect, u8)], Option<u32>);
+
+  /// The potion spec's Potion table, 42 effect potions, row by row.
+  const SPEC_TABLE: [Row; 42] = [
+    ("night_vision", &[(StatusEffect::NightVision, 0)], Some(3600)),
+    ("long_night_vision", &[(StatusEffect::NightVision, 0)], Some(9600)),
+    ("invisibility", &[(StatusEffect::Invisibility, 0)], Some(3600)),
+    ("long_invisibility", &[(StatusEffect::Invisibility, 0)], Some(9600)),
+    ("leaping", &[(StatusEffect::JumpBoost, 0)], Some(3600)),
+    ("long_leaping", &[(StatusEffect::JumpBoost, 0)], Some(9600)),
+    ("strong_leaping", &[(StatusEffect::JumpBoost, 1)], Some(1800)),
+    ("fire_resistance", &[(StatusEffect::FireResistance, 0)], Some(3600)),
+    (
+      "long_fire_resistance",
+      &[(StatusEffect::FireResistance, 0)],
+      Some(9600),
+    ),
+    ("swiftness", &[(StatusEffect::Speed, 0)], Some(3600)),
+    ("long_swiftness", &[(StatusEffect::Speed, 0)], Some(9600)),
+    ("strong_swiftness", &[(StatusEffect::Speed, 1)], Some(1800)),
+    ("slowness", &[(StatusEffect::Slowness, 0)], Some(1800)),
+    ("long_slowness", &[(StatusEffect::Slowness, 0)], Some(4800)),
+    ("strong_slowness", &[(StatusEffect::Slowness, 3)], Some(400)),
+    (
+      "turtle_master",
+      &[(StatusEffect::Slowness, 3), (StatusEffect::Resistance, 2)],
+      Some(400),
+    ),
+    (
+      "long_turtle_master",
+      &[(StatusEffect::Slowness, 3), (StatusEffect::Resistance, 2)],
+      Some(800),
+    ),
+    (
+      "strong_turtle_master",
+      &[(StatusEffect::Slowness, 5), (StatusEffect::Resistance, 3)],
+      Some(400),
+    ),
+    (
+      "water_breathing",
+      &[(StatusEffect::WaterBreathing, 0)],
+      Some(3600),
+    ),
+    (
+      "long_water_breathing",
+      &[(StatusEffect::WaterBreathing, 0)],
+      Some(9600),
+    ),
+    ("healing", &[(StatusEffect::InstantHealth, 0)], None),
+    ("strong_healing", &[(StatusEffect::InstantHealth, 1)], None),
+    ("harming", &[(StatusEffect::InstantDamage, 0)], None),
+    ("strong_harming", &[(StatusEffect::InstantDamage, 1)], None),
+    ("poison", &[(StatusEffect::Poison, 0)], Some(900)),
+    ("long_poison", &[(StatusEffect::Poison, 0)], Some(1800)),
+    ("strong_poison", &[(StatusEffect::Poison, 1)], Some(432)),
+    ("regeneration", &[(StatusEffect::Regeneration, 0)], Some(900)),
+    (
+      "long_regeneration",
+      &[(StatusEffect::Regeneration, 0)],
+      Some(1800),
+    ),
+    (
+      "strong_regeneration",
+      &[(StatusEffect::Regeneration, 1)],
+      Some(450),
+    ),
+    ("strength", &[(StatusEffect::Strength, 0)], Some(3600)),
+    ("long_strength", &[(StatusEffect::Strength, 0)], Some(9600)),
+    ("strong_strength", &[(StatusEffect::Strength, 1)], Some(1800)),
+    ("weakness", &[(StatusEffect::Weakness, 0)], Some(1800)),
+    ("long_weakness", &[(StatusEffect::Weakness, 0)], Some(4800)),
+    ("luck", &[(StatusEffect::Luck, 0)], Some(6000)),
+    ("slow_falling", &[(StatusEffect::SlowFalling, 0)], Some(1800)),
+    (
+      "long_slow_falling",
+      &[(StatusEffect::SlowFalling, 0)],
+      Some(4800),
+    ),
+    ("wind_charged", &[(StatusEffect::WindCharged, 0)], Some(3600)),
+    ("weaving", &[(StatusEffect::Weaving, 0)], Some(3600)),
+    ("oozing", &[(StatusEffect::Oozing, 0)], Some(3600)),
+    ("infested", &[(StatusEffect::Infested, 0)], Some(3600)),
+  ];
+
+  #[test]
+  fn r547_the_whole_potion_table_matches_the_spec_row_by_row() {
+    for (id, effects, ticks) in SPEC_TABLE {
+      let potion = PotionType::from_registry_id(id)
+        .unwrap_or_else(|| panic!("{id} is a potion type"));
+      assert_eq!(potion.registry_id(), id);
+      let got = potion.effects();
+      assert_eq!(got.len(), effects.len(), "{id}: effect count");
+      for (fx, (effect, amplifier)) in got.iter().zip(effects) {
+        assert_eq!(fx.effect, *effect, "{id}: effect");
+        assert_eq!(fx.amplifier, *amplifier, "{id}: amplifier");
+        match ticks {
+          Some(t) => assert_eq!(fx.ticks, t, "{id}: duration"),
+          None => {
+            assert!(fx.is_instant(), "{id}: instant");
+            assert_eq!(fx.ticks, 0, "{id}: no timed duration");
+            assert_eq!(fx.registered_ticks(), 1, "{id}: registered 1");
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r547_the_table_and_the_four_bases_make_the_46_types() {
+    let listed: Vec<String> =
+      SPEC_TABLE.iter().map(|(id, ..)| (*id).to_string()).collect();
+    let bases = ["water", "mundane", "thick", "awkward"];
+    let mut all: Vec<String> =
+      PotionType::all().iter().map(|p| p.registry_id()).collect();
+    assert_eq!(all.len(), 46, "4 without effect and 42 with");
+    for base in bases {
+      let potion = PotionType::from_registry_id(base).expect("a base");
+      assert!(potion.effects().is_empty(), "{base} has no effect");
+      all.retain(|id| id != base);
+    }
+    let mut want = listed;
+    want.sort();
+    all.sort();
+    assert_eq!(all, want, "the 42 effect types are the table's");
+    assert_eq!(PotionType::from_registry_id("decay"), None);
+  }
+
+  #[test]
+  fn r547_a_type_keeps_its_disk_code_so_old_saves_keep_their_meaning() {
+    // The code is base index times 3 plus tier index (R402). The first
+    // seven bases did not move, so a few codes pin the meaning.
+    let night = at(PotionBase::NightVision, PotionTier::Long);
+    assert_eq!(night.code(), 4 * 3 + 1);
+    let poison = at(PotionBase::Poison, PotionTier::Strong);
+    assert_eq!(poison.code(), 14 * 3 + 2);
+    let infested = at(PotionBase::Infested, PotionTier::Normal);
+    assert_eq!(infested.code(), 23 * 3);
+  }
+
+  #[test]
+  fn r547_the_colour_is_the_level_weighted_mean_of_its_effects() {
+    // One effect: its own colour.
+    let night = at(PotionBase::NightVision, PotionTier::Normal);
+    assert_eq!(night.color(None), StatusEffect::NightVision.color());
+    // Strong Slowness has one effect, so its colour is Slowness'.
+    let slow = at(PotionBase::Slowness, PotionTier::Strong);
+    assert_eq!(slow.color(None), StatusEffect::Slowness.color());
+    // Turtle Master: Slowness IV (weight 4) and Resistance III (3).
+    let turtle = at(PotionBase::TurtleMaster, PotionTier::Normal);
+    let a = StatusEffect::Slowness.color();
+    let b = StatusEffect::Resistance.color();
+    let want = |x: u8, y: u8| {
+      ((u32::from(x) * 4 + u32::from(y) * 3 + 3) / 7) as u8
+    };
+    let got = turtle.color(None);
+    assert_eq!(got.r, want(a.r, b.r));
+    assert_eq!(got.g, want(a.g, b.g));
+    assert_eq!(got.b, want(a.b, b.b));
+  }
+
+  #[test]
+  fn r547_no_visible_effect_takes_the_base_colour() {
+    for base in [
+      PotionBase::Water,
+      PotionBase::Mundane,
+      PotionBase::Thick,
+      PotionBase::Awkward,
+    ] {
+      let potion = at(base, PotionTier::Normal);
+      assert_eq!(potion.color(None), PotionType::BASE_COLOR, "{base:?}");
+    }
+  }
+
+  #[test]
+  fn r547_a_custom_colour_wins_and_custom_effects_mix_in() {
+    let water = at(PotionBase::Water, PotionTier::Normal);
+    let red = Rgb::from_hex(0xFF0000);
+    let custom = CustomPotion {
+      color: Some(red),
+      effects: Vec::new(),
+    };
+    assert_eq!(water.color(Some(&custom)), red, "the custom colour wins");
+    let with_effect = CustomPotion {
+      color: None,
+      effects: vec![PotionEffect {
+        effect: StatusEffect::Luck,
+        amplifier: 0,
+        ticks: 100,
+      }],
+    };
+    assert_eq!(
+      water.color(Some(&with_effect)),
+      StatusEffect::Luck.color(),
+      "a custom effect is visible, so the base colour is not used"
+    );
   }
 }

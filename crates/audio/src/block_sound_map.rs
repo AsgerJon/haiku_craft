@@ -38,6 +38,24 @@ impl BlockSound {
     match kind {
       // R372 to R392 kinds: each takes the group of its material (APPROX).
       BlockKind::EndPortal => BlockSound::Empty,
+      // R528 stronghold kinds: each takes the group of the material it
+      // looks like (APPROX).
+      BlockKind::WardedStoneBricks
+      | BlockKind::WardedMossyStoneBricks
+      | BlockKind::WardedCrackedStoneBricks
+      | BlockKind::WardedStoneBrickStairs
+      | BlockKind::WardedObsidian
+      | BlockKind::Pedestal
+      | BlockKind::KeystonePedestal => BlockSound::Stone,
+      // R531: the Warded Lamp is glass-like (APPROX).
+      BlockKind::WardedLamp => BlockSound::Glass,
+      BlockKind::WardedDeepslateBricks
+      | BlockKind::WardedCrackedDeepslateBricks
+      | BlockKind::WardedDeepslateBrickStairs => BlockSound::DeepslateBricks,
+      BlockKind::WardedGrate => BlockSound::CopperGrate,
+      BlockKind::Ward => BlockSound::Glass,
+      BlockKind::Brazier => BlockSound::Metal,
+      BlockKind::ProvisionChest => BlockSound::Wood,
       BlockKind::WoodDoor(_)
       | BlockKind::WoodTrapdoor(_)
       | BlockKind::WoodSign(_)
@@ -524,6 +542,27 @@ fn mineral_group(kind: MineralKind) -> BlockSound {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn r528_the_stronghold_kinds_take_the_group_of_their_look() {
+    let groups = [
+      (BlockKind::WardedStoneBricks, BlockSound::Stone),
+      (BlockKind::WardedStoneBrickStairs, BlockSound::Stone),
+      (BlockKind::WardedDeepslateBricks, BlockSound::DeepslateBricks),
+      (BlockKind::WardedDeepslateBrickStairs, BlockSound::DeepslateBricks),
+      (BlockKind::WardedObsidian, BlockSound::Stone),
+      (BlockKind::WardedGrate, BlockSound::CopperGrate),
+      (BlockKind::Ward, BlockSound::Glass),
+      (BlockKind::Brazier, BlockSound::Metal),
+      (BlockKind::Pedestal, BlockSound::Stone),
+      (BlockKind::KeystonePedestal, BlockSound::Stone),
+      (BlockKind::ProvisionChest, BlockSound::Wood),
+      (BlockKind::WardedLamp, BlockSound::Glass),
+    ];
+    for (kind, group) in groups {
+      assert_eq!(BlockSound::of_kind(kind), group, "{kind:?}");
+    }
+  }
 
   #[test]
   fn r385_air_and_fluids_are_silent() {

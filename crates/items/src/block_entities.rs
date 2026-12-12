@@ -45,6 +45,16 @@ impl BlockEntities {
     self.entries.keys().map(|&k| pos_of(k)).collect()
   }
 
+  /// The positions of the spawners, in the order of `positions` (R540).
+  pub fn spawner_positions(&self) -> Vec<BlockPos> {
+    self
+      .entries
+      .iter()
+      .filter(|(_, e)| matches!(e, BlockEntity::Spawner(_)))
+      .map(|(&k, _)| pos_of(k))
+      .collect()
+  }
+
   /// The entry at `p`.
   pub fn get(&self, p: BlockPos) -> Option<&BlockEntity> {
     self.entries.get(&key(p))
@@ -132,8 +142,8 @@ fn pos_of(k: [i32; 5]) -> BlockPos {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{Container, Furnace};
-  use haiku_content::CookingStation;
+  use crate::{Container, Furnace, SpawnerEntity};
+  use haiku_content::{CookingStation, MobKind};
 
   fn chest() -> BlockEntity {
     BlockEntity::Chest(Container::new(27))
@@ -167,6 +177,18 @@ mod tests {
     let p = BlockPos::new(0, 0, 0);
     e.insert(p, chest());
     e.insert(p, furnace());
+  }
+
+  #[test]
+  fn r540_spawner_positions_list_only_the_spawners() {
+    let mut e = BlockEntities::new();
+    let a = BlockPos::new(20, 129, 4);
+    let b = BlockPos::new(-3, 129, 4);
+    e.insert(BlockPos::new(1, 1, 1), chest());
+    e.insert(a, BlockEntity::Spawner(SpawnerEntity::new(MobKind::Vex)));
+    e.insert(b, BlockEntity::Spawner(SpawnerEntity::new(MobKind::Vex)));
+    assert_eq!(e.spawner_positions(), vec![b, a], "chunk order");
+    assert!(BlockEntities::new().spawner_positions().is_empty());
   }
 
   #[test]

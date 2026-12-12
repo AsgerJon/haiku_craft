@@ -7,10 +7,11 @@
 
 use std::path::PathBuf;
 
-use haiku_content::{Content, MobKind};
+use haiku_content::{ArmorMaterial, ArmorPiece, Content, MobKind};
 use haiku_game::DEFAULT_RESOURCE_PACKS;
 use haiku_render::{
-  PackImage, Renderer, ResourcePackStack, TextureAtlas, TexturePack,
+  ArmourTextures, PackImage, Renderer, ResourcePackStack, TextureAtlas,
+  TexturePack,
 };
 
 use crate::app_error::AppError;
@@ -33,6 +34,12 @@ pub struct Textures {
   /// The skin picture of each mob kind the pack gives, in `MobKind::ALL`
   /// order. A kind the pack lacks has no entry and keeps its colour.
   pub mob_skins: Vec<(MobKind, PackImage)>,
+  /// The texture of each armour piece and material the pack gives (R556).
+  pub armour: ArmourTextures,
+  /// The picture of a sheep's white wool, when the pack gives one (R557).
+  pub wool: Option<PackImage>,
+  /// The picture of the worn wings, when the pack gives one (R558).
+  pub wings: Option<PackImage>,
 }
 
 // --------------------------------------------------------------------------
@@ -66,6 +73,9 @@ pub fn load_textures(
     return Ok(Textures {
       sheet: TextureAtlas::build(content),
       mob_skins: Vec::new(),
+      armour: Vec::new(),
+      wool: None,
+      wings: None,
     });
   }
   let stack = ResourcePackStack::new(layers.to_vec())
@@ -96,6 +106,9 @@ pub fn load_textures(
   Ok(Textures {
     sheet: TextureAtlas::with_pack(content, &loaded),
     mob_skins,
+    armour: loaded.armour().to_vec(),
+    wool: loaded.wool().cloned(),
+    wings: loaded.wings().cloned(),
   })
 }
 
@@ -114,6 +127,24 @@ pub fn apply_mob_skins(
       .find(|(mob, _)| *mob == kind)
       .map(|(_, picture)| picture.clone());
     renderer.set_mob_skin(kind, picture);
+  }
+}
+
+/// Gives worn armour its textures from `armour` (R556). Every piece and
+/// material gets one call, and one without an entry takes the built-in
+/// texture, so that none of an earlier pack stays.
+pub fn apply_armour(
+  renderer: &mut Renderer,
+  armour: &[((ArmorPiece, ArmorMaterial), PackImage)],
+) {
+  for piece in ArmorPiece::ALL {
+    for material in ArmorMaterial::ALL {
+      let picture = armour
+        .iter()
+        .find(|(key, _)| *key == (piece, material))
+        .map(|(_, picture)| picture.clone());
+      renderer.set_armour(piece, material, picture);
+    }
   }
 }
 

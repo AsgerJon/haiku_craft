@@ -86,6 +86,26 @@ impl EffectInstance {
     })
   }
 
+  /// A visible effect that lasts `ticks` ticks, as a potion, a splash, a
+  /// cloud or a tipped arrow gives it (potion spec, Forms; R547). It is
+  /// not ambient, and its particles and icon show.
+  pub fn timed(
+    effect: StatusEffect,
+    amplifier: u8,
+    ticks: u32,
+  ) -> EffectInstance {
+    EffectInstance {
+      effect,
+      amplifier,
+      duration: Some(ticks),
+      ambient: false,
+      show_particles: true,
+      show_icon: true,
+      hidden: None,
+      elapsed: 0,
+    }
+  }
+
   /// Whether this instance has more ticks left than `other` (Spec
   /// 10.9.1). An infinite instance outlasts any finite one.
   pub(crate) fn outlasts(&self, other: &EffectInstance) -> bool {

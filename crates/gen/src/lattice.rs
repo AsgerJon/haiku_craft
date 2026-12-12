@@ -156,6 +156,8 @@ impl Lattice {
   }
 
   /// The number of corridors from the centre to the room at `[i][j]`.
+  /// Only the tests read it since R531 retired the old stronghold.
+  #[cfg(test)]
   pub(crate) fn depth(&self, i: usize, j: usize) -> u8 {
     self.depth[i][j]
   }

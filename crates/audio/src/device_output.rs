@@ -12,8 +12,8 @@ use std::path::Path;
 use haiku_core::Vec3;
 use rodio::buffer::SamplesBuffer;
 use rodio::{
-  ChannelCount, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink,
-  SampleRate,
+  ChannelCount, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink, Player,
+  SampleRate, Source,
 };
 
 use crate::audio_error::AudioError;
@@ -49,6 +49,9 @@ const CHANNEL_COUNT: u16 = 2;
 /// whole run. The default device is the "System Default" of the options
 /// (L5751, L6259); a device picker is not built (R379 gap).
 pub struct DeviceOutput {
+  /// The loop of the wind in a glide, empty until the first glide (R558).
+  /// It is dropped before the sink it plays in.
+  wind: Player,
   /// The rodio sink that holds the device open and mixes the clips.
   sink: MixerDeviceSink,
   /// The footstep clips, decoded once when the device opens (R452).
@@ -89,7 +92,9 @@ impl DeviceOutput {
     // APPROX: rodio prints a line when a sink drops; the game ends with
     // that drop, so the line is turned off (our choice, R379).
     sink.log_on_drop(false);
+    let wind = Player::connect_new(sink.mixer());
     Ok(DeviceOutput {
+      wind,
       sink,
       steps,
       effects,
@@ -163,6 +168,32 @@ impl DeviceOutput {
       let scaled = levels.scaled(step.gain);
       let stereo = scaled.interleave(&clip);
       self.mix_stereo(stereo);
+    }
+  }
+
+  /// Plays the wind of a glide in a loop at `level`, from 0 to 1 of its
+  /// own volume, in both ears. A level of 0 holds it (R558).
+  ///
+  /// # Panics
+  ///
+  /// When the clip of the wind cannot be decoded.
+  pub fn set_wind(&self, level: f32) {
+    if level <= 0.0 {
+      self.wind.pause();
+      return;
+    }
+    let sound = Sound::Wind;
+    let clip = &self.effects.sound_clips(sound)[0];
+    self.wind.set_volume(level.min(1.0) * clip.gain(sound.volume()));
+    if self.wind.empty() {
+      let (_, mono) = self.effects.render(sound, 0);
+      let stereo = mono.iter().flat_map(|s| [*s, *s]).collect::<Vec<f32>>();
+      let buffer =
+        SamplesBuffer::new(channel_count(), sample_rate(), stereo);
+      self.wind.append(buffer.repeat_infinite());
+    }
+    if self.wind.is_paused() {
+      self.wind.play();
     }
   }
 

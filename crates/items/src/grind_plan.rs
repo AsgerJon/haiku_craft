@@ -52,12 +52,18 @@ impl GrindPlan {
 /// Two items combine when they are one damageable kind (L3064), and one
 /// enchanted item alone loses its non-curse enchantments (L3065). Items
 /// that cannot combine, and stacks of more than one, give no result
-/// (L3067).
+/// (L3067). A piece of issued armour gives no result either, alone or
+/// with another piece (design 10.4; R535).
 pub fn plan_grindstone(
   top: Option<&ItemStack>,
   bottom: Option<&ItemStack>,
   c: &Content,
 ) -> Option<GrindPlan> {
+  // R535 (design 10.4): the grindstone refuses issued armour, alone or
+  // beside another piece.
+  if top.into_iter().chain(bottom).any(|s| s.is_issued_armour(c)) {
+    return None;
+  }
   match (top, bottom) {
     (None, None) => None,
     (Some(a), Some(b)) => combine(a, b, c),
@@ -241,5 +247,24 @@ mod tests {
     );
     assert!(plan_grindstone(Some(&enchanted), Some(&pick), c).is_none());
     assert!(plan_grindstone(None, None, c).is_none());
+  }
+
+  #[test]
+  fn r535_the_grindstone_gives_nothing_for_issued_armour() {
+    use haiku_content::{ArmorMaterial, ArmorPiece};
+    let c = content();
+    let kind = ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Iron);
+    let enchanted = ItemStack::of(kind, 1, c)
+      .with_enchants(vec![(Enchantment::Protection, 1)], c)
+      .with_issued();
+    assert!(plan_grindstone(Some(&enchanted), None, c).is_none());
+    let mut a = ItemStack::of(kind, 1, c).with_issued();
+    a.damage = 10;
+    let b = a.clone();
+    assert!(plan_grindstone(Some(&a), Some(&b), c).is_none());
+    let free = ItemStack::of(kind, 1, c);
+    assert!(plan_grindstone(Some(&a), Some(&free), c).is_none());
+    let both = plan_grindstone(Some(&free), Some(&free.clone()), c);
+    assert!(both.is_some(), "two free pieces still combine");
   }
 }

@@ -444,4 +444,98 @@ mod tests {
     assert!((a.jump_power_bonus() - 0.2).abs() < 1e-9, "power, level 2");
     assert!((a.safe_fall_bonus() - 2.0).abs() < 1e-9, "fall, level 2");
   }
+
+  /// One case of the potion spec's merge table: the active effect, the
+  /// incoming one, and the active effect and hidden effect left, each as
+  /// (amplifier, ticks).
+  type Merge = (
+    (u8, u32),
+    (u8, u32),
+    (u8, u32),
+    Option<(u8, u32)>,
+  );
+
+  /// The cases of the spec's table "Effect application", one or more for
+  /// each of its five rows, and the merge into a hidden effect.
+  const MERGES: [Merge; 10] = [
+    // Higher level, and the current would have outlasted it: the current
+    // is kept as the hidden effect.
+    ((0, 100), (1, 50), (1, 50), Some((0, 100))),
+    // Higher level and longer: the incoming replaces the current.
+    ((0, 50), (1, 100), (1, 100), None),
+    // Higher level and equal duration: the current does not outlast it.
+    ((0, 50), (1, 50), (1, 50), None),
+    // Same level, longer: the duration is extended.
+    ((1, 50), (1, 80), (1, 80), None),
+    // Same level, shorter: no change.
+    ((1, 50), (1, 20), (1, 50), None),
+    // Same level, equal: no change.
+    ((1, 50), (1, 50), (1, 50), None),
+    // Lower level, longer: it is kept as the hidden effect.
+    ((1, 50), (0, 100), (1, 50), Some((0, 100))),
+    // Lower level, shorter: no change.
+    ((1, 50), (0, 20), (1, 50), None),
+    // Lower level, equal: no change (it does not outlast).
+    ((1, 50), (0, 50), (1, 50), None),
+    // Lower level, longer than the active one and the same as the hidden
+    // one, level 0 for 100 against level 0 for 60: it extends the hidden.
+    ((2, 50), (0, 100), (2, 50), Some((0, 100))),
+  ];
+
+  #[test]
+  fn r547_the_five_merge_cases_of_the_potion_spec_by_table() {
+    for (current, incoming, want, hidden) in MERGES {
+      let mut a = ActiveEffects::new();
+      a.add(inst(StatusEffect::Strength, current.0, Some(current.1)));
+      if (current, incoming) == ((2, 50), (0, 100)) {
+        a.add(inst(StatusEffect::Strength, 0, Some(60)));
+      }
+      a.add(inst(StatusEffect::Strength, incoming.0, Some(incoming.1)));
+      let top = a.get(StatusEffect::Strength).expect("active");
+      let case = format!("{current:?} then {incoming:?}");
+      let got = (top.amplifier, top.duration);
+      assert_eq!(got, (want.0, Some(want.1)), "{case}");
+      let under = top.hidden.as_deref();
+      let seen = under.map(|h| (h.amplifier, h.duration.expect("timed")));
+      assert_eq!(seen, hidden, "{case}: hidden");
+    }
+  }
+
+  #[test]
+  fn r547_the_hidden_effect_returns_with_the_time_it_has_left() {
+    let mut a = ActiveEffects::new();
+    a.add(inst(StatusEffect::Speed, 0, Some(100)));
+    a.add(inst(StatusEffect::Speed, 1, Some(40)));
+    for _ in 0..40 {
+      a.tick(false);
+    }
+    let back = a.get(StatusEffect::Speed).expect("the hidden one returns");
+    assert_eq!((back.amplifier, back.duration), (0, Some(60)));
+    assert!(back.hidden.is_none());
+    for _ in 0..60 {
+      a.tick(false);
+    }
+    assert!(a.get(StatusEffect::Speed).is_none(), "and then it ends");
+  }
+
+  #[test]
+  fn r547_a_dose_of_the_new_effects_is_carried_and_timed() {
+    let mut a = ActiveEffects::new();
+    for e in [
+      StatusEffect::WaterBreathing,
+      StatusEffect::SlowFalling,
+      StatusEffect::Luck,
+      StatusEffect::WindCharged,
+      StatusEffect::Weaving,
+      StatusEffect::Oozing,
+      StatusEffect::Infested,
+    ] {
+      a.add(EffectInstance::timed(e, 0, 3));
+    }
+    assert_eq!(a.all().len(), 7);
+    for _ in 0..3 {
+      a.tick(false);
+    }
+    assert!(a.all().is_empty(), "each ran out after its 3 ticks");
+  }
 }

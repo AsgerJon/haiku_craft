@@ -307,6 +307,25 @@ impl Menu {
     }
   }
 
+  /// The screen of the provision chest at `pos`: its 27 slots, titled
+  /// "Provisions" (design 10.2; R535). The chest keeps them in the
+  /// chest's container entity.
+  pub fn provisions(pos: BlockPos) -> Menu {
+    Menu {
+      kind: MenuKind::Provisions,
+      targets: vec![pos],
+      cursor: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
   /// A shulker box's screen: one shulker box at `pos`, with its 27 slots
   /// (R237).
   pub fn shulker_box(pos: BlockPos) -> Menu {
@@ -427,7 +446,10 @@ impl Menu {
         SlotRef::SmithAddition,
         SlotRef::SmithResult,
       ]),
-      MenuKind::Chest { .. } | MenuKind::Barrel | MenuKind::ShulkerBox => {
+      MenuKind::Chest { .. }
+      | MenuKind::Barrel
+      | MenuKind::Provisions
+      | MenuKind::ShulkerBox => {
         for target in 0..self.targets.len() {
           out.extend(
             (0..CHEST_SLOTS)
@@ -475,6 +497,28 @@ impl Menu {
   ) -> Option<ItemStack> {
     self.check(s);
     self.read(s, inv, e, c)
+  }
+
+  /// What releasing a drag over `slots` would give, without doing it:
+  /// each slot that takes part with the stack it would then hold, and
+  /// what would stay on the cursor (R551). `one` is the right button's
+  /// drag, one item a slot; otherwise the cursor is spread evenly. The
+  /// release uses the same plan (`ClickAction::SpreadOne` and
+  /// `ClickAction::SpreadEven`).
+  ///
+  /// # Panics
+  ///
+  /// When a named slot is not a slot of this menu, or a target lacks its
+  /// block entity.
+  pub fn drag_preview(
+    &self,
+    slots: &[SlotRef],
+    one: bool,
+    inv: &PlayerInventory,
+    e: &BlockEntities,
+    c: &Content,
+  ) -> (Vec<(SlotRef, ItemStack)>, Option<ItemStack>) {
+    menu_click::spread_plan(self, slots, one, inv, e, c)
   }
 
   /// Applies one gesture under the slot rules of Spec 12.4 (L5516).
@@ -541,6 +585,60 @@ impl Menu {
       .collect()
   }
 
+  /// Destroys every issued stack that the menu itself holds: the cursor
+  /// stack, the crafting grid, and the inputs of the stonecutter, the
+  /// enchanting table, the anvil, the smithing table, the grindstone and
+  /// the cartography table. Returns how many were destroyed. The stacks
+  /// of a container the menu shows belong to the container, not to the
+  /// holder, and are not touched (design 10.4; R535).
+  pub fn destroy_issued(&mut self, c: &Content) -> u32 {
+    let mut n = ItemStack::strike_issued(&mut self.cursor);
+    if let Some(grid) = &mut self.grid {
+      for i in 0..usize::from(grid.width).pow(2) {
+        n += ItemStack::strike_issued(grid.cell_mut(i));
+      }
+    }
+    if let Some(stonecut) = &mut self.stonecut {
+      let mut input = stonecut.input();
+      let struck = ItemStack::strike_issued(&mut input);
+      if struck > 0 {
+        stonecut.set_input(input);
+        n += struck;
+      }
+    }
+    if let Some(enchant) = &mut self.enchant {
+      let mut item = enchant.item();
+      let struck = ItemStack::strike_issued(&mut item);
+      if struck > 0 {
+        enchant.set_item(item);
+        n += struck;
+      }
+      let mut lapis = enchant.lapis();
+      let struck = ItemStack::strike_issued(&mut lapis);
+      if struck > 0 {
+        enchant.set_lapis(lapis);
+        n += struck;
+      }
+    }
+    if let Some(anvil) = &mut self.anvil {
+      n += ItemStack::strike_issued(anvil.left_mut());
+      n += ItemStack::strike_issued(anvil.right_mut());
+    }
+    if let Some(smith) = &mut self.smith {
+      for slot in
+        [SlotRef::SmithTemplate, SlotRef::SmithBase, SlotRef::SmithAddition]
+      {
+        n += ItemStack::strike_issued(smith.slot_mut(slot));
+      }
+    }
+    if let Some(pair) = &mut self.pair {
+      n += ItemStack::strike_issued(pair.first_mut());
+      n += ItemStack::strike_issued(pair.second_mut());
+    }
+    self.refresh(c);
+    n
+  }
+
   /// A crafting menu with an empty grid of side `width`.
   fn with_grid(kind: MenuKind, width: u8) -> Menu {
     Menu {
@@ -571,9 +669,10 @@ impl Menu {
   /// (R308), and none for any other screen (R307).
   fn container_slots(&self) -> usize {
     match self.kind {
-      MenuKind::Chest { .. } | MenuKind::Barrel | MenuKind::ShulkerBox => {
-        CHEST_SLOTS
-      }
+      MenuKind::Chest { .. }
+      | MenuKind::Barrel
+      | MenuKind::Provisions
+      | MenuKind::ShulkerBox => CHEST_SLOTS,
       MenuKind::Dispenser | MenuKind::Dropper | MenuKind::Crafter => {
         GRID_BLOCK_SLOTS
       }
@@ -739,10 +838,11 @@ impl Menu {
     c: &Content,
   ) -> bool {
     match s {
+      // A creature's head is worn in the head slot (R530).
       SlotRef::Player(i) if PlayerInventory::ARMOR.contains(&i) => stack
         .def(c)
-        .armor
-        .is_some_and(|(piece, _)| armor_slot(piece) == i),
+        .worn_piece()
+        .is_some_and(|piece| armor_slot(piece) == i),
       SlotRef::StonecutterInput => {
         !c.stonecutting_options(stack.item).is_empty()
       }
@@ -758,7 +858,7 @@ impl Menu {
       SlotRef::CartMap => stack.def(c).kind == ItemKind::FilledMap,
       SlotRef::FurnaceFuel => stack.def(c).fuel_ticks > 0,
       SlotRef::BrewBottle(_) => {
-        PotionForm::of_item(stack.def(c).kind).is_some()
+        PotionForm::is_stand_bottle(stack.def(c).kind)
       }
       SlotRef::BrewIngredient => c.brewing.is_reagent(stack.def(c).kind),
       SlotRef::BrewFuel => stack.def(c).kind == ItemKind::BlazePowder,
@@ -785,6 +885,9 @@ impl Menu {
         max.min(ARMOR_SLOT_LIMIT)
       }
       SlotRef::EnchantItem => max.min(ENCHANT_ITEM_LIMIT),
+      // A bottle slot holds one bottle, a glass bottle included (potion
+      // spec, Brewing stand; R547).
+      SlotRef::BrewBottle(_) => max.min(1),
       _ => max,
     }
   }
@@ -1393,6 +1496,18 @@ mod tests {
   }
 
   #[test]
+  fn r547_a_bottle_slot_takes_a_glass_bottle_and_no_arrow() {
+    let c = content();
+    let pos = BlockPos::new(3, 64, 3);
+    let m = Menu::brewing_stand(pos);
+    let glass = ItemStack::of(ItemKind::GlassBottle, 4, c);
+    assert!(m.accepts(SlotRef::BrewBottle(0), &glass, c), "spec slots 0-2");
+    assert_eq!(m.limit(SlotRef::BrewBottle(0), &glass, c), 1, "one bottle");
+    let arrow = ItemStack::of(ItemKind::TippedArrow, 8, c);
+    assert!(!m.accepts(SlotRef::BrewBottle(0), &arrow, c), "no arrows");
+  }
+
+  #[test]
   fn r333_the_table_slots_are_the_item_and_the_lapis() {
     // [L5525] the table has an item slot and a Lapis Lazuli slot.
     let slots = Menu::enchanting(0, 1).slots();
@@ -1572,5 +1687,54 @@ mod tests {
     assert_eq!(menu.take_trade(), Some((EntityId(3), list)));
     assert!(menu.trade_list().is_none());
     assert_eq!(menu.take_trade(), None);
+  }
+
+  #[test]
+  fn r535_a_menu_destroys_the_issued_stacks_it_holds_and_no_others() {
+    let c = content();
+    let mut m = Menu::crafting_table();
+    m.cursor = Some(ItemStack::of(ItemKind::Stick, 1, c).with_issued());
+    *m.grid_mut().cell_mut(0) =
+      Some(ItemStack::of(ItemKind::Stick, 2, c).with_issued());
+    *m.grid_mut().cell_mut(4) = Some(ItemStack::of(ItemKind::Coal, 3, c));
+    assert_eq!(m.destroy_issued(c), 2);
+    assert!(m.cursor.is_none());
+    assert!(m.grid_mut().cell(0).is_none());
+    assert_eq!(m.grid_mut().cell(4).map(|s| s.count), Some(3));
+    assert_eq!(m.destroy_issued(c), 0, "nothing is left to destroy");
+  }
+
+  #[test]
+  fn r535_the_anvil_and_smithing_inputs_are_destroyed_too() {
+    let c = content();
+    let mut anvil = Menu::anvil(BlockPos::new(0, 64, 0));
+    let helmet = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron);
+    *anvil.anvil_mut().left_mut() =
+      Some(ItemStack::of(helmet, 1, c).with_issued());
+    *anvil.anvil_mut().right_mut() = Some(ItemStack::of(helmet, 1, c));
+    assert_eq!(anvil.destroy_issued(c), 1);
+    assert!(anvil.anvil_mut().left().is_none());
+    assert!(anvil.anvil_mut().right().is_some());
+    let mut smith = Menu::smithing_table(BlockPos::new(0, 64, 0));
+    *smith.smith_mut().slot_mut(SlotRef::SmithBase) =
+      Some(ItemStack::of(helmet, 1, c).with_issued());
+    assert_eq!(smith.destroy_issued(c), 1);
+    let mut grind = Menu::grindstone();
+    *grind.pair_mut().first_mut() =
+      Some(ItemStack::of(helmet, 1, c).with_issued());
+    assert_eq!(grind.destroy_issued(c), 1);
+  }
+
+  #[test]
+  fn r535_the_provisions_screen_has_27_slots_and_its_own_kind() {
+    let p = BlockPos::new(3, 20, 4);
+    let menu = Menu::provisions(p);
+    assert_eq!(menu.kind, MenuKind::Provisions);
+    assert_eq!(menu.targets, vec![p]);
+    assert_eq!(menu.slots().len(), 27 + 36);
+    assert_eq!(
+      menu.slots()[26],
+      SlotRef::Container { target: 0, index: 26 }
+    );
   }
 }

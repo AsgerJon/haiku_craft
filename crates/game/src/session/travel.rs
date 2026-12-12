@@ -172,12 +172,26 @@ impl Session {
     let Some(to) = portal_destination(from, kind) else {
       return Ok(());
     };
+    // R539 (design 13.5): the way out of the End leads to the dimension
+    // of the player's respawn point.
+    let to = if from == DimensionId::End {
+      self.exit_dimension()
+    } else {
+      to
+    };
     let (landing, target, axis, candidates) = match kind {
       BlockKind::EndPortal if to == DimensionId::End => {
         (Landing::EndPlatform, end_arrival(), Axis::X, Vec::new())
       }
       BlockKind::EndPortal => {
-        (Landing::Spawn, self.world.spawn, Axis::X, Vec::new())
+        (Landing::Spawn, self.exit_target(), Axis::X, Vec::new())
+      }
+      // R538: the two portals of a stronghold lead to each other and to
+      // nothing else, and are not looked for or built (design 13.3).
+      _ if self.portal_link(cell).is_some() => {
+        let link = self.portal_link(cell).expect("the link was read");
+        assert_eq!(link.to, to, "a paired portal leads to the other side");
+        (Landing::Paired(link), link.arrival, Axis::X, Vec::new())
       }
       _ => {
         let axis =
@@ -308,10 +322,11 @@ impl Session {
   /// `Full`. A Nether trip lands in the nearest known portal that still
   /// stands, or in a new one built at the target (Spec 1.3.5). An End trip
   /// builds the arrival platform and lands on it (Spec 1.3.6, R392). A trip
-  /// out of the End lands at the world spawn point (R392).
-  pub(super) fn finish_arrival(&mut self) {
+  /// out of the End lands at the respawn point, or at the world spawn point
+  /// when there is none (R539).
+  pub(super) fn finish_arrival(&mut self) -> Result<(), GameError> {
     let Some(arrival) = self.arrival.take() else {
-      return;
+      return Ok(());
     };
     let ring = if arrival.landing == Landing::NetherPortal
       && !arrival.candidates.is_empty()
@@ -322,7 +337,7 @@ impl Session {
     };
     if !self.ring_full(arrival.focus().chunk(), ring) {
       self.arrival = Some(arrival);
-      return;
+      return Ok(());
     }
     let landing = arrival.landing;
     match landing {
@@ -331,8 +346,15 @@ impl Session {
         self.world.build_end_arrival(arrival.target);
         self.place_player(block_feet(arrival.target));
       }
-      Landing::Spawn => self.place_player(block_feet(arrival.target)),
+      Landing::Paired(link) => {
+        self.place_player(block_feet(arrival.target));
+        self.face(link.yaw());
+      }
+      // R539 (design 13.5): a return from the End lands at the respawn
+      // point and makes a fresh kit due there (R535); see `land_at_exit`.
+      Landing::Spawn => self.land_at_exit(arrival)?,
     }
+    Ok(())
   }
 
   /// Lands a Nether trip in the nearest known portal that still stands, or
@@ -365,7 +387,7 @@ impl Session {
   }
 
   /// Holds the player still at the arrival's focus while its chunks load.
-  fn wait_at_focus(&mut self) {
+  pub(super) fn wait_at_focus(&mut self) {
     let Some(arrival) = &self.arrival else {
       return;
     };
@@ -378,8 +400,24 @@ impl Session {
     self.place_player(frame.arrival_feet());
   }
 
+  /// Turns the player to `yaw` with no turn to animate (R538). The
+  /// game owns the look the input carries, so the yaw is also left for
+  /// `take_facing`.
+  fn face(&mut self, yaw: f32) {
+    let body = &mut self.player.body;
+    body.yaw = yaw;
+    body.prev_yaw = yaw;
+    self.facing = Some(yaw);
+  }
+
+  /// The yaw the last trip turned the player to, once: the game takes it
+  /// into its look so that the next input keeps it (R538).
+  pub fn take_facing(&mut self) -> Option<f32> {
+    self.facing.take()
+  }
+
   /// Moves the player to `feet`, at rest.
-  fn place_player(&mut self, feet: Vec3) {
+  pub(super) fn place_player(&mut self, feet: Vec3) {
     let body = &mut self.player.body;
     body.pos = feet;
     body.prev_pos = feet;
@@ -410,8 +448,9 @@ impl Session {
 /// does nothing there. A Nether Portal leads to the other of the Overworld
 /// and the Nether (Spec 1.3.1). An End Portal leads from the Overworld into
 /// the End and from the End back to the Overworld (Spec 1.3.1, 1.3.6, R392).
-/// An End Portal in the Nether does nothing: the spec gives no use there, a
-/// gap (R392).
+/// An End Portal in the Nether leads to the End, as one in the Overworld
+/// does: the sanctuary of the stronghold design holds one (design 13.4,
+/// 13.5; R538).
 ///
 /// # Panics
 ///
@@ -424,7 +463,7 @@ fn portal_destination(
     (BlockKind::NetherPortal, _) => Some(from.portal_target()),
     (BlockKind::EndPortal, DimensionId::Overworld) => Some(DimensionId::End),
     (BlockKind::EndPortal, DimensionId::End) => Some(DimensionId::Overworld),
-    (BlockKind::EndPortal, DimensionId::Nether) => None,
+    (BlockKind::EndPortal, DimensionId::Nether) => Some(DimensionId::End),
     (other, _) => panic!("{other:?} is not a portal"),
   }
 }
@@ -438,7 +477,7 @@ fn end_arrival() -> BlockPos {
 /// The feet of an entity standing in the middle of the block at `p`, on
 /// its floor (APPROX, R392: the spec gives block coordinates, and the
 /// centre column of the block is ours).
-fn block_feet(p: BlockPos) -> Vec3 {
+pub(super) fn block_feet(p: BlockPos) -> Vec3 {
   Vec3::new(f64::from(p.x) + 0.5, f64::from(p.y), f64::from(p.z) + 0.5)
 }
 
@@ -480,10 +519,13 @@ mod tests {
   }
 
   #[test]
-  fn r392_an_end_portal_does_nothing_in_the_nether() {
+  fn r538_an_end_portal_in_the_nether_leads_to_the_end() {
+    // R392 pinned "does nothing" as a gap of the spec; the sanctuary of
+    // the stronghold design (13.4, 13.5) stands on the Nether roof and
+    // holds the End portal, so the gap is closed.
     let from = DimensionId::Nether;
-    let none = portal_destination(from, BlockKind::EndPortal);
-    assert_eq!(none, None, "a gap: the spec gives no Nether use");
+    let to = portal_destination(from, BlockKind::EndPortal);
+    assert_eq!(to, Some(DimensionId::End), "design 13.5");
   }
 
   #[test]

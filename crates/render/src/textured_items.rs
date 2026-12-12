@@ -11,8 +11,10 @@ use haiku_items::ItemStack;
 use haiku_mobs::Entity;
 use haiku_world::World;
 
+use crate::compass_needle::{NeedleView, GLOW_FRAME};
 use crate::display_pose::GROUND_FLAT;
 use crate::item_model::ItemModel;
+use crate::potion_look::{potion_look, tint_of};
 use crate::texture_atlas::TextureAtlas;
 use crate::texture_id::{Front, TextureId};
 use crate::textured_batch::{box_corners, TexturedBatch};
@@ -38,6 +40,10 @@ const DROP_SPIN_PER_TICK: f64 = 0.05;
 /// How far the destroy overlay grows past the block on each side, in
 /// blocks, so it wins the depth test against the block's faces (R155).
 const CRACK_GROW: f64 = 0.002;
+
+/// The light of a compass whose needle glows: full, whatever the cell it
+/// floats in (R537).
+const GLOW_LIGHT: (f32, f32) = (15.0, 15.0);
 
 /// The light of a cell that is not loaded: no light (R156).
 const UNLOADED_LIGHT: f32 = 0.0;
@@ -74,17 +80,16 @@ const FACES: [Direction; 6] = [
 
 /// Adds a dropped item to `batch` as textured geometry, when it has a
 /// block or a sprite to show. Returns false for any other item, which is
-/// then drawn as the flat cube (R156).
+/// then drawn as the flat cube (R156). An Ender Compass shows the needle
+/// that `needle` reads for it (R537).
 pub(crate) fn push_dropped_item(
   batch: &mut TexturedBatch,
   entity: &Entity,
   stack: &ItemStack,
   partial: f32,
   atlas: &TextureAtlas,
-  world: &World,
+  (world, needle): (&World, &NeedleView),
 ) -> bool {
-  let c = world.content();
-  let kind = stack.def(c).kind;
   let feet = entity.body.lerp_pos(partial);
   let age = f64::from(entity.age);
   let bob =
@@ -92,19 +97,62 @@ pub(crate) fn push_dropped_item(
   let centre = feet + Vec3::new(0.0, bob, 0.0);
   let spin = age * DROP_SPIN_PER_TICK;
   let light = light_at(world, BlockPos::containing(centre));
+  push_floating_stack(
+    batch,
+    stack,
+    (centre, spin, 1.0),
+    light,
+    atlas,
+    (world.content(), needle),
+  )
+}
+
+/// Adds the item of `stack` to `batch` as textured geometry, floating at
+/// `place.0`, turned `place.1` radians about the vertical axis and drawn
+/// `place.2` times the size of a dropped item (R156, R537). A block with
+/// box geometry is drawn as its boxes, an Ender Compass as the picture of
+/// its needle (and fully lit when it glows), and any other item as its
+/// sprite model. Returns false for an item with no block or sprite to
+/// show, which the caller then draws as a flat cube.
+///
+/// A dropped item and the item on a pedestal are both drawn with this.
+pub(crate) fn push_floating_stack(
+  batch: &mut TexturedBatch,
+  stack: &ItemStack,
+  place: (Vec3, f64, f64),
+  light: (f32, f32),
+  atlas: &TextureAtlas,
+  (c, needle): (&Content, &NeedleView),
+) -> bool {
+  let (centre, spin, size) = place;
+  let kind = stack.def(c).kind;
   if let ItemKind::Block(block_kind) = kind {
     let block = c.blocks.id(block_kind);
     if is_box_model(c.blocks.def(block).model) {
       let tiles = block_face_tiles(block);
       let boxes = block_boxes(c, block);
-      push_dropped_boxes(batch, boxes, tiles, centre, spin, light);
+      push_dropped_boxes(batch, boxes, tiles, (centre, spin, size), light);
       return true;
     }
+  }
+  if let Some(frame) = needle.frame(stack, c) {
+    let light = if frame == GLOW_FRAME { GLOW_LIGHT } else { light };
+    let model = atlas.compass_model(frame);
+    push_sprite(batch, model, (centre, spin, size), light);
+    return true;
   }
   let Some(model) = atlas.item_model(c.items.id(kind)) else {
     return false;
   };
-  push_dropped_model(batch, model, centre, spin, light);
+  push_sprite(batch, model, (centre, spin, size), light);
+  // A potion bottle or a tipped arrow shows its coloured layer in the
+  // colour of the potion, as a dropped item and on a pedestal (R547).
+  if let Some((layer, color)) = potion_look(stack, c) {
+    if let Some((_, layer_model)) = atlas.liquid(layer) {
+      let tinted = layer_model.tinted(tint_of(color));
+      push_sprite(batch, &tinted, (centre, spin, size), light);
+    }
+  }
   true
 }
 
@@ -161,36 +209,39 @@ pub(crate) fn light_at(world: &World, pos: BlockPos) -> (f32, f32) {
 }
 
 /// Adds the boxes of a dropped block to `batch`: each box, in cell units,
-/// is scaled to the dropped cube of edge `DROP_CUBE` centred on `centre`,
-/// and turned by `spin` about the vertical axis (R156, R183).
+/// is scaled to the dropped cube of edge `DROP_CUBE` times `size`,
+/// centred on `centre`, and turned by `spin` about the vertical axis
+/// (R156, R183, R537). `place` is `(centre, spin, size)`.
 fn push_dropped_boxes(
   batch: &mut TexturedBatch,
   boxes: &[Aabb],
   tiles: [u32; 6],
-  centre: Vec3,
-  spin: f64,
+  place: (Vec3, f64, f64),
   light: (f32, f32),
 ) {
+  let (centre, spin, size) = place;
+  let edge = DROP_CUBE * size;
   for cell in boxes {
-    let low = centre + (cell.min - CELL_CENTRE) * DROP_CUBE;
-    let high = centre + (cell.max - CELL_CENTRE) * DROP_CUBE;
+    let low = centre + (cell.min - CELL_CENTRE) * edge;
+    let high = centre + (cell.max - CELL_CENTRE) * edge;
     let corners = box_corners(low, high).map(|p| turn_y(p, centre, spin));
     batch.push_cell_box(corners, *cell, tiles, light, NO_TINT);
   }
 }
 
 /// Adds the sprite model of a dropped item to `batch`: each triangle of
-/// `model`, placed by `dropped_placement` for `spin` and `centre`, with
-/// the light `light` as (block, sky) (R156, R161). The placement is made
-/// once for the item and used for every corner (lag stage 27).
-fn push_dropped_model(
+/// `model`, placed by `dropped_placement` for `place`, which is
+/// `(centre, spin, size)`, with the light `light` as (block, sky) (R156,
+/// R161, R537). The placement is made once for the item and used for
+/// every corner (lag stage 27).
+pub(crate) fn push_sprite(
   batch: &mut TexturedBatch,
   model: &ItemModel,
-  centre: Vec3,
-  spin: f64,
+  place: (Vec3, f64, f64),
   light: (f32, f32),
 ) {
-  let place = dropped_placement(spin, centre);
+  let (centre, spin, size) = place;
+  let place = dropped_placement(spin, centre, size);
   for tri in model.triangles() {
     batch.push_triangle(TexturedTriangle {
       corners: tri.corners.map(&place),
@@ -204,13 +255,18 @@ fn push_dropped_model(
 /// The placement of a dropped sprite item as a function of the model
 /// point: the ground display of a flat item, then a turn by `spin` about
 /// the vertical axis through the origin, then a move to `centre` (R156,
-/// R161). The sines and cosines of the display and of the spin are taken
-/// once, here, so each corner of the item costs only products and sums
-/// (lag stage 27).
-fn dropped_placement(spin: f64, centre: Vec3) -> impl Fn(Vec3) -> Vec3 {
+/// R161). The display is made `size` times as large, `size` being 1 for a
+/// dropped item (R537). The sines and cosines of the display and of the
+/// spin are taken once, here, so each corner of the item costs only
+/// products and sums (lag stage 27).
+fn dropped_placement(
+  spin: f64,
+  centre: Vec3,
+  size: f64,
+) -> impl Fn(Vec3) -> Vec3 {
   let pose = GROUND_FLAT.placement();
   let turn = spin.sin_cos();
-  move |p| turned_y(pose(p), turn) + centre
+  move |p| turned_y(pose(p) * size, turn) + centre
 }
 
 /// `p` turned about the vertical axis through `centre` by `angle`.
@@ -224,24 +280,55 @@ fn turned_y(d: Vec3, (s, c): (f64, f64)) -> Vec3 {
   Vec3::new(d.x * c + d.z * s, d.y, -d.x * s + d.z * c)
 }
 
-/// Whether a block model is drawn as boxes with its face tiles: a full
-/// cube, a column, a fluid, a slab, stairs, or a shulker box. Other models,
-/// such as torches, are drawn as their item sprite (R167, R183). A shulker
-/// box is a code-made model, not a flat picture (L6093), so its item is a
-/// cube (R248).
+/// Whether the item of a block of `model` is drawn as boxes with the
+/// block's face tiles: the whole cell or the block's own shape. Other
+/// models, such as torches, are drawn as their item sprite (R167, R183). A
+/// shulker box is a code-made model, not a flat picture (L6093), so its
+/// item is a cube (R248).
 pub(crate) fn is_box_model(model: BlockModel) -> bool {
+  is_whole_cell(model) || is_shaped(model)
+}
+
+/// Whether the item of a block of `model` is drawn as the whole cell.
+fn is_whole_cell(model: BlockModel) -> bool {
   matches!(
     model,
     BlockModel::Cube
       | BlockModel::Column
       | BlockModel::Fluid
-      | BlockModel::Slab
-      | BlockModel::Stairs
       | BlockModel::ShulkerBox
   )
 }
 
-/// The boxes a block is drawn with, in cell units. Slabs and stairs use
+/// Whether the item of a block of `model` is drawn as the boxes of the
+/// block: the slabs and stairs (R183), and the shaped blocks that a pack
+/// has no flat picture of (R556).
+fn is_shaped(model: BlockModel) -> bool {
+  matches!(
+    model,
+    BlockModel::Slab
+      | BlockModel::Stairs
+      | BlockModel::Fence
+      | BlockModel::FenceGate
+      | BlockModel::Wall
+      | BlockModel::Button
+      | BlockModel::PressurePlate
+      | BlockModel::WeightedPressurePlate
+      | BlockModel::Carpet
+      | BlockModel::SnowLayer
+      | BlockModel::Farmland
+      | BlockModel::Trapdoor
+      | BlockModel::Bed
+      | BlockModel::Chest
+      | BlockModel::Anvil
+      | BlockModel::EnchantingTable
+      | BlockModel::Composter
+      | BlockModel::Pedestal
+      | BlockModel::StandingBanner
+  )
+}
+
+/// The boxes a block is drawn with, in cell units. The shaped models use
 /// the boxes of their default state (L1552, L1553). The other box models
 /// are the whole cell, as the mesher draws them (R183).
 ///
@@ -255,12 +342,11 @@ pub(crate) fn block_boxes(content: &Content, block: BlockId) -> &[Aabb] {
     "{} is not drawn as boxes",
     def.name
   );
-  match def.model {
-    BlockModel::Slab | BlockModel::Stairs => {
-      let info = content.blocks.info(def.default_state);
-      content.blocks.shape(info.outline)
-    }
-    _ => std::slice::from_ref(&UNIT_BOX),
+  if is_shaped(def.model) {
+    let info = content.blocks.info(def.default_state);
+    content.blocks.shape(info.outline)
+  } else {
+    std::slice::from_ref(&UNIT_BOX)
   }
 }
 
@@ -275,7 +361,7 @@ mod tests {
   use crate::texture_pack::TexturePack;
   use crate::texture_pack_image::encode_png;
   use haiku_content::{BlockKind, WoodType};
-  use haiku_core::Rng;
+  use haiku_core::{DimensionId, Rng};
   use haiku_mobs::{EntityKind, EntityStore};
 
   /// The placement of one corner of a dropped sprite item as it was
@@ -285,6 +371,11 @@ mod tests {
   fn placed_per_corner(p: Vec3, spin: f64, centre: Vec3) -> Vec3 {
     let placed = GROUND_FLAT.apply(p);
     turn_y(placed, Vec3::ZERO, spin) + centre
+  }
+
+  /// A viewer in the Overworld at the origin, facing +Z, at time 0.
+  fn view() -> NeedleView {
+    NeedleView::new(Vec3::ZERO, 0.0, Some(DimensionId::Overworld), 0.0)
   }
 
   #[test]
@@ -330,7 +421,8 @@ mod tests {
     let tiles = block_face_tiles(stairs);
     let mut batch = TexturedBatch::new();
     let light = (15.0, 15.0);
-    push_dropped_boxes(&mut batch, boxes, tiles, Vec3::ZERO, 0.0, light);
+    let place = (Vec3::ZERO, 0.0, 1.0);
+    push_dropped_boxes(&mut batch, boxes, tiles, place, light);
     // A face is two triangles; each box gives its six faces in order.
     assert_eq!(batch.triangles().len(), 12 * boxes.len());
     for (i, face) in batch.triangles().chunks(2).enumerate() {
@@ -361,7 +453,7 @@ mod tests {
       &item.stack,
       0.0,
       &atlas,
-      &world,
+      (&world, &view()),
     );
     assert!(drawn, "stairs fell back to the flat sprite path");
     let boxes = block_boxes(content, stairs);
@@ -386,7 +478,8 @@ mod tests {
     for age in [0.0, 1.0, 37.0, 1234.0, 6000.0] {
       let spin = age * DROP_SPIN_PER_TICK;
       let mut batch = TexturedBatch::new();
-      push_dropped_model(&mut batch, &model, centre, spin, light);
+      let place = (centre, spin, 1.0);
+      push_sprite(&mut batch, &model, place, light);
       assert_eq!(batch.triangles().len(), model.triangles().len());
       for (placed, tri) in batch.triangles().iter().zip(model.triangles()) {
         for (new, &p) in placed.corners.iter().zip(&tri.corners) {
@@ -430,18 +523,190 @@ mod tests {
       &item.stack,
       0.0,
       &atlas,
-      &world,
+      (&world, &view()),
     );
     assert!(drawn, "the stick fell back to the flat cube");
     // Two triangles each for the front and the back, and two for each
-    // of the 64 texel edges of the border. A quad per texel gave 1,152.
-    assert_eq!(batch.triangles().len(), 132);
+    // of the 128 texel edges of the border. A quad per texel gave 4,352.
+    assert_eq!(batch.triangles().len(), 260);
     // The item lies within its ground display of half a block around
     // where it was thrown.
     for tri in batch.triangles() {
       for p in tri.corners {
         assert!((p - pos).length() < 1.0, "{p:?} is far from the item");
       }
+    }
+  }
+
+  #[test]
+  fn r537_a_floating_stack_scales_about_its_centre() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let stack = ItemStack::of(
+      ItemKind::Block(BlockKind::WoodStairs(WoodType::Oak)),
+      1,
+      content,
+    );
+    let centre = Vec3::new(3.5, 71.0, 3.5);
+    let light = (15.0, 15.0);
+    let mut one = TexturedBatch::new();
+    let mut big = TexturedBatch::new();
+    let v = view();
+    assert!(push_floating_stack(
+      &mut one,
+      &stack,
+      (centre, 0.0, 1.0),
+      light,
+      &atlas,
+      (content, &v)
+    ));
+    assert!(push_floating_stack(
+      &mut big,
+      &stack,
+      (centre, 0.0, 2.0),
+      light,
+      &atlas,
+      (content, &v)
+    ));
+    assert_eq!(one.triangles().len(), big.triangles().len());
+    for (a, b) in one.triangles().iter().zip(big.triangles()) {
+      for (p, q) in a.corners.iter().zip(&b.corners) {
+        let want = centre + (*p - centre) * 2.0;
+        assert!((*q - want).length() < 1e-9, "{q:?} is not {want:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn r537_a_floating_sprite_scales_with_its_size() {
+    let content = Content::get();
+    let data = vec![0xFF_u8; (TILE_SIDE * TILE_SIDE * 4) as usize];
+    let png = encode_png(TILE_SIDE, TILE_SIDE, png::ColorType::Rgba, &data);
+    let files = vec![("stick.png".to_string(), png)];
+    let pack = TexturePack::from_files(content, Vec::new(), files)
+      .expect("the sprite loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let stack = ItemStack::of(ItemKind::Stick, 1, content);
+    let v = view();
+    let at = |size: f64| {
+      let mut batch = TexturedBatch::new();
+      let place = (Vec3::ZERO, 0.3, size);
+      assert!(push_floating_stack(
+        &mut batch,
+        &stack,
+        place,
+        (0.0, 0.0),
+        &atlas,
+        (content, &v)
+      ));
+      batch
+    };
+    let (small, large) = (at(1.0), at(1.5));
+    assert_eq!(small.triangles().len(), large.triangles().len());
+    for (a, b) in small.triangles().iter().zip(large.triangles()) {
+      for (p, q) in a.corners.iter().zip(&b.corners) {
+        assert!((*q - *p * 1.5).length() < 1e-9);
+      }
+    }
+  }
+
+  #[test]
+  fn r537_a_floating_compass_shows_its_needle_picture() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let stack = ItemStack::of(ItemKind::EnderCompass, 1, content);
+    // An unbound compass spins: at time 5 it shows picture 5.
+    let spinning =
+      NeedleView::new(Vec3::ZERO, 0.0, Some(DimensionId::Overworld), 5.0);
+    let mut batch = TexturedBatch::new();
+    assert!(push_floating_stack(
+      &mut batch,
+      &stack,
+      (Vec3::ZERO, 0.0, 1.0),
+      (3.0, 4.0),
+      &atlas,
+      (content, &spinning)
+    ));
+    let tile = atlas.compass_tile(5).index() as u32;
+    assert!(!batch.triangles().is_empty());
+    for tri in batch.triangles() {
+      assert_eq!(tri.tile, tile);
+      assert_eq!((tri.block_light, tri.sky_light), (3.0, 4.0));
+    }
+  }
+
+  #[test]
+  fn r537_a_compass_that_has_arrived_shines_at_full_light() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let door = haiku_core::BlockPos::new(2, 70, 2);
+    let target = haiku_items::CompassTarget {
+      door,
+      dimension: DimensionId::Overworld,
+    };
+    let stack = ItemStack::of(ItemKind::EnderCompass, 1, content)
+      .with_compass(target, content);
+    let mut batch = TexturedBatch::new();
+    assert!(push_floating_stack(
+      &mut batch,
+      &stack,
+      (Vec3::ZERO, 0.0, 1.0),
+      (0.0, 0.0),
+      &atlas,
+      (content, &view())
+    ));
+    let glow = atlas.compass_tile(GLOW_FRAME).index() as u32;
+    for tri in batch.triangles() {
+      assert_eq!(tri.tile, glow);
+      assert_eq!((tri.block_light, tri.sky_light), (15.0, 15.0));
+    }
+  }
+
+  /// The PNG of a 16 by 16 sprite of one opaque `colour`.
+  fn flat_png(colour: [u8; 3]) -> Vec<u8> {
+    let data: Vec<u8> = (0..256)
+      .flat_map(|_| [colour[0], colour[1], colour[2], 0xFF])
+      .collect();
+    encode_png(16, 16, png::ColorType::Rgba, &data)
+  }
+
+  #[test]
+  fn r547_a_dropped_potion_draws_its_liquid_in_the_colour_of_the_potion() {
+    let content = Content::get();
+    let files = vec![
+      ("potion.png".to_string(), flat_png([0x20, 0x20, 0x20])),
+      ("potion_overlay.png".to_string(), flat_png([0xFF, 0xFF, 0xFF])),
+    ];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), files).expect("loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let healing = haiku_content::PotionType::new(
+      haiku_content::PotionBase::Healing,
+      haiku_content::PotionTier::Normal,
+    );
+    let stack = ItemStack::of(ItemKind::Potion, 1, content)
+      .with_potion(healing, content);
+    let mut batch = TexturedBatch::new();
+    assert!(push_floating_stack(
+      &mut batch,
+      &stack,
+      (Vec3::ZERO, 0.0, 1.0),
+      (0.0, 0.0),
+      &atlas,
+      (content, &view())
+    ));
+    let (liquid_tile, _) = atlas.liquid(0).expect("the liquid layer");
+    let liquid = liquid_tile.index() as u32;
+    let layer: Vec<_> =
+      batch.triangles().iter().filter(|t| t.tile == liquid).collect();
+    assert_eq!(layer.len(), 4, "a front and a back");
+    let color = healing.color(None);
+    for tri in &layer {
+      assert_eq!(tri.tint, crate::potion_look::tint_of(color));
+    }
+    let bottle = batch.triangles().iter().filter(|t| t.tile != liquid);
+    for tri in bottle {
+      assert_eq!(tri.tint, NO_TINT, "the glass is not tinted");
     }
   }
 }

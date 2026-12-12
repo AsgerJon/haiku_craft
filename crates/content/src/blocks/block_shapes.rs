@@ -465,6 +465,32 @@ const LECTERN_POST: [u8; 6] = [5, 2, 5, 11, 12, 11];
 /// (APPROX, R246: the spec gives no shape, and the rest is not slanted).
 const LECTERN_REST: [u8; 6] = [0, 12, 0, 16, 14, 16];
 
+/// The base of a pedestal: 12 wide and 2 high, centred (APPROX, R528: the
+/// spec gives no shape).
+const PEDESTAL_BASE: [u8; 6] = [2, 0, 2, 14, 2, 14];
+
+/// The shaft of a pedestal: 8 wide, from 2 up to 13, centred (APPROX,
+/// R528).
+const PEDESTAL_SHAFT: [u8; 6] = [4, 2, 4, 12, 13, 12];
+
+/// The top plate of a pedestal: 14 wide, from 13 to the full height of the
+/// cell, so an item floats above a top at 16 (R528, stronghold spec 6.1;
+/// the width is APPROX).
+const PEDESTAL_PLATE: [u8; 6] = [1, 13, 1, 15, 16, 15];
+
+/// The foot of a brazier: 6 wide and 3 high, centred (APPROX, R528).
+const BRAZIER_FOOT: [u8; 6] = [5, 0, 5, 11, 3, 11];
+
+/// The stem of a brazier: 4 wide, from 3 up to 8, centred (APPROX, R528).
+const BRAZIER_STEM: [u8; 6] = [6, 3, 6, 10, 8, 10];
+
+/// The floor of a brazier's bowl: 12 wide and 2 high, from 8 to 10
+/// (APPROX, R528).
+const BRAZIER_FLOOR: [u8; 6] = [2, 8, 2, 14, 10, 14];
+
+/// The wall of a brazier's bowl: 2 thick, from 10 up to 13 (APPROX, R528).
+const BRAZIER_WALL: (u8, u8, u8) = (2, 10, 13);
+
 /// The thickness of a piston head's plate, the part on its front (APPROX,
 /// R309: the spec gives no head shape; the game's plate is 4 thick).
 const PISTON_PLATE: u8 = 4;
@@ -838,6 +864,10 @@ fn model_shapes(
     BlockModel::Hopper => same(hopper_boxes(get(PropertyKey::HopperFacing))),
     BlockModel::Lectern => same(lectern_boxes()),
     BlockModel::Bell => same(vec![BELL_BOX]),
+    BlockModel::Pedestal => {
+      same(vec![PEDESTAL_BASE, PEDESTAL_SHAFT, PEDESTAL_PLATE])
+    }
+    BlockModel::Brazier => same(brazier_boxes()),
     BlockModel::NetherPortal => {
       (Vec::new(), vec![nether_portal(get(PropertyKey::HorizontalAxis))])
     }
@@ -1539,6 +1569,23 @@ fn hopper_boxes(facing: u8) -> Vec<[u8; 6]> {
   boxes
 }
 
+/// The boxes of a brazier (R528, APPROX): a foot, a stem, a bowl floor, and
+/// four wall boxes around the bowl. The two north-south walls span the whole
+/// width, and the two east-west walls fit between them.
+fn brazier_boxes() -> Vec<[u8; 6]> {
+  let (t, lo, hi) = BRAZIER_WALL;
+  let (bl, bh) = (BRAZIER_FLOOR[0], BRAZIER_FLOOR[3]);
+  vec![
+    BRAZIER_FOOT,
+    BRAZIER_STEM,
+    BRAZIER_FLOOR,
+    [bl, lo, bl, bh, hi, bl + t],
+    [bl, lo, bh - t, bh, hi, bh],
+    [bl, lo, bl + t, bl + t, hi, bh - t],
+    [bh - t, lo, bl + t, bh, hi, bh - t],
+  ]
+}
+
 /// The boxes of a lectern (R246, APPROX): a base, a post, and a book rest.
 fn lectern_boxes() -> Vec<[u8; 6]> {
   vec![LECTERN_BASE, LECTERN_POST, LECTERN_REST]
@@ -1551,6 +1598,32 @@ fn lectern_boxes() -> Vec<[u8; 6]> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn r528_a_pedestal_has_a_base_a_shaft_and_a_plate_with_a_full_top() {
+    let (collision, outline) =
+      model_shapes(BlockModel::Pedestal, &[], &[]);
+    assert_eq!(collision, outline, "the boxes collide as they show");
+    assert_eq!(collision.len(), 3, "base, shaft, plate");
+    let top = collision.iter().map(|b| b[4]).max();
+    assert_eq!(top, Some(FULL), "the top is the full height of the cell");
+    let bottom = collision.iter().map(|b| b[1]).min();
+    assert_eq!(bottom, Some(0), "it stands on the floor of its cell");
+  }
+
+  #[test]
+  fn r528_a_brazier_is_a_bowl_on_a_stem_inside_its_cell() {
+    let (collision, outline) =
+      model_shapes(BlockModel::Brazier, &[], &[]);
+    assert_eq!(collision, outline, "the boxes collide as they show");
+    assert_eq!(collision.len(), 7, "foot, stem, floor, four walls");
+    for b in &collision {
+      assert!(b[0] < b[3] && b[1] < b[4] && b[2] < b[5], "{b:?} is empty");
+      assert!(b[3] <= FULL && b[4] <= FULL && b[5] <= FULL, "{b:?}");
+    }
+    let top = collision.iter().map(|b| b[4]).max();
+    assert_eq!(top, Some(13), "the bowl is lower than the cell");
+  }
 
   #[test]
   fn r302_a_pressure_plate_is_14_by_14_and_one_high_with_no_collision() {

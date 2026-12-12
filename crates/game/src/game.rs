@@ -33,6 +33,7 @@ use crate::command_output::CommandOutput;
 use crate::container_drag::ContainerDrag;
 use crate::container_input::mark_dragged;
 use crate::create_world_options::CreateWorldOptions;
+use crate::debug_option::DebugOption;
 use crate::debug_overlay::DebugOverlay;
 use crate::game_config::GameConfig;
 use crate::game_error::GameError;
@@ -58,6 +59,7 @@ use crate::ui_prim::UiPrim;
 use crate::use_sample::UseSample;
 use crate::use_trace::UseTrace;
 use crate::world_counts::WorldCounts;
+use crate::world_info::{detail_lines, list_lines, now_ms};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -123,7 +125,7 @@ const START_FRAMEBUFFER: (u32, u32) = (320, 240);
 
 /// The command names offered as suggestions, in `Command::parse` order
 /// (L4293, L4295).
-const COMMAND_NAMES: [&str; 16] = [
+const COMMAND_NAMES: [&str; 18] = [
   "seed",
   "time",
   "weather",
@@ -140,6 +142,8 @@ const COMMAND_NAMES: [&str; 16] = [
   "setblock",
   "fill",
   "effect",
+  "locate",
+  "stronghold",
 ];
 
 /// The lines of the F3 shortcut list (12.10.2; R113).
@@ -259,8 +263,9 @@ pub struct Game {
   pub(crate) screenshot: bool,
   /// Whether F1 hid the HUD.
   pub(crate) hud_hidden: bool,
-  /// Whether F3 shows the debug overlay.
-  pub(crate) debug_shown: bool,
+  /// Whether F3 went down in the world and no chord used it since, so
+  /// that its release opens the Debug window (R545).
+  pub(crate) debug_armed: bool,
   /// Whether F3 with B shows the entity hitboxes.
   pub(crate) hitboxes: bool,
   /// Whether F3 with G shows the chunk borders.
@@ -360,7 +365,7 @@ impl Game {
       max_gui_scale: 1,
       screenshot: false,
       hud_hidden: false,
-      debug_shown: false,
+      debug_armed: false,
       hitboxes: false,
       chunk_borders: false,
       quit: false,
@@ -486,6 +491,13 @@ impl Game {
     let session = self.session.as_mut().ok_or(GameError::NoSession)?;
     session.chunk_budget = chunk_budget;
     let lines = session.tick_with_input_time(&input, input_time)?;
+    // R554: a boat turns its rider's look with it.
+    self.yaw += session.player.take_turned();
+    // R538: a portal that sets the player down facing a way turns the
+    // look the next tick's input carries.
+    if let Some(yaw) = session.take_facing() {
+      self.yaw = yaw;
+    }
     self.note_slow_tick();
     self.note_use(&input);
     for line in lines {
@@ -610,6 +622,7 @@ impl Game {
       InputEvent::KeyUp(key) => {
         self.track_modifier(key, false);
         self.key_up(key);
+        self.debug_release(key)?;
         self.container_release(key)
       }
       InputEvent::Text(c) => {
@@ -663,7 +676,7 @@ impl Game {
         let rows: Vec<Vec<String>> = self
           .filtered_worlds(search.text())
           .iter()
-          .map(|world| vec![world.name.clone(), world.folder.clone()])
+          .map(list_lines)
           .collect();
         layout.select_world(search, *selected, *scroll, &rows)
       }
@@ -673,7 +686,14 @@ impl Game {
         name,
         seed,
       } => layout.create_world(options, *tab, name, seed),
-      Screen::EditWorld { name, .. } => layout.edit_world(name),
+      Screen::EditWorld { folder, name } => {
+        let details = self
+          .worlds
+          .iter()
+          .find(|world| world.folder == *folder)
+          .map_or_else(Vec::new, detail_lines);
+        layout.edit_world(name, &details)
+      }
       Screen::ConfirmDelete { folder } => layout.confirm_delete(folder),
       Screen::Loading { status, progress } => {
         layout.loading(status, *progress)
@@ -693,6 +713,7 @@ impl Game {
         self.max_gui_scale,
       ),
       Screen::Skin => layout.skin(&self.settings),
+      Screen::Debug => layout.debug(&self.settings.debug),
       Screen::Controls { scroll, listening } => {
         layout.controls(&self.settings, &self.bindings, *scroll, *listening)
       }
@@ -702,10 +723,10 @@ impl Game {
         message,
       } => layout.death(*score, *ticks_dead, message),
       Screen::Chat => {
-        let history: Vec<(String, bool)> = self
+        let history: Vec<String> = self
           .chat_rows(CHAT_OPEN_LINES, true)
           .into_iter()
-          .map(|(text, _, system)| (text, system))
+          .map(|(text, _, _)| text)
           .collect();
         let suggestions = self.chat_suggestions();
         layout.chat(
@@ -743,6 +764,7 @@ impl Game {
     };
     if let (Screen::Container, Some(drag)) = (top, self.drag.as_ref()) {
       mark_dragged(&mut frame, drag.slots());
+      self.show_drag(&mut frame, drag);
     }
     let shown = self.notice.as_ref();
     let notice = shown.filter(|_| !matches!(top, Screen::Chat));
@@ -782,19 +804,26 @@ impl Game {
     self.session.as_mut()
   }
 
+  /// Sets the direction the player looks along, in degrees (R542). The
+  /// next tick hands it to the player as the mouse would. The pitch is
+  /// held within 90 degrees up and down.
+  pub fn set_look(&mut self, yaw: f32, pitch: f32) {
+    self.yaw = yaw;
+    self.pitch = pitch.clamp(-90.0, 90.0);
+  }
+
   /// The chat lines to draw in the world, oldest first, as text, alpha,
   /// and whether the line is a system line.
   ///
-  /// With the chat open every line is opaque and more lines show. With
-  /// it closed, a line fades as it ages (L5663).
+  /// A line fades as it ages (L5663). With the chat open there are none:
+  /// the chat screen draws the lines itself, opaque and more of them.
+  /// Drawn here too, they lay over the screen's own at another height and
+  /// neither could be read (R552).
   pub fn chat_lines(&self) -> Vec<(String, f32, bool)> {
-    let open = self.chat_open();
-    let count = if open {
-      CHAT_OPEN_LINES
-    } else {
-      CHAT_CLOSED_LINES
-    };
-    self.chat_rows(count, open)
+    if self.chat_open() {
+      return Vec::new();
+    }
+    self.chat_rows(CHAT_CLOSED_LINES, false)
   }
 
   /// The newest `count` rows of the chat, oldest first, as text, alpha,
@@ -829,6 +858,11 @@ impl Game {
   /// hands and spectators show nothing.
   pub fn held_item_name(&self) -> Option<(String, f32)> {
     let session = self.session.as_ref()?;
+    // R533: an Ender Compass in the main hand shows its reading in place
+    // of its name, at full strength, until the needle is drawn.
+    if let Some(reading) = session.held_compass_reading(Hand::Main) {
+      return Some((reading.describe(), 1.0));
+    }
     let (_, display) = self.held_key?;
     let age = session.world.game_time.saturating_sub(self.held_since);
     if age >= HELD_NAME_TICKS {
@@ -838,12 +872,13 @@ impl Game {
     Some((display.to_string(), alpha))
   }
 
-  /// The F3 overlay's left and right text columns (12.11.1).
+  /// The classic F3 overlay's left and right text columns (12.11.1).
   ///
-  /// Both columns are empty while F3 is off. `fps` comes from the frame
+  /// Both columns are empty while "Classic overlay" of the Debug window
+  /// is off (R545). `fps` comes from the frame
   /// loop; the TPS comes from the tick timing of the session.
   pub fn debug_lines(&self, fps: f32) -> (Vec<String>, Vec<String>) {
-    if !self.debug_shown {
+    if !self.settings.debug.get(DebugOption::ClassicOverlay) {
       return (Vec::new(), Vec::new());
     }
     let session = self.session.as_ref();
@@ -853,6 +888,17 @@ impl Game {
     };
     DebugOverlay::new(self.settings.reduced_debug_info)
       .lines(fps, tps, session)
+  }
+
+  /// The lines of the target readout for the top centre of the screen
+  /// (R545): the block or creature in the crosshair, as far as the Debug
+  /// window ticks it. Empty when no world is open, "Target readout" is
+  /// off, or nothing is in reach. The HUD hides it with the rest.
+  pub fn target_lines(&self) -> Vec<String> {
+    match self.session.as_ref() {
+      Some(session) => session.target_lines(&self.settings.debug),
+      None => Vec::new(),
+    }
   }
 
   /// Whether F1 hides the HUD (12.5).
@@ -903,6 +949,7 @@ impl Game {
     let c = self.content;
     let spawn = Generator::new(seed, c).find_spawn();
     let weather = Weather::new(&mut Rng::new(mix64(seed as u64)));
+    let now = now_ms();
     let level = LevelData {
       world_name: options.name.clone(),
       seed,
@@ -916,10 +963,12 @@ impl Game {
       difficulty_locked: false,
       commands_allowed: options.commands_allowed,
       rules: GameRules::new(),
-      last_played_ms: 0,
+      last_played_ms: now,
+      created_ms: Some(now),
       version_history: Vec::new(),
       dimension: haiku_core::DimensionId::Overworld,
       portals: Vec::new(),
+      strongholds: haiku_save::StrongholdRecord::new(),
     };
     let layout = self.save_layout();
     let folder = match &options.folder {
@@ -1286,6 +1335,7 @@ impl Game {
     if let Some(session) = self.session.as_mut() {
       if session.paused != wanted {
         if wanted {
+          session.hush();
           session.save_all()?;
         }
         session.paused = wanted;
@@ -1456,7 +1506,8 @@ impl Game {
     PlayerInput {
       forward: axis(Action::WalkForward, Action::WalkBackward),
       strafe: axis(Action::StrafeLeft, Action::StrafeRight),
-      jump: held(Action::Jump),
+      // A tap shorter than a tick counts too, as it starts a glide (R558).
+      jump: held(Action::Jump) || pressed(Action::Jump),
       sneak: held(Action::Sneak),
       sprint: held(Action::Sprint) || (self.sprint_latch && !open),
       yaw: self.yaw,
@@ -1525,8 +1576,10 @@ impl Game {
         self.hud_hidden = !self.hud_hidden;
         Ok(())
       }
+      // R545: F3 opens the Debug window when it is let go with no chord
+      // used, so that F3 with B and the other chords still work.
       Action::DebugOverlay => {
-        self.debug_shown = !self.debug_shown;
+        self.debug_armed = true;
         Ok(())
       }
       Action::DebugHitboxes
@@ -1538,6 +1591,7 @@ impl Game {
       | Action::DebugPauseOnFocusLoss
       | Action::DebugShortcutList => {
         if self.held.contains(&Action::DebugOverlay) {
+          self.debug_armed = false;
           self.chord(action)
         } else {
           Ok(())
@@ -1631,11 +1685,35 @@ impl Game {
     }
   }
 
+  /// Opens the Debug window when F3 comes up and no chord used it (R545).
+  ///
+  /// F3 with B, G and the other chords never open the window. It opens
+  /// in the world only, with no menu open.
+  fn debug_release(&mut self, key: Key) -> Result<(), GameError> {
+    if !self.bindings.actions_for(key).contains(&Action::DebugOverlay) {
+      return Ok(());
+    }
+    let armed = std::mem::take(&mut self.debug_armed);
+    if armed && self.screens.is_empty() && self.session.is_some() {
+      return self.push(Screen::Debug);
+    }
+    Ok(())
+  }
+
   /// Handles a key going down while a menu is open.
   fn screen_key(&mut self, key: Key, repeat: bool) -> Result<(), GameError> {
     let Some(top) = self.screens.last().cloned() else {
       return Ok(());
     };
+    // R545: the key that opens the Debug window closes it too.
+    let opens_debug =
+      self.bindings.actions_for(key).contains(&Action::DebugOverlay);
+    if top == Screen::Debug && opens_debug {
+      if repeat {
+        return Ok(());
+      }
+      return self.pop();
+    }
     if let Screen::Controls {
       listening: Some(action),
       ..
@@ -2213,6 +2291,16 @@ impl Game {
         0 => self.close_sign(),
         _ => Ok(()),
       },
+      // R545: a row ticks or unticks its option at once and the choice
+      // is written to the options file; the last button is Done.
+      Screen::Debug => match DebugOption::ALL.get(index) {
+        Some(option) => {
+          self.settings.debug.toggle(*option);
+          let path = self.options_path();
+          self.settings.save(&path, &self.bindings)
+        }
+        None => self.pop(),
+      },
       Screen::Chat | Screen::Container | Screen::Loading { .. } => Ok(()),
     }
   }
@@ -2326,6 +2414,7 @@ impl Game {
   fn focus_lost(&mut self) -> Result<(), GameError> {
     self.held.clear();
     self.pressed.clear();
+    self.debug_armed = false;
     if self.settings.pause_on_lost_focus
       && self.session.is_some()
       && self.screens.is_empty()
@@ -2384,7 +2473,14 @@ impl Game {
 
   /// The chat suggestions for the input line: the command names that
   /// complete a line that starts with a slash, each as the full line.
+  ///
+  /// A line that Up or Down recalled has none until it is edited: Up and
+  /// Down move through suggestions when there are some, so a recalled
+  /// command without arguments stopped the browsing (R552).
   fn chat_suggestions(&self) -> Vec<(String, Rgb)> {
+    if self.chat.browsing() {
+      return Vec::new();
+    }
     let input = self.chat.input();
     let Some(rest) = input.strip_prefix('/') else {
       return Vec::new();
@@ -2877,5 +2973,176 @@ mod tests {
     assert_eq!(game.settings.simulation_distance, 17);
     let session = game.session().expect("a world is open");
     assert_eq!(session.simulation_distance, 17);
+  }
+
+  /// A new scratch folder for a Debug window test, emptied first.
+  fn debug_scratch(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_debug_{tag}_{}", std::process::id()));
+    if dir.exists() {
+      std::fs::remove_dir_all(&dir).expect("the old scratch dir goes");
+    }
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+  }
+
+  /// A game with an open world, no menu, the nine chunks round the origin
+  /// loaded, and a stone block in the crosshair at (0, 65, 3) (R545).
+  fn readout_game(tag: &str) -> Game {
+    let config = GameConfig::in_game_dir(debug_scratch(tag), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
+    game.settings.render_distance = MIN_RENDER_DISTANCE;
+    game.settings.simulation_distance = MIN_SIMULATION_DISTANCE;
+    let mut options = CreateWorldOptions::defaults();
+    options.seed_text = "haiku".to_string();
+    game.create_world(options).expect("world created");
+    game.screens.clear();
+    let session = game.session.as_mut().expect("a world is open");
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        let mut chunk = haiku_world::Chunk::new(
+          haiku_core::ChunkPos::new(dx, dz),
+          haiku_core::DimensionHeights::OVERWORLD,
+        );
+        chunk.status = haiku_world::ChunkStatus::Decorated;
+        session.world.insert_chunk(chunk);
+      }
+    }
+    let stone = Content::get().blocks.default_state(
+      haiku_content::BlockKind::Rock(haiku_content::RockKind::Stone),
+    );
+    session
+      .world
+      .set_block(
+        haiku_core::BlockPos::new(0, 65, 3),
+        stone,
+        haiku_world::SetBlockFlags::DEFAULT,
+      )
+      .expect("the cell is loaded");
+    session.player.body.pos = haiku_core::Vec3::new(0.5, 64.0, 0.5);
+    session.player.body.yaw = 0.0;
+    session.player.body.pitch = 0.0;
+    game
+  }
+
+  /// Presses and releases `key`.
+  fn tap(game: &mut Game, key: Key) {
+    game
+      .handle_input(InputEvent::KeyDown { key, repeat: false })
+      .expect("the key goes down");
+    game.handle_input(InputEvent::KeyUp(key)).expect("the key goes up");
+  }
+
+  /// Clicks the button `index` of the menu on top.
+  fn click_button(game: &mut Game, index: usize) {
+    let (w, h) = game.canvas();
+    let frame = game.ui_frame(w, h);
+    let rect = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Button { rect, .. } => Some(*rect),
+        _ => None,
+      })
+      .nth(index)
+      .expect("the menu has that button");
+    let (x, y) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+    let at = InputEvent::Cursor {
+      x: f64::from(x),
+      y: f64::from(y),
+    };
+    game.handle_input(at).expect("the cursor moves");
+    tap(game, Key::MouseLeft);
+  }
+
+  #[test]
+  fn r545_f3_opens_the_window_when_let_go_and_closes_it_on_press() {
+    let mut game = readout_game("keys");
+    let down = InputEvent::KeyDown {
+      key: Key::F3,
+      repeat: false,
+    };
+    game.handle_input(down).expect("F3 goes down");
+    assert!(game.screens.is_empty(), "the window waits for the release");
+    game.handle_input(InputEvent::KeyUp(Key::F3)).expect("F3 goes up");
+    assert_eq!(game.screens, vec![Screen::Debug]);
+    // The window does not hold the world still: the readout is live.
+    let paused = game.session().expect("a world").paused;
+    assert!(!paused, "the Debug window does not pause the world");
+    game.handle_input(down).expect("F3 goes down");
+    assert!(game.screens.is_empty(), "F3 closes the window on press");
+    game.handle_input(InputEvent::KeyUp(Key::F3)).expect("F3 goes up");
+    assert!(game.screens.is_empty(), "the release opens nothing");
+  }
+
+  #[test]
+  fn r545_the_f3_chords_work_and_open_no_window() {
+    let mut game = readout_game("chords");
+    assert!(!game.hitboxes_shown());
+    game
+      .handle_input(InputEvent::KeyDown {
+        key: Key::F3,
+        repeat: false,
+      })
+      .expect("F3 goes down");
+    tap(&mut game, Key::B);
+    game.handle_input(InputEvent::KeyUp(Key::F3)).expect("F3 goes up");
+    assert!(game.hitboxes_shown(), "F3 with B shows the hitboxes");
+    assert!(game.screens.is_empty(), "a chord opens no window");
+  }
+
+  #[test]
+  fn r545_escape_and_done_close_the_window() {
+    let mut game = readout_game("close");
+    tap(&mut game, Key::F3);
+    assert_eq!(game.screens, vec![Screen::Debug]);
+    tap(&mut game, Key::Escape);
+    assert!(game.screens.is_empty(), "Escape closes the window");
+    tap(&mut game, Key::F3);
+    click_button(&mut game, DebugOption::ALL.len());
+    assert!(game.screens.is_empty(), "Done closes the window");
+  }
+
+  #[test]
+  fn r545_a_click_ticks_a_row_and_the_readout_follows_at_once() {
+    let mut game = readout_game("click");
+    assert!(game.target_lines().is_empty(), "everything starts off");
+    tap(&mut game, Key::F3);
+    click_button(&mut game, DebugOption::TargetReadout.index());
+    assert_eq!(game.target_lines(), ["Stone"]);
+    click_button(&mut game, DebugOption::Coordinates.index());
+    assert_eq!(game.target_lines(), ["Stone", "0 65 3"]);
+    click_button(&mut game, DebugOption::Coordinates.index());
+    assert_eq!(game.target_lines(), ["Stone"]);
+    click_button(&mut game, DebugOption::TargetReadout.index());
+    assert!(game.target_lines().is_empty());
+    assert_eq!(game.screens, vec![Screen::Debug], "the window stays");
+  }
+
+  #[test]
+  fn r545_a_tick_is_kept_in_the_options_file() {
+    let mut game = readout_game("kept");
+    tap(&mut game, Key::F3);
+    click_button(&mut game, DebugOption::Coordinates.index());
+    let path = game.config.game_dir.join(OPTIONS_FILE);
+    let mut bindings = KeyBindings::new();
+    let loaded =
+      Settings::load(&path, &mut bindings).expect("the file loads");
+    assert!(loaded.debug.get(DebugOption::Coordinates));
+    assert!(!loaded.debug.get(DebugOption::TargetReadout));
+  }
+
+  #[test]
+  fn r545_the_classic_overlay_is_a_row_of_the_window() {
+    let mut game = readout_game("classic");
+    let (left, right) = game.debug_lines(60.0);
+    assert!(left.is_empty() && right.is_empty(), "off by default");
+    tap(&mut game, Key::F3);
+    click_button(&mut game, DebugOption::ClassicOverlay.index());
+    let (left, _) = game.debug_lines(60.0);
+    assert!(left.iter().any(|l| l.ends_with("FPS")), "{left:?}");
+    click_button(&mut game, DebugOption::ClassicOverlay.index());
+    assert!(game.debug_lines(60.0).0.is_empty());
   }
 }

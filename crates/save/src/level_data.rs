@@ -11,11 +11,17 @@ use haiku_core::{
 use haiku_player::GameMode;
 use haiku_world::{Clock, Difficulty, GameRules, Weather};
 
+use crate::stronghold_record::StrongholdRecord;
 use crate::version_entry::VersionEntry;
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
+
+/// The byte before the creation time in the record (R550). It differs
+/// from the form byte of the stronghold record, which takes its place in
+/// a level without a creation time.
+const CREATED_TAG: u8 = 0xC7;
 
 // --------------------------------------------------------------------------
 // Types
@@ -54,6 +60,9 @@ pub struct LevelData {
   pub rules: GameRules,
   /// Unix time in milliseconds when the world was last played.
   pub last_played_ms: u64,
+  /// Unix time in milliseconds when the world was created (R550), or
+  /// `None` for a world made before this was kept.
+  pub created_ms: Option<u64>,
   /// Every version that has opened this world, oldest first.
   pub version_history: Vec<VersionEntry>,
   /// The dimension the player is in (R249). A level written before
@@ -63,6 +72,12 @@ pub struct LevelData {
   /// their opening: the game's registered portal markers (Spec 1.3.5
   /// (L157), R249). A level written before R249 reads as none.
   pub portals: Vec<(DimensionId, BlockPos)>,
+  /// What the world remembers of its strongholds: credits, paid
+  /// rewards, revealed portals and kits (R532). It is kept across
+  /// dimension changes, since the sanctuary is in the Nether and the
+  /// levels in the Overworld. A level written before R532 has none and
+  /// reads as an empty record.
+  pub strongholds: StrongholdRecord,
 }
 
 // --------------------------------------------------------------------------
@@ -115,6 +130,15 @@ impl Codec for LevelData {
       Codec::encode(dimension, w);
       Codec::encode(corner, w);
     }
+    // R550 field. A world that has none writes nothing here, so its file
+    // keeps the older form.
+    if let Some(created) = self.created_ms {
+      w.u8(CREATED_TAG);
+      w.u64(created);
+    }
+    // R532 field, after the R249 ones, so that an older level reads
+    // without it.
+    Codec::encode(&self.strongholds, w);
   }
 
   fn decode(r: &mut BinReader<'_>) -> Result<LevelData, CodecError> {
@@ -149,6 +173,17 @@ impl Codec for LevelData {
         portals.push((at, <BlockPos as Codec>::decode(r)?));
       }
     }
+    // The stronghold record that may follow starts with its form byte,
+    // which is never the tag.
+    let mut created_ms = None;
+    if r.peek() == Some(CREATED_TAG) {
+      r.u8()?;
+      created_ms = Some(r.u64()?);
+    }
+    let mut strongholds = StrongholdRecord::new();
+    if r.remaining() > 0 {
+      strongholds = <StrongholdRecord as Codec>::decode(r)?;
+    }
     Ok(LevelData {
       world_name,
       seed,
@@ -163,9 +198,11 @@ impl Codec for LevelData {
       commands_allowed,
       rules,
       last_played_ms,
+      created_ms,
       version_history,
       dimension,
       portals,
+      strongholds,
     })
   }
 }
@@ -221,6 +258,9 @@ mod tests {
 
   fn sample() -> LevelData {
     let mut rng = Rng::new(11);
+    let mut strongholds = StrongholdRecord::new();
+    strongholds.grant(17, 2, 1);
+    strongholds.reveal(17);
     LevelData {
       world_name: "Test World".to_string(),
       seed: -4_242,
@@ -235,6 +275,7 @@ mod tests {
       commands_allowed: true,
       rules: GameRules::new(),
       last_played_ms: 1_700_000_000_000,
+      created_ms: None,
       version_history: vec![VersionEntry {
         name: "26.3".to_string(),
         id: "26.3".to_string(),
@@ -247,6 +288,7 @@ mod tests {
         (DimensionId::Overworld, BlockPos::new(1, 70, 2)),
         (DimensionId::Nether, BlockPos::new(0, 40, 0)),
       ],
+      strongholds,
     }
   }
 
@@ -255,16 +297,82 @@ mod tests {
     let mut level = sample();
     level.dimension = DimensionId::Overworld;
     level.portals.clear();
+    level.strongholds = StrongholdRecord::new();
     let mut w = BinWriter::new();
     Codec::encode(&level, &mut w);
     let mut bytes = w.into_bytes();
     // An older level ends before the R249 fields: a dimension byte and a
-    // zero portal count.
-    bytes.truncate(bytes.len() - 5);
+    // zero portal count, and before the empty R532 record of 5 bytes.
+    bytes.truncate(bytes.len() - 5 - 5);
     let mut r = BinReader::new(&bytes);
     let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
     r.finish().expect("no trailing bytes");
     assert_eq!(back, level);
+  }
+
+  #[test]
+  fn r532_a_level_without_the_stronghold_record_reads_as_empty() {
+    let mut level = sample();
+    let mut w = BinWriter::new();
+    Codec::encode(&level, &mut w);
+    let full = w.into_bytes();
+    let mut record = BinWriter::new();
+    Codec::encode(&level.strongholds, &mut record);
+    // A level of R249 ends right after its portals: cut the record off.
+    let old = &full[..full.len() - record.len()];
+    let mut r = BinReader::new(old);
+    let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    level.strongholds = StrongholdRecord::new();
+    assert_eq!(back, level);
+    assert!(back.strongholds.touched_sites().is_empty());
+    assert_eq!(back.dimension, DimensionId::Nether);
+    assert_eq!(back.portals.len(), 2, "the older fields keep their meaning");
+  }
+
+  #[test]
+  fn r550_the_creation_time_rides_with_the_level() {
+    let mut level = sample();
+    let mut w = BinWriter::new();
+    Codec::encode(&level, &mut w);
+    let without = w.into_bytes();
+    level.created_ms = Some(1_600_000_000_123);
+    let mut w = BinWriter::new();
+    Codec::encode(&level, &mut w);
+    let with = w.into_bytes();
+    // The field is a tag and a u64. Without it the file has the form it
+    // had before R550, which still reads, as a world of unknown age.
+    assert_eq!(with.len(), without.len() + 9);
+    let mut r = BinReader::new(&with);
+    let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    assert_eq!(back, level);
+    let mut r = BinReader::new(&without);
+    let old = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    assert_eq!(old.created_ms, None);
+    assert_eq!(old.strongholds, level.strongholds);
+  }
+
+  #[test]
+  fn r550_the_tag_is_no_first_byte_of_a_stronghold_record() {
+    let mut w = BinWriter::new();
+    Codec::encode(&StrongholdRecord::new(), &mut w);
+    assert_ne!(w.into_bytes()[0], CREATED_TAG);
+  }
+
+  #[test]
+  fn r532_the_stronghold_record_rides_with_the_level() {
+    let level = sample();
+    assert!(level.strongholds.has_credit(17, 2, 1));
+    let mut w = BinWriter::new();
+    Codec::encode(&level, &mut w);
+    let bytes = w.into_bytes();
+    let mut r = BinReader::new(&bytes);
+    let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    assert!(back.strongholds.has_credit(17, 2, 1));
+    assert!(back.strongholds.revealed(17));
+    assert!(!back.strongholds.revealed(16));
   }
 
   #[test]

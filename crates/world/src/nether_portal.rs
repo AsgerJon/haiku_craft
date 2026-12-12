@@ -5,6 +5,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use std::collections::HashSet;
+
 use haiku_content::{BlockKind, BlockStateId, PropertyKey};
 use haiku_core::{Axis, BlockPos, DimensionType, Direction};
 
@@ -25,6 +27,10 @@ const MIN_HEIGHT: i32 = 3;
 
 /// The widest and tallest opening, 21 cells (Spec 1.3.2 (L137)).
 const MAX_SIDE: i32 = 21;
+
+/// The most portal cells `is_warded_portal` walks: the largest opening,
+/// 21 by 21 (Spec 1.3.2 (L137)).
+const SURFACE_WALK: usize = (MAX_SIDE * MAX_SIDE) as usize;
 
 /// How far from the arrival point a new portal's site is searched, in
 /// blocks (Spec 1.3.5 (L158)).
@@ -178,9 +184,11 @@ fn fill(w: &mut World, frame: &PortalFrame) {
 }
 
 /// Whether the portal block `s` at `pos` still stands: the cells above,
-/// below, and to both sides along its axis hold a portal block or
-/// Obsidian. A broken frame takes the whole surface with it, one block
-/// after another (Spec 1.3.3 (L144)). Unloaded cells count as standing.
+/// below, and to both sides along its axis hold a portal block, Obsidian
+/// or Warded Obsidian (R531: the frame of the stronghold's portals, which
+/// no tool breaks). A broken frame takes the whole surface with it, one
+/// block after another (Spec 1.3.3 (L144)). Unloaded cells count as
+/// standing.
 pub(crate) fn portal_supported(
   w: &World,
   s: BlockStateId,
@@ -192,13 +200,56 @@ pub(crate) fn portal_supported(
     .into_iter()
     .all(|d| match w.kind_at(pos.offset(d)) {
       None => true,
-      Some(BlockKind::Obsidian) => true,
+      Some(BlockKind::Obsidian | BlockKind::WardedObsidian) => true,
       Some(BlockKind::NetherPortal) => {
         let n = w.block(pos.offset(d)).expect("the kind was read");
         w.value(n, PropertyKey::HorizontalAxis) == axis_value(axis)
       }
       Some(_) => false,
     })
+}
+
+/// Whether the cell `pos` holds a portal block whose surface is framed
+/// by Warded Obsidian anywhere, so that a blast leaves it standing (R531).
+///
+/// The stronghold's two portals are lit when the world is made and "can
+/// not be put out" (design 13.3). A Nether Portal block has blast
+/// resistance 0, so without this rule a blast would clear it, and the
+/// portal block rule of `portal_supported` would then see a gap only
+/// in a neighbour update. The surface is walked along the cells of the
+/// same axis, at most `SURFACE_WALK` cells, and counts as warded when any
+/// cell around it is Warded Obsidian. APPROX: the design asks only that
+/// both portals cannot be put out; sparing the whole surface of a warded
+/// frame, and no other portal, is the smallest change that does so.
+pub(crate) fn is_warded_portal(w: &World, pos: BlockPos) -> bool {
+  let Some(s) = w.block(pos) else {
+    return false;
+  };
+  if w.kind_of(s) != BlockKind::NetherPortal {
+    return false;
+  }
+  let axis = axis_of(w.value(s, PropertyKey::HorizontalAxis));
+  let along = along_of(axis);
+  // The queue keeps the walk in order; the set answers "seen before"
+  // in constant time, so a large surface costs one visit per cell.
+  let mut queue = vec![pos];
+  let mut seen = HashSet::from([pos]);
+  let mut next = 0;
+  while next < queue.len() && queue.len() <= SURFACE_WALK {
+    let at = queue[next];
+    next += 1;
+    for d in [Direction::Up, Direction::Down, along, along.opposite()] {
+      let n = at.offset(d);
+      match w.kind_at(n) {
+        Some(BlockKind::WardedObsidian) => return true,
+        Some(BlockKind::NetherPortal) if seen.insert(n) => {
+          queue.push(n);
+        }
+        _ => {}
+      }
+    }
+  }
+  false
 }
 
 /// The opening of the portal surface that holds `pos`, or None when no
@@ -542,5 +593,74 @@ mod tests {
     }
     let below = built.corner.offset(Direction::Down);
     assert_eq!(w.kind_at(below), Some(BlockKind::Obsidian));
+  }
+
+  /// Builds a frame of `kind` and fills its opening with portal blocks
+  /// written straight, as generation does (no neighbour update).
+  fn warded_portal(w: &mut World, corner: BlockPos, size: (i32, i32)) {
+    let along = along_of(Axis::X);
+    let portal = w.state_of(BlockKind::NetherPortal);
+    // The frame first, with its updates, then the opening with none, as
+    // generation writes a portal.
+    for pass in [true, false] {
+      for a in -1..=size.0 {
+        for up in -1..=size.1 {
+          let p = offset(offset(corner, along, a), Direction::Up, up);
+          let edge = a == -1 || a == size.0 || up == -1 || up == size.1;
+          if edge && pass {
+            put_kind(w, p, BlockKind::WardedObsidian);
+          } else if !edge && !pass {
+            w.put_quiet(p, portal);
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r531_a_portal_in_a_warded_obsidian_frame_survives_its_updates() {
+    let mut w = flat_world();
+    let size = (3, 3);
+    warded_portal(&mut w, corner(), size);
+    let cells: Vec<BlockPos> = (0..size.0)
+      .flat_map(|a| {
+        (0..size.1).map(move |up| {
+          offset(offset(corner(), Direction::East, a), Direction::Up, up)
+        })
+      })
+      .collect();
+    w.notify(&cells);
+    w.process_light(usize::MAX);
+    for p in &cells {
+      assert_eq!(w.kind_at(*p), Some(BlockKind::NetherPortal), "{p:?}");
+    }
+    // The same frame in plain stone does not hold the portal.
+    let mut w = flat_world();
+    warded_portal(&mut w, corner(), size);
+    let side = offset(corner(), Direction::West, 1);
+    put_kind(&mut w, side, BlockKind::Dirt);
+    w.notify(&cells);
+    assert_ne!(
+      w.kind_at(corner()),
+      Some(BlockKind::NetherPortal),
+      "a stone gap in the frame removes the surface"
+    );
+  }
+
+  #[test]
+  fn r531_only_a_portal_with_a_warded_frame_counts_as_warded() {
+    let mut w = flat_world();
+    warded_portal(&mut w, corner(), (3, 3));
+    let middle = offset(
+      offset(corner(), Direction::East, 1),
+      Direction::Up,
+      1,
+    );
+    assert!(is_warded_portal(&w, middle), "the middle cell is warded");
+    assert!(!is_warded_portal(&w, corner().add(0, -1, 0)), "the frame");
+    let mut w = flat_world();
+    frame(&mut w, corner(), Axis::X, (2, 3));
+    light(&mut w, corner()).expect("lights");
+    assert!(!is_warded_portal(&w, corner()), "an obsidian portal");
   }
 }

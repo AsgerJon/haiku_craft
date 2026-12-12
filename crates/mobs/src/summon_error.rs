@@ -24,6 +24,9 @@ pub enum SummonError {
   ChunkNotLoaded,
   /// The feet lie outside the dimension's height range.
   OutOfWorld,
+  /// A hostile creature may not appear by natural spawning or
+  /// reinforcement in this cell (stronghold design 10.1, R532).
+  NoSpawnZone,
 }
 
 // --------------------------------------------------------------------------
@@ -36,6 +39,7 @@ impl Display for SummonError {
       SummonError::Obstructed => "the body is obstructed",
       SummonError::ChunkNotLoaded => "the chunk at the feet is not loaded",
       SummonError::OutOfWorld => "the feet are outside the world",
+      SummonError::NoSpawnZone => "no hostile creature may appear here",
     };
     f.write_str(text)
   }
@@ -57,10 +61,14 @@ mod tests {
       SummonError::Obstructed.to_string(),
       SummonError::ChunkNotLoaded.to_string(),
       SummonError::OutOfWorld.to_string(),
+      SummonError::NoSpawnZone.to_string(),
     ];
     assert_ne!(texts[0], texts[1]);
     assert_ne!(texts[1], texts[2]);
     assert_ne!(texts[0], texts[2]);
+    assert_ne!(texts[3], texts[0]);
+    assert_ne!(texts[3], texts[1]);
+    assert_ne!(texts[3], texts[2]);
   }
 
   #[test]

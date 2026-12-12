@@ -17,6 +17,7 @@ use crate::gui_painter::{text_span, GuiPainter, LINE_HEIGHT};
 use crate::hud_state::HudState;
 use crate::pack_image::PackImage;
 use crate::scene::Scene;
+use crate::target_readout;
 use crate::ui_sprite::UiSprite;
 
 // --------------------------------------------------------------------------
@@ -362,6 +363,8 @@ pub(crate) fn draw(
   effects(gui, cw, player);
   chat(gui, &hud.chat, hb_y);
   debug_lines(gui, cw, &hud.debug_left, &hud.debug_right);
+  // R545: what the crosshair is on, at the top centre, in every mode.
+  target_readout::draw(gui, &hud.target_lines);
 }
 
 /// The hotbar: background, nine slots with their items, the selected
@@ -855,13 +858,16 @@ fn effect_initial(effect: StatusEffect) -> String {
 
 /// The chat lines above the hotbar, wrapped to the chat width and
 /// showing the newest lines that fit the unfocused height (12.7.2).
+///
+/// A line fades with its strip of background, and a line that has faded
+/// out takes no room, so the box is gone once every line is (R552).
 fn chat(gui: &mut GuiPainter<'_>, lines: &[ChatLineView], hb_y: i32) {
   let (cw, _) = gui.canvas();
   let width = CHAT_WIDTH.min(cw - 2 * DEBUG_MARGIN);
   let per_line = (width / GLYPH_ADVANCE).max(1) as usize;
   let fit = (CHAT_HEIGHT / LINE_HEIGHT) as usize;
   let mut rows: Vec<(String, Rgb, f32)> = Vec::new();
-  for line in lines {
+  for line in lines.iter().filter(|line| line.alpha > 0.0) {
     let colour = if line.system {
       CHAT_SYSTEM
     } else {
@@ -882,14 +888,12 @@ fn chat(gui: &mut GuiPainter<'_>, lines: &[ChatLineView], hb_y: i32) {
   }
   let bottom = hb_y - CHAT_RISE;
   let top = bottom - shown.len() as i32 * LINE_HEIGHT;
-  gui.fill(
-    (DEBUG_MARGIN, top, width, shown.len() as i32 * LINE_HEIGHT),
-    CHAT_BG_ALPHA << 24,
-  );
   for (i, (text, colour, alpha)) in shown.iter().enumerate() {
-    let shade = BLACK.lerp(*colour, alpha.clamp(0.0, 1.0));
-    let y = top + i as i32 * LINE_HEIGHT + 1;
-    gui.text(DEBUG_MARGIN + 1, y, text, shade, true, 1);
+    let alpha = alpha.clamp(0.0, 1.0);
+    let y = top + i as i32 * LINE_HEIGHT;
+    let strip = (DEBUG_MARGIN, y, width, LINE_HEIGHT);
+    gui.fill(strip, ((CHAT_BG_ALPHA as f32 * alpha).round() as u32) << 24);
+    gui.faded_text(DEBUG_MARGIN + 1, y + 1, text, *colour, alpha);
   }
 }
 
@@ -926,6 +930,11 @@ fn debug_strip(gui: &mut GuiPainter<'_>, x: i32, y: i32, line: &str) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::entity_model::EntityModel;
+  use crate::framebuffer::Framebuffer;
+  use crate::overlay::Overlay;
+  use crate::sky_renderer::SkyRenderer;
+  use crate::texture_atlas::TextureAtlas;
 
   #[test]
   fn ten_icons_fill_the_row_width() {
@@ -951,5 +960,47 @@ mod tests {
   fn stacked_rows_shrink_to_the_minimum() {
     let pitch = (ROW_PITCH - (12 - 2)).max(MIN_ROW_PITCH);
     assert_eq!(pitch, MIN_ROW_PITCH);
+  }
+
+  /// The alpha of each texel after the HUD chat draws `lines` in an empty
+  /// overlay of 340 by 100 canvas units, at scale 1.
+  fn chat_cover(lines: &[ChatLineView]) -> Vec<u32> {
+    let content = Content::get();
+    let (sky, models) = (SkyRenderer::new(false), EntityModel::new(content));
+    let atlas = TextureAtlas::build(content);
+    let mut overlay = Overlay::new(340, 100);
+    let mut sky_frame = Framebuffer::new(0, 0);
+    let mut gui = GuiPainter::new(
+      &mut overlay,
+      &mut sky_frame,
+      1,
+      content,
+      &sky,
+      &models,
+      &atlas,
+    );
+    chat(&mut gui, lines, 100);
+    (0..340 * 100).map(|i| overlay.texel(i) >> 24).collect()
+  }
+
+  #[test]
+  fn r552_a_faded_chat_line_leaves_no_box() {
+    // The owner (issue chat_fade): "The chat box needs to fade away after
+    // a short period of time". The text went black and the box stayed.
+    let line = |alpha: f32| ChatLineView {
+      text: "hi".to_string(),
+      alpha,
+      system: true,
+    };
+    let boxed = |cover: &[u32]| cover.iter().filter(|&&a| a > 0).count();
+    let full = chat_cover(&[line(1.0)]);
+    let row = (CHAT_WIDTH * LINE_HEIGHT) as usize;
+    assert_eq!(boxed(&full), row, "one row of background");
+    let half = chat_cover(&[line(0.5)]);
+    assert!(half.iter().max() < full.iter().max(), "it is see-through");
+    let gone = chat_cover(&[line(0.0), line(0.0)]);
+    assert_eq!(boxed(&gone), 0, "nothing is left");
+    let mixed = chat_cover(&[line(0.0), line(1.0)]);
+    assert_eq!(mixed, full, "an old line takes no room");
   }
 }

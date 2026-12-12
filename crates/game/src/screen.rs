@@ -116,6 +116,10 @@ pub enum Screen {
     /// The line typing goes to, from 0 at the top to 3 at the bottom.
     line: usize,
   },
+  /// The Debug window, where each piece of debug information is ticked
+  /// (R545). It dims nothing and holds nothing still: the readout it
+  /// controls stays in view above it, and the world goes on.
+  Debug,
   /// The question before quitting the game (12.3.2).
   ConfirmQuit,
   /// A world saved by a newer version (12.2.3).

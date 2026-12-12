@@ -627,9 +627,10 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
   // `PropertySpec::RESPAWN_ANCHOR`, default 0 (APPROX). Its light is 15
   // times charge divided by 4 (L1725), set by the registry. APPROX: a plain
   // opaque cube with no drop rule, so it drops itself. Its look is the
-  // uncharged one (top_off and side0), as charging is not built. NOT BUILT:
-  // charging with glowstone (L4156), the spawn point (L4150 to L4156), the
-  // explosion outside the Nether (L2083), and the redstone reading (L2175).
+  // uncharged one (top_off and side0), as the charged looks are not drawn.
+  // Charging with glowstone (L4156), the spawn point (L4150 to L4156) and
+  // the explosion outside the Nether (L2083) are built in R539 (the player
+  // crate, respawn_anchor.rs). NOT BUILT: the redstone reading (L2175).
   // The immovable flag (L1476, L2265) is read by kind (R309), as
   // `StateFlags` has no bit for it. R240.
   BlockRow {

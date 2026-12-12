@@ -6,8 +6,9 @@
 
 use std::f64::consts::TAU;
 
+use haiku_content::ItemUse;
 use haiku_core::{Vec3, CHUNK_WIDTH};
-use haiku_player::Perspective;
+use haiku_player::{Perspective, Player, FULL_DRAW_TICKS};
 use haiku_world::FluidMode;
 
 use crate::render_settings::RenderSettings;
@@ -52,6 +53,11 @@ const SPRINT_FOV_DEGREES: f32 = 10.0;
 /// Decision row R120.
 const FLIGHT_FOV_DEGREES: f32 = 5.0;
 
+/// Own tunable: field narrowing at a full bow draw, at FOV effects 1
+/// (APPROX: L5917 names the bow draw among the effects and gives no
+/// figure; R553).
+const BOW_FOV_DEGREES: f32 = 10.0;
+
 /// Own tunable: vertical bob height at full walking speed, in blocks.
 ///
 /// Decision row R120.
@@ -94,7 +100,8 @@ pub struct Camera {
   pub yaw: f32,
   /// Pitch in degrees. Positive looks down.
   pub pitch: f32,
-  /// Roll in degrees from the hurt tilt. Zero when not hurt.
+  /// Roll in degrees, positive with the left side down: from the hurt tilt
+  /// and the bank of a glide.
   pub roll: f32,
   /// Vertical field of view in degrees, after FOV effects.
   pub fov_y_degrees: f32,
@@ -132,8 +139,15 @@ impl Camera {
     let eye = feet + (player.eye_pos() - body.pos);
     let yaw = lerp_angle(body.prev_yaw, body.yaw, partial);
     let pitch = body.prev_pitch + (body.pitch - body.prev_pitch) * partial;
-    let fov = field_of_view(s, player.sprinting, player.abilities.flying);
-    let roll = hurt_roll(player.damage_window.hurt_flash, s.damage_tilt);
+    let fov = field_of_view(s, player.sprinting, player.abilities.flying)
+      - bow_zoom(player, partial) * s.fov_effects;
+    let hurt = hurt_roll(player.damage_window.hurt_flash, s.damage_tilt);
+    // The view of a glider leans with it. From outside, the view stays
+    // level and the model leans (R559).
+    let roll = match player.perspective {
+      Perspective::FirstPerson => hurt + player.bank(partial),
+      _ => hurt,
+    };
     let look = Vec3::from_angles(yaw, pitch);
     let (eye, yaw, pitch) = match player.perspective {
       Perspective::FirstPerson => {
@@ -199,8 +213,20 @@ fn field_of_view(s: &RenderSettings, sprinting: bool, flying: bool) -> f32 {
   s.fov_degrees + (sprint + flight) * s.fov_effects
 }
 
+/// The degrees the field narrows while `player` draws a bow: the power of
+/// the draw times `BOW_FOV_DEGREES` (R553).
+fn bow_zoom(player: &Player, partial: f32) -> f32 {
+  let Some(using) = player.using.filter(|u| u.kind == ItemUse::DrawBow)
+  else {
+    return 0.0;
+  };
+  let pull =
+    ((using.ticks as f32 + partial) / FULL_DRAW_TICKS as f32).min(1.0);
+  BOW_FOV_DEGREES * (pull * pull + 2.0 * pull) / 3.0
+}
+
 /// Interpolates between two yaw angles along the shorter turn.
-fn lerp_angle(prev: f32, now: f32, t: f32) -> f32 {
+pub(crate) fn lerp_angle(prev: f32, now: f32, t: f32) -> f32 {
   let turn = (now - prev).rem_euclid(FULL_TURN_DEGREES);
   let turn = if turn >= HALF_TURN_DEGREES {
     turn - FULL_TURN_DEGREES
@@ -269,6 +295,9 @@ fn far_plane(render_distance: u32) -> f32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use haiku_content::{Content, ItemKind};
+  use haiku_items::Hand;
+  use haiku_player::{GameMode, ItemUseState};
 
   #[test]
   fn spec_12_12_default_fov_is_70_without_effects() {
@@ -291,6 +320,24 @@ mod tests {
     };
     let expected = 70.0 + SPRINT_FOV_DEGREES * 0.5;
     assert_eq!(field_of_view(&half, true, false), expected);
+  }
+
+  #[test]
+  fn r553_drawing_a_bow_narrows_the_view() {
+    let c = Content::get();
+    let mut p = Player::new(Vec3::ZERO, GameMode::Survival, c);
+    assert_eq!(bow_zoom(&p, 0.5), 0.0);
+    let state = |ticks: u32| ItemUseState {
+      hand: Hand::Main,
+      item: c.items.id(ItemKind::Bow),
+      ticks,
+      kind: ItemUse::DrawBow,
+    };
+    p.using = Some(state(10));
+    let half = bow_zoom(&p, 0.0);
+    assert!(half > 0.0 && half < BOW_FOV_DEGREES);
+    p.using = Some(state(60));
+    assert_eq!(bow_zoom(&p, 0.5), BOW_FOV_DEGREES);
   }
 
   #[test]

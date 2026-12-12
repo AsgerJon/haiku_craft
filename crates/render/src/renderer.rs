@@ -9,19 +9,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use haiku_content::{
-  Biome, BiomeDef, Content, ItemKind, ItemUse, MobKind, RenderLayer,
-  StatusEffect,
+  ArmorMaterial, ArmorPiece, Biome, BiomeDef, Content, ItemKind, ItemUse,
+  MobKind, RenderLayer, StatusEffect,
 };
 use haiku_core::{
   Aabb, BlockPos, ChunkPos, Rgb, SectionPos, Vec3, CHUNK_WIDTH, SECTION_SIZE,
 };
 use haiku_items::{Hand, ItemStack};
 use haiku_mobs::EntityKind;
-use haiku_player::{MainHand, Perspective};
+use haiku_player::{MainHand, Perspective, FULL_DRAW_TICKS};
 use haiku_world::{ChunkStatus, World};
 
 use crate::adapter_report::AdapterReport;
+use crate::boat_model::push_boat;
 use crate::camera::Camera;
+use crate::compass_needle::{NeedleView, GLOW_FRAME};
 use crate::eat_motion::eat_shift;
 use crate::entity_model::{draw_wire_box, EntityModel};
 use crate::entity_range::draw_list;
@@ -46,6 +48,7 @@ use crate::mesh_need::MeshNeed;
 use crate::mesh_workers::MeshWorkers;
 use crate::overlay::Overlay;
 use crate::overlay_stage::OverlayStage;
+use crate::pedestal_draw::push_pedestal;
 use crate::pack_image::PackImage;
 use crate::range_section::RangeSection;
 use crate::rasterizer::Rasterizer;
@@ -69,10 +72,12 @@ use crate::textured_batch::TexturedBatch;
 use crate::textured_draw::draw_textured;
 use crate::chest_lid::push_chest_lid;
 use crate::shulker_lid::push_shulker_lid;
+use crate::small_entities::push_small_entity;
 use crate::textured_items::{
   block_boxes, block_face_tiles, is_box_model, light_at, push_crack,
   push_dropped_item,
 };
+use crate::potion_look::{potion_look, tint_of};
 use crate::vertex::Vertex;
 
 // --------------------------------------------------------------------------
@@ -81,6 +86,14 @@ use crate::vertex::Vertex;
 
 /// The black of cleared frames and sleep darkening (L6016 step 6).
 const BLACK: Rgb = Rgb::from_hex(0x00_00_00);
+
+/// The share of a full draw at which a bow shows its second picture
+/// (L6101).
+const SECOND_PULL: f64 = 0.65;
+
+/// The share of a full draw at which a bow shows its last picture
+/// (L6101).
+const LAST_PULL: f64 = 0.9;
 
 /// The ticks a hand swing takes to finish (own art, R21).
 const HAND_SWING_TICKS: f64 = 6.0;
@@ -122,6 +135,11 @@ const NETHER_FOG_START: f64 = 10.0;
 /// Where the Nether's fog is full, in blocks from the eye (Spec 13.1.5
 /// (L6035)).
 const NETHER_FOG_END: f64 = 96.0;
+
+/// The height of the Nether roof's top surface: the bedrock layer is
+/// 127, so an eye at or above this stands on the roof (stronghold design
+/// 13.4, R538).
+const NETHER_ROOF_Y: f64 = 128.0;
 
 /// Sky light levels a rainy sky loses at full rain (R10, own rounding).
 const RAIN_DARKENING: f32 = 3.0;
@@ -243,6 +261,9 @@ pub struct Renderer {
   terrain_done: usize,
   /// The sections the render distance needs, for the progress bar (R143).
   terrain_expected: usize,
+  /// The viewer whose reading the needle of an Ender Compass shows in the
+  /// screens, set whenever a world frame or the HUD is drawn (R537).
+  needle: Option<NeedleView>,
 }
 
 // --------------------------------------------------------------------------
@@ -317,6 +338,7 @@ impl Renderer {
       terrain_idle: false,
       terrain_done: 0,
       terrain_expected: 0,
+      needle: None,
     }
   }
 
@@ -361,6 +383,32 @@ impl Renderer {
   /// colours (R437).
   pub fn set_mob_skin(&mut self, kind: MobKind, skin: Option<PackImage>) {
     self.models.set_mob_skin(kind, skin);
+  }
+
+  /// Sets the picture of a sheep's white wool, or None to draw it plain
+  /// (R557).
+  pub fn set_wool(&mut self, picture: Option<&PackImage>) {
+    self.models.set_wool(picture);
+  }
+
+  /// Sets the picture of the worn wings, or None for the plain ones (R558).
+  ///
+  /// # Panics
+  ///
+  /// When the picture is in no layout of the wings.
+  pub fn set_wings(&mut self, picture: Option<PackImage>) {
+    self.models.set_wings(picture);
+  }
+
+  /// Sets the texture of worn armour of `piece` in `material`, or None for
+  /// the built-in one (R556).
+  pub fn set_armour(
+    &mut self,
+    piece: ArmorPiece,
+    material: ArmorMaterial,
+    picture: Option<PackImage>,
+  ) {
+    self.models.set_armour(piece, material, picture);
   }
 
   /// The picture a mob of `kind` is drawn with, or None for its colours
@@ -414,17 +462,19 @@ impl Renderer {
   pub fn draw_world(&mut self, scene: &Scene<'_>) -> RenderTiming {
     let started = Instant::now();
     self.begin_overlay();
-    // The Nether Portal's swirl moves with time, so its tiles are repainted
-    // every frame and sent to the GPU (R254).
-    self.atlas.animate_portal(scene.seconds);
+    // Water, lava, fire and the Nether Portal move with time, and the
+    // slots that changed go to the GPU (R254, R556).
+    let changed = self.atlas.animate(scene.seconds);
     if let Some(gpu) = self.gpu.as_mut() {
-      gpu.write_tiles(&self.atlas, &self.atlas.portal_tiles());
+      gpu.write_slots(&self.atlas, &changed);
       // The skin sheet follows the pictures of the models (lag stage 16).
       gpu.sync_skins(&self.models);
     }
     let cam = Camera::of(scene, &self.settings);
     let biome = eye_biome(scene.world, cam.eye, self.content);
     let partial = scene.partial_tick;
+    let needle = NeedleView::of(scene);
+    self.needle = Some(needle);
     let rain = scene.world.weather.rain(partial);
     let thunder = scene.world.weather.thunder(partial);
     let (light_colour, tint_factor) = scene.world.clock.light_tint();
@@ -461,7 +511,7 @@ impl Renderer {
     } else {
       fog_colour(biome.fog_color, factor)
     };
-    let ramp = plain.then_some((NETHER_FOG_START, NETHER_FOG_END));
+    let ramp = if plain { nether_fog(cam.eye.y) } else { None };
     let fog = Fog::for_view(&scene.player.body, biome, overworld)
       .with_dimension_ramp(ramp);
     let render_blocks =
@@ -504,17 +554,42 @@ impl Renderer {
           &item.stack,
           partial,
           &self.atlas,
-          scene.world,
+          (scene.world, &needle),
         );
         if textured {
           entities_drawn += 1;
           continue;
         }
       }
-      let drawn =
+      if let EntityKind::Boat(boat) = &entity.kind {
+        push_boat(&mut self.textured, entity, boat, partial, scene.world);
+        entities_drawn += 1;
+        continue;
+      }
+      // TNT, falling blocks, thrown items, arrows and orbs show the
+      // pictures of the pack, when it has them (R556).
+      if push_small_entity(
+        &mut self.textured,
+        entity,
+        partial,
+        cam.eye,
+        (&self.atlas, scene.world),
+      ) {
+        entities_drawn += 1;
+        continue;
+      }
+      let mut drawn =
         self
           .models
           .draw_entity(&mut self.world_batch, entity, partial);
+      // What a creature holds in its hand (R537). A creature that holds
+      // nothing costs one check.
+      drawn += self.models.push_mob_held(
+        (&mut self.textured, &mut self.world_batch),
+        entity,
+        partial,
+        (&self.atlas, scene.world),
+      );
       if drawn > 0 {
         entities_drawn += 1;
       }
@@ -534,6 +609,15 @@ impl Renderer {
       }
       for &sign in mesh.signs() {
         push_sign_text(&mut self.world_batch, scene, sign);
+      }
+      // The items on pedestals and the ritual of the eyes (R537).
+      for &pedestal in mesh.pedestals() {
+        push_pedestal(
+          (&mut self.textured, &mut self.world_batch),
+          scene,
+          (&self.atlas, &needle),
+          pedestal,
+        );
       }
     }
     let first_person = scene.player.perspective == Perspective::FirstPerson;
@@ -849,6 +933,7 @@ impl Renderer {
       return;
     }
     let main_hand = self.settings.main_hand;
+    self.needle = Some(NeedleView::of(scene));
     let mut gui = self.gui(gui_scale);
     draw_hud_overlay(&mut gui, scene, hud, main_hand);
   }
@@ -874,7 +959,7 @@ impl Renderer {
     }
     self.overlay_stage = OverlayStage::Painted;
     self.overlay_holds_paint = true;
-    GuiPainter::new(
+    let mut painter = GuiPainter::new(
       &mut self.overlay,
       &mut self.sky_frame,
       gui_scale,
@@ -882,7 +967,11 @@ impl Renderer {
       &self.sky,
       &self.models,
       &self.atlas,
-    )
+    );
+    if let Some(view) = self.needle {
+      painter.set_needle(view);
+    }
+    painter
   }
 
   /// Lays the overlay over the frame, which finishes the picture of the
@@ -1699,7 +1788,8 @@ fn scale_channels(colour: Rgb, factor: [f32; 3]) -> Rgb {
 
 /// The forward, right, and up axes of a camera, with its roll applied.
 ///
-/// Right comes from the yaw alone, so the axes exist at every pitch.
+/// Right comes from the yaw alone, so the axes exist at every pitch. A
+/// positive roll lowers the left side of the view.
 pub(crate) fn view_basis(cam: &Camera) -> Axes {
   let forward = Vec3::from_angles(cam.yaw, cam.pitch);
   let yaw = f64::from(cam.yaw).to_radians();
@@ -1866,13 +1956,54 @@ fn draw_held(
       return 0;
     }
   }
-  match atlas.item_model(content.items.id(kind)) {
+  // An Ender Compass is held with the picture of its needle, and a
+  // needle that glows is fully lit (R537).
+  if kind == ItemKind::EnderCompass {
+    let frame = NeedleView::of(scene)
+      .frame(stack, content)
+      .expect("an Ender Compass has a needle picture");
+    let light = if frame == GLOW_FRAME { (15.0, 15.0) } else { light };
+    let model = atlas.compass_model(frame);
+    models.push_held_model(textured, cam, side, model, light, swing);
+    return 0;
+  }
+  // A bow that is being drawn shows its pull (R553).
+  let drawn = bow_picture(scene, stack).and_then(|p| atlas.bow_model(p));
+  let model = drawn.or_else(|| atlas.item_model(content.items.id(kind)));
+  match model {
     Some(model) => {
       models.push_held_model(textured, cam, side, model, light, swing);
+      // A potion bottle or a tipped arrow holds its coloured layer in the
+      // colour of the potion (R547).
+      if let Some((layer, color)) = potion_look(stack, content) {
+        if let Some((_, layer_model)) = atlas.liquid(layer) {
+          let look = (swing, tint_of(color));
+          models
+            .push_held_tinted(textured, cam, side, layer_model, light, look);
+        }
+      }
       0
     }
     None => models.draw_hand(batch, cam, side, Some(stack), swing),
   }
+}
+
+/// The picture of a drawn bow that `stack` shows in the player's hand: 0
+/// the first pull, 1 from 0.65 and 2 from 0.9 of a full draw (L6101), or
+/// None when the player is not drawing this stack (R553).
+fn bow_picture(scene: &Scene<'_>, stack: &ItemStack) -> Option<usize> {
+  let player = scene.player;
+  let using = player.using.filter(|u| u.kind == ItemUse::DrawBow)?;
+  let held = player.inventory.hand(using.hand)?;
+  if !std::ptr::eq(held, stack) {
+    return None;
+  }
+  let ticks = f64::from(using.ticks) + f64::from(scene.partial_tick);
+  Some(match ticks / f64::from(FULL_DRAW_TICKS) {
+    pull if pull < SECOND_PULL => 0,
+    pull if pull < LAST_PULL => 1,
+    _ => 2,
+  })
 }
 
 /// Records the outline of the block the player looks at (architecture
@@ -1910,6 +2041,20 @@ fn draw_chunk_corners(
   }
 }
 
+/// The environmental fog ramp of a dimension with no sky, for an eye at
+/// height `eye_y`: the Nether's 10 to 96 blocks below the roof, and none
+/// above it, so that there the fog reaches as far as the render distance
+/// allows and the sanctuary is seen from 100 cells (stronghold design
+/// 13.4, T15). APPROX: the design gives only the sighting; the spec's
+/// Nether ramp stays under the roof.
+fn nether_fog(eye_y: f64) -> Option<(f64, f64)> {
+  if eye_y >= NETHER_ROOF_Y {
+    None
+  } else {
+    Some((NETHER_FOG_START, NETHER_FOG_END))
+  }
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -1917,6 +2062,14 @@ fn draw_chunk_corners(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn r538_the_nether_fog_ends_at_96_below_the_roof_and_not_above() {
+    assert_eq!(nether_fog(64.0), Some((10.0, 96.0)));
+    assert_eq!(nether_fog(127.9), Some((10.0, 96.0)));
+    assert_eq!(nether_fog(128.0), None, "the roof's surface");
+    assert_eq!(nether_fog(131.6), None, "an eye in the sanctuary");
+  }
 
   fn camera(yaw: f32, pitch: f32) -> Camera {
     Camera {
@@ -2024,6 +2177,15 @@ mod tests {
     assert!(near.iter().all(|s| s.pos.chunk() == ChunkPos::new(0, 0)));
     let both = in_range_sections(&world, ChunkPos::new(0, 0), 3);
     assert_eq!(both.len(), 2 * near.len());
+  }
+
+  #[test]
+  fn r559_a_positive_roll_lowers_the_left_side_of_the_view() {
+    let mut cam = camera(30.0, 10.0);
+    cam.roll = 20.0;
+    let (_, right, up) = view_basis(&cam);
+    assert!(right.y > 0.3, "the right side is up");
+    assert!(up.y > 0.8);
   }
 
   #[test]
@@ -2601,5 +2763,214 @@ mod tests {
     assert!(opaque > 0, "the HUD has no opaque texel");
     assert!(translucent > 0, "the HUD has no translucent texel");
     assert!(empty > 0, "the HUD covers the whole frame");
+  }
+
+  /// A scene over `world` with the player at (8.5, 71, 0.5) looking along
+  /// +Z, and over `entities` and `blocks` (R537).
+  fn gear_scene<'a>(
+    world: &'a World,
+    player: &'a haiku_player::Player,
+    entities: &'a haiku_mobs::EntityStore,
+    blocks: &'a haiku_items::BlockEntities,
+  ) -> Scene<'a> {
+    Scene {
+      world,
+      player,
+      entities,
+      block_entities: blocks,
+      partial_tick: 0.0,
+      target: None,
+      show_hitboxes: false,
+      show_chunk_borders: false,
+      hide_hand: false,
+      seconds: 0.0,
+      portal: 0.0,
+    }
+  }
+
+  /// Adds `mob` standing at `feet`, facing +Z (R537).
+  fn put_mob(
+    entities: &mut haiku_mobs::EntityStore,
+    mob: haiku_mobs::Mob,
+    feet: Vec3,
+  ) {
+    let def = Content::get().mob(mob.kind);
+    let params = haiku_mobs::Mob::body_params(def, mob.is_baby());
+    entities.spawn(
+      haiku_mobs::EntityKind::Mob(mob),
+      haiku_player::Body::new(feet, params),
+      haiku_mobs::SpawnReason::Command,
+    );
+  }
+
+  #[test]
+  fn r537_a_frame_with_no_gear_and_no_pedestal_pushes_nothing_extra() {
+    use haiku_items::BlockEntities;
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    let world = world_of(&[(ChunkPos::new(0, 0), ChunkStatus::Full)]);
+    let player =
+      Player::new(Vec3::new(8.5, 71.0, 0.5), GameMode::Survival, content);
+    let blocks = BlockEntities::new();
+    let mut entities = EntityStore::new(content);
+    // A zombie with nothing, and a creeper, ahead of the player.
+    for (kind, z) in [
+      (haiku_content::MobKind::Zombie, 6.0),
+      (haiku_content::MobKind::Creeper, 9.0),
+    ] {
+      let mut mob =
+        haiku_mobs::Mob::new(kind, content, &mut haiku_core::Rng::new(3));
+      if kind == haiku_content::MobKind::Zombie {
+        mob.clear_equipment();
+      }
+      put_mob(&mut entities, mob, Vec3::new(8.5, 70.0, z));
+    }
+    let scene = gear_scene(&world, &player, &entities, &blocks);
+    let mut r = cpu_renderer(64, 48);
+    r.draw_world(&scene);
+    assert!(r.textured.triangles().is_empty(), "nothing is textured");
+    // Two creatures of six boxes each, twelve triangles a box and a
+    // creeper of six: the zombie 72, the creeper 6 boxes of 12 = 72.
+    assert_eq!(r.world_batch.triangles().len(), 72 + 72);
+    assert!(r.world_batch.faces().is_empty());
+  }
+
+  #[test]
+  fn r537_a_zombie_with_a_sword_and_a_helmet_draws_both() {
+    use haiku_items::{BlockEntities, EquipmentSlot, ItemStack};
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    let world = world_of(&[(ChunkPos::new(0, 0), ChunkStatus::Full)]);
+    let player =
+      Player::new(Vec3::new(8.5, 71.0, 0.5), GameMode::Survival, content);
+    let blocks = BlockEntities::new();
+    let mut entities = EntityStore::new(content);
+    let mut mob = haiku_mobs::Mob::new(
+      haiku_content::MobKind::Zombie,
+      content,
+      &mut haiku_core::Rng::new(3),
+    );
+    let sword = haiku_content::ItemKind::Tool(
+      haiku_content::ToolKind::Sword,
+      haiku_content::ToolMaterial::Iron,
+    );
+    let helmet = haiku_content::ItemKind::Armor(
+      haiku_content::ArmorPiece::Helmet,
+      haiku_content::ArmorMaterial::Iron,
+    );
+    mob.clear_equipment();
+    mob.equip(
+      EquipmentSlot::Mainhand,
+      Some(ItemStack::of(sword, 1, content)),
+      content,
+    );
+    mob.equip(
+      EquipmentSlot::Head,
+      Some(ItemStack::of(helmet, 1, content)),
+      content,
+    );
+    put_mob(&mut entities, mob, Vec3::new(8.5, 70.0, 6.0));
+    let scene = gear_scene(&world, &player, &entities, &blocks);
+    let mut r = cpu_renderer(64, 48);
+    r.draw_world(&scene);
+    // The body is 72 triangles, the sword with no pack a bar of twelve
+    // beside it, and the helmet six faces of the armour picture.
+    assert_eq!(r.world_batch.triangles().len(), 72 + 12);
+    assert_eq!(r.world_batch.faces().len(), 6);
+  }
+
+  #[test]
+  fn r537_a_pedestal_in_view_shows_its_item_and_an_empty_one_nothing() {
+    use haiku_items::{BlockEntities, BlockEntity, ItemStack, Pedestal};
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    // The neighbours of the chunk are loaded, as a mesh needs them.
+    let chunks: Vec<(ChunkPos, ChunkStatus)> = (-1..=1)
+      .flat_map(|x| {
+        (-1..=1).map(move |z| (ChunkPos::new(x, z), ChunkStatus::Full))
+      })
+      .collect();
+    let mut world = world_of(&chunks);
+    let at = BlockPos::new(8, 70, 8);
+    let state =
+      content.blocks.default_state(haiku_content::BlockKind::Pedestal);
+    world
+      .set_block(at, state, haiku_world::SetBlockFlags::RAW)
+      .expect("the cell is loaded");
+    let player =
+      Player::new(Vec3::new(8.5, 71.0, 0.5), GameMode::Survival, content);
+    let entities = EntityStore::new(content);
+    let mut blocks = BlockEntities::new();
+    let mut pedestal = Pedestal::new();
+    let eye = haiku_content::ItemKind::EyeOfEnder;
+    pedestal.set(ItemStack::of(eye, 1, content));
+    blocks.insert(at, BlockEntity::Pedestal(Box::new(pedestal)));
+    let mut r = cpu_renderer(64, 48);
+    // The sections are meshed on other threads: draw until the one
+    // with the pedestal is in, as the other mesh tests wait.
+    let mut shown = false;
+    for frame in 0..400 {
+      let mut scene = gear_scene(&world, &player, &entities, &blocks);
+      scene.seconds = f64::from(frame) * 0.05;
+      r.draw_world(&scene);
+      // No pack: the eye is a plain cube of twelve flat triangles.
+      if r.world_batch.triangles().len() == 12 {
+        shown = true;
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+      shown,
+      "the pedestal's item never showed: {:?} {} {}",
+      r.stats,
+      r.world_batch.triangles().len(),
+      r.terrain_idle
+    );
+    // The same world with the pedestal emptied shows nothing of it.
+    let empty = BlockEntities::new();
+    let scene = gear_scene(&world, &player, &entities, &empty);
+    r.draw_world(&scene);
+    assert!(r.world_batch.triangles().is_empty());
+    assert!(r.textured.triangles().is_empty());
+  }
+
+  #[test]
+  fn r537_a_held_compass_shows_the_needle_picture_of_the_reading() {
+    use haiku_core::DimensionId;
+    use haiku_items::{BlockEntities, CompassTarget, Hand, ItemStack};
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    let world = world_of(&[(ChunkPos::new(0, 0), ChunkStatus::Full)]);
+    let mut player =
+      Player::new(Vec3::new(8.5, 71.0, 0.5), GameMode::Survival, content);
+    let target = CompassTarget {
+      door: BlockPos::new(8, 70, 500),
+      dimension: DimensionId::Overworld,
+    };
+    let kind = haiku_content::ItemKind::EnderCompass;
+    let compass =
+      ItemStack::of(kind, 1, content).with_compass(target, content);
+    *player.inventory.hand_mut(Hand::Main) = Some(compass);
+    let entities = EntityStore::new(content);
+    let blocks = BlockEntities::new();
+    let scene = gear_scene(&world, &player, &entities, &blocks);
+    let mut r = cpu_renderer(64, 48);
+    r.draw_world(&scene);
+    // Facing +Z with the door 500 cells ahead, the needle points up.
+    let ahead = r.atlas.compass_tile(16).index() as u32;
+    assert!(!r.hand_textured.triangles().is_empty());
+    assert!(r.hand_textured.triangles().iter().all(|t| t.tile == ahead));
+    // Turned about, the needle points back: picture 0.
+    player.body.yaw = 180.0;
+    player.body.prev_yaw = 180.0;
+    let scene = gear_scene(&world, &player, &entities, &blocks);
+    r.draw_world(&scene);
+    let back = r.atlas.compass_tile(0).index() as u32;
+    assert!(r.hand_textured.triangles().iter().all(|t| t.tile == back));
   }
 }

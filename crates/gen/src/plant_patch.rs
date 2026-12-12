@@ -17,6 +17,8 @@ use haiku_content::{
 use haiku_core::{BlockPos, Direction, Rng, CHUNK_WIDTH};
 use haiku_world::{ChunkRegion, HeightmapKind};
 
+use crate::cell_box::CellBox;
+use crate::keep_out::KeepOut;
 use crate::tree_kind::pick_weighted;
 use crate::tree_target::TreeTarget;
 
@@ -532,7 +534,8 @@ fn water_beside<T: TreeTarget>(
 /// `grass_noise` is a noise sample in -1 to 1 for the chunk, used for the
 /// Plains grass count (2.10.3). The biome is the one at the chunk centre,
 /// which is an APPROX reading of the per-position biome filter (2.10.1).
-/// Returns the number of plants placed.
+/// Returns the number of plants placed. A plant in a column of `keep`
+/// is not placed (R531).
 ///
 /// # Panics
 ///
@@ -542,6 +545,7 @@ pub(crate) fn decorate_plants(
   region: &mut ChunkRegion,
   grass_noise: f64,
   rng: &mut Rng,
+  keep: &[CellBox],
 ) -> u32 {
   let origin = region.center();
   let x0 = origin.min_block_x();
@@ -563,7 +567,8 @@ pub(crate) fn decorate_plants(
       let x = x0 + rng.range_i32(0, CHUNK_WIDTH - 1);
       let z = z0 + rng.range_i32(0, CHUNK_WIDTH - 1);
       let y = region.height(kind, x, z);
-      placed += patch.place(region, c, BlockPos::new(x, y, z), rng);
+      let mut target = KeepOut::new(region, keep);
+      placed += patch.place(&mut target, c, BlockPos::new(x, y, z), rng);
     }
   }
   placed
@@ -1298,8 +1303,8 @@ mod tests {
     let dry = |_: u8, _: u8| false;
     let mut first = region_of(BlockKind::GrassBlock, Biome::Plains, &dry);
     let mut second = region_of(BlockKind::GrassBlock, Biome::Plains, &dry);
-    decorate_plants(&mut first, 0.0, &mut Rng::new(42));
-    decorate_plants(&mut second, 0.0, &mut Rng::new(42));
+    decorate_plants(&mut first, 0.0, &mut Rng::new(42), &[]);
+    decorate_plants(&mut second, 0.0, &mut Rng::new(42), &[]);
     let air = c.blocks.default_state(BlockKind::Air);
     let mut plants = 0;
     for y in 60..=70 {
@@ -1367,7 +1372,7 @@ mod tests {
     let mut canes = 0;
     for seed in 1..=64_u64 {
       let mut region = region_of(BlockKind::Sand, Biome::River, &alternate);
-      decorate_plants(&mut region, 0.0, &mut Rng::new(seed));
+      decorate_plants(&mut region, 0.0, &mut Rng::new(seed), &[]);
       canes += check_canes_wet(&region);
     }
     assert!(canes > 0, "no seed of 1 to 64 placed a cane");

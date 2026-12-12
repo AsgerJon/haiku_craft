@@ -48,6 +48,12 @@ impl<'a> BinReader<'a> {
     self.data.len() - self.pos
   }
 
+  /// The next byte, left unread, or `None` at the end (R550). It tells
+  /// an optional field, which starts with a tag byte, from what follows.
+  pub fn peek(&self) -> Option<u8> {
+    self.data.get(self.pos).copied()
+  }
+
   /// Read one byte.
   ///
   /// # Errors
@@ -263,6 +269,16 @@ mod tests {
     );
     assert_eq!(r.remaining(), 3);
     assert_eq!(r.u16(), Ok(0x0102));
+  }
+
+  #[test]
+  fn r550_peek_shows_the_next_byte_and_reads_nothing() {
+    let data = [7_u8, 8];
+    let mut r = BinReader::new(&data);
+    assert_eq!(r.peek(), Some(7));
+    assert_eq!(r.remaining(), 2);
+    assert_eq!(r.u16(), Ok(0x0708));
+    assert_eq!(r.peek(), None);
   }
 
   #[test]

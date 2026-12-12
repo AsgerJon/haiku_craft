@@ -1004,6 +1004,64 @@ pub enum BlockKind {
   /// It has no item of its own and drops the pot and the plant. The set
   /// of pottable plants is APPROX (`PottedPlant`).
   Potted(PottedPlant),
+  // catalog/blocks/stronghold.rs (R528; stronghold spec 4, 6, 8.6, 10,
+  // 14.1)
+  /// Warded Stone Bricks (stronghold spec 8.6, 14.1; R528): the perimeter
+  /// and cores of the stronghold in the look of Stone Bricks. Unbreakable
+  /// (hardness -1, resistance 3,600,000, as Bedrock), never moved by a
+  /// piston, no drop, no item.
+  WardedStoneBricks,
+  /// Warded Mossy Stone Bricks (spec 14.1; R528): as Warded Stone Bricks,
+  /// in the look of Mossy Stone Bricks.
+  WardedMossyStoneBricks,
+  /// Warded Cracked Stone Bricks (spec 14.1; R528): as Warded Stone
+  /// Bricks, in the look of Cracked Stone Bricks.
+  WardedCrackedStoneBricks,
+  /// Warded Deepslate Bricks (spec 14.1; R528): as Warded Stone Bricks,
+  /// in the look of Deepslate Bricks.
+  WardedDeepslateBricks,
+  /// Warded Cracked Deepslate Bricks (spec 14.1; R528): as Warded Stone
+  /// Bricks, in the look of Cracked Deepslate Bricks.
+  WardedCrackedDeepslateBricks,
+  /// Warded Stone Brick Stairs (spec 14.1; R528): the stairs of Warded
+  /// Stone Bricks, with the shapes and properties of Stone Brick Stairs.
+  WardedStoneBrickStairs,
+  /// Warded Deepslate Brick Stairs (spec 14.1; R528): the stairs of
+  /// Warded Deepslate Bricks, with the shapes and properties of the
+  /// stairs of any rock.
+  WardedDeepslateBrickStairs,
+  /// Warded Obsidian (spec 8.6; R528): unbreakable, in the look of
+  /// Obsidian. Not the Obsidian of a Nether portal frame.
+  WardedObsidian,
+  /// Warded Grate (spec 8.6; R528): the see-through grating that crosses
+  /// the Well at every level. A full cube that is unbreakable, with
+  /// opacity 0 and the cutout layer, in the look of the Copper Grate.
+  WardedGrate,
+  /// Ward (spec 4, 8.4; R528): the barrier that later code lets a player
+  /// pass only when he holds a named credit. A full unbreakable cube that
+  /// is see-through and gives light 7 (APPROX), in a purple glass look.
+  Ward,
+  /// Brazier (spec 14.1; R528): the fire that never goes out. It has the
+  /// `Lit` state, off by default, and gives light 15 only while lit. No
+  /// rule puts a lit brazier out.
+  Brazier,
+  /// Pedestal (spec 4, 6.1; R528): holds one item floating above it. A
+  /// base, a shaft, and a top plate whose top is the full height of the
+  /// cell. Quartz grade: hardness like Quartz Block.
+  Pedestal,
+  /// Keystone Pedestal (spec 4, 6.1, 6.2; R528): the pedestal of the
+  /// ritual's centre, of a costlier material, with the Pedestal's shape.
+  KeystonePedestal,
+  /// Provision Chest (spec 4, 10.2; R528): the chest of a staging hall
+  /// that shows each player his own contents. Unbreakable, no item. Only
+  /// the block exists here; its behaviour is later work.
+  ProvisionChest,
+  /// Warded Lamp (R531): the lamp of the stronghold's halls. An
+  /// unbreakable full cube in the look of the Redstone Lamp, with the
+  /// `Lit` state, off by default, and light 15 only while lit. Generation
+  /// writes it lit in the safe parts; the arenas hold it unlit, for the
+  /// code that lights it when an arena is won (design 8.3, 14.1).
+  WardedLamp,
 }
 
 // --------------------------------------------------------------------------
@@ -1011,6 +1069,48 @@ pub enum BlockKind {
 // --------------------------------------------------------------------------
 
 impl BlockKind {
+  /// The 15 kinds of the stronghold rows (R528, R531), in catalog order.
+  pub const STRONGHOLD: [BlockKind; 15] = [
+    BlockKind::WardedStoneBricks,
+    BlockKind::WardedMossyStoneBricks,
+    BlockKind::WardedCrackedStoneBricks,
+    BlockKind::WardedDeepslateBricks,
+    BlockKind::WardedCrackedDeepslateBricks,
+    BlockKind::WardedStoneBrickStairs,
+    BlockKind::WardedDeepslateBrickStairs,
+    BlockKind::WardedObsidian,
+    BlockKind::WardedGrate,
+    BlockKind::Ward,
+    BlockKind::Brazier,
+    BlockKind::Pedestal,
+    BlockKind::KeystonePedestal,
+    BlockKind::ProvisionChest,
+    BlockKind::WardedLamp,
+  ];
+
+  /// Whether this kind is a stronghold block that no tool or blast
+  /// breaks: the warded masonry, stairs and obsidian, the Warded Grate,
+  /// the Ward, the Provision Chest (R528) and the Warded Lamp (R531).
+  /// Hardness -1 and resistance
+  /// 3,600,000, as Bedrock.
+  pub fn is_stronghold_unbreakable(self) -> bool {
+    matches!(
+      self,
+      BlockKind::WardedStoneBricks
+        | BlockKind::WardedMossyStoneBricks
+        | BlockKind::WardedCrackedStoneBricks
+        | BlockKind::WardedDeepslateBricks
+        | BlockKind::WardedCrackedDeepslateBricks
+        | BlockKind::WardedStoneBrickStairs
+        | BlockKind::WardedDeepslateBrickStairs
+        | BlockKind::WardedObsidian
+        | BlockKind::WardedGrate
+        | BlockKind::Ward
+        | BlockKind::ProvisionChest
+        | BlockKind::WardedLamp
+    )
+  }
+
   /// Whether this kind is a button: a Stone, Polished Blackstone, or
   /// wooden button (L1663, R301).
   pub fn is_button(self) -> bool {
@@ -1112,7 +1212,8 @@ impl BlockKind {
   /// Whether a push can never move this kind, by its kind alone (L1476,
   /// L2265; R309): Obsidian, Crying Obsidian, the three Anvils, a Barrier,
   /// a Grindstone, a Respawn Anchor, a Lodestone, Reinforced Deepslate, a
-  /// Nether Portal, an End Portal (R392), and a Piston Head. Hardness below
+  /// Nether Portal, an End Portal (R392), a Piston Head, and the
+  /// unbreakable stronghold blocks (R528). Hardness below
   /// 0, block data, and an extended base are tested by the world (R309).
   pub fn is_piston_immovable(self) -> bool {
     matches!(
@@ -1130,7 +1231,7 @@ impl BlockKind {
         | BlockKind::NetherPortal
         | BlockKind::EndPortal
         | BlockKind::PistonHead
-    )
+    ) || self.is_stronghold_unbreakable()
   }
 
   /// Whether this kind is a power-driven block that R305 builds: the
@@ -1587,6 +1688,10 @@ impl BlockKind {
     out.extend(CopperStage::ALL.map(BlockKind::CopperTrapdoor));
     out.extend(CopperStage::ALL.map(BlockKind::WaxedCopperDoor));
     out.extend(CopperStage::ALL.map(BlockKind::WaxedCopperTrapdoor));
+    // R528 adds the 14 stronghold kinds after the waxed copper trapdoors,
+    // and R531 the Warded Lamp as the fifteenth.
+    // They sit before the end-relative anchors, so those tests do not move.
+    out.extend(BlockKind::STRONGHOLD);
     out.extend([
       BlockKind::Spawner,
       BlockKind::Observer,
@@ -1819,8 +1924,12 @@ mod tests {
     // front of the list: 1157. R420 adds the four Copper Doors and the four
     // Copper Trapdoors, after the Copper Chests: 1165. R423 adds the four
     // Waxed Copper Doors and the four Waxed Copper Trapdoors, after them
-    // (L2849): 1173.
-    assert_eq!(BlockKind::all().len(), 1173);
+    // (L2849): 1173. R528 adds the 14 stronghold kinds (five warded
+    // brick kinds, the two warded stairs, the Warded Obsidian, the
+    // Warded Grate, the Ward, the Brazier, the two Pedestals, and the
+    // Provision Chest), after the Waxed Copper Trapdoors: 1187. R531 adds
+    // the Warded Lamp as the fifteenth of them: 1188.
+    assert_eq!(BlockKind::all().len(), 1188);
   }
 
   #[test]
