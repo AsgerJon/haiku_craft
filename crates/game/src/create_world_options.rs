@@ -36,6 +36,9 @@ pub struct CreateWorldOptions {
   pub difficulty: Difficulty,
   /// Allow Commands (L345, L5452).
   pub commands_allowed: bool,
+  /// Whether the player has turned Allow Commands himself. Until then it
+  /// has the default of the game mode (L345, R572).
+  pub commands_chosen: bool,
   /// The save folder name. `None` picks a unique folder from the name
   /// (L342). `Some` names exactly this folder, which must be absent or
   /// empty (headless creation).
@@ -57,8 +60,29 @@ impl CreateWorldOptions {
       game_mode: GameMode::Survival,
       difficulty: Difficulty::Normal,
       commands_allowed: false,
+      commands_chosen: false,
       folder: None,
     }
+  }
+
+  /// Chooses the game mode. Allow Commands gets the default of the mode,
+  /// on for Creative and off for Survival, unless the player has turned it
+  /// himself (L343, L345; R15, R572).
+  ///
+  /// APPROX: the documents give no default for Adventure and Spectator,
+  /// which are off here.
+  pub fn choose_mode(&mut self, mode: GameMode) {
+    self.game_mode = mode;
+    if !self.commands_chosen {
+      self.commands_allowed = mode == GameMode::Creative;
+    }
+  }
+
+  /// Turns Allow Commands on or off as the player asks. A later choice of
+  /// the game mode leaves it so (R572).
+  pub fn toggle_commands(&mut self) {
+    self.commands_allowed = !self.commands_allowed;
+    self.commands_chosen = true;
   }
 
   /// The world seed: the seed text, or `random` when the text is blank.
@@ -114,8 +138,25 @@ mod tests {
     assert_eq!(options.game_mode, GameMode::Survival);
     assert_eq!(options.difficulty, Difficulty::Normal);
     assert!(!options.commands_allowed);
+    assert!(!options.commands_chosen);
     assert_eq!(options.folder, None);
     assert!(options.validate().is_ok());
+  }
+
+  #[test]
+  fn r572_commands_follow_the_mode_until_the_player_turns_them() {
+    let mut options = CreateWorldOptions::defaults();
+    options.choose_mode(GameMode::Creative);
+    assert!(options.commands_allowed, "L345: on for Creative");
+    options.choose_mode(GameMode::Survival);
+    assert!(!options.commands_allowed, "L345: off for Survival");
+    options.toggle_commands();
+    options.choose_mode(GameMode::Creative);
+    options.choose_mode(GameMode::Adventure);
+    assert!(options.commands_allowed, "his own choice stays");
+    options.toggle_commands();
+    options.choose_mode(GameMode::Creative);
+    assert!(!options.commands_allowed, "off stays off as well");
   }
 
   #[test]

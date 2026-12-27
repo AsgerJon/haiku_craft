@@ -38,6 +38,10 @@ const TOP_STEP: u64 = 9;
 /// 4.8).
 const TOTAL_CAP: u32 = 2_147_483_647;
 
+/// The highest level a gain reaches, the largest i32 as for the total.
+/// APPROX (R572): the spec names no highest level.
+const LEVEL_CAP: u32 = 2_147_483_647;
+
 /// Points dropped on death per level (L4090).
 const DEATH_POINTS_PER_LEVEL: u32 = 7;
 
@@ -91,35 +95,25 @@ impl Experience {
   /// Adds `p` points to the total and to the progress (Spec 9.7.1).
   ///
   /// Each full unit of progress raises the level by one, and the
-  /// leftover progress is rescaled to the new level's requirement.
-  ///
-  /// # Panics
-  ///
-  /// When the level would pass `u32::MAX`.
+  /// leftover progress is rescaled to the new level's requirement. At
+  /// `LEVEL_CAP` the level stays, with its progress full (R572).
   pub fn add_points(&mut self, p: u32) {
     self.total = self.total.saturating_add(p).min(TOTAL_CAP);
     let mut frac = f64::from(self.progress)
       + f64::from(p) / f64::from(Self::needed(self.level));
-    while frac >= 1.0 - PROGRESS_SLACK {
+    while frac >= 1.0 - PROGRESS_SLACK && self.level < LEVEL_CAP {
       let old = f64::from(Self::needed(self.level));
-      self.level = self
-        .level
-        .checked_add(1)
-        .expect("experience level overflows u32");
+      self.level += 1;
       let new = f64::from(Self::needed(self.level));
       frac = ((frac - 1.0) * old / new).max(0.0);
     }
-    self.progress = frac as f32;
+    self.progress = frac.min(1.0) as f32;
   }
 
   /// Adds `n` levels, which may be negative (Spec 9.7.1).
   ///
   /// A level that would go below 0 becomes 0, and progress and total
-  /// points are cleared with it.
-  ///
-  /// # Panics
-  ///
-  /// When the level would pass `u32::MAX`.
+  /// points are cleared with it. A gain stops at `LEVEL_CAP` (R572).
   pub fn add_levels(&mut self, n: i32) {
     let next = i64::from(self.level) + i64::from(n);
     if next < 0 {
@@ -127,8 +121,8 @@ impl Experience {
       self.progress = 0.0;
       self.total = 0;
     } else {
-      self.level =
-        u32::try_from(next).expect("experience level overflows u32");
+      let capped = next.min(i64::from(LEVEL_CAP));
+      self.level = u32::try_from(capped).expect("a capped level fits u32");
     }
   }
 
@@ -243,6 +237,35 @@ mod tests {
     assert_eq!(at(0).death_drop(), 0);
     assert_eq!(at(5).death_drop(), 35);
     assert_eq!(at(20).death_drop(), 100);
+  }
+
+  #[test]
+  fn r572_levels_stop_at_the_cap() {
+    // The xp command adds any i32. The third gain panicked before R572.
+    let mut e = Experience::default();
+    for _ in 0..3 {
+      e.add_levels(i32::MAX);
+    }
+    assert_eq!(e.level, LEVEL_CAP);
+    e.add_levels(-1);
+    assert_eq!(e.level, LEVEL_CAP - 1);
+  }
+
+  #[test]
+  fn r572_points_at_the_highest_level_fill_the_bar_and_stop() {
+    // The level of a save may be any u32. At its largest one more level
+    // panicked before R572.
+    for level in [LEVEL_CAP, u32::MAX] {
+      let mut e = Experience {
+        level,
+        progress: 1.0,
+        total: 0,
+      };
+      e.add_points(u32::MAX);
+      assert_eq!(e.level, level);
+      assert_eq!(e.progress, 1.0);
+      assert_eq!(e.total, TOTAL_CAP);
+    }
   }
 
   #[test]

@@ -5,18 +5,19 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockStateId, Content, DecodeContext, ThrownKind, WoodType,
+  BlockStateId, Content, ContentCodec, DecodeContext, ThrownKind, WoodType,
 };
 use haiku_core::{
   BinReader, BinWriter, BlockPos, ChunkPos, Codec, CodecError, EntityId,
   Vec3,
 };
-use haiku_items::ItemStack;
+use haiku_items::{Container, ItemStack};
 use haiku_player::{Body, BodyParams};
 
 use crate::arrow::Arrow;
-use crate::boat::Boat;
+use crate::boat::{Boat, BOAT_CHEST_SLOTS};
 use crate::defender::Defender;
+use crate::effect_cloud::EffectCloud;
 use crate::ender_pearl::EnderPearl;
 use crate::eye_flight::EyeFlight;
 use crate::entity_kind::EntityKind;
@@ -45,8 +46,17 @@ const TAG_ORB: u8 = 2;
 /// Chunk blob tag of primed TNT (structural, R108).
 const TAG_TNT: u8 = 3;
 
-/// Chunk blob tag of a falling block (structural, R108).
+/// Chunk blob tag of a falling block with the bare number of its state
+/// (structural, R108). Saves from before R572 hold it. The numbers move
+/// when a build adds a block, so no record is written with it any more.
 const TAG_FALLING: u8 = 4;
+
+/// Chunk blob tag of a falling block whose state is written by name, as a
+/// chunk palette writes it (Spec 11.9, L5378; R572). The other fields are
+/// those of `TAG_FALLING`. 11 is the boat, 12 and 13 belong to the potion
+/// cloud and the tipped arrow (R548), and 15 to the villager (R574). A
+/// build from before R572 refuses this tag with an unknown entity tag.
+const TAG_FALLING_NAMED: u8 = 14;
 
 /// Chunk blob tag of an arrow (structural, R108).
 const TAG_ARROW: u8 = 5;
@@ -55,12 +65,14 @@ const TAG_ARROW: u8 = 5;
 const TAG_PEARL: u8 = 6;
 
 /// The tag of a thrown item in flight, a Snowball, Egg, Fire Charge, Wind
-/// Charge, or Experience Bottle (R367). Its kind is one index byte.
+/// Charge, or Experience Bottle (R367). Its kind is one index byte. A
+/// thrown eye adds its flight (R536), and a thrown potion the slot record
+/// of its stack (R548).
 const TAG_THROWN: u8 = 7;
 
 /// The tag of a mob with the breeding, taming, and saddle state
-/// (structural, R447). Every mob but those of `TAG_MOB_GEAR` is written
-/// with it. Its layout is the
+/// (structural, R447). Every mob without gear is written with it, except
+/// a villager (`TAG_MOB_VILLAGER`). Its layout is the
 /// `TAG_MOB` fields, then `Mob::encode_state`. The data version is
 /// unchanged, so a build from before R447 refuses this tag with an
 /// unknown entity tag rather than reading the mob wrong.
@@ -84,8 +96,50 @@ const TAG_MOB_GEAR: u8 = 9;
 /// with an unknown entity tag rather than reading the mob wrong.
 const TAG_MOB_DEFENDER: u8 = 10;
 
-/// The tag of a boat, with the index of its wood (R554).
+/// The tag of a boat, with the index of its wood (R554). From R568 the
+/// byte of the wood may carry `BOAT_CHEST_FLAG`, and the record of such a
+/// boat goes on with its chest.
 const TAG_BOAT: u8 = 11;
+
+/// The bit of a boat's wood byte that marks a boat with a chest
+/// (structural, R568). The 27 slots of the chest follow the byte, each
+/// written as `ItemStack::encode_slot` writes it. A wood index is below
+/// 13, so no record from before R568 has the bit: a plain boat is written
+/// and read as before, and an old save loads unchanged. A build from
+/// before R568 refuses a byte with the bit as a family index out of range
+/// rather than reading the boat wrong.
+const BOAT_CHEST_FLAG: u8 = 0x80;
+
+/// The tag of an area effect cloud (R548). Its layout is the age, then
+/// `EffectCloud::encode`. A build from before R548 refuses this tag with
+/// an unknown entity tag.
+const TAG_CLOUD: u8 = 12;
+
+/// The tag of a tipped arrow (R548). Its layout is the `TAG_ARROW`
+/// fields, then the slot record of the Tipped Arrow it was shot as. A
+/// plain arrow is still written with `TAG_ARROW`, so an old save loads
+/// unchanged, and a build from before R548 refuses this tag with an
+/// unknown entity tag rather than reading the arrow wrong.
+const TAG_TIPPED_ARROW: u8 = 13;
+
+/// The tag of a villager (structural, R574) and of a zombie villager
+/// (R576). Its layout is the `TAG_MOB_STATE` fields, then the gear of
+/// `Mob::encode_gear` for a kind that carries things (`Mob::has_gear`; the
+/// zombie villager does and the villager does not), then what
+/// `Villager::encode` writes: a form byte, a length and the block. A
+/// villager of an older save has `TAG_MOB` or `TAG_MOB_STATE` and
+/// loads with no job, no places and no biome type, which its first tick
+/// gives it. A build from before R574 refuses this tag with an unknown
+/// entity tag rather than reading the villager wrong.
+const TAG_MOB_VILLAGER: u8 = 15;
+
+/// Field name for a thrown potion whose stack is missing or holds no
+/// potion type (R548).
+const THROWN_POTION_FIELD: &str = "thrown potion stack";
+
+/// Field name for a tipped arrow whose stack is missing or holds no
+/// potion type (R548).
+const ARROW_TIP_FIELD: &str = "tipped arrow stack";
 
 // --------------------------------------------------------------------------
 // Types
@@ -130,6 +184,8 @@ impl Entity {
       EntityKind::Mob(mob) => {
         w.u8(if mob.is_defender() {
           TAG_MOB_DEFENDER
+        } else if mob.villager().is_some() {
+          TAG_MOB_VILLAGER
         } else if mob.has_gear() {
           TAG_MOB_GEAR
         } else {
@@ -143,6 +199,10 @@ impl Entity {
         }
         if let Some(tag) = mob.defender() {
           tag.encode(w);
+        }
+        // R574: never both, since a villager is no defender.
+        if let Some(villager) = mob.villager() {
+          villager.encode(w, c);
         }
       }
       EntityKind::Item(item) => {
@@ -167,14 +227,20 @@ impl Entity {
         w.f32(tnt.power);
       }
       EntityKind::FallingBlock(block) => {
-        w.u8(TAG_FALLING);
+        w.u8(TAG_FALLING_NAMED);
         w.u32(self.age);
-        w.u16(block.state.0);
+        w.str(&c.blocks.describe(block.state));
         w.u32(block.time);
         w.bool(block.hurts_entities);
       }
       EntityKind::Arrow(arrow) => {
-        w.u8(TAG_ARROW);
+        // R548: a tipped arrow has a tag of its own and adds its stack
+        // after the fields of a plain one.
+        w.u8(if arrow.tip.is_some() {
+          TAG_TIPPED_ARROW
+        } else {
+          TAG_ARROW
+        });
         w.u32(self.age);
         w.bool(arrow.owner_is_player);
         w.bool(arrow.critical);
@@ -185,6 +251,9 @@ impl Entity {
         w.u32(arrow.stuck_ticks);
         w.bool(arrow.pickup);
         w.bool(arrow.burning);
+        if arrow.tip.is_some() {
+          ItemStack::encode_slot(&arrow.tip, w, c);
+        }
       }
       EntityKind::EnderPearl(pearl) => {
         w.u8(TAG_PEARL);
@@ -202,14 +271,41 @@ impl Entity {
           w.f64(flight.target_z);
           w.u32(flight.ticks);
         }
+        // R548: a thrown potion adds the slot record of its stack.
+        if thrown.potion.is_some() {
+          ItemStack::encode_slot(&thrown.potion, w, c);
+        }
       }
       EntityKind::Boat(boat) => {
         w.u8(TAG_BOAT);
         w.u32(self.age);
-        w.u8(encode_index(&WoodType::ALL, &boat.wood));
+        // R564: by `WITH_BOAT`, the first eleven of `ALL` in its order,
+        // so the bytes are those of R554.
+        let wood = encode_index(&WoodType::WITH_BOAT, &boat.wood);
+        // R568: a boat with a chest marks its wood byte and adds its
+        // slots. A plain boat writes the byte alone, as it always did.
+        match &boat.chest {
+          Some(chest) => {
+            assert!(
+              chest.len() == BOAT_CHEST_SLOTS,
+              "the chest of a boat has {BOAT_CHEST_SLOTS} slots, not {}",
+              chest.len()
+            );
+            w.u8(wood | BOAT_CHEST_FLAG);
+            for index in 0..BOAT_CHEST_SLOTS {
+              ItemStack::encode_slot(&chest.slot(index).cloned(), w, c);
+            }
+          }
+          None => w.u8(wood),
+        }
       }
       EntityKind::LightningBolt(_) => {
         panic!("a lightning bolt is never saved (Spec 8.10.7)");
+      }
+      EntityKind::EffectCloud(cloud) => {
+        w.u8(TAG_CLOUD);
+        w.u32(self.age);
+        cloud.encode(w);
       }
     }
     write_body(&self.body, w);
@@ -222,12 +318,14 @@ impl Entity {
   ///
   /// A mob in a retired save slot (see `MobKind::SAVE_SLOTS`) is read
   /// in full, so the blob stays aligned, and `Ok(None)` is returned:
-  /// the mob is dropped.
+  /// the mob is dropped. So is a dropped item whose item the catalog
+  /// lacks, and a falling block whose state it lacks; their names are
+  /// noted in `ctx` (Spec 11.9, L5378; R13, R572).
   ///
   /// # Errors
   ///
   /// `CodecError` for truncated data, an unknown tag or family index,
-  /// an unknown item, or a value out of its domain.
+  /// a dropped item with an empty slot, or a value out of its domain.
   pub(crate) fn decode(
     r: &mut BinReader<'_>,
     ctx: &mut DecodeContext,
@@ -237,13 +335,24 @@ impl Entity {
     let tag = r.u8()?;
     let age = r.u32()?;
     let (kind, params) = match tag {
-      TAG_MOB | TAG_MOB_STATE | TAG_MOB_GEAR | TAG_MOB_DEFENDER => {
+      TAG_MOB
+      | TAG_MOB_STATE
+      | TAG_MOB_GEAR
+      | TAG_MOB_DEFENDER
+      | TAG_MOB_VILLAGER => {
         let Some(mut mob) = Mob::decode(r)? else {
           // A retired slot: the record is read to its end, then dropped.
           // No defender was ever written in a retired slot.
           if tag == TAG_MOB_DEFENDER {
             return Err(CodecError::InvalidValue {
               what: "defender in a retired slot",
+              value: u64::from(tag),
+            });
+          }
+          // R574: no villager either.
+          if tag == TAG_MOB_VILLAGER {
+            return Err(CodecError::InvalidValue {
+              what: "villager in a retired slot",
               value: u64::from(tag),
             });
           }
@@ -259,26 +368,47 @@ impl Entity {
         if tag != TAG_MOB {
           mob.decode_state(r)?;
         }
-        if tag == TAG_MOB_GEAR || (tag == TAG_MOB_DEFENDER && mob.has_gear())
-        {
+        let marked = tag == TAG_MOB_DEFENDER || tag == TAG_MOB_VILLAGER;
+        if tag == TAG_MOB_GEAR || (marked && mob.has_gear()) {
           mob.decode_gear(r, ctx)?;
         } else {
           mob.restore_legacy_gear(content);
         }
         if tag == TAG_MOB_DEFENDER {
+          if mob.villager().is_some() {
+            return Err(CodecError::InvalidValue {
+              what: "villager as a defender",
+              value: u64::from(tag),
+            });
+          }
           mob.make_defender(Defender::decode(r)?);
+        }
+        if tag == TAG_MOB_VILLAGER {
+          mob.decode_villager(r, ctx)?;
         }
         let params =
           Mob::body_params(content.mob(mob.kind), mob.is_baby());
         (EntityKind::Mob(mob), params)
       }
       TAG_ITEM => {
-        let stack = ItemStack::decode_slot(r, ctx)?.ok_or(
-          CodecError::InvalidValue {
-            what: "item entity stack",
-            value: 0,
-          },
-        )?;
+        let unknown_before = ctx.unknown_items.len();
+        let Some(stack) = ItemStack::decode_slot(r, ctx)? else {
+          if ctx.unknown_items.len() == unknown_before {
+            return Err(CodecError::InvalidValue {
+              what: "item entity stack",
+              value: 0,
+            });
+          }
+          // The item is unknown and its name noted (R13, R572). The
+          // record is read to its end: the pickup delay, the health and
+          // the two flags, then the body.
+          r.i32()?;
+          r.f32()?;
+          r.bool()?;
+          r.bool()?;
+          skip_body(r)?;
+          return Ok(None);
+        };
         let mut item = ItemEntity::new(stack, None);
         item.pickup_delay = r.i32()?;
         item.health = r.f32()?;
@@ -304,11 +434,33 @@ impl Entity {
         let state = BlockStateId(r.u16()?);
         let time = r.u32()?;
         let hurts = r.bool()?;
+        // R572: a number past the table names no state of this build, and
+        // the first look at it would panic.
+        if state.index() >= content.blocks.state_count() {
+          note_block(ctx, &format!("block state {}", state.0));
+          skip_body(r)?;
+          return Ok(None);
+        }
         let mut block = FallingBlock::new(state, hurts);
         block.time = time;
         (EntityKind::FallingBlock(block), FallingBlock::body_params())
       }
-      TAG_ARROW => {
+      TAG_FALLING_NAMED => {
+        let name = r.str(r.remaining())?;
+        let time = r.u32()?;
+        let hurts = r.bool()?;
+        // R572: APPROX, a state whose block still exists and whose
+        // properties do not fit it any more counts as unknown too.
+        let Ok(state) = content.blocks.parse_state(name) else {
+          note_block(ctx, name);
+          skip_body(r)?;
+          return Ok(None);
+        };
+        let mut block = FallingBlock::new(state, hurts);
+        block.time = time;
+        (EntityKind::FallingBlock(block), FallingBlock::body_params())
+      }
+      TAG_ARROW | TAG_TIPPED_ARROW => {
         let owner_is_player = r.bool()?;
         let critical = r.bool()?;
         let stuck = if r.bool()? {
@@ -328,6 +480,9 @@ impl Entity {
           Arrow::new(owner, owner_is_player, critical, pickup, burning);
         arrow.stuck = stuck;
         arrow.stuck_ticks = stuck_ticks;
+        if tag == TAG_TIPPED_ARROW {
+          arrow.set_tip(potion_stack(r, ctx, ARROW_TIP_FIELD)?);
+        }
         (EntityKind::Arrow(arrow), Arrow::body_params())
       }
       TAG_PEARL => {
@@ -352,14 +507,34 @@ impl Entity {
             target_z,
             ticks,
           })
+        } else if kind.potion_form().is_some() {
+          Thrown::potion(kind, potion_stack(r, ctx, THROWN_POTION_FIELD)?)
         } else {
           Thrown::new(kind)
         };
         (EntityKind::Thrown(thrown), Thrown::body_params(kind))
       }
       TAG_BOAT => {
-        let wood = decode_index(&WoodType::ALL, r.u8()?)?;
-        (EntityKind::Boat(Boat::new(wood)), Boat::body_params())
+        let byte = r.u8()?;
+        // R564: Crimson and Warped, the last two of `ALL`, have no boat
+        // item, and a boat of them could not be broken or named.
+        let wood =
+          decode_index(&WoodType::WITH_BOAT, byte & !BOAT_CHEST_FLAG)?;
+        let mut boat = Boat::new(wood);
+        // R568: the slots of the chest follow a marked wood byte.
+        if byte & BOAT_CHEST_FLAG != 0 {
+          let mut slots = Vec::with_capacity(BOAT_CHEST_SLOTS);
+          for _ in 0..BOAT_CHEST_SLOTS {
+            slots.push(ItemStack::decode_slot(r, ctx)?);
+          }
+          boat.chest = Some(Container::from_slots(slots));
+        }
+        (EntityKind::Boat(boat), Boat::body_params())
+      }
+      TAG_CLOUD => {
+        let cloud = EffectCloud::decode(r, age)?;
+        let params = EffectCloud::body_params(cloud.radius(age));
+        (EntityKind::EffectCloud(cloud), params)
       }
       other => {
         return Err(CodecError::InvalidValue {
@@ -376,6 +551,34 @@ impl Entity {
       age,
     }))
   }
+}
+
+/// Notes `name` as a block the catalog lacks, once (R13, R572).
+fn note_block(ctx: &mut DecodeContext, name: &str) {
+  if !ctx.unknown_blocks.iter().any(|known| known == name) {
+    ctx.unknown_blocks.push(name.to_string());
+  }
+}
+
+/// Reads the slot record of the potion stack that a thrown potion or a
+/// tipped arrow carries (R548).
+///
+/// # Errors
+///
+/// `CodecError` for a malformed record, and `InvalidValue` under `what`
+/// for an empty slot, an item the catalog lacks, or a stack that holds no
+/// potion type.
+fn potion_stack(
+  r: &mut BinReader<'_>,
+  ctx: &mut DecodeContext,
+  what: &'static str,
+) -> Result<ItemStack, CodecError> {
+  let bad = CodecError::InvalidValue { what, value: 0 };
+  let stack = ItemStack::decode_slot(r, ctx)?.ok_or(bad)?;
+  if stack.potion.is_none() {
+    return Err(bad);
+  }
+  Ok(stack)
 }
 
 /// The index of `value` in a family's `ALL` table, for a blob byte.
@@ -501,8 +704,11 @@ fn skip_body(r: &mut BinReader<'_>) -> Result<(), CodecError> {
 mod tests {
   use super::*;
   use crate::lightning_bolt::LightningBolt;
+  use crate::villager::tests::full_villager;
+  use crate::villager::Villager;
   use haiku_content::{
-    ArmorMaterial, ArmorPiece, ItemKind, MobKind, ToolKind, ToolMaterial,
+    ArmorMaterial, ArmorPiece, ItemKind, MobKind, PotionBase, PotionTier,
+    PotionType, ToolKind, ToolMaterial,
   };
   use haiku_core::{Rng, Vec3};
   use haiku_items::EquipmentSlot;
@@ -704,6 +910,141 @@ mod tests {
     assert_eq!(second.age, 9);
   }
 
+  /// An entity of `kind` at (2.5, 64, 2.5), 7 ticks old.
+  fn thing(kind: EntityKind, params: BodyParams) -> Entity {
+    Entity {
+      id: EntityId(1),
+      body: Body::new(Vec3::new(2.5, 64.0, 2.5), params),
+      kind,
+      age: 7,
+    }
+  }
+
+  /// `count` sticks lying on the ground, which the player threw.
+  fn sticks(content: &Content, count: u8) -> Entity {
+    let stack = ItemStack::of(ItemKind::Stick, count, content);
+    let mut item = ItemEntity::new(stack, Some(EntityId::PLAYER));
+    item.no_expire = true;
+    thing(EntityKind::Item(item), ItemEntity::body_params())
+  }
+
+  /// A chipped anvil in flight, 30 ticks after it left its place.
+  fn falling_anvil(content: &Content) -> Entity {
+    use haiku_content::{BlockKind, PropertyKey};
+    let blocks = &content.blocks;
+    let state = blocks.default_state(BlockKind::ChippedAnvil);
+    let turned = blocks.with_value(state, PropertyKey::HorizontalFacing, 1);
+    let mut block = FallingBlock::new(turned, true);
+    block.time = 30;
+    thing(EntityKind::FallingBlock(block), FallingBlock::body_params())
+  }
+
+  /// `bytes` with the one run of `from` in it replaced by `to`, which is
+  /// as long.
+  fn renamed(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len(), "the length prefix stays true");
+    let at = bytes
+      .windows(from.len())
+      .position(|run| run == from)
+      .expect("the name is in the record");
+    let mut out = bytes.to_vec();
+    out[at..at + to.len()].copy_from_slice(to);
+    out
+  }
+
+  #[test]
+  fn r572_a_dropped_item_of_an_unknown_kind_is_dropped_alone() {
+    let content = Content::get();
+    let mut w = BinWriter::new();
+    sticks(content, 3).encode(&mut w, content);
+    let mut bytes = renamed(&w.into_bytes(), b"stick", b"stixk");
+    let mut w = BinWriter::new();
+    let next = sticks(content, 5);
+    next.encode(&mut w, content);
+    bytes.extend(w.into_bytes());
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(content);
+    let first = Entity::decode(&mut r, &mut ctx, EntityId(1));
+    assert!(first.expect("no error").is_none(), "the item is dropped");
+    assert_eq!(ctx.unknown_items, vec!["stixk".to_string()]);
+    let second = Entity::decode(&mut r, &mut ctx, EntityId(1))
+      .expect("the next record is aligned")
+      .expect("a known item");
+    assert_eq!(second, next);
+    r.finish().expect("nothing follows");
+  }
+
+  #[test]
+  fn r572_a_dropped_item_with_an_empty_slot_is_still_an_error() {
+    let content = Content::get();
+    let mut w = BinWriter::new();
+    w.u8(TAG_ITEM);
+    w.u32(7);
+    ItemStack::encode_slot(&None, &mut w, content);
+    let bytes = w.into_bytes();
+    let mut ctx = DecodeContext::new(content);
+    let got =
+      Entity::decode(&mut BinReader::new(&bytes), &mut ctx, EntityId(1));
+    assert!(matches!(
+      got,
+      Err(CodecError::InvalidValue {
+        what: "item entity stack",
+        ..
+      })
+    ));
+  }
+
+  #[test]
+  fn r572_a_falling_block_is_saved_by_the_name_of_its_state() {
+    let content = Content::get();
+    let anvil = falling_anvil(content);
+    let mut w = BinWriter::new();
+    anvil.encode(&mut w, content);
+    let bytes = w.into_bytes();
+    assert_eq!(bytes[0], TAG_FALLING_NAMED);
+    assert_eq!(load(&bytes, content).kind, anvil.kind);
+    assert_eq!(load(&bytes, content).body, anvil.body);
+    // A build that lacks the block drops it and says its name, and the
+    // record is read to its end.
+    let gone = renamed(&bytes, b"chipped_anvil", b"chipped_anvyl");
+    let mut r = BinReader::new(&gone);
+    let mut ctx = DecodeContext::new(content);
+    let got = Entity::decode(&mut r, &mut ctx, EntityId(1));
+    assert!(got.expect("no error").is_none(), "the block is dropped");
+    assert_eq!(ctx.unknown_blocks.len(), 1);
+    assert!(ctx.unknown_blocks[0].starts_with("chipped_anvyl"));
+    r.finish().expect("the record is read in full");
+  }
+
+  #[test]
+  fn r572_a_falling_block_of_an_old_save_still_loads() {
+    let content = Content::get();
+    let anvil = falling_anvil(content);
+    let EntityKind::FallingBlock(block) = &anvil.kind else {
+      panic!("a falling block");
+    };
+    // The record of a build before R572, with the state's number.
+    let old = |number: u16| -> Vec<u8> {
+      let mut w = BinWriter::new();
+      w.u8(TAG_FALLING);
+      w.u32(7);
+      w.u16(number);
+      w.u32(30);
+      w.bool(true);
+      write_body(&anvil.body, &mut w);
+      w.into_bytes()
+    };
+    assert_eq!(load(&old(block.state.0), content).kind, anvil.kind);
+    // A number that this build has no state for.
+    let bytes = old(u16::MAX);
+    let mut r = BinReader::new(&bytes);
+    let mut ctx = DecodeContext::new(content);
+    let got = Entity::decode(&mut r, &mut ctx, EntityId(1));
+    assert!(got.expect("no error").is_none(), "the block is dropped");
+    assert_eq!(ctx.unknown_blocks, vec!["block state 65535".to_string()]);
+    r.finish().expect("the record is read in full");
+  }
+
   /// A zombie with an iron sword, a golden helmet, a worn sword and the
   /// left hand (R527).
   fn armed_zombie(content: &Content) -> Mob {
@@ -864,5 +1205,310 @@ mod tests {
     let second = second.expect("decodes").expect("a live kind");
     r.finish().expect("nothing follows the horse");
     assert_eq!(mob_state(&second), (120, 3000, -9000, true, 40, true));
+  }
+
+  /// The record of an entity of `kind` with a body of `params`, aged 7
+  /// ticks and moving, and that entity (R548).
+  fn r548_record(kind: EntityKind, params: BodyParams) -> (Vec<u8>, Entity) {
+    let content = Content::get();
+    let mut body = Body::new(Vec3::new(2.5, 64.0, 2.5), params);
+    body.velocity = Vec3::new(0.25, -0.5, 0.0);
+    let entity = Entity {
+      id: EntityId(1),
+      body,
+      kind,
+      age: 7,
+    };
+    let mut w = BinWriter::new();
+    entity.encode(&mut w, content);
+    (w.into_bytes(), entity)
+  }
+
+  /// A potion item of `kind` that holds long Poison (R548).
+  fn r548_poison(kind: ItemKind) -> ItemStack {
+    let content = Content::get();
+    let poison = PotionType::new(PotionBase::Poison, PotionTier::Long);
+    ItemStack::of(kind, 1, content).with_potion(poison, content)
+  }
+
+  #[test]
+  fn r548_the_entity_tags_are_append_only() {
+    // The tags a save may hold, in the order they were given out. The two
+    // of R548 follow the boat's 11, the falling block by name of R572 has
+    // 14, the villager of R574 has 15, and no older tag moved.
+    let tags = [
+      TAG_MOB,
+      TAG_ITEM,
+      TAG_ORB,
+      TAG_TNT,
+      TAG_FALLING,
+      TAG_ARROW,
+      TAG_PEARL,
+      TAG_THROWN,
+      TAG_MOB_STATE,
+      TAG_MOB_GEAR,
+      TAG_MOB_DEFENDER,
+      TAG_BOAT,
+      TAG_CLOUD,
+      TAG_TIPPED_ARROW,
+      TAG_FALLING_NAMED,
+      TAG_MOB_VILLAGER,
+    ];
+    let want: Vec<u8> = (0..16).collect();
+    assert_eq!(tags.to_vec(), want);
+  }
+
+  #[test]
+  fn r548_a_thrown_potion_keeps_its_stack_through_the_blob() {
+    let content = Content::get();
+    for (kind, item) in [
+      (ThrownKind::SplashPotion, ItemKind::SplashPotion),
+      (ThrownKind::LingeringPotion, ItemKind::LingeringPotion),
+    ] {
+      let mut stack = r548_poison(item);
+      stack.name = Some("Bad brew".to_string());
+      let thrown = Thrown::potion(kind, stack.clone());
+      let params = Thrown::body_params(kind);
+      let (bytes, entity) = r548_record(EntityKind::Thrown(thrown), params);
+      assert_eq!(bytes[0], TAG_THROWN, "the tag of every thrown item");
+      let loaded = load(&bytes, content);
+      assert_eq!(loaded.kind, entity.kind, "{kind:?}");
+      assert_eq!(loaded.body, entity.body);
+      assert_eq!(loaded.age, 7);
+      match &loaded.kind {
+        EntityKind::Thrown(t) => assert_eq!(t.potion, Some(stack)),
+        other => panic!("a thrown potion is expected, not {other:?}"),
+      }
+    }
+  }
+
+  #[test]
+  fn r548_an_older_thrown_record_loads_as_before() {
+    // A save from before R548 holds the kind byte and nothing more for
+    // an egg: the layout of the older kinds did not change.
+    let content = Content::get();
+    let params = Thrown::body_params(ThrownKind::Egg);
+    let body = Body::new(Vec3::new(2.5, 64.0, 2.5), params);
+    let mut w = BinWriter::new();
+    w.u8(TAG_THROWN);
+    w.u32(3);
+    w.u8(1);
+    write_body(&body, &mut w);
+    let loaded = load(&w.into_bytes(), content);
+    let egg = EntityKind::Thrown(Thrown::new(ThrownKind::Egg));
+    assert_eq!(loaded.kind, egg);
+    assert_eq!(loaded.age, 3);
+  }
+
+  #[test]
+  fn r548_a_tipped_arrow_keeps_its_item_through_the_blob() {
+    let content = Content::get();
+    let tip = r548_poison(ItemKind::TippedArrow);
+    let owner = Some(EntityId::PLAYER);
+    let mut arrow =
+      Arrow::new(owner, true, true, true, false).with_tip(tip.clone());
+    arrow.stuck = Some(BlockPos::new(2, 63, 2));
+    arrow.stuck_ticks = 55;
+    let kind = EntityKind::Arrow(arrow);
+    let (bytes, entity) = r548_record(kind, Arrow::body_params());
+    assert_eq!(bytes[0], TAG_TIPPED_ARROW, "a tag of its own");
+    let loaded = load(&bytes, content);
+    assert_eq!(loaded.kind, entity.kind);
+    assert_eq!(loaded.body, entity.body);
+    match &loaded.kind {
+      EntityKind::Arrow(a) => {
+        assert_eq!(a.tip, Some(tip));
+        assert_eq!((a.stuck_ticks, a.pickup, a.critical), (55, true, true));
+      }
+      other => panic!("an arrow is expected, not {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r548_a_plain_arrow_keeps_the_old_tag_and_an_old_record_loads() {
+    let content = Content::get();
+    let plain = Arrow::new(Some(EntityId::PLAYER), true, false, true, true);
+    let kind = EntityKind::Arrow(plain);
+    let (bytes, entity) = r548_record(kind, Arrow::body_params());
+    assert_eq!(bytes[0], TAG_ARROW, "a plain arrow is written as before");
+    // The record of a save from before R548, written field by field.
+    let mut w = BinWriter::new();
+    w.u8(TAG_ARROW);
+    w.u32(7);
+    w.bool(true);
+    w.bool(false);
+    w.bool(false);
+    w.u32(0);
+    w.bool(true);
+    w.bool(true);
+    write_body(&entity.body, &mut w);
+    let old = w.into_bytes();
+    assert_eq!(bytes, old, "the layout of a plain arrow did not change");
+    let loaded = load(&old, content);
+    assert_eq!(loaded.kind, entity.kind);
+    match &loaded.kind {
+      EntityKind::Arrow(a) => assert_eq!(a.tip, None),
+      other => panic!("an arrow is expected, not {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r548_a_tipped_arrow_record_without_a_potion_is_refused() {
+    let content = Content::get();
+    let body = Body::new(Vec3::new(2.5, 64.0, 2.5), Arrow::body_params());
+    for slot in [None, Some(ItemStack::of(ItemKind::Arrow, 1, content))] {
+      let mut w = BinWriter::new();
+      w.u8(TAG_TIPPED_ARROW);
+      w.u32(7);
+      w.bool(true);
+      w.bool(false);
+      w.bool(false);
+      w.u32(0);
+      w.bool(true);
+      w.bool(false);
+      ItemStack::encode_slot(&slot, &mut w, content);
+      write_body(&body, &mut w);
+      let bytes = w.into_bytes();
+      let mut r = BinReader::new(&bytes);
+      let mut ctx = DecodeContext::new(content);
+      let got = Entity::decode(&mut r, &mut ctx, EntityId(2));
+      assert!(got.is_err(), "{slot:?} is no tipped arrow");
+    }
+  }
+
+  #[test]
+  fn r548_a_cloud_keeps_its_state_and_its_width_through_the_blob() {
+    let content = Content::get();
+    let stack = r548_poison(ItemKind::LingeringPotion);
+    let cloud = EffectCloud::of_potion(&stack, true);
+    let params = EffectCloud::body_params(cloud.radius(7));
+    let kind = EntityKind::EffectCloud(cloud);
+    let (bytes, entity) = r548_record(kind, params);
+    assert_eq!(bytes[0], TAG_CLOUD);
+    let loaded = load(&bytes, content);
+    assert_eq!(loaded.kind, entity.kind);
+    assert_eq!(loaded.body, entity.body, "the body is as wide as before");
+    assert_eq!(loaded.body.params.width, 6.0);
+    assert_eq!(loaded.age, 7);
+  }
+
+  /// A villager with every field of its state set (R574).
+  fn r574_villager(content: &Content) -> Mob {
+    let mut mob = Mob::new(MobKind::Villager, content, &mut Rng::new(5));
+    mob.breed_cooldown = 3000;
+    mob.villager = Some(Box::new(full_villager()));
+    mob
+  }
+
+  #[test]
+  fn r574_a_villager_keeps_its_state_through_the_blob() {
+    // Villager document 4.1: "All of this must survive saving and
+    // loading."
+    let content = Content::get();
+    let (bytes, entity) = record_of(r574_villager(content), content);
+    assert_eq!(bytes[0], TAG_MOB_VILLAGER);
+    let loaded = load(&bytes, content);
+    assert_eq!(loaded.kind, entity.kind);
+    assert_eq!(loaded.body, entity.body, "the body follows the block");
+    let mut child = r574_villager(content);
+    child.breed_cooldown = 0;
+    child.make_baby();
+    let (bytes, entity) = record_of(child, content);
+    let loaded = load(&bytes, content);
+    assert_eq!(loaded.kind, entity.kind);
+    assert_eq!(loaded.body.params.height, 0.98, "a child stays small");
+  }
+
+  #[test]
+  fn r574_a_villager_of_an_older_save_loads_with_the_defaults() {
+    // Builds before R574 wrote a villager with the state tag, and those
+    // before R447 with the first one, as any creature.
+    let content = Content::get();
+    let mut old = r574_villager(content);
+    for tag in [TAG_MOB, TAG_MOB_STATE] {
+      let params = Mob::body_params(content.mob(old.kind), false);
+      let body = Body::new(Vec3::new(2.5, 64.0, 2.5), params);
+      let mut w = BinWriter::new();
+      w.u8(tag);
+      w.u32(7);
+      old.encode(&mut w);
+      if tag == TAG_MOB_STATE {
+        old.encode_state(&mut w);
+      }
+      write_body(&body, &mut w);
+      let loaded = load(&w.into_bytes(), content);
+      let EntityKind::Mob(mob) = &loaded.kind else {
+        panic!("a villager loads as a creature");
+      };
+      let villager = mob.villager().expect("a villager keeps its state");
+      assert_eq!(*villager, Villager::unsettled(), "tag {tag}");
+      assert_eq!(loaded.body, body);
+    }
+    // It is written with the new tag from now on.
+    old.villager = Some(Box::new(Villager::unsettled()));
+    let (bytes, entity) = record_of(old, content);
+    assert_eq!(bytes[0], TAG_MOB_VILLAGER);
+    assert_eq!(load(&bytes, content).kind, entity.kind);
+  }
+
+  #[test]
+  fn r574_the_villager_tag_and_the_villager_belong_together() {
+    let content = Content::get();
+    let refused = |bytes: &[u8]| {
+      let mut ctx = DecodeContext::new(content);
+      let mut r = BinReader::new(bytes);
+      Entity::decode(&mut r, &mut ctx, EntityId(2)).is_err()
+    };
+    // The tag is one byte and the age four, so the slot is byte five. A
+    // retired slot holds no kind.
+    let (good, _) = record_of(r574_villager(content), content);
+    let cow = encode_index(&MobKind::SAVE_SLOTS, &Some(MobKind::Cow));
+    let retired = encode_index(&MobKind::SAVE_SLOTS, &None);
+    for slot in [cow, retired] {
+      let mut bad = good.clone();
+      bad[5] = slot;
+      assert!(refused(&bad), "slot {slot} is no villager");
+    }
+    // A villager was never written as a defender.
+    let mut bad = good;
+    bad[0] = TAG_MOB_DEFENDER;
+    assert!(refused(&bad), "a villager defends no arena");
+  }
+
+  #[test]
+  fn r576_a_zombie_villager_keeps_its_state_and_its_gear_in_the_blob() {
+    // Villager document 13.4: it keeps what the villager had.
+    let content = Content::get();
+    let kind = MobKind::ZombieVillager;
+    let mut mob = Mob::new(kind, content, &mut Rng::new(5));
+    mob.villager = Some(Box::new(full_villager()));
+    mob.persistent = true;
+    let iron = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron);
+    let helmet = ItemStack::of(iron, 1, content);
+    mob.equip(EquipmentSlot::Head, Some(helmet), content);
+    for child in [false, true] {
+      if child {
+        mob.make_baby();
+      }
+      let (bytes, entity) = record_of(mob.clone(), content);
+      assert_eq!((bytes[0], bytes[5]), (TAG_MOB_VILLAGER, 20));
+      let loaded = load(&bytes, content);
+      assert_eq!(loaded.kind, entity.kind);
+      assert_eq!(loaded.body, entity.body);
+      let height = if child { 0.98 } else { 1.95 };
+      assert_eq!(loaded.body.params.height, height);
+    }
+  }
+
+  #[test]
+  fn r576_a_golem_and_a_witch_are_saved_in_slots_19_and_21() {
+    let content = Content::get();
+    for (kind, slot) in [(MobKind::IronGolem, 19), (MobKind::Witch, 21)] {
+      let mut mob = Mob::new(kind, content, &mut Rng::new(5));
+      mob.health = 7.0;
+      let (bytes, entity) = record_of(mob, content);
+      assert_eq!((bytes[0], bytes[5]), (TAG_MOB_STATE, slot), "{kind:?}");
+      assert_eq!(load(&bytes, content).kind, entity.kind);
+    }
   }
 }

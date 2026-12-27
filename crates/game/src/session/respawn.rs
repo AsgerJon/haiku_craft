@@ -6,6 +6,7 @@
 // --------------------------------------------------------------------------
 
 use haiku_core::{Axis, BlockPos, DimensionId};
+use haiku_player::world_spawn_spot;
 
 use super::travel::block_feet;
 use super::{Session, NO_HOME_BED_MESSAGE};
@@ -42,7 +43,8 @@ impl Session {
   /// R539). The player stands beside his bed or anchor, which is not
   /// charged for it (APPROX: the design says only that he "arrives at
   /// whichever he chose"), and a fresh kit is due at the stronghold that
-  /// holds it (R535). With no point he stands at the world spawn point.
+  /// holds it (R535). With no point he stands on the safe spot nearest
+  /// the world spawn point, as after a death (Spec L4155; R572).
   ///
   /// A point that cannot be used, for a bed that is gone or an anchor
   /// with no charge, is lost and announced as at a respawn (Spec L4154),
@@ -61,7 +63,12 @@ impl Session {
     mut arrival: Arrival,
   ) -> Result<(), GameError> {
     let Some(point) = self.player.respawn else {
-      self.place_player(block_feet(arrival.target));
+      // The spawn cell itself may be built over since the world was made.
+      // APPROX: with no safe spot in the radius, for which the documents
+      // give no rule, he stands in the spawn cell all the same.
+      let feet = world_spawn_spot(&self.world)
+        .unwrap_or_else(|| block_feet(arrival.target));
+      self.place_player(feet);
       return Ok(());
     };
     assert_eq!(
@@ -77,22 +84,24 @@ impl Session {
     }
     if let Some(feet) = self.player.respawn_spot(&self.world) {
       self.place_player(feet);
-      self.player.body.yaw = point.angle;
-      self.player.body.prev_yaw = point.angle;
+      self.face(point.angle);
       self.renew_kits_at_bed(point.pos);
       return Ok(());
     }
     self.player.respawn = None;
     self.chat.push(NO_HOME_BED_MESSAGE.to_owned());
-    if self.dimension != DimensionId::Overworld {
-      self.switch_dimension(DimensionId::Overworld)?;
-    }
+    // R572: the trip goes on, and it is set before the dimension changes,
+    // so that `save_all` does not write the player at this focus. The
+    // files keep him in the exit portal of the End.
     self.arrival = Some(Arrival {
       target: self.world.spawn,
       axis: Axis::X,
       candidates: Vec::new(),
       landing: Landing::Spawn,
     });
+    if self.dimension != DimensionId::Overworld {
+      self.switch_dimension(DimensionId::Overworld)?;
+    }
     self.wait_at_focus();
     Ok(())
   }
@@ -522,14 +531,12 @@ mod tests {
     leave_the_end(s, "to the bed");
     assert_eq!(s.dimension, DimensionId::Overworld);
     assert!(beside(s, head), "{:?}", s.player.body.pos);
-    // With no respawn point he arrives at the world spawn.
+    // With no respawn point he arrives at the world spawn, on the safe
+    // spot of a respawn since R572 and not in the spawn cell itself.
     s.player.respawn = None;
     leave_the_end(s, "to the spawn");
     assert_eq!(s.dimension, DimensionId::Overworld);
-    let spawn = s.world.spawn;
-    let f = s.player.body.pos;
-    assert!((f.x - 0.5).abs() < 0.01 && (f.z - 0.5).abs() < 0.01);
-    assert!((f.y - f64::from(spawn.y)).abs() < 1.0, "{f:?}");
+    assert!(at_the_world_spawn(s), "{:?}", s.player.body.pos);
     // With an anchor he arrives at the anchor, which pays nothing, and
     // the kits of the sanctuary are due again.
     s.player.respawn = Some(RespawnPoint::anchor(a, 0.0));
@@ -546,7 +553,74 @@ mod tests {
     assert_eq!(s.dimension, DimensionId::Overworld);
     assert_eq!(s.player.respawn, None);
     assert!(lines.iter().any(|l| l == NO_HOME_BED_MESSAGE), "{lines:?}");
+    assert!(at_the_world_spawn(s), "{:?}", s.player.body.pos);
+  }
+
+  /// Whether the player stands on the safe spot nearest the world spawn
+  /// (R572). The tick that lands him may move him a little.
+  fn at_the_world_spawn(s: &Session) -> bool {
+    let spot = world_spawn_spot(&s.world).expect("a safe spot is near");
     let f = s.player.body.pos;
-    assert!((f.x - 0.5).abs() < 0.01 && (f.z - 0.5).abs() < 0.01);
+    (f.x - spot.x).abs() < 0.3
+      && (f.y - spot.y).abs() < 1.0
+      && (f.z - spot.z).abs() < 0.3
+  }
+
+  /// A trip out of the End to `target`, whose chunks are `Full`.
+  fn out_of_the_end(target: BlockPos) -> Arrival {
+    Arrival {
+      target,
+      axis: Axis::X,
+      candidates: Vec::new(),
+      landing: Landing::Spawn,
+    }
+  }
+
+  #[test]
+  fn r572_the_end_exit_lands_on_top_of_a_spawn_cell_built_over() {
+    let mut session = open(&scratch("r572_built_over"));
+    let s = &mut session;
+    let start = s.player.body.pos;
+    wait_ring(s, start);
+    // The world spawn is moved to a cell that is free, then built over.
+    let free = world_spawn_spot(&s.world).expect("a safe spot is near");
+    let cell = BlockPos::containing(free);
+    s.world.spawn = cell;
+    let c = Content::get();
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    for up in 0..2 {
+      s.world
+        .set_block(cell.add(0, up, 0), stone, SetBlockFlags::RAW)
+        .expect("the chunk is loaded");
+    }
+    assert_eq!(s.player.respawn, None, "he has no bed");
+    s.land_at_exit(out_of_the_end(cell)).expect("he lands");
+    assert!(s.arrival.is_none(), "the trip is over");
+    let on_top = block_feet(cell.add(0, 2, 0));
+    assert_eq!(s.player.body.pos, on_top, "on his own stones, not in them");
+    // A death with no bed turns him the way the world spawn looks.
+    s.world.spawn_angle = 90.0;
+    kill(s);
+    wake(s);
+    let look = Some((90.0, Some(0.0)));
+    assert_eq!(s.take_facing(), look, "the game takes the look");
+  }
+
+  #[test]
+  fn r572_the_game_takes_the_yaw_of_an_anchor() {
+    let mut roof = onto_the_roof(open(&scratch("r572_yaw")));
+    let a = roof.anchors[0];
+    let s = &mut roof.session;
+    s.player.respawn = Some(RespawnPoint::anchor(a, 45.0));
+    s.land_at_exit(out_of_the_end(a)).expect("he lands");
+    assert!(beside(s, a), "{:?}", s.player.body.pos);
+    assert_eq!(s.player.body.yaw, 45.0);
+    assert_eq!(s.take_facing(), Some((45.0, None)), "out of the End");
+    s.player.respawn = Some(RespawnPoint::anchor(a, -30.0));
+    kill(s);
+    wake(s);
+    assert!(beside(s, a), "{:?}", s.player.body.pos);
+    let look = Some((-30.0, Some(0.0)));
+    assert_eq!(s.take_facing(), look, "after a death");
   }
 }

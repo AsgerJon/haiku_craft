@@ -280,6 +280,45 @@ fn choose(
   chosen
 }
 
+/// The enchantments a table of power `power` gives `target`, whose
+/// enchantability is `rating` (Spec 7.9.3): the modifier, then the picks,
+/// drawn from `rng` in that order.
+///
+/// # Panics
+///
+/// When `power` is 0, or no enchantment has a level at the modified power.
+fn roll_enchants(
+  target: ItemKind,
+  rating: u8,
+  power: u32,
+  rng: &mut Rng,
+) -> Vec<(Enchantment, u8)> {
+  let level = modified_level(power, rating, rng);
+  let pool = candidates(target, level);
+  assert!(
+    !pool.is_empty(),
+    "an enchantable item has a candidate at level {level}"
+  );
+  choose(rng, pool, level)
+}
+
+/// The enchantments of `item` as an enchanting table of power `power`
+/// would give them, without treasure enchantments (villager document,
+/// 10.2, symbol E; R573). The list is never empty.
+///
+/// # Panics
+///
+/// When `item` has no enchantability or `power` is 0.
+pub fn enchant_at(
+  item: ItemKind,
+  power: u32,
+  rng: &mut Rng,
+) -> Vec<(Enchantment, u8)> {
+  let rating = enchantability(item)
+    .unwrap_or_else(|| panic!("{item:?} has no enchantability"));
+  roll_enchants(item, rating, power, rng)
+}
+
 /// The offer in one slot, from the per-player enchantment seed (Spec
 /// 7.9.2 and 7.9.3).
 ///
@@ -314,18 +353,12 @@ pub fn plan_offer(
   let r1 = R1_LOW + rng.below(R1_HIGH - R1_LOW + 1);
   let r2 = rng.below(u32::from(b) + 1);
   let offered = offer_levels(b, r1, r2)[usize::from(slot) - 1]?;
-  let level = modified_level(offered, rating, &mut rng);
   let target = if item == ItemKind::Book {
     ItemKind::EnchantedBook
   } else {
     item
   };
-  let pool = candidates(target, level);
-  assert!(
-    !pool.is_empty(),
-    "an enchantable item has a candidate at level {level}"
-  );
-  let mut result = choose(&mut rng, pool, level);
+  let mut result = roll_enchants(target, rating, offered, &mut rng);
   if item == ItemKind::Book && result.len() > 1 {
     let count = u32::try_from(result.len()).expect("a pool is short");
     let keep = usize::try_from(rng.below(count)).expect("an index fits");
@@ -619,6 +652,33 @@ mod tests {
     for plan in all_plans(200) {
       for (e, _) in plan.enchantments() {
         assert!(!e.is_treasure(), "{e:?} is treasure in a plan");
+      }
+    }
+  }
+
+  #[test]
+  fn r573_gear_enchanted_at_a_power_has_table_enchantments_only() {
+    // Villager document 10.2, symbol E: powers 5 to 19 on every kind of
+    // gear that the trade tables enchant.
+    let gear = [
+      ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Diamond),
+      ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Diamond),
+      ItemKind::Tool(ToolKind::Axe, ToolMaterial::Iron),
+      ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Diamond),
+      ItemKind::Tool(ToolKind::Sword, ToolMaterial::Diamond),
+      ItemKind::Bow,
+    ];
+    let mut rng = Rng::new(573);
+    for item in gear {
+      for power in 5..=19 {
+        for _ in 0..40 {
+          let held = enchant_at(item, power, &mut rng);
+          assert!(!held.is_empty(), "{item:?} at {power}");
+          for (e, level) in held {
+            assert!(!e.is_treasure() && e.applies_to(item), "{e:?}");
+            assert!((1..=e.max_level()).contains(&level), "{e:?} {level}");
+          }
+        }
       }
     }
   }

@@ -16,6 +16,8 @@
 //!   at a falling one (L2162). The rule is in `door.rs`.
 //! - Trapdoors (R373): a wooden or iron trapdoor follows the same edge rule
 //!   (L2162). The rule is in `trapdoor.rs`.
+//! - Bell (R576): a rising signal rings it once (L2173). The rule is in
+//!   `bell.rs`.
 //! - TNT: primes at once when powered (L2168, 5.6.4), through the same
 //!   `WorldEvent::TntPrimed` that fire uses. With the TNT-explodes rule off,
 //!   nothing happens (L1838).
@@ -29,6 +31,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use crate::bell;
 use crate::door;
 use crate::redstone::{self, MAX_POWER};
 use crate::trapdoor;
@@ -104,6 +107,8 @@ pub(crate) fn update(w: &mut World, pos: BlockPos, s: BlockStateId) {
     | BlockKind::WaxedCopperTrapdoor(_) => {
       trapdoor::power_update(w, pos, s);
     }
+    // R576: a bell rings at a rising signal (L2173).
+    BlockKind::Bell => bell::power_update(w, pos, s),
     _ => {}
   }
 }

@@ -1,4 +1,5 @@
-//! Spec 10.9.2 (L4907-L4953): expected rows 23 (16 and the 7 of R547).
+//! Spec 10.9.2 (L4907-L4953): expected rows 24 (16, the 7 of R547 and the
+//! 1 of R575).
 //!
 //! One `StatusEffectDef` per `StatusEffect`; colours are ours (R21).
 //!
@@ -196,6 +197,15 @@ pub(crate) const STATUS_EFFECTS: &[StatusEffectDef] = &[
     category: EffectCategory::Neutral,
     color: Rgb::from_hex(0x8C9B8C),
     display_name: "Infested",
+  },
+  // [R575] Hero of the Village (villager document, 9.4 and 10.3):
+  // beneficial, since villagers sell cheaper and give things. APPROX
+  // colour, own palette.
+  StatusEffectDef {
+    effect: StatusEffect::HeroOfTheVillage,
+    category: EffectCategory::Beneficial,
+    color: Rgb::from_hex(0x3FB04A),
+    display_name: "Hero of the Village",
   },
 ];
 

@@ -7,6 +7,7 @@
 
 use haiku_core::{Rgb, Vec3};
 
+use crate::potion_look::tint_texel;
 use crate::skin::Skin;
 use crate::skin_key::SkinKey;
 
@@ -27,8 +28,9 @@ pub(crate) const FACE_TRIANGLES: u32 = 2;
 /// The face is recorded once. The GPU path draws it as two textured
 /// triangles, and the CPU path fills one flat quad per solid texel, which
 /// is the picture the game drew before the faces existed (R173). Each
-/// solid texel shows its colour with `overlay` blended in and then scaled
-/// by `light`. Texels with a hole alpha show nothing.
+/// solid texel shows its colour multiplied by `tint`, with `overlay`
+/// blended in and then scaled by `light`. Texels with a hole alpha show
+/// nothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SkinFace {
   /// The corners in world space: top left, top right, bottom right, and
@@ -39,10 +41,15 @@ pub(crate) struct SkinFace {
   pub(crate) rect: (u32, u32, u32, u32),
   /// The picture the texels come from.
   pub(crate) key: SkinKey,
-  /// The brightness of the face, from its normal (R176).
+  /// The brightness of the face, from its normal (R176) and from the light
+  /// of its place (R572).
   pub(crate) light: f32,
   /// The colour blended over every texel and its opacity, or None.
   pub(crate) overlay: Option<(Rgb, f32)>,
+  /// The colour every texel is multiplied by before the overlay is
+  /// blended in, or None: the dye of leather and of wings, and the
+  /// material of a trim (R565, R566).
+  pub(crate) tint: Option<Rgb>,
 }
 
 // --------------------------------------------------------------------------
@@ -56,7 +63,11 @@ impl SkinFace {
     if !Skin::is_solid(argb) {
       return None;
     }
-    let base = Rgb::from_hex(argb & 0xFF_FF_FF);
+    let shown = match self.tint {
+      Some(color) => tint_texel(argb, color),
+      None => argb,
+    };
+    let base = Rgb::from_hex(shown & 0xFF_FF_FF);
     let tinted = match self.overlay {
       Some((rgb, alpha)) => base.lerp(rgb, alpha),
       None => base,
@@ -110,6 +121,7 @@ mod tests {
       key: SkinKey::Player,
       light,
       overlay,
+      tint: None,
     }
   }
 
@@ -131,6 +143,31 @@ mod tests {
     let colour = face(Some((red, 0.5)), 0.5).texel_colour(0xFF_20_90_F0);
     let expected = Rgb::from_hex(0x20_90_F0).lerp(red, 0.5).scale(0.5);
     assert_eq!(colour, Some(expected));
+  }
+
+  #[test]
+  fn r565_the_tint_multiplies_the_texel() {
+    let dyed = SkinFace {
+      tint: Some(Rgb::from_hex(0xA0_65_40)),
+      ..face(None, 1.0)
+    };
+    // A white texel shows the tint itself, a grey one a darker shade.
+    let white = dyed.texel_colour(0xFF_FF_FF_FF);
+    assert_eq!(white, Some(Rgb::from_hex(0xA0_65_40)));
+    let grey = dyed.texel_colour(0xFF_80_80_80);
+    assert_eq!(grey, Some(Rgb::from_hex(0x50_33_20)));
+    assert_eq!(dyed.texel_colour(0x00_FF_FF_FF), None, "a hole");
+  }
+
+  #[test]
+  fn r565_the_tint_comes_before_the_overlay_and_the_light() {
+    let (blue, red) = (Rgb::from_hex(0x00_00_FF), Rgb::from_hex(0xFF_00_00));
+    let dyed = SkinFace {
+      tint: Some(blue),
+      ..face(Some((red, 0.5)), 0.5)
+    };
+    let colour = dyed.texel_colour(0xFF_FF_FF_FF);
+    assert_eq!(colour, Some(blue.lerp(red, 0.5).scale(0.5)));
   }
 
   #[test]

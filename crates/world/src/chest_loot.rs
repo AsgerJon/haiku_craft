@@ -17,7 +17,7 @@
 ///
 /// Generation cannot roll loot, since the loot tables live above the
 /// generator. It records the name here, and the session fills the chest
-/// once the chunk finishes.
+/// once the chunk is decorated (R572).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChestLoot {
   /// The igloo chest: 2 to 8 picks and one Golden Apple (Spec 3.14.4,
@@ -158,6 +158,10 @@ pub enum ChestLoot {
   /// A Woodland Mansion chest: three pools of picks [L1407] (R358). The
   /// discs, Lead, Enchanted Book and Vex Armor Trim are gaps.
   WoodlandMansion,
+  /// The chest in the hold of an End ship: the picks of an End City
+  /// chest and one Elytra [L1410] (R567). The spec keeps the Elytra in
+  /// an item frame, which is a gap, so the chest holds it.
+  EndShip,
 }
 
 // --------------------------------------------------------------------------

@@ -39,7 +39,7 @@ const NOT_SAFE_TEXT: &str =
 ///
 /// The variants follow the order in which the 9.8.2 checks run. The
 /// first check, that the player is already asleep or dead, has no
-/// variant: the caller makes it before the bed checks.
+/// variant: the tick of such a player uses no bed (R572).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SleepRefusal {
   /// The bed rule forbids sleep at this time (L4110).

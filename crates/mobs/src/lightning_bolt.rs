@@ -6,9 +6,12 @@
 //! `in_damage_range`, `DAMAGE`, and `FIRE_TICKS`.
 //! `tick` places fire on the strike cell and counts the life down.
 //!
-//! Absent: the tracking range (no network in v1), the Villager and Pig
-//! conversions (their targets are out of the v1 roster, R96), and the
-//! strike rule's 8 point figure (Spec 10.1.2 leaves it unverified). The
+//! A struck villager becomes a witch (villager document, 13.6; R576:
+//! `EntityStore::turn`).
+//!
+//! Absent: the tracking range (no network in v1), the Pig conversion (its
+//! target is out of the v1 roster, R96), and the strike rule's 8 point
+//! figure (Spec 10.1.2 leaves it unverified). The
 //! 15 block detection radius (L264) has no v1 user, so it is absent too.
 //! A creeper is charged by a strike within `CHARGE_RANGE` (Spec 7.5), which
 //! is wider than the damage radius here, so it need not be struck.
@@ -129,12 +132,18 @@ fn within(centre: Vec3, target: &Aabb, radius: f64) -> bool {
 
 /// Sets fire on the strike cell when it is air and the fire survives.
 ///
+/// The cell above the top layer reads as air but takes no block (L70), so
+/// a bolt on a block at the build limit sets no fire (R572).
+///
 /// # Panics
 ///
 /// When the strike cell is in an unloaded chunk, which the store never
 /// strikes.
 fn ignite(body: &Body, w: &mut World) {
   let cell = BlockPos::containing(body.pos);
+  if !w.dimension.heights.contains_y(cell.y) {
+    return;
+  }
   let is_air = w.block(cell) == Some(BlockStateId::AIR);
   if !is_air {
     return;
@@ -153,9 +162,13 @@ fn ignite(body: &Body, w: &mut World) {
 
 #[cfg(test)]
 mod tests {
-  use haiku_core::{Aabb, Vec3};
+  use haiku_content::{BlockKind, RockKind};
+  use haiku_core::{Aabb, BlockPos, Vec3};
+  use haiku_player::Body;
+  use haiku_world::SetBlockFlags;
 
   use super::LightningBolt;
+  use crate::natural_spawner::tests::sealed_world;
 
   fn unit_box_at(x: f64) -> Aabb {
     Aabb::new(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0))
@@ -166,5 +179,31 @@ mod tests {
     let centre = Vec3::new(0.5, 0.5, 0.5);
     assert!(LightningBolt::in_damage_range(centre, &unit_box_at(3.0)));
     assert!(!LightningBolt::in_damage_range(centre, &unit_box_at(4.0)));
+  }
+
+  /// The kind of the cell at (8, `y`, 8) after a bolt struck there, on a
+  /// stone block directly below it (R572).
+  fn struck_cell(y: i32) -> BlockKind {
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let mut world = sealed_world(stone);
+    let state = world.content().blocks.default_state(stone);
+    world
+      .set_block(BlockPos::new(8, y - 1, 8), state, SetBlockFlags::DEFAULT)
+      .expect("the block below is in the height range");
+    let feet = Vec3::new(8.5, f64::from(y), 8.5);
+    let body = Body::new(feet, LightningBolt::body_params());
+    let mut bolt = LightningBolt::new();
+    assert!(!bolt.tick(&body, &mut world), "a bolt lasts two ticks");
+    assert!(bolt.tick(&body, &mut world), "it is gone after them");
+    let cell = world.block(BlockPos::new(8, y, 8)).expect("loaded");
+    world.content().blocks.kind_of(cell)
+  }
+
+  #[test]
+  fn r572_a_bolt_above_the_top_layer_sets_no_fire_and_does_not_panic() {
+    // Layer 319 is the highest of the Overworld, so a block there has its
+    // top face at y 320, where the strike lands and no block can be.
+    assert_eq!(struck_cell(319), BlockKind::Fire, "the last layer burns");
+    assert_eq!(struck_cell(320), BlockKind::Air, "nothing above it");
   }
 }

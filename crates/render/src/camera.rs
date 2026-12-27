@@ -7,7 +7,7 @@
 use std::f64::consts::TAU;
 
 use haiku_content::ItemUse;
-use haiku_core::{Vec3, CHUNK_WIDTH};
+use haiku_core::{BlockPos, Vec3, CHUNK_WIDTH};
 use haiku_player::{Perspective, Player, FULL_DRAW_TICKS};
 use haiku_world::FluidMode;
 
@@ -264,6 +264,11 @@ fn bob_offset(walked: f64, velocity: Vec3, on_ground: bool) -> f64 {
 ///
 /// The camera stops short of the first block the raycast hits, by the
 /// near clipping distance, so that block's face is not clipped.
+///
+/// The ray ends without a hit at a chunk that is not loaded, and a frame
+/// reads the biome at its camera. So the camera stays at the player's eye,
+/// whose chunk is loaded, until the chunk it would stand in has come
+/// (APPROX, R572: the spec names no such case).
 fn third_person_eye(
   scene: &Scene<'_>,
   eye: Vec3,
@@ -278,7 +283,11 @@ fn third_person_eye(
     }
     None => THIRD_PERSON_DISTANCE,
   };
-  eye + look * (sign * distance)
+  let at = eye + look * (sign * distance);
+  if scene.world.biome(BlockPos::containing(at)).is_none() {
+    return eye;
+  }
+  at
 }
 
 /// The far clipping distance for a render distance in chunks.
@@ -296,8 +305,11 @@ fn far_plane(render_distance: u32) -> f32 {
 mod tests {
   use super::*;
   use haiku_content::{Content, ItemKind};
-  use haiku_items::Hand;
+  use haiku_core::{ChunkPos, DimensionHeights, Rng};
+  use haiku_items::{BlockEntities, Hand};
+  use haiku_mobs::EntityStore;
   use haiku_player::{GameMode, ItemUseState};
+  use haiku_world::{Chunk, World};
 
   #[test]
   fn spec_12_12_default_fov_is_70_without_effects() {
@@ -424,5 +436,45 @@ mod tests {
   fn far_plane_spans_the_loaded_square_diagonal() {
     // Twelve chunks of render distance: 2 * 13 * 16 blocks.
     assert_eq!(far_plane(12), 416.0);
+  }
+
+  #[test]
+  fn r572_the_back_camera_stays_out_of_a_chunk_that_is_not_loaded() {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let open =
+      |z| Chunk::new(ChunkPos::new(0, z), DimensionHeights::OVERWORLD);
+    world.insert_chunk(open(0));
+    // The player stands half a block from the north edge of the one
+    // loaded chunk and looks along +Z, so the back camera is over it.
+    let feet = Vec3::new(8.5, 71.0, 0.5);
+    let mut player = Player::new(feet, GameMode::Survival, content);
+    player.perspective = Perspective::ThirdPersonBack;
+    let entities = EntityStore::new(content);
+    let block_entities = BlockEntities::new();
+    let settings = RenderSettings::default();
+    let eye_in = |world: &World| {
+      let scene = Scene {
+        world,
+        player: &player,
+        entities: &entities,
+        block_entities: &block_entities,
+        partial_tick: 0.0,
+        target: None,
+        show_hitboxes: false,
+        show_chunk_borders: false,
+        hide_hand: false,
+        seconds: 0.0,
+        portal: 0.0,
+      };
+      Camera::of(&scene, &settings).eye
+    };
+    let eye = eye_in(&world);
+    assert!(world.biome(BlockPos::containing(eye)).is_some(), "{eye:?}");
+    assert_eq!(eye, player.eye_pos());
+    // Once the chunk has come, the camera takes its full distance.
+    world.insert_chunk(open(-1));
+    let eye = eye_in(&world);
+    assert!((eye.z - (0.5 - THIRD_PERSON_DISTANCE)).abs() < 1e-9);
   }
 }

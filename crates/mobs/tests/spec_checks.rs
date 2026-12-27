@@ -61,11 +61,12 @@ const PASSIVE_NAMES: &[&str] = &[
 /// the Villager of the 8.3 row (R430), the Wolf, Cat, and Horse of the
 /// 8.3.1 table (R433), the Rabbit of the same table (R440), the Fox of
 /// the same table (R441), the Armadillo of the same table (R442), the
-/// Llama of the same table (R444), and the Camel of the same table
-/// (R445). The DEFER rows stay absent (R76, R79).
+/// Llama of the same table (R444), the Camel of the same table (R445), and
+/// the Iron Golem of the same table (R576). The DEFER rows stay absent
+/// (R76, R79).
 const PASSIVE_MUST: &[&str] = &[
   "pig", "cow", "sheep", "chicken", "villager", "wolf", "cat", "horse",
-  "rabbit", "fox", "armadillo", "llama", "camel",
+  "rabbit", "fox", "armadillo", "llama", "camel", "iron_golem",
 ];
 
 /// Hostile Overworld creature names from spec 8.3.3, snake_case. Only the
@@ -102,11 +103,18 @@ const HOSTILE_NAMES: &[&str] = &[
 /// The hostile creatures v1 holds: the MUST row of 8.3.3 (coverage.md),
 /// less the Spider, which the owner had removed (Cleanroom spec four
 /// hostile creatures, section 1), and the Wither Skeleton of the same
-/// spec (section 8), and the Vex of R540 (game description 8.3.3). The
-/// SHOULD rows (slime, cave spider) and the DEFER rows stay absent (R76,
-/// R79).
-const HOSTILE_MUST: &[&str] =
-  &["zombie", "skeleton", "creeper", "wither_skeleton", "vex"];
+/// spec (section 8), the Vex of R540 (game description 8.3.3), and the
+/// Zombie Villager and the Witch of R576. The SHOULD rows (slime, cave
+/// spider) and the DEFER rows stay absent (R76, R79).
+const HOSTILE_MUST: &[&str] = &[
+  "zombie",
+  "skeleton",
+  "creeper",
+  "wither_skeleton",
+  "vex",
+  "zombie_villager",
+  "witch",
+];
 
 // --------------------------------------------------------------------------
 // Types

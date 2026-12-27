@@ -5,6 +5,7 @@
 // --------------------------------------------------------------------------
 
 use crate::{GameRuleError, GameRuleKey, GameRuleValue};
+use haiku_content::TradeSwitches;
 use haiku_core::{BinReader, BinWriter, Codec, CodecError};
 
 // --------------------------------------------------------------------------
@@ -28,6 +29,16 @@ const DEFAULT_FIRE_SPREAD_RADIUS: i32 = 128;
 
 /// Entity cramming threshold (Spec 5.1 (L1844), (L4226)).
 const DEFAULT_MAX_ENTITY_CRAMMING: i32 = 24;
+
+/// The rules that the `Codec` of `GameRules` holds, the first of
+/// `GameRuleKey::ALL`. They are saved by position with no count, and other
+/// fields follow them in the level record, so this number never changes.
+/// Every later rule goes through `GameRules::encode_added` (R573).
+const SAVED_BY_POSITION: usize = 28;
+
+/// Field name for a count of added rules above those of this build, which
+/// only a later build writes (R573).
+const ADDED_COUNT_FIELD: &str = "count of added game rules";
 
 // --------------------------------------------------------------------------
 // Types
@@ -93,6 +104,15 @@ pub struct GameRules {
   pub spectators_generate_chunks: bool,
   /// Crowded entities before crush damage, 0 disables (24).
   pub max_entity_cramming: i32,
+  /// Librarians, armorers and five kinds of chest follow the trade
+  /// rebalance (on; villager document, section 2; R573).
+  pub trade_rebalance: bool,
+  /// The special book of a Master librarian has the lower level (off).
+  /// Only read while the rebalance is on.
+  pub reduced_master_books: bool,
+  /// Villagers move and react by section 16 of the villager document (on).
+  /// Nothing reads it yet: the movement is a later stage.
+  pub smarter_villagers: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -131,6 +151,18 @@ impl GameRules {
       death_messages: true,
       spectators_generate_chunks: true,
       max_entity_cramming: DEFAULT_MAX_ENTITY_CRAMMING,
+      trade_rebalance: true,
+      reduced_master_books: false,
+      smarter_villagers: true,
+    }
+  }
+
+  /// The two switches that the drawing of trades reads (villager document,
+  /// section 2; R573).
+  pub fn trade_switches(&self) -> TradeSwitches {
+    TradeSwitches {
+      rebalance: self.trade_rebalance,
+      reduced_master_books: self.reduced_master_books,
     }
   }
 
@@ -172,6 +204,9 @@ impl GameRules {
         Bool(self.spectators_generate_chunks)
       }
       GameRuleKey::MaxEntityCramming => Int(self.max_entity_cramming),
+      GameRuleKey::TradeRebalance => Bool(self.trade_rebalance),
+      GameRuleKey::ReducedMasterBooks => Bool(self.reduced_master_books),
+      GameRuleKey::SmarterVillagers => Bool(self.smarter_villagers),
     }
   }
 
@@ -250,6 +285,9 @@ impl GameRules {
       GameRuleKey::SpectatorsGenerateChunks => {
         &mut self.spectators_generate_chunks
       }
+      GameRuleKey::TradeRebalance => &mut self.trade_rebalance,
+      GameRuleKey::ReducedMasterBooks => &mut self.reduced_master_books,
+      GameRuleKey::SmarterVillagers => &mut self.smarter_villagers,
       _ => panic!("game rule {} is not an on/off rule", k.name()),
     }
   }
@@ -272,6 +310,88 @@ impl GameRules {
       _ => panic!("game rule {} is not a whole-number rule", k.name()),
     }
   }
+
+  /// Writes the rules that the `Codec` does not hold: their count, then
+  /// each value in `GameRuleKey::ALL` order (R573). The level record keeps
+  /// them behind a tag of their own.
+  ///
+  /// # Panics
+  ///
+  /// When more than 255 rules have been added.
+  pub fn encode_added(&self, w: &mut BinWriter) {
+    let all = GameRuleKey::ALL;
+    let added = &all[SAVED_BY_POSITION..];
+    w.u8(u8::try_from(added.len()).expect("fewer than 256 added rules"));
+    for &k in added {
+      self.write_rule(k, w);
+    }
+  }
+
+  /// Reads the rules that `encode_added` wrote, onto these rules (R573).
+  /// A save with fewer of them than this build has leaves the others as
+  /// they are, which is their default after `decode`.
+  ///
+  /// # Errors
+  ///
+  /// Any reader error; `InvalidValue` for a value the rule refuses, or for
+  /// a count above the added rules of this build, since the values of
+  /// rules it does not know cannot be told apart.
+  pub fn decode_added(
+    &mut self,
+    r: &mut BinReader<'_>,
+  ) -> Result<(), CodecError> {
+    let count = r.u8()?;
+    let all = GameRuleKey::ALL;
+    let added = &all[SAVED_BY_POSITION..];
+    if usize::from(count) > added.len() {
+      return Err(CodecError::InvalidValue {
+        what: ADDED_COUNT_FIELD,
+        value: u64::from(count),
+      });
+    }
+    for &k in &added[..usize::from(count)] {
+      self.read_rule(k, r)?;
+    }
+    Ok(())
+  }
+
+  /// Writes the value of rule `k`: a bool byte or an `i32`.
+  fn write_rule(&self, k: GameRuleKey, w: &mut BinWriter) {
+    match self.get(k) {
+      GameRuleValue::Bool(b) => w.bool(b),
+      GameRuleValue::Int(i) => w.i32(i),
+    }
+  }
+
+  /// Reads the value of rule `k` that `write_rule` wrote, and sets it.
+  ///
+  /// # Errors
+  ///
+  /// Any reader error; `InvalidValue` for a number outside the bounds of
+  /// the rule.
+  fn read_rule(
+    &mut self,
+    k: GameRuleKey,
+    r: &mut BinReader<'_>,
+  ) -> Result<(), CodecError> {
+    let v = match k.bounds() {
+      None => GameRuleValue::Bool(r.bool()?),
+      Some(_) => GameRuleValue::Int(r.i32()?),
+    };
+    if let Err(e) = self.set(k, v) {
+      let value = match e {
+        GameRuleError::OutOfRange { value, .. } => value,
+        GameRuleError::WrongType { .. } => {
+          unreachable!("the decoded kind follows the key's bounds")
+        }
+      };
+      return Err(CodecError::InvalidValue {
+        what: k.name(),
+        value: u64::from(value as u32),
+      });
+    }
+    Ok(())
+  }
 }
 
 impl Default for GameRules {
@@ -280,36 +400,20 @@ impl Default for GameRules {
   }
 }
 
-/// Every rule in `GameRuleKey::ALL` order: a bool byte or an `i32`.
+/// The first `SAVED_BY_POSITION` rules in `GameRuleKey::ALL` order: a bool
+/// byte or an `i32`. The rules added since then are not in this form. They
+/// decode to their defaults here, and `decode_added` reads them (R573).
 impl Codec for GameRules {
   fn encode(&self, w: &mut BinWriter) {
-    for k in GameRuleKey::ALL {
-      match self.get(k) {
-        GameRuleValue::Bool(b) => w.bool(b),
-        GameRuleValue::Int(i) => w.i32(i),
-      }
+    for &k in &GameRuleKey::ALL[..SAVED_BY_POSITION] {
+      self.write_rule(k, w);
     }
   }
 
   fn decode(r: &mut BinReader<'_>) -> Result<GameRules, CodecError> {
     let mut rules = GameRules::new();
-    for k in GameRuleKey::ALL {
-      let v = match k.bounds() {
-        None => GameRuleValue::Bool(r.bool()?),
-        Some(_) => GameRuleValue::Int(r.i32()?),
-      };
-      if let Err(e) = rules.set(k, v) {
-        let value = match e {
-          GameRuleError::OutOfRange { value, .. } => value,
-          GameRuleError::WrongType { .. } => {
-            unreachable!("the decoded kind follows the key's bounds")
-          }
-        };
-        return Err(CodecError::InvalidValue {
-          what: k.name(),
-          value: u64::from(value as u32),
-        });
-      }
+    for &k in &GameRuleKey::ALL[..SAVED_BY_POSITION] {
+      rules.read_rule(k, r)?;
     }
     Ok(rules)
   }
@@ -431,6 +535,82 @@ mod tests {
         value: 9
       })
     ));
+  }
+
+  #[test]
+  fn r573_the_three_villager_switches_have_the_defaults_of_section_2() {
+    let rules = GameRules::new();
+    assert!(rules.trade_rebalance);
+    assert!(!rules.reduced_master_books);
+    assert!(rules.smarter_villagers);
+    assert_eq!(rules.trade_switches(), TradeSwitches::default());
+    let all = GameRuleKey::ALL;
+    assert_eq!(
+      all[SAVED_BY_POSITION..],
+      [
+        GameRuleKey::TradeRebalance,
+        GameRuleKey::ReducedMasterBooks,
+        GameRuleKey::SmarterVillagers,
+      ]
+    );
+  }
+
+  #[test]
+  fn r573_the_positional_form_keeps_its_length_and_its_first_rules() {
+    // 22 on/off rules and 6 numbers, as before R573: the fields that
+    // follow the rules in an older level record stay where they were.
+    let mut rules = GameRules::new();
+    rules.trade_rebalance = false;
+    let mut w = BinWriter::new();
+    rules.encode(&mut w);
+    let bytes = w.into_bytes();
+    assert_eq!(bytes.len(), 22 + 6 * 4);
+    let mut r = BinReader::new(&bytes);
+    let back = GameRules::decode(&mut r).expect("decodes");
+    assert_eq!(r.finish(), Ok(()));
+    assert!(back.trade_rebalance, "an added rule is not in this form");
+  }
+
+  #[test]
+  fn r573_added_rules_round_trip_behind_their_count() {
+    let mut rules = GameRules::new();
+    rules.trade_rebalance = false;
+    rules.reduced_master_books = true;
+    rules.smarter_villagers = false;
+    let mut w = BinWriter::new();
+    rules.encode_added(&mut w);
+    let bytes = w.into_bytes();
+    assert_eq!(bytes, [3, 0, 1, 0]);
+    let mut back = GameRules::new();
+    let mut r = BinReader::new(&bytes);
+    assert_eq!(back.decode_added(&mut r), Ok(()));
+    assert_eq!(r.finish(), Ok(()));
+    assert_eq!(back, rules);
+  }
+
+  #[test]
+  fn r573_a_save_with_fewer_added_rules_leaves_the_rest_at_defaults() {
+    // One rule written, the rebalance, which is off.
+    let mut rules = GameRules::new();
+    let mut r = BinReader::new(&[1, 0]);
+    assert_eq!(rules.decode_added(&mut r), Ok(()));
+    assert_eq!(r.finish(), Ok(()));
+    assert!(!rules.trade_rebalance);
+    assert!(!rules.reduced_master_books, "its default");
+    assert!(rules.smarter_villagers, "its default");
+  }
+
+  #[test]
+  fn r573_a_save_with_more_added_rules_than_known_is_refused() {
+    let mut rules = GameRules::new();
+    let mut r = BinReader::new(&[4, 1, 1, 1, 1]);
+    assert_eq!(
+      rules.decode_added(&mut r),
+      Err(CodecError::InvalidValue {
+        what: ADDED_COUNT_FIELD,
+        value: 4,
+      })
+    );
   }
 
   #[test]

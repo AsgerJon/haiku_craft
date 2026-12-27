@@ -8,6 +8,8 @@ use haiku_content::{
   BlockKind, Content, FoodKind, Ingredient, ItemId, ItemKind, Recipe,
   ShapedRecipe, ShapelessRecipe, SmallFlower, StatusEffect,
 };
+use haiku_content::{mix_dye_colors, DyeRecipe};
+use haiku_core::Rgb;
 
 use crate::{CraftMatch, ItemStack};
 
@@ -200,6 +202,7 @@ impl CraftingGrid {
         }
       }
       Recipe::Shapeless(r) => self.shapeless_fits(r).then_some(false),
+      Recipe::Dye(r) => self.dye_fits(r).then_some(false),
     }
   }
 
@@ -243,8 +246,12 @@ impl CraftingGrid {
   }
 
   /// One craft's output; a stew takes the effect of its flower, and a
-  /// Tipped Arrow the potion of its Lingering Potion (R547).
+  /// Tipped Arrow the potion of its Lingering Potion (R547). A dye recipe
+  /// gives the item put in, dyed (R565).
   fn result_of(&self, recipe: &Recipe, c: &Content) -> ItemStack {
+    if let Recipe::Dye(r) = recipe {
+      return self.dyed_result(r, c);
+    }
     let (item, count) = recipe.result();
     let mut out = ItemStack::new(item, count, c);
     if out.def(c).kind == ItemKind::Food(FoodKind::SuspiciousStew) {
@@ -288,6 +295,58 @@ impl CraftingGrid {
       }
     }
     panic!("a Suspicious Stew recipe holds a v1 stew flower (R23)");
+  }
+
+  /// Whether the filled cells are exactly one item of the recipe's
+  /// target plus one or more dyes, and nothing else (elytra spec, "Recipe
+  /// match"; R565). The cells may lie anywhere, in either grid.
+  fn dye_fits(&self, r: &DyeRecipe) -> bool {
+    let mut targets = 0usize;
+    let mut dyes = 0usize;
+    for stack in self.cells.iter().flatten() {
+      if r.base.matches(stack.item) {
+        targets += 1;
+      } else if r.dye.matches(stack.item) {
+        dyes += 1;
+      } else {
+        return false;
+      }
+    }
+    targets == 1 && dyes >= 1
+  }
+
+  /// One craft of the dye recipe `r`: a single copy of the item put in,
+  /// with the mixed colour (elytra spec, "Colour mixing"; R565). The
+  /// stored colour of the item takes part when it has one, before the
+  /// colour of each dye. Every other property is kept: the damage, also
+  /// of wings at their last point, the enchantments, the name, the trim
+  /// and the issued mark. APPROX: an issued piece can be dyed, as design
+  /// 10.4 bars repair, combining, enchanting and stripping only.
+  ///
+  /// # Panics
+  ///
+  /// When the grid does not hold `r`.
+  fn dyed_result(&self, r: &DyeRecipe, c: &Content) -> ItemStack {
+    let source = self
+      .cells
+      .iter()
+      .flatten()
+      .find(|stack| stack.item == r.target)
+      .expect("a dye recipe holds its item");
+    let mut colors: Vec<Rgb> = source.dyed.into_iter().collect();
+    for stack in self.cells.iter().flatten() {
+      if stack.item == r.target {
+        continue;
+      }
+      let ItemKind::Dye(dye) = stack.def(c).kind else {
+        panic!("{} is in a dye recipe but is no dye", stack.def(c).name);
+      };
+      colors.push(dye.diffuse());
+    }
+    let mut out = source.clone();
+    out.count = 1;
+    out.dyed = Some(mix_dye_colors(&colors));
+    out
   }
 }
 
@@ -644,5 +703,87 @@ mod tests {
     assert_eq!(m.result.def(c).kind, ItemKind::TippedArrow);
     assert_eq!(m.result.count, 8);
     assert_eq!(m.result.potion, Some(poison), "the potion carries over");
+  }
+
+  /// What a grid `width` wide makes with one `kind` in each cell of `at`.
+  fn made_of(
+    width: u8,
+    at: &[usize],
+    kind: ItemKind,
+  ) -> Option<(ItemKind, u8)> {
+    let mut g = CraftingGrid::new(width);
+    for &i in at {
+      put(&mut g, i, kind, 1);
+    }
+    result_kind(&g)
+  }
+
+  #[test]
+  fn r572_two_iron_ingots_make_the_plate_in_a_row_and_shears_aslant() {
+    let iron = ItemKind::IronIngot;
+    let plate = ItemKind::Block(BlockKind::HeavyWeightedPressurePlate);
+    assert_eq!(made_of(2, &[0, 1], iron), Some((plate, 1)), "L2847");
+    assert_eq!(made_of(3, &[7, 8], iron), Some((plate, 1)), "L2847");
+    let shears = Some((ItemKind::Shears, 1));
+    assert_eq!(made_of(2, &[1, 2], iron), shears, "L2825");
+    assert_eq!(made_of(2, &[0, 3], iron), shears, "L2825, mirrored");
+    assert_eq!(made_of(3, &[4, 6], iron), shears, "L2825");
+  }
+
+  #[test]
+  fn r572_four_bricks_make_bricks_in_a_square_and_a_pot_in_a_diamond() {
+    let bricks = ItemKind::Block(BlockKind::Rock(
+      haiku_content::RockKind::Bricks,
+    ));
+    let square = made_of(2, &[0, 1, 2, 3], ItemKind::Brick);
+    assert_eq!(square, Some((bricks, 1)), "L2841");
+    let corner = made_of(3, &[4, 5, 7, 8], ItemKind::Brick);
+    assert_eq!(corner, Some((bricks, 1)), "L2841");
+    let diamond = made_of(3, &[1, 3, 5, 7], ItemKind::Brick);
+    let pot = ItemKind::Block(BlockKind::DecoratedPot);
+    assert_eq!(diamond, Some((pot, 1)), "L2853");
+  }
+
+  #[test]
+  fn r572_a_stripped_log_gives_the_planks_its_log_gives() {
+    for wood in WoodType::ALL {
+      let log = ItemKind::Block(BlockKind::Log(wood));
+      let stripped = ItemKind::Block(BlockKind::StrippedLog(wood));
+      let planks = ItemKind::Block(BlockKind::Planks(wood));
+      let count = if wood == WoodType::Bamboo { 2 } else { 4 };
+      let want = Some((planks, count));
+      assert_eq!(made_of(2, &[0], log), want, "{wood:?}, L2831");
+      assert_eq!(made_of(2, &[0], stripped), want, "{wood:?}, L2831");
+    }
+  }
+
+  #[test]
+  fn r572_soul_soil_makes_soul_torches_as_soul_sand_does() {
+    let torch = ItemKind::Block(BlockKind::SoulTorch);
+    for ground in [BlockKind::SoulSand, BlockKind::SoulSoil] {
+      let mut g = CraftingGrid::new(3);
+      put(&mut g, 1, ItemKind::Coal, 1);
+      put(&mut g, 4, ItemKind::Stick, 1);
+      put(&mut g, 7, ItemKind::Block(ground), 1);
+      assert_eq!(result_kind(&g), Some((torch, 4)), "{ground:?}, L2847");
+    }
+  }
+
+  #[test]
+  fn r572_a_moss_block_makes_mossy_blocks_as_a_vine_does() {
+    use haiku_content::RockKind;
+    for (base, mossy) in [
+      (RockKind::Cobblestone, RockKind::MossyCobblestone),
+      (RockKind::StoneBricks, RockKind::MossyStoneBricks),
+    ] {
+      let want = ItemKind::Block(BlockKind::Rock(mossy));
+      for green in [BlockKind::Vine, BlockKind::MossBlock] {
+        let mut g = CraftingGrid::new(2);
+        put(&mut g, 0, ItemKind::Block(BlockKind::Rock(base)), 1);
+        put(&mut g, 1, ItemKind::Block(green), 1);
+        let got = result_kind(&g);
+        assert_eq!(got, Some((want, 1)), "{base:?} and {green:?}, L2842");
+      }
+    }
   }
 }

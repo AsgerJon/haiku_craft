@@ -10,6 +10,7 @@ use crate::{
   Ingredient, ItemKind, ItemRegistry, Recipe, RecipeId, ShapedRecipe,
   ShapelessRecipe, TagRegistry,
 };
+use crate::DyeRecipe;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -45,8 +46,8 @@ impl RecipeBook {
   ///
   /// When a pattern is empty, ragged, larger than 3 by 3, or not
   /// trimmed, a letter has no key or a key no letter, a count is 0, a
-  /// shapeless recipe has 0 or more than 9 ingredients, or an item is
-  /// not registered.
+  /// shapeless recipe has 0 or more than 9 ingredients, an item is
+  /// not registered, or the item of a dye recipe is itself a dye.
   pub(crate) fn build(
     items: &ItemRegistry,
     tags: &TagRegistry,
@@ -140,6 +141,17 @@ fn resolve(
           .collect(),
         result: items.id(result),
         count,
+      })
+    }
+    RecipeRow::Dye { target, dye } => {
+      let item = items.id(target);
+      let dye = dye.resolve(items, tags);
+      assert!(!dye.matches(item), "{target:?}: the dyed item is a dye");
+      Recipe::Dye(DyeRecipe {
+        id,
+        target: item,
+        base: Ingredient::new(vec![item]),
+        dye,
       })
     }
   }

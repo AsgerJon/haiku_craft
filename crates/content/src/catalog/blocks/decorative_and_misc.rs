@@ -378,8 +378,9 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     mineable: Some(ToolKind::Hoe),
     ..BlockRow::SOLID
   },
-  // [L1751][L1780] Dried Kelp Block 0.5 / 2.5; hoe speeds (L1780).
-  // Its furnace burn of 4001 ticks (L2909) is not added (fuel row).
+  // [L1751][L1780] Dried Kelp Block 0.5 / 2.5; hoe speeds (L1780). It
+  // catches fire at 30 / 60, as leaves do (L1487, L2040; R572).
+  // Its furnace burn of 4001 ticks (L2909) is a row of fuels.rs (R400).
   // Textures use the pack stem dried_kelp (see BLOCK_FILE_ALIASES).
   BlockRow {
     kind: BlockKind::DriedKelpBlock,
@@ -388,6 +389,7 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     hardness: 0.5,
     resistance: 2.5,
     mineable: Some(ToolKind::Hoe),
+    flammability: Some(Flammability::LEAVES),
     ..BlockRow::SOLID
   },
   // [L1751][L1586] Bone Block 2 / 2, an axis block like a log.

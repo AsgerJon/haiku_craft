@@ -5,15 +5,20 @@
 //! adds to the boat's damage, which wears off, and enough of it breaks
 //! the boat.
 //!
-//! Gaps: the Chest variants, a second seat, creatures as riders, bubble
-//! columns, and a boat as a solid body for others.
+//! A boat with a chest keeps its 27 slots, and has the one seat (L3828;
+//! R568). A plain boat has a back seat, where a creature that touches the
+//! boat rides along (R568): the store links the two, and `carry` holds
+//! the creature on the seat, with its feet on the boat's bottom.
+//!
+//! Gaps: bubble columns, and a boat as a solid body for others.
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{FluidKind, WoodType};
+use haiku_content::{FluidKind, ItemKind, WoodType};
 use haiku_core::{BlockPos, Vec3};
+use haiku_items::Container;
 use haiku_player::{Body, BodyParams, BOAT_HEIGHT, BOAT_WIDTH, RIDER_DROP};
 use haiku_world::World;
 
@@ -71,12 +76,33 @@ const BLOW_SCALE: f32 = 10.0;
 /// Cells of water looked at above the boat's feet.
 const DEPTH_CELLS: i32 = 3;
 
+/// The slots of the chest of a boat with a chest (L3828; R568).
+pub const BOAT_CHEST_SLOTS: usize = 27;
+
+/// The riders a plain boat carries (L3828; R568).
+const PLAIN_SEATS: usize = 2;
+
+/// The riders a boat with a chest carries, which leaves room for the
+/// chest (L3828; R568).
+const CHEST_SEATS: usize = 1;
+
+/// How far behind the middle of the boat the back seat is, in blocks.
+/// APPROX: the spec gives two riders and no seats (R568). The player
+/// keeps the seat in the middle that R554 gave.
+const BACK_SEAT: f64 = 0.6;
+
+/// Ticks for which a boat takes no creature aboard after the player has
+/// put one out, so that it can walk or swim off. APPROX: the spec gives
+/// no way out and so no such time (R568).
+pub(crate) const BOARD_WAIT: u32 = 100;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
 
-/// The state of one boat. Only the wood is saved.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The state of one boat. The wood is saved, and the chest of a boat
+/// that has one (R568).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Boat {
   /// The wood, which is Bamboo for a raft.
   pub wood: WoodType,
@@ -90,6 +116,12 @@ pub struct Boat {
   pub paddles: [f32; 2],
   /// Whether the left and the right paddle row in this tick.
   pub rowing: [bool; 2],
+  /// The 27 slots of a boat with a chest (L3828; R568), or `None` for a
+  /// plain boat. Saved with the boat.
+  pub chest: Option<Container>,
+  /// Ticks for which the boat takes no creature aboard (R568). Runtime
+  /// only: it is not saved, so a loaded boat takes one at once.
+  pub board_wait: u32,
 }
 
 /// What a boat did in one tick.
@@ -117,6 +149,43 @@ impl Boat {
       sunk: 0,
       paddles: [0.0; 2],
       rowing: [false; 2],
+      chest: None,
+      board_wait: 0,
+    }
+  }
+
+  /// A whole boat of `wood` with an empty chest in it, at rest (L3828;
+  /// R568).
+  pub fn with_chest(wood: WoodType) -> Boat {
+    Boat {
+      chest: Some(Container::new(BOAT_CHEST_SLOTS)),
+      ..Boat::new(wood)
+    }
+  }
+
+  /// How many riders the boat carries: two, or one beside a chest
+  /// (L3828; R568).
+  pub fn seats(&self) -> usize {
+    if self.chest.is_some() {
+      CHEST_SEATS
+    } else {
+      PLAIN_SEATS
+    }
+  }
+
+  /// Whether a creature that touches the boat takes its back seat now:
+  /// the boat has one, and is not waiting after one was put out (R568).
+  pub(crate) fn takes_creature(&self) -> bool {
+    self.seats() > CHEST_SEATS && self.board_wait == 0
+  }
+
+  /// The item the boat is set from, and drops as when it breaks (L3828;
+  /// R568).
+  pub fn item(&self) -> ItemKind {
+    if self.chest.is_some() {
+      ItemKind::ChestBoat(self.wood)
+    } else {
+      ItemKind::Boat(self.wood)
     }
   }
 
@@ -136,6 +205,27 @@ impl Boat {
   /// Where the feet of a rider of the boat `body` are.
   pub fn seat(body: &Body) -> Vec3 {
     body.pos - Vec3::new(0.0, RIDER_DROP, 0.0)
+  }
+
+  /// Where the feet of a creature are in the back seat of a boat whose
+  /// bottom is at `feet` and whose bow points along `yaw` (R568): behind
+  /// the middle, on the boat's bottom. The body is never lower than the
+  /// boat, so on land it is not in the ground.
+  pub fn back_seat(feet: Vec3, yaw: f32) -> Vec3 {
+    feet + Vec3::from_angles(yaw, 0.0) * -BACK_SEAT
+  }
+
+  /// Holds the body `rider` of a creature on the back seat of the boat
+  /// `hull` (R568): on the seat now and at the tick before, so that it is
+  /// drawn moving with the boat, facing the bow, and at rest.
+  pub(crate) fn carry(hull: &Body, rider: &mut Body) {
+    rider.pos = Boat::back_seat(hull.pos, hull.yaw);
+    rider.prev_pos = Boat::back_seat(hull.prev_pos, hull.prev_yaw);
+    rider.yaw = hull.yaw;
+    rider.prev_yaw = hull.prev_yaw;
+    rider.velocity = Vec3::ZERO;
+    rider.fall_distance = 0.0;
+    rider.on_ground = true;
   }
 
   /// Takes a blow of `points` and returns whether the boat breaks: at
@@ -411,5 +501,69 @@ mod tests {
     }
     assert!(!steps[..59].contains(&BoatStep::Ejects));
     assert_eq!(steps[59], BoatStep::Ejects);
+  }
+
+  /// The body of a creature `height` blocks tall, at the origin.
+  fn creature(height: f64) -> Body {
+    let params = BodyParams {
+      width: 0.9,
+      height,
+      eye_height: height * 0.8,
+      gravity: 0.08,
+      step_height: 0.6,
+      fall_immune: false,
+      fire_immune: false,
+    };
+    Body::new(Vec3::ZERO, params)
+  }
+
+  #[test]
+  fn r568_a_boat_with_a_chest_has_27_slots_one_seat_and_its_own_item() {
+    let plain = Boat::new(WoodType::Cherry);
+    assert!(plain.chest.is_none());
+    assert_eq!(plain.seats(), 2, "two riders (L3828)");
+    assert_eq!(plain.item(), ItemKind::Boat(WoodType::Cherry));
+    assert!(plain.takes_creature());
+    let chest = Boat::with_chest(WoodType::Cherry);
+    let slots = chest.chest.as_ref().expect("a chest").len();
+    assert_eq!(slots, 27, "L3828");
+    assert_eq!(chest.seats(), 1, "one beside the chest (L3828)");
+    assert_eq!(chest.item(), ItemKind::ChestBoat(WoodType::Cherry));
+    assert!(!chest.takes_creature(), "the chest has the back seat");
+    let mut waiting = Boat::new(WoodType::Oak);
+    waiting.board_wait = 1;
+    assert!(!waiting.takes_creature(), "it waits after one was put out");
+  }
+
+  #[test]
+  fn r568_the_back_seat_is_behind_the_middle_on_the_bottom() {
+    let feet = Vec3::new(8.0, 64.0, 8.0);
+    // A bow along +z: the seat is 0.6 back, level with the bottom.
+    let seat = Boat::back_seat(feet, 0.0);
+    let want = Vec3::new(8.0, 64.0, 8.0 - BACK_SEAT);
+    assert!((seat - want).length() < 1e-9, "{seat:?}");
+    // A bow along -x: the stern is toward +x.
+    let seat = Boat::back_seat(feet, 90.0);
+    let want = Vec3::new(8.0 + BACK_SEAT, 64.0, 8.0);
+    assert!((seat - want).length() < 1e-9, "{seat:?}");
+  }
+
+  #[test]
+  fn r568_carry_holds_a_creature_on_the_seat_at_rest() {
+    let (_, mut hull) = boat_at(8.0, 64.0, 8.0);
+    hull.prev_pos = Vec3::new(8.0, 64.0, 7.5);
+    hull.yaw = 30.0;
+    hull.prev_yaw = 20.0;
+    let mut rider = creature(0.9);
+    rider.velocity = Vec3::new(0.3, -0.5, 0.1);
+    rider.fall_distance = 4.0;
+    Boat::carry(&hull, &mut rider);
+    assert_eq!(rider.pos, Boat::back_seat(hull.pos, 30.0));
+    assert_eq!(rider.prev_pos, Boat::back_seat(hull.prev_pos, 20.0));
+    assert_eq!(rider.pos.y, hull.pos.y, "on the boat's bottom");
+    assert_eq!((rider.yaw, rider.prev_yaw), (30.0, 20.0));
+    assert_eq!(rider.velocity, Vec3::ZERO);
+    assert_eq!(rider.fall_distance, 0.0);
+    assert!(rider.on_ground);
   }
 }

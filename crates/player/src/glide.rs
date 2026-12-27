@@ -13,10 +13,12 @@ use haiku_core::{Rng, Vec3};
 use haiku_items::{EquipmentSlot, Hand};
 use haiku_world::World;
 
+use crate::game_mode::GameMode;
 use crate::player::Player;
 use crate::player_event::PlayerEvent;
 use crate::player_input::PlayerInput;
 use crate::pose::Pose;
+use crate::sleep_state::SleepState;
 use crate::travel_outcome::TravelOutcome;
 
 // --------------------------------------------------------------------------
@@ -200,8 +202,13 @@ impl Player {
 
   /// The bank of a glider at `partial` of the way to the next tick, in
   /// degrees: positive with the left side down, as in a turn to the left
-  /// (R559).
+  /// (R559). A dead player is level: his tick eases the bank no more, so
+  /// the pair of the tick of his death would tilt the view until the
+  /// respawn (R564).
   pub fn bank(&self, partial: f32) -> f32 {
+    if self.dead {
+      return 0.0;
+    }
     let (before, now) = self.bank;
     before + (now - before) * partial
   }
@@ -217,9 +224,16 @@ impl Player {
   ///
   /// The spec also names Levitation, which is no effect of this game. A
   /// player in creative flight does not glide (APPROX: the spec does not
-  /// name that flight).
+  /// name that flight). Nor does a player in bed, or a spectator, who
+  /// touches no item (L4177; APPROX: the list of the spec names neither
+  /// state; R564).
   fn can_glide(&self) -> bool {
     if self.body.on_ground || self.vehicle.is_some() || self.abilities.flying
+    {
+      return false;
+    }
+    if self.sleep != SleepState::Awake
+      || self.game_mode == GameMode::Spectator
     {
       return false;
     }
@@ -348,6 +362,11 @@ impl Player {
   /// nothing for a player who does not glide. One is used up unless the
   /// player is in creative. Returns whether a rocket was lit.
   ///
+  /// The use comes after the move of its tick. A player who has just
+  /// landed, or whose wings have just given their last point, glides no
+  /// more by the spec, though `gliding` falls only in the next tick: no
+  /// rocket is lit then (R564).
+  ///
   /// The spec also breaks the leads the player holds, and counts the use
   /// in the statistics; the game has neither leads nor that statistic.
   pub(crate) fn try_light_rocket(
@@ -356,7 +375,7 @@ impl Player {
     rng: &mut Rng,
     events: &mut Vec<PlayerEvent>,
   ) -> bool {
-    if !self.gliding {
+    if !self.gliding || !self.can_glide() {
       return false;
     }
     let Some(held) = self.inventory.hand(hand) else {
@@ -381,19 +400,26 @@ impl Player {
 
   /// Puts on the armour, head or wings in `hand`, and takes what was worn
   /// there into the hand. A stack is not put on, since its place in the
-  /// hand is taken, and nor is anything over a piece under the Curse of
-  /// Binding. Returns whether something was put on.
+  /// hand is taken (APPROX: only a head stacks, and no document says what
+  /// a stack of heads does), and nor is anything over a piece under the
+  /// Curse of Binding. A spectator puts nothing on (L4177). Returns
+  /// whether something was put on.
+  ///
+  /// What is worn is what has a place to be worn in, whatever its use
+  /// is: the rows of the heads name no use (R564).
   pub(crate) fn try_equip(
     &mut self,
     hand: Hand,
     events: &mut Vec<PlayerEvent>,
   ) -> bool {
+    if self.game_mode == GameMode::Spectator {
+      return false;
+    }
     let Some(held) = self.inventory.hand(hand) else {
       return false;
     };
     let def = held.def(self.content());
-    let (ItemUse::Equip(_), Some(piece)) = (def.use_kind, def.worn_piece())
-    else {
+    let Some(piece) = def.worn_piece() else {
       return false;
     };
     if held.count != 1 || self.inventory.is_bound(piece) {
@@ -410,6 +436,21 @@ impl Player {
   /// The pose a glider takes, when the player glides.
   pub(crate) fn glide_pose(&self) -> Option<Pose> {
     self.gliding.then_some(Pose::Gliding)
+  }
+
+  /// Ends the glide and puts out the lit rockets, for a player who is set
+  /// down at rest in another place, as after a change of dimension. The
+  /// wings fold and the bank levels by themselves in the ticks after
+  /// (R564).
+  pub fn end_glide(&mut self) {
+    self.gliding = false;
+    self.glide_ticks = 0;
+    self.rockets.clear();
+    // A load reads a glide back from the saved pose (R558), and a save
+    // may come before the next tick sets the pose.
+    if self.pose == Pose::Gliding {
+      self.pose = Pose::Standing;
+    }
   }
 }
 

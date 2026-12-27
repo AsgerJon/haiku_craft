@@ -107,8 +107,10 @@ The spec is silent on these details; each rule is ours.
   `bool` and three `u8`), a `u8` count of extra effects and that many
   triples of an effect code `u8` (the stew effect codes 0 to 22), an
   amplifier `u8` and ticks `u32`. Tags 5 (compass) and 6 (issued) are
-  described with their rows. Decoding rejects a tag
-  outside 0 to 7, a count of 0 or
+  described with their rows. Tag 8 is a dye and a trim (R565, R566),
+  written round the record of the plain stack (`stack_look.rs`), with
+  the issued tag outside. Decoding rejects a tag
+  outside 0 to 8, a count of 0 or
   above the max stack, damage on an item without durability or at its
   durability, a stew effect on any item but Suspicious Stew, contents
   on an item that is not a shulker box, and an enchanted slot that

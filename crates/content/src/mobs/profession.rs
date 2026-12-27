@@ -4,8 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::catalog::trades::{crafts, food, library, smiths};
-use crate::{BlockKind, Trade};
+use crate::catalog::trades::{crafts, food, library, rebalance, smiths};
+use crate::{BlockKind, Trade, TradeSwitches};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -100,35 +100,45 @@ impl Profession {
     Profession::ALL.into_iter().find(|p| p.job_site() == block)
   }
 
-  /// The trade pool of this profession at `level`, from 1 to 5 (L3127,
-  /// L3151 to L3240). A villager draws its trades for the level from this
-  /// pool (`TradeList` in `haiku_items`). The rows that are not built are
-  /// listed in `catalog/trades.rs`.
+  /// The trade pool of this profession at `level`, from 1 to 5 (villager
+  /// document, sections 11 and 12; R573). With the rebalance on, 12.1 and
+  /// 12.2 replace the pools of the librarian and the armorer. The pool
+  /// holds the entries of every biome type (`Trade::homes`); a villager
+  /// draws its offers from those of its own type (`draw_offers` in
+  /// `haiku_items`). The rows that are not built are listed in
+  /// `catalog/trades.rs`.
   ///
   /// # Panics
   ///
   /// When `level` is outside 1 to 5 (L3122).
-  pub fn trades(self, level: u8) -> &'static [Trade] {
+  pub fn trades(self, level: u8, switches: TradeSwitches) -> Vec<Trade> {
     assert!(
       (1..=TOP_LEVEL).contains(&level),
       "a level is 1 to {TOP_LEVEL}, not {level}"
     );
-    let index = usize::from(level - 1);
-    match self {
-      Profession::Armorer => smiths::ARMORER[index],
-      Profession::Butcher => food::BUTCHER[index],
-      Profession::Cartographer => crafts::CARTOGRAPHER[index],
-      Profession::Cleric => crafts::CLERIC[index],
-      Profession::Farmer => food::FARMER[index],
-      Profession::Fisherman => food::FISHERMAN[index],
-      Profession::Fletcher => crafts::FLETCHER[index],
-      Profession::Leatherworker => crafts::LEATHERWORKER[index],
-      Profession::Librarian => library::LIBRARIAN[index],
-      Profession::Mason => library::MASON[index],
-      Profession::Shepherd => library::SHEPHERD[index],
-      Profession::Toolsmith => smiths::TOOLSMITH[index],
-      Profession::Weaponsmith => smiths::WEAPONSMITH[index],
-    }
+    let pools: [Vec<Trade>; 5] = match self {
+      Profession::Armorer if switches.rebalance => rebalance::armorer(),
+      Profession::Armorer => smiths::armorer(),
+      Profession::Butcher => food::butcher(),
+      Profession::Cartographer => crafts::cartographer(),
+      Profession::Cleric => crafts::cleric(),
+      Profession::Farmer => food::farmer(),
+      Profession::Fisherman => food::fisherman(),
+      Profession::Fletcher => crafts::fletcher(),
+      Profession::Leatherworker => crafts::leatherworker(),
+      Profession::Librarian if switches.rebalance => {
+        rebalance::librarian()
+      }
+      Profession::Librarian => library::librarian(),
+      Profession::Mason => library::mason(),
+      Profession::Shepherd => library::shepherd(),
+      Profession::Toolsmith => smiths::toolsmith(),
+      Profession::Weaponsmith => smiths::weaponsmith(),
+    };
+    pools
+      .into_iter()
+      .nth(usize::from(level - 1))
+      .expect("a profession has five pools")
   }
 }
 
@@ -161,7 +171,9 @@ mod tests {
   fn r431_the_top_level_is_five_and_has_trades() {
     // [L3122] Master is level 5; the Cleric's level 5 holds two rows.
     assert_eq!(TOP_LEVEL, 5);
-    assert_eq!(Profession::Cleric.trades(TOP_LEVEL).len(), 2);
+    let switches = TradeSwitches::default();
+    let pool = Profession::Cleric.trades(TOP_LEVEL, switches);
+    assert_eq!(pool.len(), 2);
   }
 
   #[test]

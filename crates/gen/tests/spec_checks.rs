@@ -574,24 +574,47 @@ fn decorated_centre() -> &'static Chunk {
   CENTRE.get_or_init(build_decorated_centre)
 }
 
-/// Generates 3 by 3 terrain chunks, then decorates the centre one.
+/// The decorated chunk (8, 8) of the shared seed.
 ///
-/// The centre is chunk (8, 8): chunk (0, 0) is a desert whose rock is
-/// sandstone, so it holds no stone-type base rock for ores to replace.
+/// Chunk (0, 0) is a desert. Its rock was sandstone down to bedrock before
+/// R572, which left no base rock for ores to replace, so these checks
+/// took another chunk. They stay there: `desert_chunk` serves the desert.
 fn build_decorated_centre() -> Chunk {
   let gen = Generator::new(SEED, Content::get());
+  decorated_chunk(&gen, ChunkPos::new(8, 8))
+}
+
+/// Generates the 3 by 3 terrain chunks around `centre`, then decorates
+/// `centre` and returns it.
+fn decorated_chunk(gen: &Generator, centre: ChunkPos) -> Chunk {
   let mut world = World::new(SEED, Rng::new(7), Content::get());
   for dx in -1..=1 {
     for dz in -1..=1 {
-      let pos = ChunkPos::new(8 + dx, 8 + dz);
+      let pos = ChunkPos::new(centre.x + dx, centre.z + dz);
       world.insert_chunk(gen.generate_terrain(pos));
     }
   }
-  let centre = ChunkPos::new(8, 8);
   let mut region = world.take_region(centre).expect("region is loaded");
   gen.decorate(&mut region);
   world.put_region(region);
   world.chunk(centre).expect("centre is loaded").clone()
+}
+
+/// A chunk whose 16 biome cells are all desert, on a grid of every 12th
+/// chunk within 600 chunks of the origin.
+fn desert_chunk(gen: &Generator) -> ChunkPos {
+  let steps = || (-600..=600).step_by(12);
+  let desert = |pos: &ChunkPos| {
+    (0..16).all(|i| {
+      let x = pos.min_block_x() + i % 4 * 4 + 2;
+      let z = pos.min_block_z() + i / 4 * 4 + 2;
+      gen.biome_at(x, 0, z) == Biome::Desert
+    })
+  };
+  steps()
+    .flat_map(|x| steps().map(move |z| ChunkPos::new(x, z)))
+    .find(desert)
+    .expect("a desert lies within 600 chunks of the origin")
 }
 
 // --------------------------------------------------------------------------
@@ -748,6 +771,35 @@ fn spec_2_8_2_ore_presence() {
     }
   }
   check("2.8.2 ore presence in centre chunk", wanted.len(), &bad);
+}
+
+#[test]
+fn r572_a_desert_holds_deepslate_and_ores_under_its_sandstone() {
+  let gen = Generator::new(SEED, Content::get());
+  let centre = desert_chunk(&gen);
+  let chunk = decorated_chunk(&gen, centre);
+  let blocks = &Content::get().blocks;
+  let (mut ores, mut deepslate) = (0_u32, 0_u32);
+  for y in -60..=40 {
+    for lx in 0..16u8 {
+      for lz in 0..16u8 {
+        let kind = blocks.kind_of(chunk.block(lx, y, lz));
+        let ore =
+          matches!(kind, BlockKind::Ore(_) | BlockKind::DeepslateOre(_));
+        ores += u32::from(ore);
+        let deep = kind == BlockKind::Rock(RockKind::Deepslate);
+        deepslate += u32::from(deep);
+      }
+    }
+  }
+  let mut bad = Vec::new();
+  if ores == 0 {
+    bad.push(format!("no ore in the desert chunk {centre:?}"));
+  }
+  if deepslate == 0 {
+    bad.push(format!("no deepslate in the desert chunk {centre:?}"));
+  }
+  check("2.7, 2.8.2 the rock of a desert", 2, &bad);
 }
 
 #[test]

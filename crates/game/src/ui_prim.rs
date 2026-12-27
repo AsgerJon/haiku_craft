@@ -5,7 +5,7 @@
 // --------------------------------------------------------------------------
 
 use haiku_core::Rgb;
-use haiku_items::ItemStack;
+use haiku_items::{ItemStack, MenuKind};
 
 use crate::ui_rect::UiRect;
 
@@ -179,6 +179,15 @@ pub enum UiPrim {
     /// Cursor offset from the model centre along y, in canvas units.
     look_y: f32,
   },
+  /// The window of a container screen (12.4): the picture that the
+  /// resource pack has for a container of this kind, or the panel where
+  /// it has none. The slots and gauges of the screen follow it (R569).
+  Window {
+    /// The area of the window.
+    rect: UiRect,
+    /// The kind of the container, which names its picture.
+    kind: MenuKind,
+  },
 }
 
 // --------------------------------------------------------------------------
@@ -208,6 +217,22 @@ mod tests {
       *hovered = true;
     }
     assert_ne!(first, second);
+  }
+
+  #[test]
+  fn r569_a_window_keeps_its_area_and_the_kind_of_its_container() {
+    let rect = UiRect::new(72, 36, 176, 167);
+    let window = UiPrim::Window {
+      rect,
+      kind: MenuKind::Inventory,
+    };
+    assert_eq!(window.clone(), window);
+    let other = UiPrim::Window {
+      rect,
+      kind: MenuKind::Crafting,
+    };
+    assert_ne!(window, other);
+    assert_ne!(window, UiPrim::Panel { rect });
   }
 
   #[test]

@@ -57,6 +57,16 @@ pub enum Sound {
   /// The wind of a glide. It plays as a loop, through `Audio::set_wind`
   /// (R558).
   Wind,
+  /// An item breaks: a worn armour piece reaches its durability (Spec
+  /// 13.7.3 (L6272); R560). APPROX: a tool, a shield and a bow that
+  /// break play nothing yet, though L6272 names the sound for items in
+  /// general and L2548 a break sound of the shield; the issue that
+  /// R560 answers speaks of armour only.
+  ItemBreak,
+  /// The bottle of a thrown splash or lingering potion breaks (R548).
+  PotionBreak,
+  /// A bell rings (Spec 13.7.3 (L6276); R576).
+  Bell,
 }
 
 // --------------------------------------------------------------------------
@@ -65,7 +75,7 @@ pub enum Sound {
 
 impl Sound {
   /// Number of sounds, the length of `Sound::ALL`.
-  pub const COUNT: usize = 15;
+  pub const COUNT: usize = 18;
 
   /// Every sound, in declaration order.
   pub const ALL: [Sound; Sound::COUNT] = [
@@ -84,6 +94,9 @@ impl Sound {
     Sound::Rocket,
     Sound::EquipWings,
     Sound::Wind,
+    Sound::ItemBreak,
+    Sound::PotionBreak,
+    Sound::Bell,
   ];
 
   /// Position of this sound in `ALL`.
@@ -109,21 +122,26 @@ impl Sound {
       Sound::Rocket => "entity.firework_rocket.launch",
       Sound::EquipWings => "item.armor.equip_elytra",
       Sound::Wind => "item.elytra.flying",
+      Sound::ItemBreak => "entity.item.break",
+      Sound::PotionBreak => "entity.splash_potion.break",
+      Sound::Bell => "block.bell.use",
     }
   }
 
   /// The volume this sound is played at (the sound volume spec): an
   /// item pickup 0.2, an explosion 4.0, which is no louder than 1 and
-  /// carries 64 blocks, a lit rocket 3.0, the burp 0.5, and the others
-  /// 1.0. The table has
-  /// no play site for eating and drinking, and the spec gives 1.0 as the
-  /// working value for such events ("Gaps").
+  /// carries 64 blocks, a lit rocket 3.0, a bell 2.0, whose clips carry it
+  /// 384 blocks (R576), the burp 0.5, and the others 1.0. The table has
+  /// no play site for eating, drinking and a breaking item, and the spec
+  /// gives 1.0 as the working value for such events ("Gaps"; APPROX for
+  /// the breaking item, R560).
   pub fn volume(self) -> f32 {
     match self {
       Sound::Pop => 0.2,
       Sound::Burp => 0.5,
       Sound::Explode => 4.0,
       Sound::Rocket => 3.0,
+      Sound::Bell => 2.0,
       Sound::Eat
       | Sound::Drink
       | Sound::Hurt
@@ -134,7 +152,9 @@ impl Sound {
       | Sound::SmallFall
       | Sound::BigFall
       | Sound::EquipWings
-      | Sound::Wind => 1.0,
+      | Sound::Wind
+      | Sound::ItemBreak
+      | Sound::PotionBreak => 1.0,
     }
   }
 }
@@ -179,5 +199,32 @@ mod tests {
   fn r530_the_hiss_is_the_creeper_primed_event_at_volume_1() {
     assert_eq!(Sound::Hiss.event(), "entity.creeper.primed");
     assert_eq!(Sound::Hiss.volume(), 1.0);
+  }
+
+  #[test]
+  fn r560_a_breaking_item_is_the_item_break_event_at_volume_1() {
+    assert_eq!(Sound::ItemBreak.event(), "entity.item.break");
+    assert_eq!(Sound::ItemBreak.volume(), 1.0);
+  }
+
+  #[test]
+  fn r548_the_breaking_bottle_keeps_its_place_at_volume_1() {
+    // The table plays `entity.splash_potion.break` at 1.0, and the sound
+    // is appended, so that the older indexes keep their places. R576
+    // appends the bell after it, so it is no longer the last one.
+    assert_eq!(Sound::ALL[16], Sound::PotionBreak);
+    assert_eq!(Sound::PotionBreak.index(), 16);
+    assert_eq!(Sound::PotionBreak.event(), "entity.splash_potion.break");
+    assert_eq!(Sound::PotionBreak.volume(), 1.0);
+    assert_eq!(Sound::ItemBreak.index(), 15);
+    assert_eq!(Sound::Wind.index(), 14);
+  }
+
+  #[test]
+  fn r576_the_bell_is_the_last_sound_at_volume_2() {
+    assert_eq!(Sound::COUNT, 18);
+    assert_eq!(Sound::ALL[17], Sound::Bell);
+    assert_eq!(Sound::Bell.event(), "block.bell.use");
+    assert_eq!(Sound::Bell.volume(), 2.0);
   }
 }

@@ -12,15 +12,17 @@
 // Types
 // --------------------------------------------------------------------------
 
-/// One of the seventeen creatures of the v1 scope (Spec 8.3). The first
+/// One of the twenty-one creatures of the v1 scope (Spec 8.3). The first
 /// seven are the MUST creatures. The Spider was removed at the owner's
 /// request (Cleanroom spec four hostile creatures, section 1), and its
 /// save slot is retired (see `SAVE_SLOTS`). Villager was added by R430
 /// (Spec 8.3, 8.7), Wolf, Cat, and Horse by R433 (Spec 8.5.2), Rabbit by
 /// R440 (Spec 8.3.1), Fox by R441 (Spec 8.3.1), Armadillo by R442 (Spec
 /// 8.3.1), Llama by R444 (Spec 8.3.1), and Camel by R445 (Spec 8.3.1).
-/// The Wither Skeleton came from the four-creatures spec section 8. The
-/// Vex is the last kind (R540), and its save slot is the last one.
+/// The Wither Skeleton came from the four-creatures spec section 8, and
+/// the Vex from R540. The Iron Golem, the Zombie Villager and the Witch
+/// are the last kinds, with the last save slots (villager document,
+/// section 13; R576).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MobKind {
   /// Pig, a passive animal (Spec 8.3.1).
@@ -66,6 +68,16 @@ pub enum MobKind {
   /// Vex, a small hostile flying spirit that passes through solid cells
   /// (game description 8.3.3; stronghold design 4; R540).
   Vex,
+  /// Iron Golem, which villagers call and which fights the hostile
+  /// creatures around it (Spec 8.3.1 (L3509); villager document, 13.3;
+  /// R576).
+  IronGolem,
+  /// Zombie Villager, what a zombie makes of a villager, which can be
+  /// cured (Spec 8.3.3 (L3530); villager document, 13.4 and 13.5; R576).
+  ZombieVillager,
+  /// Witch, what lightning makes of a villager (Spec 8.3.3 (L3541);
+  /// villager document, 13.6; R576). The potions it throws are a gap.
+  Witch,
 }
 
 // --------------------------------------------------------------------------
@@ -75,7 +87,7 @@ pub enum MobKind {
 impl MobKind {
   /// Every live member in declaration order. Saves do not index this
   /// table: they index `SAVE_SLOTS`, which keeps the old positions.
-  pub const ALL: [MobKind; 18] = [
+  pub const ALL: [MobKind; 21] = [
     MobKind::Pig,
     MobKind::Cow,
     MobKind::Sheep,
@@ -94,6 +106,9 @@ impl MobKind {
     MobKind::Camel,
     MobKind::WitherSkeleton,
     MobKind::Vex,
+    MobKind::IronGolem,
+    MobKind::ZombieVillager,
+    MobKind::Witch,
   ];
 
   /// The save slot of each kind: a chunk blob writes a mob as its index
@@ -103,7 +118,7 @@ impl MobKind {
   /// Slot 7 held the Spider until it was removed (Cleanroom spec four
   /// hostile creatures, section 1). A saved mob in that slot is dropped
   /// when its chunk loads (see `Mob::decode`).
-  pub const SAVE_SLOTS: [Option<MobKind>; 19] = [
+  pub const SAVE_SLOTS: [Option<MobKind>; 22] = [
     Some(MobKind::Pig),
     Some(MobKind::Cow),
     Some(MobKind::Sheep),
@@ -122,10 +137,14 @@ impl MobKind {
     Some(MobKind::Armadillo),
     Some(MobKind::Llama),
     Some(MobKind::Camel),
-    // Added by the four-creatures spec (section 8): the last slot.
+    // Added by the four-creatures spec (section 8).
     Some(MobKind::WitherSkeleton),
-    // Added by R540: the last slot.
+    // Added by R540.
     Some(MobKind::Vex),
+    // Added by R576: the last three slots.
+    Some(MobKind::IronGolem),
+    Some(MobKind::ZombieVillager),
+    Some(MobKind::Witch),
   ];
 
   /// The snake_case name used in block and item names.
@@ -149,6 +168,9 @@ impl MobKind {
       MobKind::Camel => "camel",
       MobKind::WitherSkeleton => "wither_skeleton",
       MobKind::Vex => "vex",
+      MobKind::IronGolem => "iron_golem",
+      MobKind::ZombieVillager => "zombie_villager",
+      MobKind::Witch => "witch",
     }
   }
 
@@ -198,6 +220,10 @@ impl MobKind {
       MobKind::Fox | MobKind::Camel | MobKind::Armadillo => 0.6,
       // APPROX: the spec gives no baby size for a rabbit or a llama.
       MobKind::Rabbit | MobKind::Llama => 0.5,
+      // APPROX (R576): the child of a zombie villager is drawn at the half
+      // size of a villager's. The golem and the witch have no young, so
+      // the half size of the hostile kinds stands for them too.
+      MobKind::IronGolem | MobKind::ZombieVillager | MobKind::Witch => 0.5,
     }
   }
 }
@@ -274,14 +300,31 @@ mod tests {
   }
 
   #[test]
-  fn r540_the_vex_is_the_last_slot_and_named_vex() {
+  fn r540_the_vex_follows_the_wither_skeleton_and_is_named_vex() {
     // Saves index `SAVE_SLOTS`, so the vex goes after the wither skeleton
-    // and no older slot moves (R540).
-    assert_eq!(MobKind::SAVE_SLOTS.len(), 19, "the nineteen slots");
+    // and no older slot moves (R540). R576 added three kinds after it, so
+    // it is not the last slot now.
     assert_eq!(MobKind::SAVE_SLOTS[18], Some(MobKind::Vex));
-    assert_eq!(MobKind::ALL.len(), 18, "the eighteen live kinds");
     assert_eq!(MobKind::ALL[17], MobKind::Vex);
     assert_eq!(MobKind::Vex.name(), "vex");
+  }
+
+  #[test]
+  fn r576_golem_zombie_villager_and_witch_take_the_last_three_slots() {
+    // Saves index `SAVE_SLOTS`, so the new kinds go after the vex and no
+    // older slot moves.
+    assert_eq!(MobKind::SAVE_SLOTS.len(), 22, "the twenty-two slots");
+    assert_eq!(MobKind::ALL.len(), 21, "the twenty-one live kinds");
+    let new = [
+      (MobKind::IronGolem, "iron_golem"),
+      (MobKind::ZombieVillager, "zombie_villager"),
+      (MobKind::Witch, "witch"),
+    ];
+    for (i, (kind, name)) in new.into_iter().enumerate() {
+      assert_eq!(MobKind::SAVE_SLOTS[19 + i], Some(kind));
+      assert_eq!(MobKind::ALL[18 + i], kind);
+      assert_eq!(kind.name(), name);
+    }
   }
 
   #[test]

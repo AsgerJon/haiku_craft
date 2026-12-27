@@ -336,7 +336,7 @@ impl Body {
   /// # Panics
   ///
   /// When the feet position is not finite.
-  pub(crate) fn jump(&mut self, w: &World) -> bool {
+  pub fn jump(&mut self, w: &World) -> bool {
     if !self.on_ground || self.in_lava || self.deep_in_water(w) {
       return false;
     }
@@ -457,8 +457,9 @@ impl Body {
   /// Moves the body one tick under `input` and reports what happened.
   ///
   /// `input` holds the intent: `z` forward, `x` to the left (positive is
-  /// left), and `y` up, which flight reads, and which lava and deep
-  /// water read as a swim-up (R469, R525). Each part runs from -1 to 1,
+  /// left), and `y` up, which flight reads, which lava and deep water
+  /// read as a swim-up (R469, R525), and which climbs at a ladder, vine
+  /// or other climbable block (R572). Each part runs from -1 to 1,
   /// and an input longer than 1 is scaled to length 1. `speed` is the
   /// walking speed, 0.1 for a player times the sprint and sneak factors
   /// of Spec 9.6.1, or the flying speed in flight. Fluids ignore `speed`
@@ -494,6 +495,29 @@ impl Body {
       return self.fly(w, input, speed);
     }
     self.walk(w, input, speed)
+  }
+
+  /// How the next `travel` on foot answers a level input: the share of the
+  /// velocity that is left after it, and the velocity that an input of
+  /// length 1 adds, with `speed` as `travel` takes it. A walker that knows
+  /// both comes to rest where it wants to (R574).
+  ///
+  /// # Panics
+  ///
+  /// When the feet position is not finite.
+  pub fn walk_response(&self, w: &World, speed: f64) -> (f64, f64) {
+    if self.in_water {
+      return (WATER_DRAG_WALK, WATER_ACCEL);
+    }
+    if self.in_lava {
+      return (LAVA_DEEP_DRAG, LAVA_ACCEL);
+    }
+    if !self.on_ground {
+      return (AIR_DRAG, AIR_ACCEL);
+    }
+    let (friction, factor, _) = ground_factors(w, self.pos);
+    let cube = friction * friction * friction;
+    (friction * AIR_DRAG, speed * factor * GROUND_ACCEL / cube)
   }
 
   /// One tick on foot, or swimming, or in the air (Spec 5.3.1 to 5.3.3).
@@ -562,6 +586,12 @@ impl Body {
     if sweep.motion.y < 0.0 && !self.in_water {
       self.fall_distance += -sweep.motion.y;
     }
+    // These blocks have no top to land on, so the body is inside them
+    // and the block below it is the floor. The fall ends here (L1939,
+    // L1802; R572).
+    if self.fall_distance > 0.0 && breaks_fall(w, self.aabb(), self.pos) {
+      self.fall_distance = 0.0;
+    }
     let (landed, landed_on) = if self.on_ground && !was_on_ground {
       self.land(w, motion, &mut vel)
     } else {
@@ -619,6 +649,11 @@ impl Body {
       vel.x *= drag;
       vel.z *= drag;
       vel.y = (vel.y - gravity) * VERTICAL_DRAG;
+      // An upward input climbs, and sneaking holds the place (L4052;
+      // R572). Only the player gives one, so no creature climbs.
+      if climbing && input.y > 0.0 && !self.sneaking {
+        vel.y = CLIMB_SPEED;
+      }
     }
     self.velocity = vel;
     TravelOutcome {
@@ -946,8 +981,23 @@ fn bounce_of(w: &World, s: BlockStateId) -> f64 {
   f64::from(blocks.def(blocks.block_of(s)).bounce)
 }
 
+/// Whether a body of the box `b` with its feet at `feet` is inside a
+/// block that resets the fall distance: a climbable block at the feet, or
+/// a cobweb or sweet berry bush in any cell the box fills, as
+/// `stuck_factor` reads them (L1939, L1802; R572).
+fn breaks_fall(w: &World, b: Aabb, feet: Vec3) -> bool {
+  climbable_at(w, BlockPos::containing(feet))
+    || covered(b).into_iter().any(|p| {
+      matches!(
+        kind_at(w, p),
+        Some(BlockKind::Cobweb | BlockKind::SweetBerryBush)
+      )
+    })
+}
+
 /// Whether landing on `s` cancels the fall: a climbable block, a
-/// cobweb, or a sweet berry bush (Spec 5.3.1).
+/// cobweb, or a sweet berry bush (Spec 5.3.1). Of these only scaffolding
+/// has a top to land on; `breaks_fall` covers the others (R572).
 fn cancels_fall(w: &World, s: BlockStateId) -> bool {
   let blocks = &w.content().blocks;
   let climbable = blocks.info(s).flags.contains(StateFlags::CLIMBABLE);
@@ -1131,6 +1181,31 @@ mod tests {
     // Steady displacement is 0.1 plus the drag-limited speed, about 0.22
     // blocks per tick, which is the 4.3 blocks per second of Spec 9.6.1.
     assert!((last.z - 0.2203).abs() < 0.002, "moved {}", last.z);
+  }
+
+  #[test]
+  fn r574_an_input_from_the_walk_response_stops_a_body_on_its_mark() {
+    // The velocity that carries the body on to the mark is the distance
+    // times the share that is lost in each tick. 0.0625 is the walk of a
+    // villager.
+    let w = stone_world();
+    let speed = 0.0625;
+    let mark = 8.5;
+    let mut b = player_at(3.5, 8.5);
+    b.on_ground = true;
+    let mut fastest = 0.0_f64;
+    for _ in 0..80 {
+      let (keep, push) = b.walk_response(&w, speed);
+      let want = (mark - b.pos.x) * (1.0 - keep) - b.velocity.x;
+      // Yaw 0 faces +Z, and a positive x of the input is +X.
+      let input = Vec3::new((want / push).clamp(-1.0, 1.0), 0.0, 0.0);
+      let before = b.pos.x;
+      b.travel(&w, input, speed, false);
+      fastest = fastest.max(b.pos.x - before);
+      assert!(b.pos.x < mark + 1e-6, "past the mark: {}", b.pos.x);
+    }
+    assert!((b.pos.x - mark).abs() < 1e-6, "at {}", b.pos.x);
+    assert!((0.13..0.14).contains(&fastest), "{fastest} blocks a tick");
   }
 
   #[test]
@@ -1416,6 +1491,25 @@ mod tests {
       assert_eq!(b.tick_air(true), None);
     }
     assert_eq!(b.air, 300);
+  }
+
+  #[test]
+  fn r572_only_an_upward_input_climbs() {
+    // A creature gives none, so it does not go up a ladder it bumps into.
+    let mut w = stone_world();
+    for y in 1..=3 {
+      put(&mut w, 8, y, 9, BlockKind::Ladder);
+    }
+    let rise = |up: f64| {
+      let mut b = player_at(8.5, 9.4);
+      for _ in 0..10 {
+        b.travel(&w, Vec3::new(0.0, up, 1.0), 0.1, false);
+      }
+      b.pos.y - 1.0
+    };
+    assert_eq!(rise(0.0), 0.0);
+    // The first tick starts the climb, and nine rise by 0.2 (L4052).
+    assert!((rise(1.0) - 1.8).abs() < EPS, "rose {}", rise(1.0));
   }
 
   #[test]

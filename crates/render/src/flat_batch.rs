@@ -17,7 +17,7 @@ use crate::entity_model::EntityModel;
 use crate::flat_line::FlatLine;
 use crate::flat_triangle::FlatTriangle;
 use crate::framebuffer::Framebuffer;
-use crate::renderer::{half_tangents, project, view_basis};
+use crate::renderer::{half_tangents, project, scale_channels, view_basis};
 use crate::skin_face::SkinFace;
 
 // --------------------------------------------------------------------------
@@ -83,6 +83,35 @@ impl FlatBatch {
     let (_, _, tw, th) = face.rect;
     assert!(tw > 0 && th > 0, "a skin face shows at least one texel");
     self.faces.push(face);
+  }
+
+  /// How many triangles and skin faces are recorded, which `darken_since`
+  /// takes as the place to start from (R572).
+  pub(crate) fn mark(&self) -> (usize, usize) {
+    (self.triangles.len(), self.faces.len())
+  }
+
+  /// Darkens the triangles and the skin faces recorded since `mark` by
+  /// `lit`, a colour of the light map (L5997, R572). Both ways of drawing
+  /// read the darkened values.
+  ///
+  /// A triangle is darkened channel by channel. A skin face carries one
+  /// brightness to the shader and no colour, so it takes the mean of the
+  /// channels, and the warm or blue hue of the light is lost on it
+  /// (APPROX).
+  ///
+  /// # Panics
+  ///
+  /// When `mark` lies past the end of the batch.
+  pub(crate) fn darken_since(&mut self, mark: (usize, usize), lit: Rgb) {
+    let factor = [lit.r, lit.g, lit.b].map(|c| f32::from(c) / 255.0);
+    for tri in &mut self.triangles[mark.0..] {
+      tri.colour = scale_channels(tri.colour, factor);
+    }
+    let mean = factor.iter().sum::<f32>() / 3.0;
+    for face in &mut self.faces[mark.1..] {
+      face.light *= mean;
+    }
   }
 
   /// The recorded triangles, in recording order.
@@ -318,6 +347,7 @@ mod tests {
       key: SkinKey::Player,
       light: 1.0,
       overlay: None,
+      tint: None,
     }
   }
 
@@ -356,6 +386,28 @@ mod tests {
     assert!(batch.triangles().is_empty());
     assert!(batch.lines().is_empty());
     assert!(batch.faces().is_empty());
+  }
+
+  #[test]
+  fn r572_darkening_reaches_only_what_follows_the_mark() {
+    let grey = Rgb::from_hex(0x80_80_80);
+    let mut batch = FlatBatch::new();
+    batch.push_triangle([Vec3::ZERO; 3], grey);
+    batch.push_face(wide_face(2.0));
+    let mark = batch.mark();
+    batch.push_triangle([Vec3::ZERO; 3], grey);
+    batch.push_face(wide_face(4.0));
+    // The light of a torch: full red, half green, and no blue.
+    batch.darken_since(mark, Rgb::from_hex(0xFF_80_00));
+    assert_eq!(batch.triangles()[0].colour, grey);
+    assert_eq!(batch.triangles()[1].colour, Rgb::from_hex(0x80_40_00));
+    assert_eq!(batch.faces()[0].light, 1.0);
+    let half = batch.faces()[1].light;
+    assert!((half - 0.5).abs() < 0.01, "the mean of the three: {half}");
+    // Full light changes nothing.
+    batch.darken_since(mark, Rgb::from_hex(0xFF_FF_FF));
+    assert_eq!(batch.triangles()[1].colour, Rgb::from_hex(0x80_40_00));
+    assert_eq!(batch.faces()[1].light, half);
   }
 
   #[test]

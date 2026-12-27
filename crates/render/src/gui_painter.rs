@@ -7,7 +7,7 @@
 
 use haiku_content::{Biome, BlockId, Content, ItemKind};
 use haiku_core::{mix64, text_width, Aabb, Direction, Rgb, GLYPH_ADVANCE};
-use haiku_items::ItemStack;
+use haiku_items::{ItemStack, MenuKind};
 use haiku_player::Player;
 
 use crate::bitmap_font::{BitmapFont, GLYPH_COLUMNS, GLYPH_ROWS};
@@ -15,6 +15,7 @@ use crate::compass_needle::{NeedleView, REST_FRAME};
 use crate::entity_model::{preview_camera, EntityModel};
 use crate::flat_batch::FlatBatch;
 use crate::framebuffer::Framebuffer;
+use crate::item_layer::look_layers;
 use crate::overlay::Overlay;
 use crate::pack_image::PackImage;
 use crate::potion_look::{potion_look, tint_texel};
@@ -23,6 +24,9 @@ use crate::texture_atlas::TextureAtlas;
 use crate::texture_id::{Front, TextureId};
 use crate::textured_items::{block_boxes, is_box_model};
 use crate::ui_sprite::UiSprite;
+use crate::window_art::{WindowArt, BURN_BOX, FUEL_BOX};
+
+mod pack_art;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -222,6 +226,11 @@ pub struct GuiPainter<'a> {
   /// The viewer whose reading the needle of an Ender Compass shows, or
   /// None where no world is shown (R537).
   needle: Option<NeedleView>,
+  /// The pictured container window that is being painted: its top left
+  /// corner and its kind. The slots and gauges painted after it are laid
+  /// into its picture. None while no window was drawn from a picture of
+  /// the pack (R569).
+  pictured: Option<(i32, i32, MenuKind)>,
 }
 
 // --------------------------------------------------------------------------
@@ -255,6 +264,7 @@ impl<'a> GuiPainter<'a> {
       models,
       atlas,
       needle: None,
+      pictured: None,
     }
   }
 
@@ -438,7 +448,8 @@ impl<'a> GuiPainter<'a> {
   /// Each glyph is 5 by 7 units at scale 1 and advances
   /// `GLYPH_ADVANCE` times `scale`. A shadow is drawn first, one unit
   /// down and right, at a quarter of the brightness (architecture
-  /// section 8).
+  /// section 8). A glyph of the pack's font is drawn in the same advance,
+  /// and its tail may reach one unit lower (`pack_art`, R569).
   ///
   /// # Panics
   ///
@@ -487,18 +498,22 @@ impl<'a> GuiPainter<'a> {
     enabled: bool,
   ) {
     let (x, y, w, h) = r;
-    let fill = if !enabled {
-      BUTTON_OFF
-    } else if hovered {
-      BUTTON_HOVER
-    } else {
-      BUTTON_FILL
-    };
-    self.fill(r, fill);
-    self.fill((x, y, w, 1), BUTTON_LIGHT);
-    self.fill((x, y, 1, h), BUTTON_LIGHT);
-    self.fill((x, y + h - 1, w, 1), BUTTON_DARK);
-    self.fill((x + w - 1, y, 1, h), BUTTON_DARK);
+    // The picture of the pack for the state of the button, where the
+    // pack has it (R569).
+    if !self.pack_button(r, hovered, enabled) {
+      let fill = if !enabled {
+        BUTTON_OFF
+      } else if hovered {
+        BUTTON_HOVER
+      } else {
+        BUTTON_FILL
+      };
+      self.fill(r, fill);
+      self.fill((x, y, w, 1), BUTTON_LIGHT);
+      self.fill((x, y, 1, h), BUTTON_LIGHT);
+      self.fill((x, y + h - 1, w, 1), BUTTON_DARK);
+      self.fill((x + w - 1, y, 1, h), BUTTON_DARK);
+    }
     let colour = if enabled { TEXT_WHITE } else { TEXT_DIM };
     let tx = x + (w - text_span(label, 1)) / 2;
     let ty = y + (h - GLYPH_ROWS as i32) / 2;
@@ -522,10 +537,13 @@ impl<'a> GuiPainter<'a> {
       "slider fraction {fraction} is outside 0 to 1"
     );
     let (x, y, w, h) = r;
-    let fill = if hovered { BUTTON_HOVER } else { BUTTON_FILL };
-    self.fill(r, fill);
-    let filled = (f64::from(w) * f64::from(fraction)).round() as i32;
-    self.fill((x, y, filled, h), SLIDER_FILL);
+    // The track and the handle of the pack, where it has both (R569).
+    if !self.pack_slider(r, fraction, hovered) {
+      let fill = if hovered { BUTTON_HOVER } else { BUTTON_FILL };
+      self.fill(r, fill);
+      let filled = (f64::from(w) * f64::from(fraction)).round() as i32;
+      self.fill((x, y, filled, h), SLIDER_FILL);
+    }
     let tx = x + (w - text_span(label, 1)) / 2;
     let ty = y + (h - GLYPH_ROWS as i32) / 2;
     self.text(tx, ty, label, TEXT_WHITE, true, 1);
@@ -534,7 +552,10 @@ impl<'a> GuiPainter<'a> {
   /// Draws a text field with its text, or its hint when empty.
   ///
   /// `cursor` is the caret position in characters, drawn only when the
-  /// field is focused.
+  /// field is focused. A text that is longer than the field is shown
+  /// from the first character that keeps the caret inside the field, and
+  /// cut where the room ends, so the text, its selection and the caret
+  /// stay inside (R564).
   ///
   /// # Panics
   ///
@@ -554,34 +575,56 @@ impl<'a> GuiPainter<'a> {
       "cursor {cursor} is past the {chars} characters of the field"
     );
     let (x, y, w, h) = r;
-    self.fill(r, FIELD_FILL);
-    let edge = if focused { FIELD_FOCUS } else { FIELD_EDGE };
-    self.fill((x, y, w, 1), edge);
-    self.fill((x, y + h - 1, w, 1), edge);
-    self.fill((x, y, 1, h), edge);
-    self.fill((x + w - 1, y, 1, h), edge);
+    // The picture of the pack for a field at rest or in use, where the
+    // pack has it (R569).
+    if !self.pack_field(r, focused) {
+      self.fill(r, FIELD_FILL);
+      let edge = if focused { FIELD_FOCUS } else { FIELD_EDGE };
+      self.fill((x, y, w, 1), edge);
+      self.fill((x, y + h - 1, w, 1), edge);
+      self.fill((x, y, 1, h), edge);
+      self.fill((x + w - 1, y, 1, h), edge);
+    }
     let tx = x + 4;
     let ty = y + (h - GLYPH_ROWS as i32) / 2;
+    // APPROX: the documents give no rule for a text longer than its box
+    // (L5655 gives only the 256 characters of the chat). The box shows
+    // the characters `first..last`: from the first one that keeps the
+    // caret inside, and as many as there is room for (R564).
+    let all: Vec<char> = text.chars().collect();
+    let span = |from: usize, to: usize| -> i32 {
+      let part: String = all[from..to].iter().collect();
+      text_span(&part, 1)
+    };
+    let room = w - 8;
+    let mut first = 0;
+    while first < cursor && span(first, cursor) > room {
+      first += 1;
+    }
+    let mut last = chars;
+    while last > cursor && span(first, last) > room {
+      last -= 1;
+    }
     if let Some((start, end)) = selection {
       assert!(
         start < end && end <= chars,
         "selection {start}..{end} is outside the {chars} characters"
       );
-      let before: String = text.chars().take(start).collect();
-      let selected: String = text.chars().take(end).skip(start).collect();
-      let left = tx + text_span(&before, 1);
-      let width = text_span(&selected, 1);
+      let from = start.clamp(first, last);
+      let to = end.clamp(first, last);
+      let left = tx + span(first, from);
+      let width = span(from, to);
       let height = GLYPH_ROWS as i32 + 2;
       self.fill((left, ty - 1, width, height), FIELD_SELECTION);
     }
     if text.is_empty() && !focused {
       self.text(tx, ty, hint, TEXT_HINT, false, 1);
     } else {
-      self.text(tx, ty, text, TEXT_WHITE, false, 1);
+      let shown: String = all[first..last].iter().collect();
+      self.text(tx, ty, &shown, TEXT_WHITE, false, 1);
     }
     if focused {
-      let before: String = text.chars().take(cursor).collect();
-      let caret = tx + text_span(&before, 1);
+      let caret = tx + span(first, cursor);
       self.fill((caret, ty, 1, GLYPH_ROWS as i32), TEXT_WHITE_ARGB);
     }
   }
@@ -618,22 +661,30 @@ impl<'a> GuiPainter<'a> {
     stack: Option<&ItemStack>,
     hovered: bool,
   ) {
-    self.fill((x, y, SLOT_SIDE, SLOT_SIDE), SLOT_LIGHT);
-    self.fill((x, y, SLOT_SIDE - 1, SLOT_SIDE - 1), SLOT_DARK);
-    self.fill((x + 1, y + 1, ICON_SIDE, ICON_SIDE), SLOT_FILL);
+    // In a pictured window the picture has the slot, and the icon lies
+    // in it at the place that the layout gives. The built-in slot is
+    // drawn from that place, with its icon one unit in (R569).
+    let (ix, iy) = if self.pictured.is_some() {
+      (x, y)
+    } else {
+      self.fill((x, y, SLOT_SIDE, SLOT_SIDE), SLOT_LIGHT);
+      self.fill((x, y, SLOT_SIDE - 1, SLOT_SIDE - 1), SLOT_DARK);
+      self.fill((x + 1, y + 1, ICON_SIDE, ICON_SIDE), SLOT_FILL);
+      (x + 1, y + 1)
+    };
     let back = self.ui_sprite(UiSprite::SlotHighlightBack);
     let front = self.ui_sprite(UiSprite::SlotHighlightFront);
-    let centre = (x + 1 + ICON_SIDE / 2, y + 1 + ICON_SIDE / 2);
+    let centre = (ix + ICON_SIDE / 2, iy + ICON_SIDE / 2);
     if hovered {
       if back.is_none() && front.is_none() {
-        self.fill((x + 1, y + 1, ICON_SIDE, ICON_SIDE), HOVER_TINT);
+        self.fill((ix, iy, ICON_SIDE, ICON_SIDE), HOVER_TINT);
       }
       if let Some(image) = back {
         self.blit_centred(centre, image);
       }
     }
     if let Some(stack) = stack {
-      self.item(x + 1, y + 1, stack);
+      self.item(ix, iy, stack);
     }
     if hovered {
       if let Some(image) = front {
@@ -653,7 +704,11 @@ impl<'a> GuiPainter<'a> {
   /// When the stack's item is not registered in the catalog.
   pub fn item(&mut self, x: i32, y: i32, stack: &ItemStack) {
     let def = stack.def(self.content);
-    let hue = name_hue(def.name);
+    // A dyed item without a picture is a disc in its dye (R565).
+    let hue = match stack.dyed {
+      Some(dye) => dye,
+      None => name_hue(def.name),
+    };
     match def.kind {
       ItemKind::Block(kind) => {
         let block = self.content.blocks.id(kind);
@@ -686,7 +741,15 @@ impl<'a> GuiPainter<'a> {
         // A potion bottle or a tipped arrow draws its coloured layer in
         // the colour of the potion, and no glint (R547).
         let look = potion_look(stack, self.content);
+        // A dyed or a trimmed item draws its own pictures, each in its
+        // colour (R565, R566).
+        let layers = look_layers(stack, self.content, atlas);
         match (tile, look) {
+          _ if !layers.is_empty() => {
+            for layer in layers {
+              self.icon_sprite_tinted(x, y, layer.tile, layer.tint);
+            }
+          }
           (Some(tile), Some((layer, color))) => {
             self.icon_sprite(x, y, tile);
             if let Some((layer_tile, _)) = atlas.liquid(layer) {
@@ -737,6 +800,9 @@ impl<'a> GuiPainter<'a> {
       (0.0..=1.0).contains(&fraction),
       "arrow fraction outside 0 to 1"
     );
+    if self.pack_bar(WindowArt::burn, BURN_BOX, fraction) {
+      return;
+    }
     self.fill((x, y, 24, 17), ARROW_EMPTY);
     let width = (24.0 * f64::from(fraction)).round() as i32;
     self.fill((x, y, width, 17), ARROW_FULL);
@@ -752,6 +818,9 @@ impl<'a> GuiPainter<'a> {
       (0.0..=1.0).contains(&fraction),
       "flame fraction outside 0 to 1"
     );
+    if self.pack_flame(fraction) {
+      return;
+    }
     self.fill((x, y, 14, 14), FLAME_EMPTY);
     let height = (14.0 * f64::from(fraction)).round() as i32;
     self.fill((x, y + 14 - height, 14, height), FLAME_FULL);
@@ -769,6 +838,9 @@ impl<'a> GuiPainter<'a> {
       (0.0..=1.0).contains(&fraction),
       "brew fraction outside 0 to 1"
     );
+    if self.pack_brew(fraction) {
+      return;
+    }
     self.fill((x, y, 9, 28), BREW_EMPTY);
     let height = (28.0 * f64::from(fraction)).round() as i32;
     self.fill((x, y + 28 - height, 9, height), BREW_FULL);
@@ -785,6 +857,9 @@ impl<'a> GuiPainter<'a> {
       (0.0..=1.0).contains(&fraction),
       "fuel fraction outside 0 to 1"
     );
+    if self.pack_bar(WindowArt::fuel, FUEL_BOX, fraction) {
+      return;
+    }
     self.fill((x, y, 18, 4), BREW_EMPTY);
     let width = (18.0 * f64::from(fraction)).round() as i32;
     self.fill((x, y, width, 4), BREW_FUEL_FULL);
@@ -939,6 +1014,11 @@ impl<'a> GuiPainter<'a> {
     let s = scale as i32;
     for (i, ch) in text.chars().enumerate() {
       let gx = x + i as i32 * step;
+      // A glyph of the pack's font takes the place of the built-in one,
+      // inside the same advance (R569).
+      if self.pack_glyph(ch, (gx, y), argb, scale) {
+        continue;
+      }
       for row in 0..GLYPH_ROWS {
         for col in 0..GLYPH_COLUMNS {
           if BitmapFont::is_set(ch, col, row) {
@@ -1521,6 +1601,63 @@ mod tests {
     assert_eq!(out, vec![colour, colour, 0, 0, colour, colour, 0, 0]);
   }
 
+  /// The texels of a focused text field of 100 by 12 units at (2, 2) on
+  /// a canvas of 160 by 16, holding `text` with the caret at `cursor`
+  /// and `selection` marked.
+  fn field_texels(
+    text: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+  ) -> Vec<u32> {
+    painted((160, 16), 1, |painter| {
+      painter.text_field((2, 2, 100, 12), text, "", true, cursor, selection);
+    })
+  }
+
+  /// The columns between the side borders of the field of `field_texels`
+  /// whose seven glyph rows, 4 to 10, are all of the caret's white.
+  fn caret_columns(out: &[u32]) -> Vec<usize> {
+    let white = |x: usize, y: usize| out[y * 160 + x] == TEXT_WHITE_ARGB;
+    (3..101_usize)
+      .filter(|&x| (4..11_usize).all(|y| white(x, y)))
+      .collect()
+  }
+
+  /// Whether a texel outside the field of `field_texels` was painted.
+  fn painted_outside(out: &[u32]) -> bool {
+    (0..16_usize).any(|y| {
+      (0..160_usize).any(|x| {
+        let inside = (2..102).contains(&x) && (2..14).contains(&y);
+        !inside && out[y * 160 + x] != 0
+      })
+    })
+  }
+
+  #[test]
+  fn r564_a_text_longer_than_its_field_keeps_the_caret_inside() {
+    // 40 dashes need 240 units and the field has 92 for them. A dash
+    // lights one glyph row, so no column of the text looks like a caret.
+    let text = "-".repeat(40);
+    // The caret at the end and the whole text selected. Before R564 the
+    // text and its selection ran on to the edge of the canvas, and the
+    // caret was drawn past it.
+    let out = field_texels(&text, 40, Some((0, 40)));
+    assert!(!painted_outside(&out), "the text or its selection runs out");
+    // The caret stands after as many characters as there is room for.
+    let fit = (1..=40_usize)
+      .rev()
+      .find(|&n| text_span(&"-".repeat(n), 1) <= 92)
+      .expect("one character fits");
+    let caret = 6 + text_span(&"-".repeat(fit), 1);
+    let caret = usize::try_from(caret).expect("the caret is on the canvas");
+    assert_eq!(caret_columns(&out), vec![caret]);
+    // The caret at the start: the text is shown from its first character
+    // and is cut where the room ends.
+    let out = field_texels(&text, 0, None);
+    assert!(!painted_outside(&out), "the text runs out of the field");
+    assert_eq!(caret_columns(&out), vec![6]);
+  }
+
   #[test]
   fn one_canvas_unit_is_a_square_of_scale_pixels() {
     let mut canvas = (0, 0);
@@ -1708,5 +1845,146 @@ mod tests {
     assert!(opaque > 0, "the preview painted nothing");
     assert!(empty > 0, "the preview filled its whole rectangle");
     assert_eq!(opaque + empty, out.len(), "a preview texel is translucent");
+  }
+
+  #[test]
+  fn r561_every_registered_item_draws_an_icon() {
+    // The Item Selection screen of Creative mode lists every registered
+    // item, so it is the first place that draws the icon of each one
+    // (R561). Each icon gets its own cell of one sheet here.
+    let content = Content::get();
+    let defs = content.items.all();
+    let side = ICON_SIDE as usize;
+    let columns = 32;
+    let rows = defs.len().div_ceil(columns);
+    let size = (
+      u32::try_from(columns * side).expect("the sheet width fits a u32"),
+      u32::try_from(rows * side).expect("the sheet height fits a u32"),
+    );
+    let out = painted(size, 1, |painter| {
+      for (index, def) in defs.iter().enumerate() {
+        let stack = ItemStack::of(def.kind, 1, content);
+        let x = i32::try_from(index % columns * side).expect("in the sheet");
+        let y = i32::try_from(index / columns * side).expect("in the sheet");
+        painter.item(x, y, &stack);
+      }
+    });
+    let width = columns * side;
+    assert_eq!(out.len(), width * rows * side, "one texel a pixel");
+    for (index, def) in defs.iter().enumerate() {
+      let (left, top) = (index % columns * side, index / columns * side);
+      let drawn = (0..side).any(|dy| {
+        (0..side).any(|dx| out[(top + dy) * width + left + dx] != 0)
+      });
+      assert!(drawn, "{} draws no icon", def.name);
+    }
+  }
+
+  /// The icon of `stack` at 16 by 16 pixels, with a pack of the item
+  /// files `files`.
+  fn icon_with(
+    files: Vec<(String, Vec<u8>)>,
+    stack: &ItemStack,
+  ) -> Vec<u32> {
+    let content = Content::get();
+    let pack = crate::texture_pack::TexturePack::from_files(
+      content,
+      Vec::new(),
+      files,
+    )
+    .expect("the sprites load");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    painted_with(&atlas, (16, 16), 1, |painter| {
+      painter.item(0, 0, stack);
+    })
+  }
+
+  /// One helmet of `material`.
+  fn helmet(material: haiku_content::ArmorMaterial) -> ItemStack {
+    let piece = haiku_content::ArmorPiece::Helmet;
+    ItemStack::of(ItemKind::Armor(piece, material), 1, Content::get())
+  }
+
+  #[test]
+  fn r565_a_leather_icon_takes_its_dye_and_its_stitches_do_not() {
+    use haiku_content::ArmorMaterial;
+    let content = Content::get();
+    // The leather is the left half of the icon, the stitches the right.
+    let files = || {
+      vec![
+        ("leather_helmet.png".to_string(), half_sprite(|x| x < 8)),
+        (
+          "leather_helmet_overlay.png".to_string(),
+          half_sprite(|x| x >= 8),
+        ),
+      ]
+    };
+    let undyed = helmet(ArmorMaterial::Leather);
+    let icon = icon_with(files(), &undyed);
+    assert_eq!(icon[8 * 16 + 4], 0xFF_A0_65_40, "undyed leather is brown");
+    assert_eq!(icon[8 * 16 + 12], 0xFF_FF_FF_FF, "the stitches");
+    let dye = Rgb::from_hex(0x3C_44_AA);
+    let dyed = undyed.with_dyed(dye, content);
+    let icon = icon_with(files(), &dyed);
+    assert_eq!(icon[8 * 16 + 4], 0xFF_3C_44_AA, "the dye");
+    assert_eq!(icon[8 * 16 + 12], 0xFF_FF_FF_FF, "the stitches");
+  }
+
+  #[test]
+  fn r565_the_icons_of_whole_and_torn_wings_take_the_dye() {
+    let content = Content::get();
+    // The whole wings are the left half of the icon, the torn the right.
+    let files = || {
+      vec![
+        ("elytra.png".to_string(), half_sprite(|x| x < 8)),
+        ("elytra_broken.png".to_string(), half_sprite(|x| x >= 8)),
+      ]
+    };
+    let dye = Rgb::from_hex(0xB0_2E_26);
+    let mut wings =
+      ItemStack::of(ItemKind::Elytra, 1, content).with_dyed(dye, content);
+    let icon = icon_with(files(), &wings);
+    assert_eq!((icon[8 * 16 + 4], icon[8 * 16 + 12]), (0xFF_B0_2E_26, 0));
+    wings.damage = 431;
+    let icon = icon_with(files(), &wings);
+    assert_eq!((icon[8 * 16 + 4], icon[8 * 16 + 12]), (0, 0xFF_B0_2E_26));
+  }
+
+  #[test]
+  fn r565_a_dyed_item_without_a_pack_picture_is_a_disc_of_its_dye() {
+    let content = Content::get();
+    let dye = Rgb::from_hex(0x5E_7C_16);
+    let wings =
+      ItemStack::of(ItemKind::Elytra, 1, content).with_dyed(dye, content);
+    let icon = icon_with(Vec::new(), &wings);
+    assert_eq!(icon[8 * 16 + 8], 0xFF_5E_7C_16);
+  }
+
+  #[test]
+  fn r566_a_trimmed_icon_has_the_trim_in_the_colour_of_its_material() {
+    use haiku_content::{
+      ArmorMaterial, ArmorTrim, TrimMaterial, TrimPattern,
+    };
+    let content = Content::get();
+    // The helmet fills the icon and the trim its right half.
+    let files = || {
+      vec![
+        ("iron_helmet.png".to_string(), half_sprite(|_| true)),
+        ("helmet_trim.png".to_string(), half_sprite(|x| x >= 8)),
+      ]
+    };
+    let iron = helmet(ArmorMaterial::Iron);
+    let icon = icon_with(files(), &iron);
+    assert_eq!(icon[8 * 16 + 12], 0xFF_FF_FF_FF, "no trim, no colour");
+    for material in TrimMaterial::ALL {
+      let trim = ArmorTrim {
+        pattern: TrimPattern::Rib,
+        material,
+      };
+      let icon = icon_with(files(), &iron.clone().with_trim(trim, content));
+      let tint = crate::trim_look::trim_tint(material, ArmorMaterial::Iron);
+      assert_eq!(icon[8 * 16 + 4], 0xFF_FF_FF_FF, "the helmet");
+      assert_eq!(icon[8 * 16 + 12], OPAQUE | tint.to_u32(), "{material:?}");
+    }
   }
 }

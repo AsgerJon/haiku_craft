@@ -657,9 +657,10 @@ pub(crate) const MATERIALS: &[ItemRow] = &[
     ..ItemRow::BASE
   },
   // [L1636][L2363] Nether Quartz, the drop of Nether Quartz Ore; stack 64
-  // by the default (L2363). Smelting (L2932), blasting (L2940), and the
-  // trim material (L2620) are gaps (R255). Its pack picture is
-  // `quartz.png`, through ITEM_FILE_ALIASES (R255, APPROX).
+  // by the default (L2363). It is smelted (L2932) and blasted (L2940)
+  // from that ore (R400), and it is the Quartz trim material (L2620;
+  // R566). Its pack picture is `quartz.png`, through ITEM_FILE_ALIASES
+  // (R255, APPROX).
   ItemRow {
     kind: ItemKind::NetherQuartz,
     name: "nether_quartz",
@@ -714,7 +715,7 @@ pub(crate) const MATERIALS: &[ItemRow] = &[
   // [L2373][L2389][L2364] Dragon Breath: Uncommon (L2373), stack 64 by the
   // default (L2364). In crafting it leaves a Glass Bottle (L2389), set as
   // `craft_remainder` (R257). The lingering potion item is built in R402
-  // (L2968); the cloud damage (L4597) is a gap: no cloud is built.
+  // (L2968); the cloud damage of the dragon (L4597) is a gap.
   ItemRow {
     kind: ItemKind::DragonBreath,
     name: "dragon_breath",
@@ -791,30 +792,35 @@ pub(crate) const MATERIALS: &[ItemRow] = &[
     use_kind: ItemUse::DrinkPotion,
     ..ItemRow::BASE
   },
-  // [L2367][L2610] Splash Potion: stack 1, thrown (10.12.1). The throw is
-  // a gap (R402): no use.
+  // [L2367][L2610] Splash Potion: stack 1, thrown (10.12.1). Using it
+  // throws it, and it bursts over the living things near its impact
+  // (potion spec, Forms; R548).
   ItemRow {
     kind: ItemKind::SplashPotion,
     name: "splash_potion",
     display_name: "Splash Potion",
     max_stack: 1,
+    use_kind: ItemUse::Throw(ThrownKind::SplashPotion),
     ..ItemRow::BASE
   },
-  // [L2367][L2610] Lingering Potion: stack 1, thrown (10.12.2). The throw
-  // is a gap (R402): no use.
+  // [L2367][L2610] Lingering Potion: stack 1, thrown (10.12.2). Using it
+  // throws it, and it leaves a cloud at its impact (potion spec, Forms;
+  // R548).
   ItemRow {
     kind: ItemKind::LingeringPotion,
     name: "lingering_potion",
     display_name: "Lingering Potion",
     max_stack: 1,
+    use_kind: ItemUse::Throw(ThrownKind::LingeringPotion),
     ..ItemRow::BASE
   },
   // [R547] Tipped Arrow: the potion spec's fourth form (Overview and
   // Forms). Stack 64 as the Arrow (older description, L2364). The potion
   // type rides on the stack. Its pictures are the pack's
   // `tipped_arrow_base.png` and the tinted `tipped_arrow_head.png`
-  // (texture_pack.rs ITEM_FILE_ALIASES). Shooting it is a gap: it is not
-  // in the arrow tag, so no bow takes it.
+  // (texture_pack.rs ITEM_FILE_ALIASES). A bow shoots it as it shoots an
+  // Arrow (L2604: all arrows share the arrow tag; R548); the row itself
+  // has no use.
   ItemRow {
     kind: ItemKind::TippedArrow,
     name: "tipped_arrow",

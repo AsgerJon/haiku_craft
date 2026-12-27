@@ -690,10 +690,12 @@ fn spec_7_2_1_matching_rules() {
   // v1 count is checked as at most the spec count (R82).
   let mut shaped = 0usize;
   let mut shapeless = 0usize;
+  let mut dyeing = 0usize;
   for r in c.recipes.all() {
-    // No wildcard arm: transmuting, banner duplication, dyeing,
-    // imbuing, and the special recipes are DEFER (7.2.4), so `Recipe`
-    // has no member for them, and a new one stops this from compiling.
+    // No wildcard arm: transmuting, banner duplication, imbuing, and
+    // the special recipes are DEFER (7.2.4), so `Recipe` has no member
+    // for them, and a new one stops this from compiling. Dyeing has its
+    // member since R565.
     match r {
       Recipe::Shaped(s) => {
         shaped += 1;
@@ -707,10 +709,14 @@ fn spec_7_2_1_matching_rules() {
           note(&mut miss, 2808, "shapeless ingredients outside 1 to 9");
         }
       }
+      Recipe::Dye(_) => dyeing += 1,
     }
   }
   check_at_most(&mut miss, 2806, "shaped recipes", 827, shaped);
   check_at_most(&mut miss, 2806, "shapeless recipes", 375, shapeless);
+  // L2806 counts 6 dyeing recipes, and the elytra spec adds the Elytra's
+  // ("New `recipe/elytra_dyed.json`"), so at most 7 (R565).
+  check_at_most(&mut miss, 2806, "dyeing recipes", 7, dyeing);
   let mut smelting = 0usize;
   let mut blasting = 0usize;
   let mut smoking = 0usize;
@@ -801,6 +807,7 @@ fn spec_7_4_2_fuel_burn_values() {
   let tall_dry = ItemKind::Block(BlockKind::TallDryGrass);
   let litter = ItemKind::Block(BlockKind::LeafLitter);
   let wood_tool = |k: ToolKind| ItemKind::Tool(k, ToolMaterial::Wood);
+  let chest_boat = ItemKind::ChestBoat;
   // Line, label, item, burn ticks.
   let mut rows: Vec<(u32, String, ItemKind, u32)> = vec![
     (2907, "Lava Bucket".into(), lava, 20000),
@@ -837,6 +844,9 @@ fn spec_7_4_2_fuel_burn_values() {
     (2915, "Oak stairs".into(), stairs, 300),
     (2912, "Oak boat".into(), ItemKind::Boat(WoodType::Oak), 1200),
     (2912, "Raft".into(), ItemKind::Boat(WoodType::Bamboo), 1200),
+    // R568: the boats and the raft with a chest burn as the plain ones.
+    (2912, "Oak chest boat".into(), chest_boat(WoodType::Oak), 1200),
+    (2912, "Chest raft".into(), chest_boat(WoodType::Bamboo), 1200),
     (2916, "Bow".into(), ItemKind::Bow, 300),
     (2917, "Mangrove roots".into(), roots, 300),
     (2918, "Oak slab".into(), slab, 150),
@@ -952,9 +962,7 @@ fn spec_7_4_2_fuel_burn_values() {
   // request, so its burn is checked as present in the burns list below.
   let absent: Vec<AbsentFuel> = vec![
     // R554: the boats and the raft are built and checked as present
-    // below; the chest variants are not.
-    (2912, "R79", forms(&tree, "chest_boat"), 1200),
-    (2912, "R75", names(&["Bamboo Chest Raft"]), 1200),
+    // below. R568: so are the chest variants, which were listed here.
     (2914, "6.3.5 SHOULD, R79", names(&["Wooden Spear"]), 200),
     (2915, "R79", forms(&woods, "shelf"), 300),
     (2915, "R79", stations, 300),
@@ -966,8 +974,9 @@ fn spec_7_4_2_fuel_burn_values() {
     let why = format!("{why}; spec {ticks} ticks");
     check_absent(c, &mut miss, line, &why, &held_names);
   }
-  // R233: these utility blocks are v1 now (L1747, L2833). L2915 names no
-  // fuel for them, so they are only checked as present here.
+  // R233: these utility blocks are v1 now (L1747, L2833), so they are
+  // checked as present here. L2915 burns each for 300 ticks (R572), which
+  // the tests of haiku_content check.
   let utility = names(&[
     "Jukebox",
     "Loom",
@@ -990,6 +999,10 @@ fn spec_7_4_2_fuel_burn_values() {
   // R372: the wooden doors are v1 blocks (L2914), so they leave the absent
   // list above and are checked as present here.
   check_present(c, &mut miss, 2914, &forms(&woods, "door"));
+  // R568: the boats and the raft with a chest are built (L2912), so they
+  // leave the absent list above and are checked as present here.
+  check_present(c, &mut miss, 2912, &forms(&tree, "chest_boat"));
+  check_present(c, &mut miss, 2912, &names(&["Bamboo Chest Raft"]));
   let inert = [
     (ItemKind::Diamond, "Diamond"),
     (ItemKind::Food(FoodKind::Apple), "Apple"),
@@ -1268,10 +1281,11 @@ fn spec_7_4_3_smelting_recipes() {
   check_present(c, &mut miss, 2936, &names(&["Netherrack"]));
   let nether = names(&["Nether Brick"]);
   check_absent(c, &mut miss, 2936, "Nether, R75", &nether);
-  // The Resin Clump is a v1 block now (R225), so only the Resin Brick stays
-  // absent.
-  let resin = names(&["Resin Brick"]);
-  check_absent(c, &mut miss, 2936, "R75", &resin);
+  // The Resin Clump is a v1 block now (R225), and the Resin Brick is an
+  // item since R566, as the Resin trim material (L2620), so it is checked
+  // as present, not absent (R75 no longer applies). Its smelting row
+  // (L2936) stays a gap, so no smelting is checked here.
+  check_present(c, &mut miss, 2936, &names(&["Resin Brick"]));
   // Chorus Fruit is a v1 food (R30), but Popped Chorus Fruit is an End
   // material (out, section 1), so the fruit has no smelting row (R82).
   let popped = names(&["Popped Chorus Fruit"]);

@@ -40,21 +40,25 @@ use crate::catalog::items::armor_materials::ARMOR_MATERIALS;
 use crate::catalog::items::food::FOOD;
 use crate::catalog::items::materials::MATERIALS;
 use crate::catalog::items::boats::BOATS;
+use crate::catalog::items::chest_boats::CHEST_BOATS;
 use crate::catalog::items::flight::FLIGHT;
 use crate::catalog::items::shield_and_bow::SHIELD_AND_BOW;
 use crate::catalog::items::tool_materials::TOOL_MATERIALS;
 use crate::catalog::items::tools::TOOLS;
 use crate::catalog::items::utility::UTILITY;
+use crate::catalog::items::trims::TRIMS;
 use crate::catalog::mobs::roster::ROSTER;
 use crate::catalog::recipes::blasting_and_smoking::BLASTING_AND_SMOKING;
 use crate::catalog::recipes::brewing::BREWING;
 use crate::catalog::recipes::boat_recipes::BOAT_RECIPES;
 use crate::catalog::recipes::flight_recipes::FLIGHT_RECIPES;
 use crate::catalog::recipes::building_recipes::BUILDING_RECIPES;
+use crate::catalog::recipes::chest_boat_recipes::CHEST_BOAT_RECIPES;
 use crate::catalog::recipes::fuels::FUELS;
 use crate::catalog::recipes::smelting::SMELTING;
 use crate::catalog::recipes::stonecutting_recipes::STONECUTTING_RECIPES;
 use crate::catalog::recipes::tool_and_armor_recipes::TOOL_AND_ARMOR_RECIPES;
+use crate::catalog::recipes::dye_recipes::DYE_RECIPES;
 use crate::catalog::tags::block_tags::BLOCK_TAGS;
 use crate::catalog::tags::item_tags::ITEM_TAGS;
 use crate::items::item_row::ItemRow;
@@ -133,6 +137,8 @@ const BLOCK_TABLES: &[&[BlockRow]] = &[
 const ITEM_TABLES: &[&[ItemRow]] =
   &[
     TOOLS, ARMOR, SHIELD_AND_BOW, FOOD, MATERIALS, UTILITY, BOATS, FLIGHT,
+    CHEST_BOATS,
+    TRIMS,
   ];
 
 // --------------------------------------------------------------------------
@@ -209,6 +215,8 @@ impl Content {
         BUILDING_RECIPES,
         BOAT_RECIPES,
         FLIGHT_RECIPES,
+        CHEST_BOAT_RECIPES,
+        DYE_RECIPES,
       ],
     );
     let cooking =
@@ -824,8 +832,11 @@ mod tests {
     // (Zombie Head, Skeleton Skull, Creeper Head, Wither Skeleton Skull):
     // 236. The Vex Spawn Egg row of R540: 237. The Tipped Arrow row of
     // R547: 238. The eleven boat rows of R554: 249. Elytra and the three
-    // rockets of R558: 253.
-    assert_eq!(rows.len(), 253);
+    // rockets of R558: 253. The eleven rows of the boats with a chest of
+    // R568: 264. The eighteen trim template rows and the Resin Brick row
+    // of R566: 283. The Iron Golem, Zombie Villager and Witch Spawn Egg
+    // rows of R576: 286.
+    assert_eq!(rows.len(), 286);
   }
 
   #[test]
@@ -836,8 +847,9 @@ mod tests {
     // 1 removed, the Villager of R430, the Wolf, Cat, and Horse of R433,
     // the Rabbit of R440, the Fox of R441, the Armadillo of R442, the
     // Llama of R444, the Camel of R445, and the Wither Skeleton of the
-    // four-creatures spec (section 8): 17. The Vex of R540: 18.
-    assert_eq!(mobs.len(), 18);
+    // four-creatures spec (section 8): 17. The Vex of R540: 18. The Iron
+    // Golem, the Zombie Villager and the Witch of R576: 21.
+    assert_eq!(mobs.len(), 21);
     let biomes: Vec<Biome> = OVERWORLD_BIOMES
       .iter()
       .chain(NETHER_BIOMES)
@@ -866,6 +878,22 @@ mod tests {
     for d in biomes {
       for e in d.monsters.iter().chain(d.creatures) {
         assert_ne!(e.mob, MobKind::Villager, "{:?} lists one", d.biome);
+      }
+    }
+  }
+
+  #[test]
+  fn r576_no_biome_spawns_a_golem_or_a_witch() {
+    // Villagers call the golem, and lightning makes the witch (villager
+    // document, 13.3 and 13.6). Both rows have `SpawnRule::Structure`,
+    // with which natural spawning would panic. The zombie villager is a
+    // gap of the lists (R576).
+    let new =
+      [MobKind::IronGolem, MobKind::Witch, MobKind::ZombieVillager];
+    let biomes = OVERWORLD_BIOMES.iter().chain(NETHER_BIOMES);
+    for d in biomes {
+      for e in d.monsters.iter().chain(d.creatures) {
+        assert!(!new.contains(&e.mob), "{:?} lists {:?}", d.biome, e.mob);
       }
     }
   }
@@ -912,6 +940,7 @@ mod tests {
       .map(|r| match *r {
         RecipeRow::Shaped { result, .. } => result,
         RecipeRow::Shapeless { result, .. } => result,
+        RecipeRow::Dye { target, .. } => target,
       })
       .collect();
     let mut want = Vec::new();

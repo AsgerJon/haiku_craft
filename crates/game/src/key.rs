@@ -372,6 +372,15 @@ impl Key {
   pub fn from_name(n: &str) -> Option<Key> {
     Key::ALL.iter().copied().find(|key| key.name() == n)
   }
+
+  /// Whether this is a mouse button, and not a keyboard key (R562).
+  ///
+  /// APPROX: the three buttons of this type are the mouse buttons, and
+  /// every other key counts as a keyboard key. The owner's issue
+  /// right_click tells the two devices apart and names no key.
+  pub fn is_mouse(self) -> bool {
+    matches!(self, Key::MouseLeft | Key::MouseRight | Key::MouseMiddle)
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -416,5 +425,15 @@ mod tests {
     assert_eq!(Key::MouseLeft.name(), "Left Mouse Button");
     assert_eq!(Key::from_name("Digit1"), None);
     assert_eq!(Key::from_name("1"), Some(Key::Digit1));
+  }
+
+  #[test]
+  fn r562_the_three_mouse_buttons_are_the_only_mouse_keys() {
+    let mice: Vec<Key> =
+      Key::ALL.iter().copied().filter(|k| k.is_mouse()).collect();
+    assert_eq!(
+      mice,
+      vec![Key::MouseLeft, Key::MouseRight, Key::MouseMiddle]
+    );
   }
 }

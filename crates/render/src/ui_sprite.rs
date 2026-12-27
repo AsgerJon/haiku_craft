@@ -54,6 +54,62 @@ pub enum UiSprite {
   InworldBackground,
   /// The tiled panel behind a list or a dialog (spec 12.1.4).
   MenuListBackground,
+  /// The sheet of the font: a grid of 16 by 16 glyphs (R569).
+  FontAscii,
+  /// A button that can be pressed (R569).
+  Button,
+  /// A button under the pointer (R569).
+  ButtonHighlighted,
+  /// A button that cannot be pressed (R569).
+  ButtonDisabled,
+  /// The track of a slider (R569).
+  Slider,
+  /// The track of a slider under the pointer (R569).
+  SliderHighlighted,
+  /// The handle of a slider (R569).
+  SliderHandle,
+  /// The handle of a slider under the pointer (R569).
+  SliderHandleHighlighted,
+  /// A text field (R569).
+  TextField,
+  /// A text field that takes typed text (R569).
+  TextFieldHighlighted,
+  /// The window of the player inventory (R569).
+  WindowInventory,
+  /// The window of a chest of up to six rows (R569).
+  WindowGeneric54,
+  /// The window of a Shulker Box (R569).
+  WindowShulkerBox,
+  /// The window of a Furnace (R569).
+  WindowFurnace,
+  /// The window of a Blast Furnace (R569).
+  WindowBlastFurnace,
+  /// The window of a Smoker (R569).
+  WindowSmoker,
+  /// The window of a Brewing Stand (R569).
+  WindowBrewingStand,
+  /// The window of a Grindstone (R569).
+  WindowGrindstone,
+  /// The window of a Smithing Table (R569).
+  WindowSmithing,
+  /// The filled progress arrow of a Furnace (R569).
+  FurnaceBurn,
+  /// The lit flame of a Furnace (R569).
+  FurnaceLit,
+  /// The filled progress arrow of a Blast Furnace (R569).
+  BlastFurnaceBurn,
+  /// The lit flame of a Blast Furnace (R569).
+  BlastFurnaceLit,
+  /// The filled progress arrow of a Smoker (R569).
+  SmokerBurn,
+  /// The lit flame of a Smoker (R569).
+  SmokerLit,
+  /// The filled progress arrow of a Brewing Stand (R569).
+  BrewProgress,
+  /// The bubbles of a Brewing Stand at work (R569).
+  BrewBubbles,
+  /// The filled fuel gauge of a Brewing Stand (R569).
+  BrewFuel,
 }
 
 // --------------------------------------------------------------------------
@@ -62,7 +118,7 @@ pub enum UiSprite {
 
 impl UiSprite {
   /// Every interface picture, in index order.
-  pub(crate) const ALL: [UiSprite; 18] = [
+  pub(crate) const ALL: [UiSprite; 46] = [
     UiSprite::Crosshair,
     UiSprite::Hotbar,
     UiSprite::HotbarSelection,
@@ -81,6 +137,34 @@ impl UiSprite {
     UiSprite::ArmourFull,
     UiSprite::InworldBackground,
     UiSprite::MenuListBackground,
+    UiSprite::FontAscii,
+    UiSprite::Button,
+    UiSprite::ButtonHighlighted,
+    UiSprite::ButtonDisabled,
+    UiSprite::Slider,
+    UiSprite::SliderHighlighted,
+    UiSprite::SliderHandle,
+    UiSprite::SliderHandleHighlighted,
+    UiSprite::TextField,
+    UiSprite::TextFieldHighlighted,
+    UiSprite::WindowInventory,
+    UiSprite::WindowGeneric54,
+    UiSprite::WindowShulkerBox,
+    UiSprite::WindowFurnace,
+    UiSprite::WindowBlastFurnace,
+    UiSprite::WindowSmoker,
+    UiSprite::WindowBrewingStand,
+    UiSprite::WindowGrindstone,
+    UiSprite::WindowSmithing,
+    UiSprite::FurnaceBurn,
+    UiSprite::FurnaceLit,
+    UiSprite::BlastFurnaceBurn,
+    UiSprite::BlastFurnaceLit,
+    UiSprite::SmokerBurn,
+    UiSprite::SmokerLit,
+    UiSprite::BrewProgress,
+    UiSprite::BrewBubbles,
+    UiSprite::BrewFuel,
   ];
 
   /// The position of this picture in `ALL`.
@@ -149,6 +233,99 @@ impl UiSprite {
       UiSprite::MenuListBackground => {
         "assets/minecraft/textures/gui/menu_list_background.png"
       }
+      UiSprite::FontAscii => "assets/minecraft/textures/font/ascii.png",
+      UiSprite::Button => {
+        "assets/minecraft/textures/gui/sprites/widget/button.png"
+      }
+      UiSprite::ButtonHighlighted => {
+        "assets/minecraft/textures/gui/sprites/widget/button_highlighted.png"
+      }
+      UiSprite::ButtonDisabled => {
+        "assets/minecraft/textures/gui/sprites/widget/button_disabled.png"
+      }
+      UiSprite::Slider => {
+        "assets/minecraft/textures/gui/sprites/widget/slider.png"
+      }
+      UiSprite::SliderHighlighted => {
+        "assets/minecraft/textures/gui/sprites/widget/slider_highlighted.png"
+      }
+      UiSprite::SliderHandle => {
+        "assets/minecraft/textures/gui/sprites/widget/slider_handle.png"
+      }
+      UiSprite::SliderHandleHighlighted => {
+        "assets/minecraft/textures/gui/sprites/widget/\
+         slider_handle_highlighted.png"
+      }
+      UiSprite::TextField => {
+        "assets/minecraft/textures/gui/sprites/widget/text_field.png"
+      }
+      UiSprite::TextFieldHighlighted => {
+        "assets/minecraft/textures/gui/sprites/widget/\
+         text_field_highlighted.png"
+      }
+      UiSprite::WindowInventory => {
+        "assets/minecraft/textures/gui/container/inventory.png"
+      }
+      UiSprite::WindowGeneric54 => {
+        "assets/minecraft/textures/gui/container/generic_54.png"
+      }
+      UiSprite::WindowShulkerBox => {
+        "assets/minecraft/textures/gui/container/shulker_box.png"
+      }
+      UiSprite::WindowFurnace => {
+        "assets/minecraft/textures/gui/container/furnace.png"
+      }
+      UiSprite::WindowBlastFurnace => {
+        "assets/minecraft/textures/gui/container/blast_furnace.png"
+      }
+      UiSprite::WindowSmoker => {
+        "assets/minecraft/textures/gui/container/smoker.png"
+      }
+      UiSprite::WindowBrewingStand => {
+        "assets/minecraft/textures/gui/container/brewing_stand.png"
+      }
+      UiSprite::WindowGrindstone => {
+        "assets/minecraft/textures/gui/container/grindstone.png"
+      }
+      UiSprite::WindowSmithing => {
+        "assets/minecraft/textures/gui/container/smithing.png"
+      }
+      UiSprite::FurnaceBurn => {
+        "assets/minecraft/textures/gui/sprites/container/furnace/\
+         burn_progress.png"
+      }
+      UiSprite::FurnaceLit => {
+        "assets/minecraft/textures/gui/sprites/container/furnace/\
+         lit_progress.png"
+      }
+      UiSprite::BlastFurnaceBurn => {
+        "assets/minecraft/textures/gui/sprites/container/blast_furnace/\
+         burn_progress.png"
+      }
+      UiSprite::BlastFurnaceLit => {
+        "assets/minecraft/textures/gui/sprites/container/blast_furnace/\
+         lit_progress.png"
+      }
+      UiSprite::SmokerBurn => {
+        "assets/minecraft/textures/gui/sprites/container/smoker/\
+         burn_progress.png"
+      }
+      UiSprite::SmokerLit => {
+        "assets/minecraft/textures/gui/sprites/container/smoker/\
+         lit_progress.png"
+      }
+      UiSprite::BrewProgress => {
+        "assets/minecraft/textures/gui/sprites/container/brewing_stand/\
+         brew_progress.png"
+      }
+      UiSprite::BrewBubbles => {
+        "assets/minecraft/textures/gui/sprites/container/brewing_stand/\
+         bubbles.png"
+      }
+      UiSprite::BrewFuel => {
+        "assets/minecraft/textures/gui/sprites/container/brewing_stand/\
+         fuel_length.png"
+      }
     }
   }
 }
@@ -178,5 +355,30 @@ mod tests {
       );
       assert!(path.ends_with(".png"), "{path} is not a PNG");
     }
+  }
+
+  #[test]
+  fn r569_the_interface_has_46_pictures_and_no_file_twice() {
+    assert_eq!(UiSprite::ALL.len(), 46);
+    for (place, first) in UiSprite::ALL.iter().enumerate() {
+      for second in &UiSprite::ALL[place + 1..] {
+        assert_ne!(first.path(), second.path(), "{first:?}, {second:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn r569_the_font_the_widgets_and_the_windows_name_their_files() {
+    let folder = "assets/minecraft/textures";
+    let font = UiSprite::FontAscii.path();
+    assert_eq!(font, format!("{folder}/font/ascii.png"));
+    let button = UiSprite::ButtonHighlighted.path();
+    let widgets = format!("{folder}/gui/sprites/widget");
+    assert_eq!(button, format!("{widgets}/button_highlighted.png"));
+    let chest = UiSprite::WindowGeneric54.path();
+    assert_eq!(chest, format!("{folder}/gui/container/generic_54.png"));
+    let bubbles = UiSprite::BrewBubbles.path();
+    let gauges = format!("{folder}/gui/sprites/container");
+    assert_eq!(bubbles, format!("{gauges}/brewing_stand/bubbles.png"));
   }
 }

@@ -121,7 +121,7 @@ pub use items::tool_material::ToolMaterial;
 pub use items::tool_material_def::ToolMaterialDef;
 pub use items::unknown_item_name::UnknownItemName;
 pub use mobs::horse_food::{horse_food, HorseFood};
-pub use mobs::job::{Job, JOB_SITE_RANGE};
+pub use mobs::job::Job;
 pub use mobs::loot_condition::LootCondition;
 pub use mobs::loot_entry::LootEntry;
 pub use mobs::loot_item::LootItem;
@@ -136,6 +136,11 @@ pub use mobs::spawn_rule::SpawnRule;
 pub use mobs::tame_rule::TameRule;
 pub use mobs::trade::Trade;
 pub use mobs::xp_reward::XpReward;
+pub use mobs::coat::Coat;
+pub use catalog::trades::books::STANDARD_BOOKS;
+pub use mobs::trade_goods::TradeGoods;
+pub use mobs::trade_switches::TradeSwitches;
+pub use mobs::villager_type::VillagerType;
 pub use recipes::brewing_book::BrewingBook;
 pub use recipes::cooking_book::CookingBook;
 pub use recipes::cooking_kind::CookingKind;
@@ -152,6 +157,16 @@ pub use recipes::stonecutting_book::StonecuttingBook;
 pub use tags::block_tag::BlockTag;
 pub use tags::item_tag::ItemTag;
 pub use tags::tag_registry::TagRegistry;
+pub use items::armor_trim::ArmorTrim;
+pub use items::dyeing::{is_dyeable, mix_dye_colors};
+pub use items::trim_material::TrimMaterial;
+pub use items::trim_pattern::TrimPattern;
+pub use recipes::dye_recipe::DyeRecipe;
+pub use mobs::activity::Activity;
+pub use mobs::place_kind::{PlaceKind, PLACE_RANGE};
+pub use mobs::villager_food::{
+  villager_food_points, villager_takes, MEAL_POINTS, PLENTY_POINTS,
+};
 
 // --------------------------------------------------------------------------
 // Constants

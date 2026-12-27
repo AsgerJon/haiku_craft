@@ -707,13 +707,12 @@ fn patches_for(
     }
     Biome::FrozenRiver => out.push(seagrass(SEAGRASS_RIVER)),
     Biome::Ocean => {
-      out.push(seagrass(SEAGRASS_NORMAL));
-      out.push(kelp(KELP_WARM_TRIES));
-    }
-    Biome::FrozenOcean => {
+      // L669: kelp (cold), seagrass.
       out.push(seagrass(SEAGRASS_NORMAL));
       out.push(kelp(KELP_COLD_TRIES));
     }
+    // L672 names no kelp for the frozen oceans.
+    Biome::FrozenOcean => out.push(seagrass(SEAGRASS_NORMAL)),
     Biome::Beach => out.push(short_grass(BEACH_GRASS_PATCHES, GRASS_TRIES)),
     Biome::SnowyPlains => {}
     // Stage A variants reach the rules of their fold.
@@ -776,13 +775,13 @@ fn patches_for(
     Biome::DeepFrozenOcean => {
       return patches_for(Biome::FrozenOcean, c, grass_noise);
     }
-    Biome::LukewarmOcean => {
-      return patches_for(Biome::Ocean, c, grass_noise)
+    Biome::LukewarmOcean | Biome::DeepLukewarmOcean => {
+      // L673: kelp (warm) and seagrass.
+      out.push(seagrass(SEAGRASS_NORMAL));
+      out.push(kelp(KELP_WARM_TRIES));
     }
-    Biome::DeepLukewarmOcean => {
-      return patches_for(Biome::Ocean, c, grass_noise);
-    }
-    Biome::WarmOcean => return patches_for(Biome::Ocean, c, grass_noise),
+    // L674: seagrass, and no kelp.
+    Biome::WarmOcean => out.push(seagrass(SEAGRASS_NORMAL)),
     // The Nether biomes have no Overworld plant rules; the Nether's own
     // decoration places its fungi and roots (R249).
     Biome::NetherWastes
@@ -1016,9 +1015,9 @@ mod tests {
   use super::{
     cactus, decorate_plants, dead_bush, draw, dry_grass, flower_bed,
     reed, sunflower, PlantPatch, CACTUS_ONE_IN, DEAD_BUSH,
-    DEFAULT_FLOWERS, FLOWER_ONE_IN, FLOWER_TRIES, JUNGLE_GRASS, LILY_PAD,
-    PINK_PETALS, SUGAR_CANE, SUNFLOWER, SUNFLOWER_ONE_IN, SUNFLOWER_TRIES,
-    WARM_FLOWER_ONE_IN,
+    DEFAULT_FLOWERS, FLOWER_ONE_IN, FLOWER_TRIES, JUNGLE_GRASS, KELP,
+    LILY_PAD, PINK_PETALS, SEAGRASS_NORMAL, SUGAR_CANE, SUNFLOWER,
+    SUNFLOWER_ONE_IN, SUNFLOWER_TRIES, WARM_FLOWER_ONE_IN,
   };
 
   /// Sand at y 0 with air above, over a yard around the origin.
@@ -1446,11 +1445,39 @@ mod tests {
   }
 
   #[test]
+  fn r572_each_ocean_takes_the_kelp_of_its_line() {
+    let c = Content::get();
+    let cases = [
+      // L669 and L670: kelp (cold), 120 tries (L870). The cold oceans
+      // of L671 follow the Ocean.
+      (Biome::Ocean, Some((120, 120))),
+      (Biome::DeepOcean, Some((120, 120))),
+      (Biome::ColdOcean, Some((120, 120))),
+      (Biome::DeepColdOcean, Some((120, 120))),
+      // L673: kelp (warm), 80 tries (L870).
+      (Biome::LukewarmOcean, Some((80, 80))),
+      (Biome::DeepLukewarmOcean, Some((80, 80))),
+      // L672 and L674 name no kelp.
+      (Biome::FrozenOcean, None),
+      (Biome::DeepFrozenOcean, None),
+      (Biome::WarmOcean, None),
+    ];
+    for (biome, tries) in cases {
+      let rules = patches_for(biome, c, 0.0);
+      let kelp = rules.iter().find(|p| p.blocks == KELP);
+      assert_eq!(kelp.map(|p| p.tries), tries, "{biome:?}");
+      let grass = rules.iter().any(|p| p.blocks == SEAGRASS_NORMAL);
+      assert!(grass, "{biome:?} has no seagrass");
+    }
+  }
+
+  #[test]
   fn stage_a_variants_plant_like_their_fold() {
     // R371: these variants have rules of their own, so they no longer
     // plant like their fold: Sunflower Plains, Meadow, Cherry Grove, the
-    // Flower Forest, the jungle family and the badlands.
-    const OWN_PLANT_RULES: [Biome; 10] = [
+    // Flower Forest, the jungle family and the badlands. R572 adds the
+    // oceans whose kelp differs from the Ocean's.
+    const OWN_PLANT_RULES: [Biome; 13] = [
       Biome::SunflowerPlains,
       Biome::Meadow,
       Biome::CherryGrove,
@@ -1461,6 +1488,9 @@ mod tests {
       Biome::Badlands,
       Biome::ErodedBadlands,
       Biome::WoodedBadlands,
+      Biome::LukewarmOcean,
+      Biome::DeepLukewarmOcean,
+      Biome::WarmOcean,
     ];
     let c = Content::get();
     for (new, fold) in STAGE_A_FOLD {

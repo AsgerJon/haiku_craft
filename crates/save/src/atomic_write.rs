@@ -74,15 +74,30 @@ pub(crate) fn write_keeping_old(
 }
 
 /// Writes `bytes` to `path` and syncs them to disk before returning.
+///
+/// When that fails, the partial file is removed, since a full disk is the
+/// usual cause and the next try needs the room (R572).
+///
+/// # Errors
+///
+/// `Io` when the file cannot be created, written, or synced. The message
+/// also says so when the partial file could not be removed.
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
   let mut file =
     File::create(path).map_err(|source| SaveError::io(path, source))?;
-  file
-    .write_all(bytes)
-    .map_err(|source| SaveError::io(path, source))?;
-  file
-    .sync_all()
-    .map_err(|source| SaveError::io(path, source))
+  let written = file.write_all(bytes).and_then(|()| file.sync_all());
+  drop(file);
+  let Err(source) = written else {
+    return Ok(());
+  };
+  let source = match fs::remove_file(path) {
+    Ok(()) => source,
+    Err(left) => io::Error::new(
+      source.kind(),
+      format!("{source}; the partial file stays: {left}"),
+    ),
+  };
+  Err(SaveError::io(path, source))
 }
 
 /// The path of `path` with `suffix` appended to its file name.
@@ -139,6 +154,25 @@ mod tests {
       fs::read(dir.join("level.dat_old")).expect("previous copy"),
       b"first"
     );
+    fs::remove_dir_all(&dir).expect("removes the test folder");
+  }
+
+  /// A write that runs out of room: the temp file is a link to the Linux
+  /// device that refuses every byte with "no space left on device".
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn r572_a_failed_write_leaves_the_old_file_and_no_temp() {
+    let dir = scratch("full_disk");
+    let path = dir.join("level.dat");
+    write_atomic(&path, b"first").expect("first write");
+    let temp = dir.join("level.dat.tmp");
+    std::os::unix::fs::symlink("/dev/full", &temp).expect("links");
+    let err = write_atomic(&path, b"second").expect_err("no room");
+    assert!(matches!(err, SaveError::Io { .. }), "{err}");
+    assert!(fs::symlink_metadata(&temp).is_err(), "the temp file stays");
+    assert_eq!(fs::read(&path).expect("read back"), b"first");
+    write_atomic(&path, b"second").expect("the next try has room");
+    assert_eq!(fs::read(&path).expect("read back"), b"second");
     fs::remove_dir_all(&dir).expect("removes the test folder");
   }
 

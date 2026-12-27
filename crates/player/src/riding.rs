@@ -131,8 +131,11 @@ impl Player {
   }
 
   /// Where the player is saved: in a boat, on its bottom, since the boat
-  /// is not ridden after a load and the seat may lie in the ground.
-  pub(crate) fn saved_feet(&self) -> Vec3 {
+  /// is not ridden after a load and the seat may lie in the ground. It is
+  /// also where the things fall from that a player lets go of or leaves
+  /// at his death: dropped at the seat of a boat on land, they would lie
+  /// inside the ground (R564).
+  pub fn saved_feet(&self) -> Vec3 {
     if self.vehicle.is_some() {
       self.body.pos + Vec3::new(0.0, RIDER_DROP, 0.0)
     } else {

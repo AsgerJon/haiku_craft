@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use haiku_content::{ArmorMaterial, ArmorPiece, Content, MobKind};
 use haiku_game::DEFAULT_RESOURCE_PACKS;
 use haiku_render::{
-  ArmourTextures, PackImage, Renderer, ResourcePackStack, TextureAtlas,
-  TexturePack,
+  ArmourLooks, ArmourTextures, PackImage, Renderer, ResourcePackStack,
+  SkyArt, TextureAtlas, TexturePack,
 };
+use haiku_render::MobLook;
 
 use crate::app_error::AppError;
 
@@ -40,6 +41,17 @@ pub struct Textures {
   pub wool: Option<PackImage>,
   /// The picture of the worn wings, when the pack gives one (R558).
   pub wings: Option<PackImage>,
+  /// The pictures of the babies and of the cold and warm coats that the
+  /// pack gives (R571).
+  pub mob_looks: Vec<(MobLook, PackImage)>,
+  /// The picture of a lamb's white wool, when the pack gives one (R571).
+  pub baby_wool: Option<PackImage>,
+  /// The pictures of the sky that the pack gives: the sun, the moon of
+  /// each phase, and the End sky (R570). Without a pack it has none.
+  pub sky: SkyArt,
+  /// The pictures of worn armour that is dyed or trimmed, those that the
+  /// pack gives (R565, R566).
+  pub armour_looks: ArmourLooks,
 }
 
 // --------------------------------------------------------------------------
@@ -76,6 +88,10 @@ pub fn load_textures(
       armour: Vec::new(),
       wool: None,
       wings: None,
+      mob_looks: Vec::new(),
+      baby_wool: None,
+      sky: SkyArt::default(),
+      armour_looks: ArmourLooks::default(),
     });
   }
   let stack = ResourcePackStack::new(layers.to_vec())
@@ -109,6 +125,10 @@ pub fn load_textures(
     armour: loaded.armour().to_vec(),
     wool: loaded.wool().cloned(),
     wings: loaded.wings().cloned(),
+    mob_looks: loaded.mob_looks().to_vec(),
+    baby_wool: loaded.baby_wool().cloned(),
+    sky: loaded.sky().clone(),
+    armour_looks: loaded.armour_looks().clone(),
   })
 }
 
@@ -127,6 +147,39 @@ pub fn apply_mob_skins(
       .find(|(mob, _)| *mob == kind)
       .map(|(_, picture)| picture.clone());
     renderer.set_mob_skin(kind, picture);
+  }
+}
+
+/// Gives the babies and the cold and warm coats their pictures from
+/// `looks`, and the lambs their wool from `baby_wool` (R571).
+///
+/// Every look gets one call. A look with no entry in `looks` is set to no
+/// picture, so that it is drawn with a nearer picture and a picture from
+/// an earlier pack does not outlast a change of pack. A picture that the
+/// models do not take, since it is in no layout of its look, is named on
+/// standard error and not used.
+pub fn apply_mob_looks(
+  renderer: &mut Renderer,
+  looks: &[(MobLook, PackImage)],
+  baby_wool: Option<&PackImage>,
+) {
+  for look in MobLook::all() {
+    let picture = looks
+      .iter()
+      .find(|(held, _)| *held == look)
+      .map(|(_, picture)| picture.clone());
+    if !renderer.set_look_skin(look, picture) {
+      eprintln!(
+        "haiku_craft: the picture of {look:?} is in no layout of its \
+         model and is not used"
+      );
+    }
+  }
+  if !renderer.set_baby_wool(baby_wool) {
+    eprintln!(
+      "haiku_craft: the picture of a lamb's wool is in no layout of its \
+       model and is not used"
+    );
   }
 }
 
@@ -189,6 +242,8 @@ mod tests {
     let content = Content::get();
     let textures = load_textures(content, &[]).expect("the built-in sheet");
     assert_eq!(textures.sheet, TextureAtlas::build(content));
+    // R565, R566: no pictures of dyed or trimmed armour either.
+    assert_eq!(textures.armour_looks, ArmourLooks::default());
   }
 
   #[test]
@@ -252,5 +307,103 @@ mod tests {
     let none = load_textures(Content::get(), &[]).expect("no pack");
     apply_mob_skins(&mut renderer, &none.mob_skins);
     assert!(renderer.mob_skin(MobKind::Pig).is_none(), "the pig cleared");
+  }
+
+  /// A pack folder `name` in the temp directory, with a picture of the
+  /// baby pig, `side` texels square, at the path the loader reads (R571).
+  fn piglet_pack(name: &str, side: u32) -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_app_piglet_pack_{}_{name}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let folder = dir.join("assets/minecraft/textures/entity/pig");
+    fs::create_dir_all(&folder).expect("make the pig folder");
+    let mut picture = Framebuffer::new(side, side);
+    picture.clear(Rgb::from_hex(0xE0_A0_A0));
+    let file = folder.join("pig_temperate_baby.png");
+    write_png(&picture, &file).expect("write the piglet picture");
+    dir
+  }
+
+  /// The look of a baby pig in the temperate coat.
+  fn piglet() -> MobLook {
+    MobLook {
+      kind: MobKind::Pig,
+      baby: true,
+      coat: haiku_content::Coat::Temperate,
+    }
+  }
+
+  /// The textures of the pack folder `dir`, which is removed.
+  fn pack_textures(dir: &Path) -> Textures {
+    let layers = [dir.to_path_buf()];
+    let loaded = load_textures(Content::get(), &layers);
+    fs::remove_dir_all(dir).expect("remove the pack folder");
+    loaded.expect("the pack loads")
+  }
+
+  #[test]
+  fn r571_a_pack_with_a_piglet_sheet_gives_the_piglet_its_look() {
+    // The sheet of a piglet is 32 units wide, so 64 texels hold it twice.
+    let textures = pack_textures(&piglet_pack("fits", 64));
+    let mut renderer = renderer();
+    apply_mob_looks(
+      &mut renderer,
+      &textures.mob_looks,
+      textures.baby_wool.as_ref(),
+    );
+    let skin = renderer.look_skin(piglet()).expect("the piglet picture");
+    assert_eq!((skin.width(), skin.height()), (64, 64));
+    assert!(renderer.mob_skin(MobKind::Pig).is_none(), "the grown pig");
+    // Leaving the pack clears the look.
+    let none = load_textures(Content::get(), &[]).expect("no pack");
+    apply_mob_looks(&mut renderer, &none.mob_looks, None);
+    assert!(renderer.look_skin(piglet()).is_none(), "the piglet cleared");
+  }
+
+  #[test]
+  fn r571_a_piglet_sheet_of_another_shape_is_read_but_not_used() {
+    let textures = pack_textures(&piglet_pack("unfit", 4));
+    assert_eq!(textures.mob_looks.len(), 1, "the loader reads the file");
+    let mut renderer = renderer();
+    apply_mob_looks(&mut renderer, &textures.mob_looks, None);
+    assert!(renderer.look_skin(piglet()).is_none(), "no layout, no look");
+  }
+
+  /// A pack folder `name` in the temp directory, with a 4 by 4 picture
+  /// of the sun at the path the pack loader reads for it (R570).
+  fn sun_pack(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_app_sun_pack_{}_{name}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let folder = dir.join("assets/minecraft/textures/environment/celestial");
+    fs::create_dir_all(&folder).expect("make the celestial folder");
+    let mut picture = Framebuffer::new(4, 4);
+    picture.clear(Rgb::from_hex(0xFF_F0_C0));
+    let file = folder.join("sun.png");
+    write_png(&picture, &file).expect("write the sun picture");
+    dir
+  }
+
+  #[test]
+  fn r570_with_no_pack_the_sky_has_no_picture() {
+    let textures = load_textures(Content::get(), &[]).expect("no pack");
+    assert_eq!(textures.sky, SkyArt::default());
+  }
+
+  #[test]
+  fn r570_a_pack_with_a_sun_picture_gives_the_sky_its_picture() {
+    let dir = sun_pack("setup");
+    let loaded = load_textures(Content::get(), std::slice::from_ref(&dir));
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let textures = loaded.expect("the pack loads");
+    assert_ne!(textures.sky, SkyArt::default(), "the sun's picture");
+    // The renderer takes the art, and the art of no pack after it.
+    let mut renderer = renderer();
+    renderer.set_sky_art(textures.sky);
+    renderer.set_sky_art(SkyArt::default());
   }
 }

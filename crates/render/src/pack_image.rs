@@ -76,6 +76,11 @@ impl PackImage {
     );
     self.texels[(y * self.width + x) as usize]
   }
+
+  /// The texels, row by row, as 0xAARRGGBB (R565).
+  pub(crate) fn texels(&self) -> &[u32] {
+    &self.texels
+  }
 }
 
 // --------------------------------------------------------------------------

@@ -10,6 +10,7 @@
 
 mod abilities;
 mod active_effects;
+mod armor_wear;
 mod body;
 mod body_params;
 mod bow_shot;
@@ -48,6 +49,7 @@ mod sleep_refusal;
 mod sleep_state;
 mod travel_outcome;
 mod withering;
+mod potion_use;
 
 pub use abilities::Abilities;
 pub use active_effects::ActiveEffects;
@@ -69,7 +71,7 @@ pub use main_hand::MainHand;
 pub use melee_hit::MeleeHit;
 pub use mining_state::MiningState;
 pub use perspective::Perspective;
-pub use player::Player;
+pub use player::{world_spawn_spot, Player};
 pub use player_event::PlayerEvent;
 pub use player_input::PlayerInput;
 pub use player_tick_context::PlayerTickContext;

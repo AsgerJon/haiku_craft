@@ -414,8 +414,8 @@ pub enum BlockKind {
   /// Breaking it on a further hit (L3059) is not built (R243).
   DamagedAnvil,
   /// Bell (Spec 4.4.10 (L1716)): hardness 5 and resistance 5, any tool
-  /// (L1716). Its box shape is APPROX (R246). Its attachment (L1536), its
-  /// ringing (L2173), and its sound are not built (R246).
+  /// (L1716). Its box shape is APPROX (R246). Its attachment (L1536) is
+  /// not built (R246). It rings when used, shot or powered (L2173; R576).
   Bell,
   // catalog/blocks/lighting.rs (4.4.11)
   /// Torch on a floor (L1726).
@@ -529,8 +529,9 @@ pub enum BlockKind {
   /// Stonecutter (L1747).
   Stonecutter,
   /// Composter (L1741, L1747): hardness 0.6, axe. Its level 0 to 8 (L1520)
-  /// is the fill. Composting, the bone meal at level 8, and the compost
-  /// surface are not built (R231).
+  /// is the fill. A farmer fills it and takes the bone meal at level 8
+  /// (R575). The player can do neither, and the compost surface is not
+  /// drawn (R231).
   Composter,
   /// Trial Spawner (L1741, L1751), in its waiting state only (R229). Its
   /// waves, rewards and other states are not built (R229).
@@ -1239,7 +1240,8 @@ impl BlockKind {
   /// (L2161, L2163, L2168, L2169), and the pistons (L2256; R309). A full
   /// cube of these takes the power a cube carries (L2124). The doors
   /// join them (L2162; R372), and so do the trapdoors (L2162; R373), the
-  /// copper doors and trapdoors too (L2162; R420).
+  /// copper doors and trapdoors too (L2162; R420), and the Bell (L2173;
+  /// R576).
   pub fn is_power_consumer(self) -> bool {
     matches!(
       self,
@@ -1257,6 +1259,7 @@ impl BlockKind {
         | BlockKind::IronTrapdoor
         | BlockKind::CopperTrapdoor(_)
         | BlockKind::WaxedCopperTrapdoor(_)
+        | BlockKind::Bell
     )
   }
 
@@ -2318,6 +2321,8 @@ mod tests {
     assert!(oxidized.is_power_consumer());
     assert!(BlockKind::NoteBlock.is_power_consumer());
     assert!(BlockKind::Tnt.is_power_consumer());
+    // R576: a bell rings when it is powered (L2173).
+    assert!(BlockKind::Bell.is_power_consumer());
     assert!(!BlockKind::Observer.is_power_consumer(), "a source");
     assert!(!BlockKind::Repeater.is_power_consumer());
     assert!(!BlockKind::Lever.is_power_consumer());

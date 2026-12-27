@@ -47,6 +47,9 @@ pub enum EntityEvent {
     /// Where it fell.
     pos: Vec3,
   },
+  /// The bottle of a thrown Splash or Lingering Potion broke at this
+  /// point (potion spec, Forms; R548). The session plays the sound.
+  PotionBroke(Vec3),
 }
 
 // --------------------------------------------------------------------------

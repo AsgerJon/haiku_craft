@@ -1,7 +1,7 @@
 //! Spec 8.10.4, 6.1.2 (L3826-L3828)(L2367): expected rows 11 (R554).
 //!
 //! Kinds: one boat per tree wood, and the Bamboo Raft. The Chest variants
-//! are a gap.
+//! are in chest_boats.rs (R568).
 //!
 //! Row format and naming: crates/content/README.md.
 

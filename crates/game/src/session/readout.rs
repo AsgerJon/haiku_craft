@@ -4,7 +4,6 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::ItemKind;
 use haiku_mobs::EntityKind;
 use haiku_world::FluidMode;
 
@@ -56,7 +55,8 @@ impl Session {
           return readout.creature_lines(content, mob, entity.body.pos);
         }
         if let EntityKind::Boat(boat) = &entity.kind {
-          let item = content.items.id(ItemKind::Boat(boat.wood));
+          // R568: a boat with a chest is named as its own item.
+          let item = content.items.id(boat.item());
           return vec![content.items.def(item).display_name.to_string()];
         }
       }

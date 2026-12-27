@@ -430,16 +430,24 @@ fn max_age(kind: BlockKind) -> u8 {
 
 /// Crop and stem growth (Spec 4.4.7 (L1690)); a ripe stem tries to
 /// grow its fruit beside it.
+///
+/// Nether Wart takes no light rule (R572). The light rules of L1690 are
+/// for the crops of L1689, and Nether Wart is listed apart from them
+/// (L1687). The Nether Fortress document (8, 8.3) counts it among the
+/// things of value in a fortress and names no light for its hall, so the
+/// hall is taken as dark (APPROX). Its growth chance stays the crops'
+/// (APPROX, R256).
 fn crop(w: &mut World, pos: BlockPos, s: BlockStateId) {
+  let kind = w.kind_of(s);
+  let needs_light = kind != BlockKind::Crop(CropKind::NetherWart);
   let light = w.raw_light(pos);
-  if light < CROP_SURVIVE_LIGHT && !w.can_see_sky(pos) {
+  if needs_light && light < CROP_SURVIVE_LIGHT && !w.can_see_sky(pos) {
     w.pop_block(pos);
     return;
   }
-  if light < GROW_LIGHT {
+  if needs_light && light < GROW_LIGHT {
     return;
   }
-  let kind = w.kind_of(s);
   let speed = growth_speed(w, pos, kind);
   let roll = (GROWTH_NUMERATOR / speed).floor() as u32 + 1;
   if w.rng().below(roll) != 0 {
@@ -504,7 +512,7 @@ fn growth_speed(w: &World, pos: BlockPos, kind: BlockKind) -> f32 {
 /// a block, up to 3 high (Spec 4.4.7 (L1687)).
 fn column(w: &mut World, pos: BlockPos, s: BlockStateId) {
   let above = pos.offset(Direction::Up);
-  if w.block(above) != Some(BlockStateId::AIR) {
+  if !w.is_free_air(above) {
     return;
   }
   let kind = w.kind_of(s);
@@ -579,7 +587,7 @@ fn mushroom(w: &mut World, pos: BlockPos, kind: BlockKind) {
   let dz = w.rng().range_i32(-1, 1);
   let t = pos.add(dx, dy, dz);
   let s = w.state_of(kind);
-  if w.block(t) == Some(BlockStateId::AIR) && w.can_survive(s, t) {
+  if w.is_free_air(t) && w.can_survive(s, t) {
     w.put(t, s);
   }
 }
@@ -810,7 +818,7 @@ fn grow_around(w: &mut World, pos: BlockPos) {
     let dz = w.rng().range_i32(-BONE_MEAL_REACH, BONE_MEAL_REACH);
     let ground = pos.add(dx, dy, dz);
     let t = ground.offset(Direction::Up);
-    let open = w.block(t) == Some(BlockStateId::AIR);
+    let open = w.is_free_air(t);
     if w.kind_at(ground) != Some(BlockKind::GrassBlock) || !open {
       continue;
     }
@@ -851,7 +859,7 @@ fn place_plant(w: &mut World, pos: BlockPos, k: BlockKind) {
   let s = w.state_of(k);
   let blocks = &w.content().blocks;
   if blocks.value(s, PropertyKey::DoubleBlockHalf).is_some() {
-    if w.block(pos.offset(Direction::Up)) != Some(BlockStateId::AIR) {
+    if !w.is_free_air(pos.offset(Direction::Up)) {
       return;
     }
     let upper = w.with(
@@ -876,7 +884,7 @@ mod tests {
   use super::*;
   use crate::world::tests::{flat_world, put_kind, SURFACE};
   use crate::SetBlockFlags;
-  use haiku_content::{ChestType, LeafType, RockKind, WoodType};
+  use haiku_content::{ChestType, LeafType, RockKind, TallFlower, WoodType};
 
   fn ground() -> BlockPos {
     BlockPos::new(1, SURFACE, 1)
@@ -1265,5 +1273,106 @@ mod tests {
     let t = w.scheduled_in(p.chunk());
     assert_eq!(t.len(), 1);
     assert!((60..=120).contains(&t[0].due));
+  }
+
+  /// The highest cell of the column that `ground` stands in (L70).
+  fn top_cell(w: &World) -> BlockPos {
+    BlockPos::new(1, w.dimension.heights.max_y(), 1)
+  }
+
+  #[test]
+  fn r572_a_cactus_on_the_top_layer_does_not_grow_out_of_the_world() {
+    let mut w = flat_world();
+    let top = top_cell(&w);
+    put_kind(&mut w, top.offset(Direction::Down), BlockKind::Sand);
+    put_kind(&mut w, top, BlockKind::Cactus);
+    // One tick for each age, and the tick that would grow the column.
+    for _ in 0..=MAX_COLUMN_AGE {
+      let s = w.block(top).expect("loaded");
+      column(&mut w, top, s);
+    }
+    assert_eq!(w.kind_at(top), Some(BlockKind::Cactus));
+  }
+
+  #[test]
+  fn r572_bone_meal_on_the_top_layer_grows_nothing_above_it() {
+    let mut w = flat_world();
+    let top = top_cell(&w);
+    for dz in -3..=3 {
+      for dx in -3..=3 {
+        put_kind(&mut w, top.add(dx, 0, dz), BlockKind::GrassBlock);
+      }
+    }
+    assert!(w.apply_bone_meal(top), "the item is used");
+    assert_eq!(w.kind_at(top), Some(BlockKind::GrassBlock));
+  }
+
+  #[test]
+  fn r572_a_tall_flower_needs_both_cells_inside_the_world() {
+    let mut w = flat_world();
+    let flower = BlockKind::TallFlower(TallFlower::Sunflower);
+    let top = top_cell(&w);
+    put_kind(&mut w, top.offset(Direction::Down), BlockKind::GrassBlock);
+    place_plant(&mut w, top, flower);
+    assert_eq!(w.kind_at(top), Some(BlockKind::Air), "no lone half");
+    let p = ground().offset(Direction::Up);
+    place_plant(&mut w, p, flower);
+    assert_eq!(w.kind_at(p), Some(flower), "it grows where it fits");
+  }
+
+  #[test]
+  fn r572_a_mushroom_does_not_spread_above_the_top_layer() {
+    let mut w = flat_world();
+    let top = top_cell(&w);
+    // Mycelium below the mushroom and around it at its own height. Only
+    // the cells above that ring have ground for a second mushroom.
+    put_kind(&mut w, top.offset(Direction::Down), BlockKind::Mycelium);
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        if dx != 0 || dz != 0 {
+          put_kind(&mut w, top.add(dx, 0, dz), BlockKind::Mycelium);
+        }
+      }
+    }
+    put_kind(&mut w, top, BlockKind::BrownMushroom);
+    for _ in 0..2_000 {
+      mushroom(&mut w, top, BlockKind::BrownMushroom);
+    }
+    assert_eq!(w.kind_at(top), Some(BlockKind::BrownMushroom));
+  }
+
+  #[test]
+  fn r572_nether_wart_lives_and_ripens_in_the_dark() {
+    let mut w = flat_world();
+    let wart = BlockKind::Crop(CropKind::NetherWart);
+    // A closed cell in the stone, which no light reaches.
+    let p = BlockPos::new(1, 10, 1);
+    put_kind(&mut w, p.offset(Direction::Down), BlockKind::SoulSand);
+    put_kind(&mut w, p, wart);
+    assert_eq!(w.raw_light(p), 0, "no light");
+    w.drain_events();
+    // A stage takes 26 ticks on average.
+    for _ in 0..2_000 {
+      let s = w.block(p).expect("loaded");
+      random_tick(&mut w, p, s, &[]);
+    }
+    let s = w.block(p).expect("loaded");
+    assert_eq!(w.kind_of(s), wart, "it is not popped");
+    assert_eq!(w.value(s, PropertyKey::Age), NETHER_WART_MAX_AGE);
+    assert!(w.drain_events().is_empty(), "nothing dropped");
+  }
+
+  #[test]
+  fn r572_wheat_still_dies_in_the_dark() {
+    let mut w = flat_world();
+    let p = BlockPos::new(1, 10, 1);
+    // The cell is dug first: farmland under a solid block turns to dirt.
+    put_kind(&mut w, p, BlockKind::Air);
+    put_kind(&mut w, p.offset(Direction::Down), BlockKind::Farmland);
+    put_kind(&mut w, p, BlockKind::Crop(CropKind::Wheat));
+    let s = w.block(p).expect("loaded");
+    assert_eq!(w.kind_of(s), BlockKind::Crop(CropKind::Wheat));
+    random_tick(&mut w, p, s, &[]);
+    assert_eq!(w.kind_at(p), Some(BlockKind::Air), "L1690");
   }
 }

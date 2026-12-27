@@ -8,6 +8,7 @@ use crate::{
   ArmorMaterial, ArmorPiece, BlockKind, DyeColor, FoodKind, HeadKind,
   MobKind, SeedKind, ToolKind, ToolMaterial, WoodType,
 };
+use crate::TrimPattern;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -286,8 +287,8 @@ pub enum ItemKind {
   /// Cocoa Beans; they place Cocoa (Spec 4.4.7 (L1687), 7.2.3 (L2853)).
   CocoaBeans,
   /// Nether Quartz, the drop of Nether Quartz Ore (Spec 4.4.4 (L1636)).
-  /// Smelting to Quartz (L2932), blasting (L2940), and the trim
-  /// material (L2620) are gaps (R255).
+  /// It is smelted (L2932) and blasted (L2940) from that ore (R400), and
+  /// it is the item of the Quartz trim material (L2620; R566).
   NetherQuartz,
   /// Nether Wart, the item that places the Nether Wart plant on Soul Sand
   /// (Spec 4.4.7 (L1687, L1793)). Its drop is 2 to 4 from the plant. The
@@ -352,8 +353,7 @@ pub enum ItemKind {
   EnderCompass,
   /// The Tipped Arrow item: an arrow of a potion type, which the type
   /// carries on the stack (potion spec, Overview and Forms; R547). It
-  /// stacks to 64. Here only the item exists: shooting it is a later
-  /// unit's work.
+  /// stacks to 64, and a bow shoots it as it shoots an Arrow (R548).
   TippedArrow,
   /// A spawn egg (Spec 8.2.10, R9).
   SpawnEgg(MobKind),
@@ -368,6 +368,20 @@ pub enum ItemKind {
   /// made with (Spec 7.2.3 (L2869); R558). The duration is part of the
   /// kind, as a stack holds no such value.
   FireworkRocket(u8),
+  /// The boat of a tree wood with a chest in it, or the Bamboo Chest Raft
+  /// (Spec 8.10.4 (L3828), 7.2.3 (L2834); R568).
+  ChestBoat(WoodType),
+  // catalog/items/trims.rs (6.7; R566)
+  /// The smithing template of an armour trim pattern (Spec 6.7.3 (L2623);
+  /// elytra spec, Armor trims; R566). With a trimmable base and a trim
+  /// material it gives the base with that pattern on a smithing table.
+  /// Where the templates are found, and their duplication (L2855), are
+  /// gaps.
+  TrimTemplate(TrimPattern),
+  /// Resin Brick, the item of the Resin trim material (Spec 6.7.2
+  /// (L2620), 7.4.3 (L2936); R566). Its smelting from a Resin Clump is a
+  /// gap.
+  ResinBrick,
 }
 
 // --------------------------------------------------------------------------
@@ -400,6 +414,9 @@ impl ItemKind {
     out.extend(WoodType::WITH_BOAT.map(ItemKind::Boat));
     out.push(ItemKind::Elytra);
     out.extend([1, 2, 3].map(ItemKind::FireworkRocket));
+    out.extend(WoodType::WITH_BOAT.map(ItemKind::ChestBoat));
+    out.extend(TrimPattern::ALL.map(ItemKind::TrimTemplate));
+    out.push(ItemKind::ResinBrick);
     out
   }
 }
@@ -420,7 +437,7 @@ mod tests {
     assert_eq!(wart, 1, "one Nether Wart item (L1687)");
     assert_eq!(
       all.len(),
-      253,
+      286,
       "204 before R256, plus the Nether Wart and the six of R257, plus \
        the Enchanted Book of R331, plus the three throwables of R367, plus \
        the Netherite Upgrade Smithing Template of R401, plus the three \
@@ -434,7 +451,10 @@ mod tests {
        Egg of the four-creatures spec (section 8), plus the Ender \
        Compass of R528, plus the four heads of R530, plus the Vex Spawn Egg \
        of R540, plus the Tipped Arrow of R547, plus the eleven boats of \
-       R554"
+       R554, plus the Elytra and the three rockets of R558 (253), plus \
+       the eleven boats with chests of R568 (264), plus the eighteen \
+       trim templates and the Resin Brick of R566 (283), plus the \
+       Iron Golem, Zombie Villager and Witch Spawn Eggs of R576"
     );
   }
 
@@ -567,5 +587,22 @@ mod tests {
     assert_eq!(armor, 29);
     let unique: HashSet<ItemKind> = all.iter().copied().collect();
     assert_eq!(unique.len(), all.len());
+  }
+
+  #[test]
+  fn r566_the_18_templates_and_the_resin_brick_are_listed_once_each() {
+    let all = ItemKind::all_without_blocks();
+    for pattern in TrimPattern::ALL {
+      let template = ItemKind::TrimTemplate(pattern);
+      let count = all.iter().filter(|k| **k == template).count();
+      assert_eq!(count, 1, "one template of {pattern:?} (L2623)");
+    }
+    let templates = all
+      .iter()
+      .filter(|k| matches!(k, ItemKind::TrimTemplate(_)))
+      .count();
+    assert_eq!(templates, 18, "elytra spec: 18 patterns");
+    let resin = all.iter().filter(|k| **k == ItemKind::ResinBrick).count();
+    assert_eq!(resin, 1, "one Resin Brick (L2620)");
   }
 }

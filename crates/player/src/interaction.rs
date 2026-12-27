@@ -85,6 +85,9 @@ pub(crate) struct Interaction {
   pub sign: Option<(BlockPos, SignSide)>,
   /// The respawn point the use set, for the player to keep (R539).
   pub respawn: Option<RespawnPoint>,
+  /// Whether the held item may change no block, since the player may not
+  /// build (Spec 9.10; R572). It is set before the rules run.
+  pub held_barred: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -95,7 +98,8 @@ pub(crate) struct Interaction {
 ///
 /// Honeycomb waxes a copper door or trapdoor first (R423). Levers, buttons,
 /// repeaters, comparators, and the daylight detector act next (R301, R304,
-/// R306). Beds, containers, and the crafting table
+/// R306), and then a bell rings (L2173; R576). Beds, containers, and the
+/// crafting table
 /// act after them, since the block takes the use itself (Spec 9.16).
 /// Otherwise
 /// the held item's use rule applies. `ctx` gives the world, the block
@@ -104,7 +108,14 @@ pub(crate) struct Interaction {
 /// where spilled stacks land and where a placed block may not lie, and
 /// its yaw and pitch give the facing of a placed block. `infinite` is
 /// the infinite materials ability (Spec 9.10): held consumables are then
-/// kept.
+/// kept. `may_build` is the ability to place and break blocks (L4171):
+/// without it the held item changes no block, and only the uses that the
+/// block takes itself are left (R572).
+///
+/// APPROX (R572): the uses a block takes itself are the switches, the
+/// doors, the screens, the beds and the signs, and also the frame, the
+/// pedestal and the anchor that take an item, as a chest does. The spec
+/// says only that Adventure cannot build (L4176, L4535).
 ///
 /// # Panics
 ///
@@ -116,18 +127,24 @@ pub(crate) fn use_on_block(
   ctx: &mut PlayerTickContext<'_>,
   body: &Body,
   infinite: bool,
+  may_build: bool,
 ) -> Interaction {
   let c = ctx.world.content();
   let state = state_at(ctx.world, hit.pos);
-  let mut out = Interaction::default();
+  let mut out = Interaction {
+    held_barred: !may_build,
+    ..Interaction::default()
+  };
   // Honeycomb waxes a copper door or trapdoor before a use opens it (R423).
   // Then a lever or button takes the use first (Spec 5.7.2, R301), then a
-  // repeater or comparator (R304) and the daylight detector (R306).
-  out.applied =
-    wax_copper_switch(c, state, hit, hand, inv, ctx.world, infinite)
+  // repeater or comparator (R304), the daylight detector (R306), and a
+  // bell (R576).
+  out.applied = (may_build
+    && wax_copper_switch(c, state, hit, hand, inv, ctx.world, infinite))
     || ctx.world.use_switch(hit.pos)
     || ctx.world.use_diode(hit.pos)
     || ctx.world.use_daylight_detector(hit.pos)
+    || ctx.world.ring_bell(hit.pos)
     || open_block(
       c,
       ctx.world,
@@ -160,14 +177,49 @@ pub(crate) fn use_on_block(
       &mut out,
     )
     || held_rule(hit, hand, inv, ctx, body, infinite, &mut out);
+  keep_placed_contents(hit, ctx.block_entities, &mut out);
+  out
+}
+
+/// Places the block item in `hand` against `hit` and does nothing else
+/// (R562). The block in view takes no use of its own, and a held item
+/// that places no block does nothing. This is all that a held use button
+/// repeats, so no door flaps and no screen opens again. The arguments
+/// are those of `use_on_block`.
+///
+/// APPROX (R562): a block in view that has a use of its own gets the
+/// block set against it on a repeat, as a sneaking player sets one
+/// against a vault. The documents give no rule for a held use button.
+pub(crate) fn place_on_block(
+  hit: BlockHit,
+  hand: Hand,
+  inv: &mut PlayerInventory,
+  ctx: &mut PlayerTickContext<'_>,
+  body: &Body,
+  infinite: bool,
+) -> Interaction {
+  let c = ctx.world.content();
+  let mut out = Interaction::default();
+  let places = inv
+    .hand(hand)
+    .is_some_and(|stack| stack.def(c).use_kind == ItemUse::Place);
+  out.applied =
+    places && held_rule(hit, hand, inv, ctx, body, infinite, &mut out);
+  keep_placed_contents(hit, ctx.block_entities, &mut out);
+  out
+}
+
+/// Keeps the slots of a shulker box just placed against `hit` as the
+/// box's block entity at the placed cell (R247).
+fn keep_placed_contents(
+  hit: BlockHit,
+  blocks: &mut BlockEntities,
+  out: &mut Interaction,
+) {
   if let Some(slots) = out.placed_contents.take() {
     let chest = Container::from_slots(slots);
-    ctx.block_entities.insert(
-      hit.pos.offset(hit.face),
-      BlockEntity::Chest(chest),
-    );
+    blocks.insert(hit.pos.offset(hit.face), BlockEntity::Chest(chest));
   }
-  out
 }
 
 /// The state of the loaded cell at `pos`.
@@ -657,6 +709,11 @@ fn held_rule(
     Some(stack) => (stack.def(c).kind, stack.def(c).use_kind),
     None => return false,
   };
+  // Every rule below adds, removes or changes a block but the spawn egg,
+  // which a player who may not build keeps (L4176; R572, APPROX).
+  if out.held_barred && !matches!(rule, ItemUse::SpawnEgg(_)) {
+    return false;
+  }
   match rule {
     ItemUse::ToolAction => {
       tool_action(world, inv, hand, hit.pos, kind, rng)
@@ -1104,7 +1161,7 @@ mod tests {
   use haiku_content::{CopperStage, DyeColor, RockKind, WoodType};
   use haiku_core::{ChunkPos, DimensionHeights, Rng};
   use haiku_items::MenuKind;
-  use haiku_world::Chunk;
+  use haiku_world::{Chunk, WorldEvent};
 
   /// A world with one stone block at (0, 10, 0) in a loaded chunk.
   fn floor_world() -> World {
@@ -1148,7 +1205,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     assert!(out.applied, "the stairs were not placed");
     let cell = BlockPos::new(0, 11, 0);
     let state = w.block(cell).expect("the cell lies in a loaded chunk");
@@ -1192,7 +1249,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     assert!(out.applied, "the stone was not placed");
     assert_eq!(out.events.len(), 1, "one placement is announced");
     let PlayerEvent::BlockPlaced { pos, kind, .. } = &out.events[0] else {
@@ -1200,6 +1257,45 @@ mod tests {
     };
     assert_eq!(*pos, BlockPos::new(0, 11, 0));
     assert_eq!(*kind, stone);
+  }
+
+  #[test]
+  fn r576_a_click_on_a_bell_rings_it_and_places_no_block() {
+    let c = Content::get();
+    let mut w = floor_world();
+    let at = BlockPos::new(0, 10, 0);
+    let bell = c.blocks.default_state(BlockKind::Bell);
+    w.set_block(at, bell, SetBlockFlags::RAW).expect("loaded");
+    w.drain_events();
+    let mut inv = PlayerInventory::new();
+    let item = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
+    *inv.hand_mut(Hand::Main) = Some(ItemStack::of(item, 1, c));
+    let mut blocks = BlockEntities::new();
+    let feet = Vec3::new(5.5, 11.0, 5.5);
+    let body = Body::new(feet, BodyParams::player());
+    let hit = BlockHit {
+      pos: at,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 10.8, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let out =
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
+    assert!(out.applied, "the bell takes the use");
+    assert!(out.events.is_empty(), "no block was placed");
+    assert_eq!(w.drain_events(), [WorldEvent::BellRung { pos: at }]);
+    let above = w.block(BlockPos::new(0, 11, 0));
+    assert_eq!(above, Some(BlockStateId::AIR), "nothing on the bell");
+    let held = inv.hand(Hand::Main).expect("the stone is still held");
+    assert_eq!(held.count, 1);
   }
 
   #[test]
@@ -1261,7 +1357,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     let menu = out.menu.expect("a provision chest opens a menu");
     assert_eq!(menu.kind, MenuKind::Provisions);
     assert_eq!(menu.targets, vec![pos]);
@@ -1306,7 +1402,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     let menu = out.menu.expect("a barrel opens a menu");
     assert_eq!(menu.kind, MenuKind::Barrel);
     assert_eq!(menu.targets, vec![pos]);
@@ -1339,7 +1435,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     let menu = out.menu.expect("a dispenser opens a menu");
     assert_eq!(menu.kind, MenuKind::Dispenser);
     assert_eq!(menu.targets, vec![pos]);
@@ -1375,7 +1471,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     let menu = out.menu.expect("a hopper opens a menu");
     assert_eq!(menu.kind, MenuKind::Hopper);
     assert_eq!(menu.targets, vec![pos]);
@@ -1411,7 +1507,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     let menu = out.menu.expect("a shulker box opens a menu");
     assert_eq!(menu.kind, MenuKind::ShulkerBox);
     assert_eq!(menu.targets, vec![pos]);
@@ -1444,7 +1540,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     let menu = out.menu.expect("a stonecutter opens a menu");
     assert_eq!(menu.kind, MenuKind::Stonecutter);
   }
@@ -1476,7 +1572,7 @@ mod tests {
       enchant_seed: 9,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     assert!(out.applied, "the table takes the use itself");
     let menu = out.menu.expect("an enchanting table opens a menu");
     assert_eq!(menu.kind, MenuKind::EnchantingTable);
@@ -1559,7 +1655,8 @@ mod tests {
       rng: &mut rng,
       enchant_seed: 0,
     };
-    let out = use_on_block(hit, Hand::Main, inv, &mut ctx, &body, infinite);
+    let out =
+      use_on_block(hit, Hand::Main, inv, &mut ctx, &body, infinite, true);
     out.applied
   }
 
@@ -1680,7 +1777,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     assert!(out.applied, "the honeycomb takes the use");
     let s = w.block(pos).expect("loaded");
     let waxed = BlockKind::WaxedCopperTrapdoor(CopperStage::Exposed);
@@ -1722,7 +1819,7 @@ mod tests {
       enchant_seed: 0,
     };
     let out =
-      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false);
+      use_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false, true);
     (out, blocks.get(pos).cloned())
   }
 
@@ -1821,7 +1918,7 @@ mod tests {
       rng: &mut rng,
       enchant_seed: 0,
     };
-    use_on_block(hit, hand, &mut inv, &mut ctx, &body, false)
+    use_on_block(hit, hand, &mut inv, &mut ctx, &body, false, true)
   }
 
   #[test]
@@ -1868,5 +1965,67 @@ mod tests {
     let out = use_on(stone, eye, false, Hand::Main);
     assert!(!out.applied, "no block takes the use");
     assert!(out.events.is_empty());
+  }
+
+  /// As `use_on`, through the placing that a held use button repeats
+  /// (R562): `hand_item` in the main hand, on the block of `kind`.
+  fn place_on(kind: BlockKind, hand_item: Option<ItemKind>) -> Interaction {
+    let c = Content::get();
+    let mut w = floor_world();
+    let at = BlockPos::new(0, 10, 0);
+    w.set_block(at, c.blocks.default_state(kind), SetBlockFlags::RAW)
+      .expect("the cell lies in a loaded chunk");
+    let mut inv = PlayerInventory::new();
+    *inv.hand_mut(Hand::Main) = hand_item.map(|k| ItemStack::of(k, 1, c));
+    let mut blocks = BlockEntities::new();
+    let body = Body::new(Vec3::new(0.5, 11.0, 3.5), BodyParams::player());
+    let hit = BlockHit {
+      pos: at,
+      face: Direction::Up,
+      point: Vec3::new(0.5, 11.0, 0.5),
+    };
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: &mut w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    place_on_block(hit, Hand::Main, &mut inv, &mut ctx, &body, false)
+  }
+
+  #[test]
+  fn r562_a_repeat_places_against_a_table_and_opens_nothing() {
+    let stone = Some(ItemKind::Block(BlockKind::Rock(RockKind::Stone)));
+    // A press opens the table and places nothing.
+    let press = use_on(BlockKind::CraftingTable, stone, false, Hand::Main);
+    assert!(press.applied, "the press is the table's");
+    assert!(press.menu.is_some(), "the press opens the table");
+    assert!(press.events.is_empty(), "the press placed a block");
+    // A repeat sets the stone on the table and opens nothing.
+    let out = place_on(BlockKind::CraftingTable, stone);
+    assert!(out.applied, "the repeat places the stone");
+    assert!(out.menu.is_none(), "the repeat opened the table");
+    assert!(matches!(out.events[0], PlayerEvent::BlockPlaced { .. }));
+  }
+
+  #[test]
+  fn r562_a_repeat_uses_no_item_that_is_not_a_block() {
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let items = [
+      ItemKind::FlintAndSteel,
+      ItemKind::WaterBucket,
+      ItemKind::Bucket,
+      ItemKind::EyeOfEnder,
+    ];
+    for item in items {
+      let out = place_on(stone, Some(item));
+      assert!(!out.applied, "{item:?} was used on a repeat");
+      assert!(out.events.is_empty(), "{item:?} made an event");
+    }
+    let empty = place_on(stone, None);
+    assert!(!empty.applied, "an empty hand placed a block");
   }
 }

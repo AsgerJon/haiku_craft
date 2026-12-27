@@ -21,6 +21,7 @@ use crate::aquifer::Aquifer;
 use crate::biome_source::BiomeSource;
 use crate::cell_box::CellBox;
 use crate::climate_sample::ClimateSample;
+use crate::end_ship::EndShip;
 use crate::end_terrain::EndTerrain;
 use crate::feature_step::FeatureStep;
 use crate::nether_features::decorate_nether;
@@ -246,7 +247,9 @@ impl Generator {
     if self.dimension == DimensionId::End {
       // The End's features are not built (R391 gap: chorus, End City,
       // gateways). The overworld steps must not run on End Stone, so the
-      // centre chunk is marked decorated with nothing placed.
+      // centre chunk is marked decorated with nothing placed but the End
+      // ships of the outer islands (R567).
+      EndShip::decorate(region, self.seed);
       region.center_chunk_mut().status = ChunkStatus::Decorated;
       return;
     }
@@ -656,6 +659,29 @@ impl Generator {
       }
     }
     out
+  }
+}
+
+// End ships (R567).
+impl Generator {
+  /// The End ship whose mooring lies nearest to column (`x`, `z`), for
+  /// the locate command (R567). `None` when this generator does not
+  /// fill the End, which alone has ships, or when no ship lies within
+  /// the reach of the search (see `EndShip::nearest`).
+  pub fn end_ship_nearest(&self, x: i32, z: i32) -> Option<EndShip> {
+    if self.dimension != DimensionId::End {
+      return None;
+    }
+    EndShip::nearest(self.seed, x, z)
+  }
+
+  /// The End ships whose boxes have a column in `chunk` (R567). Empty
+  /// when this generator does not fill the End, which alone has ships.
+  pub fn end_ships_meeting(&self, chunk: ChunkPos) -> Vec<EndShip> {
+    if self.dimension != DimensionId::End {
+      return Vec::new();
+    }
+    EndShip::meeting(self.seed, chunk)
   }
 }
 

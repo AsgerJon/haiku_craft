@@ -36,6 +36,10 @@ pub(crate) mod tool_kind;
 pub(crate) mod tool_material;
 pub(crate) mod tool_material_def;
 pub(crate) mod unknown_item_name;
+pub(crate) mod armor_trim;
+pub(crate) mod dyeing;
+pub(crate) mod trim_material;
+pub(crate) mod trim_pattern;
 
 // --------------------------------------------------------------------------
 // Constants

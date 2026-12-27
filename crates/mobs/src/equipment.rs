@@ -72,8 +72,9 @@ const SHARE_TOTAL: f64 = 100.0;
 /// legs and a feet slot, each an optional single item, and whether the
 /// main hand is the left one (R527).
 ///
-/// Only the zombie, the skeleton and the wither skeleton carry things
-/// (`Equipment::can_carry`). A renderer reads it through `get` and
+/// Only the zombie, the skeleton, the wither skeleton and the zombie
+/// villager carry things (`Equipment::can_carry`). A renderer reads it
+/// through `get` and
 /// `left_handed`, and a summoner sets it through `Mob::equip`.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Equipment {
@@ -94,11 +95,17 @@ impl Equipment {
     Equipment::default()
   }
 
-  /// Whether a creature of `kind` may carry and wear things (R527).
+  /// Whether a creature of `kind` may carry and wear things (R527). A
+  /// zombie villager can too, since its things drop when it is cured
+  /// (villager document, 13.5; R576), but it comes with none (APPROX: no
+  /// document gives the chances).
   pub fn can_carry(kind: MobKind) -> bool {
     matches!(
       kind,
-      MobKind::Zombie | MobKind::Skeleton | MobKind::WitherSkeleton
+      MobKind::Zombie
+        | MobKind::Skeleton
+        | MobKind::WitherSkeleton
+        | MobKind::ZombieVillager
     )
   }
 

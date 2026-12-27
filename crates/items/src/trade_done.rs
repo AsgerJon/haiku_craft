@@ -1,4 +1,5 @@
-//! TradeDone: what a completed villager trade gave (Spec 7.11.2).
+//! TradeDone: what a completed villager trade gave (villager document,
+//! 10.4).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -12,13 +13,15 @@
 // Types
 // --------------------------------------------------------------------------
 
-/// The result of one completed villager trade (Spec 7.11.2).
+/// The result of one completed villager trade (villager document, 10.4;
+/// R431, R573).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TradeDone {
-  /// Experience orbs the player gets: 3 plus a random 0 to 3, so 3 to 6
-  /// (L3128).
+  /// Experience the player gets: 3 to 6, and 5 more when the trade makes
+  /// the villager rise a level (10.4, step 4).
   pub orbs: u32,
-  /// Whether this trade raised the villager's level (L3126).
+  /// Whether this trade earned the villager a level. The level itself and
+  /// its offers come after the screen closes (`TradeList::rise`).
   pub levelled: bool,
 }
 

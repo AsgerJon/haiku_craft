@@ -7,6 +7,7 @@
 pub(crate) mod armor;
 pub(crate) mod armor_materials;
 pub(crate) mod boats;
+pub(crate) mod chest_boats;
 pub(crate) mod flight;
 pub(crate) mod food;
 pub(crate) mod materials;
@@ -14,6 +15,7 @@ pub(crate) mod shield_and_bow;
 pub(crate) mod tool_materials;
 pub(crate) mod tools;
 pub(crate) mod utility;
+pub(crate) mod trims;
 
 // --------------------------------------------------------------------------
 // Constants

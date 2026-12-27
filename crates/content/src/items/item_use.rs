@@ -62,6 +62,9 @@ pub enum ItemUse {
   Rocket(u8),
   /// Summons a mob (Spec 8.2.10).
   SpawnEgg(MobKind),
+  /// Sets a boat or raft of this wood with a chest in it on water or
+  /// land (Spec 8.10.4 (L3828); R568).
+  PlaceChestBoat(WoodType),
 }
 
 // --------------------------------------------------------------------------

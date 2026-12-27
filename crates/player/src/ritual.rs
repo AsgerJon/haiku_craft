@@ -337,7 +337,7 @@ mod tests {
       rng: &mut rng,
       enchant_seed: 0,
     };
-    use_on_block(hit, Hand::Main, inv, &mut ctx, &body, false).applied
+    use_on_block(hit, Hand::Main, inv, &mut ctx, &body, false, true).applied
   }
 
   fn eye() -> ItemStack {

@@ -10,7 +10,8 @@
 //! 0 is APPROX, as the spec gives none). R243 adds the Anvil,
 //! the Chipped Anvil, and the Damaged Anvil (5 / 1200, pickaxe, falling,
 //! `BlockModel::Anvil` with a horizontal facing). R246 adds the Bell (5 / 5
-//! with any tool, an APPROX box, no facing, and no recipe). R258 adds the
+//! with any tool, an APPROX box, no facing, and no recipe), and R576 its
+//! `Powered` flag. R258 adds the
 //! Beacon and the Conduit (3 / 3, light 15, APPROX pickaxe, full cube, and
 //! translucent with opacity 0). R373 adds the Iron Trapdoor (5 / 5, pickaxe,
 //! opened by power only, no recipe). R420 adds the four Copper Doors (3 / 6,
@@ -754,9 +755,12 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
   // drop of itself by the plain rule (L1465). Its three textures are the
   // pack's bell files (R246). It has no recipe: L2853 names no bell. GAP
   // (R246): the attachment (floor, ceiling, single wall, double wall;
-  // L1536), so it is one centred box; the ringing when powered or hit
-  // (L2173, L4961); the push reaction (L2266); the bell body picture and its
-  // special model (L6110, L6177); and the sounds (L6276, L6295).
+  // L1536), so it is one centred box; the push reaction (L2266); the bell
+  // body picture and its special model (L6110, L6177). R576: it rings when
+  // powered or hit (L2173, world/src/bell.rs), and `Powered` keeps the
+  // power seen at its last update. GAP (R576): the Glowing effect of a
+  // ring (L4961) and the resonating sound (L6276), since there are no
+  // raids.
   BlockRow {
     kind: BlockKind::Bell,
     name: "bell",
@@ -764,6 +768,7 @@ pub(crate) const METAL_AND_COPPER: &[BlockRow] = &[
     hardness: 5.0,
     resistance: 5.0,
     model: BlockModel::Bell,
+    properties: PropertySpec::BELL,
     opacity: 0,
     // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
     mineable: Some(ToolKind::Pickaxe),
@@ -1123,6 +1128,18 @@ mod tests {
       None
     );
     assert_eq!(content.blocks.value(state, PropertyKey::HopperFacing), None);
+  }
+
+  #[test]
+  fn r576_a_bell_of_an_older_save_reads_as_one_without_power() {
+    let content = Content::get();
+    let blocks = &content.blocks;
+    let still = blocks.default_state(BlockKind::Bell);
+    assert_eq!(blocks.value(still, PropertyKey::Powered), Some(0));
+    // Before R576 a bell had no property, so a save names it by its name
+    // alone.
+    let read = blocks.parse_state("bell").expect("the bell is known");
+    assert_eq!(read, still);
   }
 
   #[test]

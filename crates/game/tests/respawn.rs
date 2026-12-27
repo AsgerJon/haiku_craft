@@ -112,3 +112,40 @@ fn a_respawn_after_a_far_teleport_waits_for_the_spawn_area() {
     "the respawn landed {reach:.1} blocks from the spawn"
   );
 }
+
+#[test]
+fn r572_the_player_looks_the_way_of_the_spawn_after_a_respawn() {
+  // A respawn from far off waits for its chunks and so comes inside a
+  // tick, whose input still carries the look of the death.
+  for (tag, far) in [("look_near", false), ("look_far", true)] {
+    let mut game = open(tag);
+    wait_until(&mut game, "the spawn to load", |g| {
+      g.session().is_some_and(|s| s.spawn_ready())
+    });
+    // He looks down as he dies.
+    game.set_look(0.0, 60.0);
+    {
+      let session = game.session_mut().expect("world");
+      if far {
+        session.player.body.pos = FAR;
+        session.player.body.prev_pos = FAR;
+      }
+      session.world.spawn_angle = 90.0;
+      session.player.health = 0.0;
+    }
+    wait_until(&mut game, "the death", |g| {
+      g.session().is_some_and(|s| s.player.dead)
+    });
+    game.session_mut().expect("world").respawn();
+    wait_until(&mut game, "the respawn", |g| {
+      g.session().is_some_and(|s| !s.player.dead)
+    });
+    // The look of the next input is the game's own; it has taken this.
+    for _ in 0..3 {
+      game.tick().expect("the game ticks");
+    }
+    let body = &game.session().expect("world").player.body;
+    assert_eq!(body.yaw, 90.0, "{tag}: the yaw of the world spawn");
+    assert_eq!(body.pitch, 0.0, "{tag}: a respawn levels the look");
+  }
+}

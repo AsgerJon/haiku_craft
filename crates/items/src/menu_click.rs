@@ -6,7 +6,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Content, ItemKind, PotionForm};
+use haiku_content::{Content, ItemId, ItemKind, PotionForm};
 use haiku_core::Rng;
 
 use crate::player_inventory::armor_slot;
@@ -90,6 +90,12 @@ pub(crate) fn click(
     ClickAction::Trade { index } => {
       trade(menu, index, inv, c, rng, &mut out);
     }
+    ClickAction::CreativeTake { item, whole } => {
+      creative_take(menu, item, whole, c);
+    }
+    ClickAction::CreativeStow { item } => {
+      creative_stow(menu, item, inv, e, c);
+    }
   }
   menu.refresh(c);
   if menu.output_count(e) < output_before {
@@ -165,9 +171,27 @@ fn primary(
   }
 }
 
+/// Whether `s` shows the result of an anvil, a smithing table, a
+/// grindstone or a cartography table (R572). Such a result is computed from
+/// the inputs and holds nothing, so `Menu::write` refuses it. Only the
+/// primary click and shift-click take it (R401, R403). APPROX: the right
+/// click, the number keys, the off-hand key and the drop key do nothing on
+/// it. L5516 lists these gestures for container screens as a whole and does
+/// not say what they do on a result with a price or several inputs.
+fn is_station_result(s: SlotRef) -> bool {
+  matches!(
+    s,
+    SlotRef::AnvilResult
+      | SlotRef::SmithResult
+      | SlotRef::GrindResult
+      | SlotRef::CartResult
+  )
+}
+
 /// Right click: pick up half (rounded up) or put down one. The
 /// stonecutter output is taken by the primary click and by shift-click
-/// only (Spec 7.3), so a right click on it does nothing.
+/// only (Spec 7.3), so a right click on it does nothing, and so it is with
+/// the station results (`is_station_result`).
 fn secondary(
   menu: &mut Menu,
   s: SlotRef,
@@ -180,7 +204,7 @@ fn secondary(
     craft_to_cursor(menu, inv, c, out);
     return;
   }
-  if s == SlotRef::StonecutterOutput {
+  if s == SlotRef::StonecutterOutput || is_station_result(s) {
     return;
   }
   match (menu.cursor.clone(), menu.read(s, inv, e, c)) {
@@ -253,7 +277,8 @@ fn quick_move(
 }
 
 /// Swaps slot `s` with player slot `pi` (a hotbar key or the
-/// off-hand key). An output moves into `pi` only when `pi` is empty.
+/// off-hand key). An output moves into `pi` only when `pi` is empty, and a
+/// station result does not move (`is_station_result`).
 fn swap_with(
   menu: &mut Menu,
   s: SlotRef,
@@ -263,7 +288,7 @@ fn swap_with(
   c: &Content,
   out: &mut ClickResult,
 ) {
-  if s == SlotRef::Player(pi) {
+  if s == SlotRef::Player(pi) || is_station_result(s) {
     return;
   }
   let held = inv.slot(pi).cloned();
@@ -301,7 +326,7 @@ fn swap_with(
 
 /// The drop key over a slot with an empty cursor: one item, or the
 /// whole stack. Over the crafting output it crafts once and drops
-/// the result.
+/// the result. Over a station result it does nothing (`is_station_result`).
 fn drop_from(
   menu: &mut Menu,
   s: SlotRef,
@@ -311,7 +336,7 @@ fn drop_from(
   c: &Content,
   out: &mut ClickResult,
 ) {
-  if menu.cursor.is_some() {
+  if menu.cursor.is_some() || is_station_result(s) {
     return;
   }
   if s == SlotRef::GridResult {
@@ -457,6 +482,34 @@ pub(crate) fn spread_plan(
   (plan, rest)
 }
 
+/// What a held press on the one slot `s` gives when it is let go, which
+/// is a plain click and not a drag (R174; R564). Over a stack that does
+/// not merge with the cursor the click swaps the two, under the rule of
+/// `swap_cursor`. Otherwise the click puts down what a drag over that one
+/// slot puts down, so the plan is `spread_plan`'s. A take from an output
+/// slot is not shown: the plan is then empty and the cursor keeps its
+/// stack, though the click takes.
+pub(crate) fn press_plan(
+  menu: &Menu,
+  s: SlotRef,
+  one: bool,
+  inv: &PlayerInventory,
+  e: &BlockEntities,
+  c: &Content,
+) -> (Vec<(SlotRef, ItemStack)>, Option<ItemStack>) {
+  menu.check(s);
+  let held = menu.cursor.clone();
+  if let (Some(cur), Some(st)) = (held, menu.read(s, inv, e, c)) {
+    let swaps = !cur.stacks_with(&st)
+      && menu.accepts(s, &cur, c)
+      && cur.count <= menu.limit(s, &cur, c);
+    if swaps {
+      return (vec![(s, cur)], Some(st));
+    }
+  }
+  spread_plan(menu, &[s], one, inv, e, c)
+}
+
 /// A click outside the window: drops one item or the whole cursor.
 fn drop_cursor(menu: &mut Menu, whole: bool, out: &mut ClickResult) {
   let Some(mut cur) = menu.cursor.clone() else {
@@ -581,10 +634,10 @@ fn trade(
   if menu.kind != MenuKind::Trading {
     return;
   }
-  let Some(list) = menu.trade_mut() else {
+  let Some(visit) = menu.trade_mut() else {
     return;
   };
-  if let Ok(done) = list.trade(index, inv, c, rng) {
+  if let Ok(done) = visit.buy(index, inv, c, rng) {
     out.xp = done.orbs;
   }
 }
@@ -714,14 +767,18 @@ fn cart_to_cursor(menu: &mut Menu, c: &Content) {
 
 /// Shift-click on the cartography result: moves the copy into the player
 /// slots when it fits, then consumes the inputs as `cart_to_cursor` does
-/// (Spec L2867; R403). Nothing happens when it does not fit.
+/// (Spec L2867; R403). Nothing happens when it does not fit whole: the
+/// copy is several maps, so it is tried on a copy of the slots first
+/// (R572).
 fn cart_quick(menu: &mut Menu, inv: &mut PlayerInventory, c: &Content) {
   let Some(plan) = menu.cart_plan(c) else {
     return;
   };
-  if inv.insert(plan.result().clone(), c).is_some() {
+  let mut after = inv.clone();
+  if after.insert(plan.result().clone(), c).is_some() {
     return;
   }
+  *inv = after;
   menu.pair_mut().consume(1, plan.blanks());
 }
 
@@ -825,6 +882,48 @@ fn stonecut_use(
   c: &Content,
 ) {
   take(menu, SlotRef::StonecutterInput, 1, inv, e, c);
+}
+
+/// A take from the catalogue of the Item Selection screen (Spec 12.4.2,
+/// L5550; R561): the cursor then holds a full stack of `item`, or one
+/// item when `whole` is false, in place of what it held (APPROX: the
+/// spec does not say what a click does to a stack already carried, nor
+/// what a right click takes). Any other menu is left alone.
+///
+/// # Panics
+///
+/// When `item` is not registered.
+fn creative_take(menu: &mut Menu, item: ItemId, whole: bool, c: &Content) {
+  if menu.kind != MenuKind::Creative {
+    return;
+  }
+  let count = if whole { c.items.def(item).max_stack } else { 1 };
+  menu.cursor = Some(ItemStack::new(item, count, c));
+}
+
+/// A shift-click on the catalogue of the Item Selection screen (L5550;
+/// R561): a full stack of `item` goes into the hotbar. It merges into
+/// matching hotbar stacks and then fills the first empty hotbar slot
+/// from the left, as every quick move does (`move_into`). What finds no
+/// room is let go, as the catalogue never runs out (APPROX: the spec
+/// names the hotbar and no slot). Any other menu is left alone.
+///
+/// # Panics
+///
+/// When `item` is not registered.
+fn creative_stow(
+  menu: &mut Menu,
+  item: ItemId,
+  inv: &mut PlayerInventory,
+  e: &mut BlockEntities,
+  c: &Content,
+) {
+  if menu.kind != MenuKind::Creative {
+    return;
+  }
+  let stack = ItemStack::new(item, c.items.def(item).max_stack, c);
+  // What finds no room is not kept: the catalogue never runs out.
+  move_into(menu, stack, &hotbar(), inv, e, c);
 }
 
 /// Moves `n` items from the cursor into slot `s`, which is empty or
@@ -1044,6 +1143,10 @@ fn quick_targets(
       }
     }
     MenuKind::Trading => vec![other_row],
+    // R561: the Item Selection screen shows no other side, so a
+    // shift-click on its hotbar moves nothing (APPROX: L5550 speaks of
+    // the catalogue only).
+    MenuKind::Creative => Vec::new(),
     MenuKind::EnchantingTable => {
       if st.def(c).kind == ItemKind::LapisLazuli {
         vec![vec![SlotRef::EnchantLapis]]
@@ -1138,8 +1241,8 @@ fn to_player(reverse: bool) -> Vec<SlotRef> {
 mod tests {
   use super::*;
   use crate::{plan_offer, BlockEntity, Container, Furnace};
-  use crate::TradeList;
-  use haiku_content::{FoodKind, Profession};
+  use crate::{TradeList, TradeTerms};
+  use haiku_content::{FoodKind, Profession, TradeSwitches, VillagerType};
   use haiku_core::EntityId;
   use haiku_content::{
     ArmorMaterial, ArmorPiece, BlockKind, CookingStation, ItemKind, RockKind,
@@ -1965,6 +2068,65 @@ mod tests {
     assert_eq!(m.cursor, None);
   }
 
+  /// The stacks of `Player(slot)` and of the cursor, twice: first as the
+  /// window shows them while a press holds on that one slot
+  /// (`Menu::drag_preview`), then as the click of the release leaves
+  /// them. The slot starts with `held` and the cursor with `cursor`;
+  /// `one` is the right button.
+  fn press_and_click(
+    cursor: ItemStack,
+    slot: usize,
+    held: Option<ItemStack>,
+    one: bool,
+  ) -> [(Option<ItemStack>, Option<ItemStack>); 2] {
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::inventory();
+    *inv.slot_mut(slot) = held;
+    m.cursor = Some(cursor);
+    let s = SlotRef::Player(slot);
+    let (placed, rest) = m.drag_preview(&[s], one, &inv, &e, content());
+    let planned = placed.into_iter().find(|(at, _)| *at == s);
+    let shown = match planned {
+      Some((_, stack)) => Some(stack),
+      None => m.stack(s, &inv, &e, content()),
+    };
+    let click = if one {
+      ClickAction::Secondary(s)
+    } else {
+      ClickAction::Primary(s)
+    };
+    run(&mut m, &mut inv, &mut e, &mut rng, click);
+    let after = (m.stack(s, &inv, &e, content()), m.cursor.clone());
+    [(shown, rest), after]
+  }
+
+  #[test]
+  fn r564_a_press_on_one_slot_is_planned_as_its_click() {
+    let stick = |n: u8| stack(ItemKind::Stick, n);
+    let flint = |n: u8| stack(ItemKind::Flint, n);
+    for one in [false, true] {
+      // Over a stack that does not merge the click swaps, and the plan
+      // was that of a drag, which leaves both stacks where they are.
+      let [shown, after] = press_and_click(flint(3), 0, Some(stick(5)), one);
+      let swapped = (Some(flint(3)), Some(stick(5)));
+      assert_eq!(shown, swapped, "right button: {one}");
+      assert_eq!(after, swapped, "right button: {one}");
+      // Where the click puts down or does nothing, the plan agrees as
+      // before: an empty slot, a stack with room, a full stack, and an
+      // armour slot, which refuses the swap.
+      let cases = [
+        (stick(10), 0, None),
+        (stick(30), 0, Some(stick(50))),
+        (stick(5), 0, Some(stick(64))),
+        (stick(2), 36, Some(stack(HELMET, 1))),
+      ];
+      for (cursor, slot, held) in cases {
+        let [shown, after] = press_and_click(cursor, slot, held, one);
+        assert_eq!(shown, after, "slot {slot}, right button: {one}");
+      }
+    }
+  }
+
   #[test]
   fn spec_12_4_number_key_swaps_with_the_hotbar() {
     let (mut inv, mut e, mut rng) = fixture();
@@ -2704,14 +2866,22 @@ mod tests {
     // [L3172] 32 Rotten Flesh for 1 Emerald, and the orbs of the trade
     // (L3128, 3 to 6).
     let c = content();
-    let list = TradeList::new(Profession::Cleric, &mut Rng::new(3));
+    let terms =
+      TradeTerms::new(VillagerType::Plains, TradeSwitches::default());
+    let list = TradeList::new(
+      Profession::Cleric,
+      terms.home,
+      terms.switches,
+      c,
+      &mut Rng::new(3),
+    );
     let rotten = ItemKind::Food(FoodKind::RottenFlesh);
     let index = list
       .offers()
       .iter()
-      .position(|o| o.trade().pay[0].0 == rotten)
+      .position(|o| o.wants().def(c).kind == rotten)
       .expect("the Cleric's first pool holds the trade");
-    let mut m = Menu::trading(EntityId(7), list);
+    let mut m = Menu::trading(EntityId(7), list, terms);
     let mut inv = PlayerInventory::new();
     assert!(inv.insert(stack(rotten, 32), c).is_none());
     let mut e = BlockEntities::new();
@@ -2832,5 +3002,312 @@ mod tests {
       None,
       "no recipe repairs by crafting, issued or not"
     );
+  }
+
+  /// The take of a full stack of `kind` from the catalogue (R561).
+  fn take_whole(kind: ItemKind) -> ClickAction {
+    ClickAction::CreativeTake {
+      item: content().items.id(kind),
+      whole: true,
+    }
+  }
+
+  #[test]
+  fn r561_a_take_puts_a_full_stack_on_the_cursor() {
+    let c = content();
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::creative();
+    let diamond = c.items.id(ItemKind::Diamond);
+    let taken =
+      run(&mut m, &mut inv, &mut e, &mut rng, take_whole(ItemKind::Diamond));
+    assert_eq!(m.cursor, Some(ItemStack::new(diamond, 64, c)));
+    assert!(taken.dropped.is_empty(), "a take drops nothing");
+    assert_eq!((taken.xp, taken.levels), (0, 0));
+    // An item that does not stack is taken as its stack of one.
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    run(&mut m, &mut inv, &mut e, &mut rng, take_whole(sword));
+    assert_eq!(m.cursor, Some(stack(sword, 1)));
+    assert_eq!(inv, PlayerInventory::new(), "nothing left or met a slot");
+  }
+
+  #[test]
+  fn r561_a_take_of_one_puts_one_item_on_the_cursor() {
+    let c = content();
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::creative();
+    let diamond = c.items.id(ItemKind::Diamond);
+    let one = ClickAction::CreativeTake {
+      item: diamond,
+      whole: false,
+    };
+    run(&mut m, &mut inv, &mut e, &mut rng, one);
+    assert_eq!(m.cursor, Some(ItemStack::new(diamond, 1, c)));
+    assert_eq!(inv, PlayerInventory::new());
+  }
+
+  #[test]
+  fn r561_a_take_replaces_what_the_cursor_held() {
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::creative();
+    m.cursor = Some(stack(ItemKind::Stick, 5));
+    let taken =
+      run(&mut m, &mut inv, &mut e, &mut rng, take_whole(ItemKind::Diamond));
+    assert_eq!(m.cursor, Some(stack(ItemKind::Diamond, 64)));
+    assert!(taken.dropped.is_empty(), "the sticks are not thrown out");
+    assert_eq!(inv, PlayerInventory::new(), "nor put into a slot");
+  }
+
+  #[test]
+  fn r561_a_take_does_nothing_on_another_menu() {
+    let c = content();
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::inventory();
+    run(&mut m, &mut inv, &mut e, &mut rng, take_whole(ItemKind::Diamond));
+    let stow = ClickAction::CreativeStow {
+      item: c.items.id(ItemKind::Diamond),
+    };
+    run(&mut m, &mut inv, &mut e, &mut rng, stow);
+    assert_eq!(m.cursor, None);
+    assert_eq!(inv, PlayerInventory::new());
+  }
+
+  #[test]
+  fn r561_a_potion_taken_is_a_water_potion() {
+    use haiku_content::{PotionBase, PotionTier, PotionType};
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::creative();
+    run(&mut m, &mut inv, &mut e, &mut rng, take_whole(ItemKind::Potion));
+    let held = m.cursor.clone().expect("the potion is on the cursor");
+    let water = PotionType::new(PotionBase::Water, PotionTier::Normal);
+    assert_eq!(held.count, 1, "a potion stacks to one");
+    assert_eq!(held.potion, Some(water));
+  }
+
+  #[test]
+  fn r561_a_stow_tops_up_a_matching_stack_then_fills_the_first_empty_slot()
+  {
+    let c = content();
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::creative();
+    *inv.slot_mut(2) = Some(stack(ItemKind::Stick, 10));
+    let stow = ClickAction::CreativeStow {
+      item: c.items.id(ItemKind::Stick),
+    };
+    run(&mut m, &mut inv, &mut e, &mut rng, stow);
+    assert_eq!(inv.slot(2).map(|s| s.count), Some(64), "topped up");
+    assert_eq!(inv.slot(0).map(|s| s.count), Some(10), "the rest");
+    assert_eq!(inv.slot(1), None);
+    for main in PlayerInventory::MAIN {
+      assert!(inv.slot(main).is_none(), "main slot {main} stays empty");
+    }
+    assert_eq!(m.cursor, None, "the cursor is untouched");
+  }
+
+  #[test]
+  fn r561_a_stow_into_a_full_hotbar_changes_nothing() {
+    let c = content();
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::creative();
+    for slot in PlayerInventory::HOTBAR {
+      *inv.slot_mut(slot) = Some(stack(PLANKS, 64));
+    }
+    let before = inv.clone();
+    let stow = ClickAction::CreativeStow {
+      item: c.items.id(ItemKind::Stick),
+    };
+    let stowed = run(&mut m, &mut inv, &mut e, &mut rng, stow);
+    assert_eq!(inv, before, "no room: the stack is let go");
+    assert_eq!(m.cursor, None);
+    assert!(stowed.dropped.is_empty(), "and it is not thrown out");
+  }
+
+  #[test]
+  fn r561_a_shift_click_on_a_hotbar_slot_of_the_creative_menu_moves_nothing()
+  {
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::creative();
+    *inv.slot_mut(0) = Some(stack(ItemKind::Stick, 3));
+    let before = inv.clone();
+    let quick = ClickAction::QuickMove(SlotRef::Player(0));
+    run(&mut m, &mut inv, &mut e, &mut rng, quick);
+    assert_eq!(inv, before, "the screen shows no other side");
+    assert_eq!(m.cursor, None);
+  }
+
+  #[test]
+  fn r561_the_usual_clicks_work_on_the_hotbar_of_the_creative_menu() {
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::creative();
+    run(&mut m, &mut inv, &mut e, &mut rng, take_whole(ItemKind::Diamond));
+    let one = ClickAction::Secondary(SlotRef::Player(4));
+    run(&mut m, &mut inv, &mut e, &mut rng, one);
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(4)), Some(1));
+    let rest = ClickAction::Primary(SlotRef::Player(5));
+    run(&mut m, &mut inv, &mut e, &mut rng, rest);
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(5)), Some(63));
+    assert_eq!(m.cursor, None);
+    // A number key and the off-hand key swap a hotbar slot as in any
+    // window, though the off-hand is no slot of this menu.
+    let swap = ClickAction::HotbarSwap {
+      slot: SlotRef::Player(5),
+      hotbar: 0,
+    };
+    run(&mut m, &mut inv, &mut e, &mut rng, swap);
+    assert_eq!(inv.slot(0).map(|s| s.count), Some(63));
+    let off = ClickAction::OffhandSwap(SlotRef::Player(4));
+    run(&mut m, &mut inv, &mut e, &mut rng, off);
+    let offhand = inv.slot(PlayerInventory::OFFHAND);
+    assert_eq!(offhand.map(|s| s.count), Some(1));
+    assert!(inv.slot(4).is_none(), "the one diamond moved to the off-hand");
+  }
+
+  /// `m` with each stack put into its slot by two clicks, and the player
+  /// slots after that (R572).
+  fn r572_loaded(
+    mut m: Menu,
+    items: Vec<(ItemStack, SlotRef)>,
+  ) -> (Menu, PlayerInventory) {
+    let (mut inv, mut e, _) = fixture();
+    for (i, (item, to)) in items.into_iter().enumerate() {
+      *inv.slot_mut(i) = Some(item);
+      move_to(&mut m, &mut inv, &mut e, i, to);
+    }
+    assert!(m.cursor.is_none(), "every stack is in its slot");
+    (m, inv)
+  }
+
+  /// The four stations that show a result, each with its result slot: a
+  /// repair, a netherite upgrade, a disenchanting and a map copy (R572).
+  fn r572_stations() -> Vec<(Menu, PlayerInventory, SlotRef)> {
+    use haiku_content::Enchantment;
+    let mut worn = sword();
+    worn.damage = 100;
+    let pick = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Diamond);
+    let template = ItemKind::NetheriteUpgradeSmithingTemplate;
+    let sharp = sword()
+      .with_enchants(vec![(Enchantment::Sharpness, 1)], content());
+    let table = Menu::smithing_table(BlockPos::new(0, 64, 0));
+    let (anvil, anvil_inv) = r572_loaded(
+      anvil_menu(),
+      vec![
+        (worn, SlotRef::AnvilLeft),
+        (stack(ItemKind::IronIngot, 2), SlotRef::AnvilRight),
+      ],
+    );
+    let (smith, smith_inv) = r572_loaded(
+      table,
+      vec![
+        (stack(pick, 1), SlotRef::SmithBase),
+        (stack(ItemKind::NetheriteIngot, 1), SlotRef::SmithAddition),
+        (stack(template, 1), SlotRef::SmithTemplate),
+      ],
+    );
+    let (grind, grind_inv) =
+      r572_loaded(Menu::grindstone(), vec![(sharp, SlotRef::GrindTop)]);
+    let (cart, cart_inv) = r572_loaded(
+      Menu::cartography_table(),
+      vec![
+        (stack(ItemKind::FilledMap, 1), SlotRef::CartMap),
+        (stack(ItemKind::EmptyMap, 2), SlotRef::CartOther),
+      ],
+    );
+    vec![
+      (anvil, anvil_inv, SlotRef::AnvilResult),
+      (smith, smith_inv, SlotRef::SmithResult),
+      (grind, grind_inv, SlotRef::GrindResult),
+      (cart, cart_inv, SlotRef::CartResult),
+    ]
+  }
+
+  #[test]
+  fn r572_other_gestures_leave_a_station_result_alone() {
+    // Before R572 each of these gestures wrote the result slot, which
+    // `Menu::write` refuses with a panic.
+    for (m, inv, result) in r572_stations() {
+      let mut e = BlockEntities::new();
+      assert!(count(&m, &inv, &e, result).is_some(), "{result:?} shows");
+      let gestures = [
+        ClickAction::Secondary(result),
+        ClickAction::HotbarSwap {
+          slot: result,
+          hotbar: 8,
+        },
+        ClickAction::OffhandSwap(result),
+        ClickAction::Drop {
+          slot: result,
+          whole: false,
+        },
+        ClickAction::Drop {
+          slot: result,
+          whole: true,
+        },
+      ];
+      for gesture in gestures {
+        let (mut menu, mut slots) = (m.clone(), inv.clone());
+        let out = act(&mut menu, &mut slots, &mut e, gesture.clone());
+        assert_eq!(menu, m, "{gesture:?} changed the station");
+        assert_eq!(slots, inv, "{gesture:?} changed the player slots");
+        assert!(out.dropped.is_empty(), "{gesture:?} dropped a stack");
+        assert_eq!(out.levels, 0, "{gesture:?} cost levels");
+      }
+    }
+  }
+
+  #[test]
+  fn r572_the_swap_keys_do_nothing_on_an_empty_station_result() {
+    // The station is empty and so are the hotbar slot and the off hand.
+    let pos = BlockPos::new(0, 64, 0);
+    let stations = [
+      (Menu::anvil(pos), SlotRef::AnvilResult),
+      (Menu::smithing_table(pos), SlotRef::SmithResult),
+      (Menu::grindstone(), SlotRef::GrindResult),
+      (Menu::cartography_table(), SlotRef::CartResult),
+    ];
+    for (m, result) in stations {
+      let gestures = [
+        ClickAction::HotbarSwap {
+          slot: result,
+          hotbar: 0,
+        },
+        ClickAction::OffhandSwap(result),
+      ];
+      for gesture in gestures {
+        let mut menu = m.clone();
+        let (mut inv, mut e, _) = fixture();
+        act(&mut menu, &mut inv, &mut e, gesture.clone());
+        assert_eq!(menu, m, "{gesture:?} changed the station");
+        assert_eq!(inv, PlayerInventory::new(), "{gesture:?} moved a stack");
+      }
+    }
+  }
+
+  #[test]
+  fn r572_a_map_copy_that_does_not_fit_whole_is_not_taken() {
+    let (mut m, mut inv) = r572_loaded(
+      Menu::cartography_table(),
+      vec![
+        (stack(ItemKind::FilledMap, 1), SlotRef::CartMap),
+        (stack(ItemKind::EmptyMap, 8), SlotRef::CartOther),
+      ],
+    );
+    let mut e = BlockEntities::new();
+    // Room for 4 of the 9 maps: one stack of 60, and no empty slot.
+    *inv.slot_mut(0) = Some(stack(ItemKind::FilledMap, 60));
+    for i in 1..PlayerInventory::MAIN.end {
+      *inv.slot_mut(i) = Some(stack(ItemKind::Stick, 64));
+    }
+    let before = inv.clone();
+    let quick = ClickAction::QuickMove(SlotRef::CartResult);
+    act(&mut m, &mut inv, &mut e, quick.clone());
+    assert_eq!(inv, before, "no map is given for nothing");
+    assert_eq!(count(&m, &inv, &e, SlotRef::CartMap), Some(1));
+    assert_eq!(count(&m, &inv, &e, SlotRef::CartOther), Some(8));
+    // With one empty slot the copy fits, and the inputs are used.
+    *inv.slot_mut(1) = None;
+    act(&mut m, &mut inv, &mut e, quick);
+    assert_eq!(inv.slot(0).map(|s| s.count), Some(64));
+    assert_eq!(inv.slot(1).map(|s| s.count), Some(5));
+    assert_eq!(count(&m, &inv, &e, SlotRef::CartMap), None);
+    assert_eq!(count(&m, &inv, &e, SlotRef::CartOther), None);
   }
 }

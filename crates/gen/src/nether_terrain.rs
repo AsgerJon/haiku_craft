@@ -31,6 +31,10 @@ const NETHER_BEDROCK_SALT: u64 = 40_100;
 /// (L68)). Above it the dimension is empty air.
 const CAVE_HEIGHT: i32 = 128;
 
+/// The top layer of the Nether's roof, which is bedrock in every column
+/// (L95; see `bedrock_at`). Structures do not write past it (R572).
+pub(crate) const ROOF_LAYER: i32 = CAVE_HEIGHT - 1;
+
 /// The lava sea fills empty cells below this layer (Spec 1.2.2 (L97):
 /// sea level 32).
 const LAVA_SEA: i32 = 32;

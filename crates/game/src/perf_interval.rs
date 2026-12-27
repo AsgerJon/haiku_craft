@@ -24,7 +24,7 @@ use crate::perf_phase::{Phase, PHASE_COUNT};
 /// The totals, the longest times, and the counts are kept per `Phase`,
 /// and the counters per `Counter`. The frame gaps are the wall times
 /// between frames, which give the frame rates of the span.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interval {
   /// The total time of each phase, by `Phase::index`.
   totals: [Duration; PHASE_COUNT],
@@ -43,6 +43,21 @@ pub struct Interval {
 // --------------------------------------------------------------------------
 // Implementation
 // --------------------------------------------------------------------------
+
+impl Default for Interval {
+  /// The empty span. It is written out, since the standard library gives an
+  /// array of more than 32 entries no default (R577).
+  fn default() -> Interval {
+    Interval {
+      totals: [Duration::ZERO; PHASE_COUNT],
+      longest: [Duration::ZERO; PHASE_COUNT],
+      counts: [0; PHASE_COUNT],
+      counters: [0; COUNTER_COUNT],
+      gap_total: Duration::ZERO,
+      gap_max: Duration::ZERO,
+    }
+  }
+}
 
 impl Interval {
   /// The total time recorded for `phase`.

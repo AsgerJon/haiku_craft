@@ -10,11 +10,15 @@ use haiku_core::{
 };
 use haiku_world::Chunk;
 
-use crate::terrain_shaper::TerrainShaper;
+use crate::terrain_shaper::{TerrainShaper, SEA_LEVEL};
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
+
+/// Layers of Sandstone that a sandy column holds below its surface depth
+/// (APPROX, R572: L697 puts Sandstone "further down" and names no depth).
+const SANDSTONE_EXTRA: f64 = 4.0;
 
 /// Constant part of the surface depth, in blocks (L688).
 const DEPTH_BASE: f64 = 3.0;
@@ -37,8 +41,12 @@ const SURFACE_AMPLITUDES: [f64; 3] = [1.0, 0.5, 0.25];
 /// (L702).
 const WINDSWEPT_LIMIT: f64 = 0.12;
 
-/// Y of the swamp water patches (L699).
-const SWAMP_WATER_Y: i32 = 62;
+/// Y of the swamp water patches: the top water block of the world (L699).
+///
+/// L699 says 62, from a sea whose top block is 62 (L423). The sea of this
+/// world fills Y 63 too (L499, R522), so the patches lie there (APPROX,
+/// R572).
+const SWAMP_WATER_Y: i32 = SEA_LEVEL;
 
 /// Salt of the per-column jitter of the surface depth (architecture 4.9).
 const SALT_DEPTH_JITTER: u64 = 30_000;
@@ -139,6 +147,10 @@ impl SurfaceBuilder {
         BlockKind::Air
       };
       let mut result = surface_rule(biome, y, run, above, noise);
+      let ceiling = i > 0 && is_empty(kinds[i - 1]);
+      if result.is_none() && ceiling && has_sandstone(biome) {
+        result = Some(BlockKind::Rock(RockKind::Sandstone));
+      }
       if result.is_none() && deepslate_roll(self.seed, x, y, z) {
         result = Some(BlockKind::Rock(RockKind::Deepslate));
       }
@@ -187,6 +199,26 @@ fn deepslate_roll(seed: i64, x: i32, y: i32, z: i32) -> bool {
   Rng::for_block(seed, SALT_DEEPSLATE, pos).chance(chance)
 }
 
+/// Whether `kind` is empty space of the shaped terrain: air or a fluid.
+fn is_empty(kind: BlockKind) -> bool {
+  matches!(kind, BlockKind::Air | BlockKind::Water | BlockKind::Lava)
+}
+
+/// Whether the ground of `biome` is sand over sandstone, whose ceilings
+/// are sandstone at any depth (L697). The Stage A variants of the beach
+/// and the desert are listed with their fold.
+fn has_sandstone(biome: Biome) -> bool {
+  matches!(
+    biome,
+    Biome::Beach
+      | Biome::SnowyBeach
+      | Biome::StonyShore
+      | Biome::Desert
+      | Biome::Badlands
+      | Biome::ErodedBadlands
+  )
+}
+
 /// The block that a stone block becomes under the surface rules, or
 /// `None` when it stays stone.
 ///
@@ -206,9 +238,11 @@ fn surface_rule(
     return floor_block(biome, y, underwater, secondary, swamp);
   }
   match biome {
-    // Sandstone for every layer under the sand, ceilings included
-    // (L697, L689).
-    Biome::Beach | Biome::Desert => {
+    // Sandstone under the sand (L697), for the top layers only (L687),
+    // so the rock below them holds deepslate, ores and caves (R572).
+    Biome::Beach | Biome::Desert
+      if f64::from(run) < depth + SANDSTONE_EXTRA =>
+    {
       Some(BlockKind::Rock(RockKind::Sandstone))
     }
     // Stage A variants reach the surface rule of their fold.
@@ -265,14 +299,10 @@ fn floor_block(
     Biome::WindsweptForest => {
       floor_block(Biome::WindsweptHills, y, underwater, secondary, swamp)
     }
-    Biome::Jungle => {
-      floor_block(Biome::Swamp, y, underwater, secondary, swamp)
-    }
-    Biome::SparseJungle => {
-      floor_block(Biome::Swamp, y, underwater, secondary, swamp)
-    }
-    Biome::BambooJungle => {
-      floor_block(Biome::Swamp, y, underwater, secondary, swamp)
+    // The jungles fold to the Swamp, but no line gives them its water
+    // patches (L642 to L644, R572).
+    Biome::Jungle | Biome::SparseJungle | Biome::BambooJungle => {
+      Some(BlockKind::GrassBlock)
     }
     Biome::Badlands => {
       floor_block(Biome::Desert, y, underwater, secondary, swamp)
@@ -309,7 +339,8 @@ fn floor_block(
 
 #[cfg(test)]
 mod tests {
-  use super::{surface_rule, SurfaceBuilder};
+  use super::{has_sandstone, surface_rule, SurfaceBuilder, SWAMP_WATER_Y};
+  use crate::aquifer::Aquifer;
   use crate::biome_source::STAGE_A_FOLD;
   use haiku_content::{Biome, BlockKind, Content, RockKind};
   use haiku_core::{ChunkPos, DimensionHeights};
@@ -364,7 +395,45 @@ mod tests {
     assert_eq!(kind(&chunk, 3, 60, 3), BlockKind::Sand);
     let sandstone = BlockKind::Rock(RockKind::Sandstone);
     assert_eq!(kind(&chunk, 3, 59, 3), sandstone);
-    assert_eq!(kind(&chunk, 3, 30, 3), sandstone);
+    // R572: this asserted sandstone at Y 30 too, which was the defect.
+    let stone = BlockKind::Rock(RockKind::Stone);
+    assert_eq!(kind(&chunk, 3, 30, 3), stone);
+  }
+
+  #[test]
+  fn r572_the_rock_under_a_sandy_floor_is_stone_and_deepslate() {
+    // The surface noise stays within its amplitudes, 1.75 in sum, so the
+    // surface depth is at most 3 + 2.75 * 1.75 + 0.25, about 8 blocks.
+    // With the 4 extra layers no sandstone lies 20 blocks down.
+    let content = Content::get();
+    let sandy = [
+      Biome::Beach,
+      Biome::SnowyBeach,
+      Biome::StonyShore,
+      Biome::Desert,
+      Biome::Badlands,
+      Biome::ErodedBadlands,
+    ];
+    for biome in sandy {
+      let mut chunk = stone_chunk(biome, 60);
+      SurfaceBuilder::new(5).apply(&mut chunk, content);
+      for lz in 0..16_u8 {
+        for lx in 0..16_u8 {
+          let at = |y: i32| kind(&chunk, lx, y, lz);
+          assert_eq!(at(60), BlockKind::Sand, "{biome:?}");
+          let sandstone = BlockKind::Rock(RockKind::Sandstone);
+          assert_eq!(at(59), sandstone, "{biome:?}");
+          for y in 8..=40 {
+            let stone = BlockKind::Rock(RockKind::Stone);
+            assert_eq!(at(y), stone, "{biome:?} at y {y}");
+          }
+          for y in -64..=0 {
+            let deep = BlockKind::Rock(RockKind::Deepslate);
+            assert_eq!(at(y), deep, "{biome:?} at y {y}");
+          }
+        }
+      }
+    }
   }
 
   #[test]
@@ -405,7 +474,7 @@ mod tests {
   }
 
   #[test]
-  fn swamp_patches_are_water_at_y_62() {
+  fn swamp_patches_are_water_at_the_top_water_block() {
     // One chunk is too small for the 64 block noise to change sign, so
     // the test samples a 4 by 4 block of chunks.
     let content = Content::get();
@@ -414,11 +483,11 @@ mod tests {
     for cz in -2..2 {
       for cx in -2..2 {
         let pos = ChunkPos::new(cx, cz);
-        let mut chunk = stone_chunk_at(pos, Biome::Swamp, 62);
+        let mut chunk = stone_chunk_at(pos, Biome::Swamp, SWAMP_WATER_Y);
         surface.apply(&mut chunk, content);
         for lz in 0..16_u8 {
           for lx in 0..16_u8 {
-            match kind(&chunk, lx, 62, lz) {
+            match kind(&chunk, lx, SWAMP_WATER_Y, lz) {
               BlockKind::Water => patches += 1,
               _ => dry += 1,
             }
@@ -431,7 +500,35 @@ mod tests {
   }
 
   #[test]
+  fn r572_a_swamp_patch_lies_where_the_sea_leaves_the_ground_dry() {
+    // The generator fills every empty block open to the sky with the
+    // global fluid (R522), so a floor stays dry only from the top water
+    // block up. The patches need a floor at that height with air above.
+    assert_eq!(Aquifer::global_fluid(SWAMP_WATER_Y + 1), None);
+    assert!(Aquifer::global_fluid(SWAMP_WATER_Y).is_some());
+    let wet = [5.0, 0.0, 1.0];
+    let floor = |biome: Biome, y: i32| {
+      surface_rule(biome, y, 0, BlockKind::Air, wet)
+    };
+    for biome in [Biome::Swamp, Biome::MangroveSwamp] {
+      let patch = floor(biome, SWAMP_WATER_Y);
+      assert_eq!(patch, Some(BlockKind::Water), "{biome:?}");
+      let bank = floor(biome, SWAMP_WATER_Y + 1);
+      assert_eq!(bank, Some(BlockKind::GrassBlock), "{biome:?}");
+    }
+    // The jungles fold to the Swamp and take no patches.
+    for biome in [Biome::Jungle, Biome::SparseJungle, Biome::BambooJungle] {
+      let ground = floor(biome, SWAMP_WATER_Y);
+      assert_eq!(ground, Some(BlockKind::GrassBlock), "{biome:?}");
+    }
+  }
+
+  #[test]
   fn stage_a_variants_build_the_surface_of_their_fold() {
+    // R572: the jungles have a floor of their own, the Swamp's without
+    // its water patches.
+    const OWN_FLOOR: [Biome; 3] =
+      [Biome::Jungle, Biome::SparseJungle, Biome::BambooJungle];
     let noises = [
       [0.0, 0.0, 0.0],
       [5.0, 0.5, 1.0],
@@ -439,6 +536,10 @@ mod tests {
       [9.0, 0.9, 0.5],
     ];
     for (new, fold) in STAGE_A_FOLD {
+      assert_eq!(has_sandstone(new), has_sandstone(fold), "{new:?}");
+      if OWN_FLOOR.contains(&new) {
+        continue;
+      }
       for y in [-1, 0, 30, 61, 62, 63, 70] {
         for run in [0, 1, 3, 6] {
           for above in [BlockKind::Air, BlockKind::Water] {

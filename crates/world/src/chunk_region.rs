@@ -148,9 +148,9 @@ impl ChunkRegion {
     self.content
   }
 
-  /// Records a chest at `pos` that `loot` fills once its chunk finishes
-  /// (Spec 3.14.4, L1372). Generation records the chest here because
-  /// the loot tables live outside the generator.
+  /// Records a chest at `pos` that `loot` fills once its chunk is
+  /// decorated (Spec 3.14.4, L1372; R572). Generation records the chest
+  /// here because the loot tables live outside the generator.
   pub fn push_pending_chest(&mut self, pos: BlockPos, loot: ChestLoot) {
     self.pending_chests.push((pos, loot));
   }
@@ -162,8 +162,8 @@ impl ChunkRegion {
   }
 
   /// Records the fixed arrows of the dispenser at `pos`, which the session
-  /// writes once its chunk finishes (R359). A fixed content is not loot:
-  /// the fill names the arrows, and no table rolls them.
+  /// writes once its chunk is decorated (R359, R572). A fixed content is
+  /// not loot: the fill names the arrows, and no table rolls them.
   pub fn push_pending_arrows(&mut self, pos: BlockPos, fill: ArrowFill) {
     self.pending_arrows.push((pos, fill));
   }

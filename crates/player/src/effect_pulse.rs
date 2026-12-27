@@ -87,7 +87,9 @@ impl EffectPulse {
       | StatusEffect::WindCharged
       | StatusEffect::Weaving
       | StatusEffect::Oozing
-      | StatusEffect::Infested => {}
+      | StatusEffect::Infested
+      // The villagers ask for it (R575).
+      | StatusEffect::HeroOfTheVillage => {}
     }
   }
 }

@@ -229,13 +229,28 @@ impl MeshBuilder<'_> {
   }
 
   /// Whether the neighbour `other` covers a face of a block of `info`:
-  /// an opaque full cube, or a full cube of the same block (Spec 13.1.2,
-  /// as `hides`).
+  /// an opaque full cube, or the same block (R365). Unlike `hides` it does
+  /// not ask for holes in the picture: a coarse face stays in the layer of
+  /// its block and is not cut out (R564).
+  ///
+  /// A fluid has no collision box, so it is never a full cube, and its own
+  /// block is asked for first. A face of a fluid is also covered by any
+  /// block that holds the same fluid, such as Kelp in water, as at the
+  /// near level (R457, R572).
   fn covers(&self, other: BlockStateId, info: StateInfo) -> bool {
-    let neighbour = *self.content.blocks.info(other);
-    let opaque = neighbour.render_layer == RenderLayer::Solid
-      || neighbour.block == info.block;
-    opaque && neighbour.flags.contains(StateFlags::FULL_CUBE)
+    let neighbour = self.content.blocks.info(other);
+    if neighbour.block == info.block {
+      return true;
+    }
+    let model = self.content.blocks.def(info.block).model;
+    if model == BlockModel::Fluid {
+      let kind = |of: Option<FluidState>| of.map(|fluid| fluid.kind);
+      if kind(neighbour.fluid) == kind(info.fluid) {
+        return true;
+      }
+    }
+    neighbour.render_layer == RenderLayer::Solid
+      && neighbour.flags.contains(StateFlags::FULL_CUBE)
   }
 
   /// The snapshot cells of the `side` by `side` plane just beyond `face`

@@ -50,11 +50,18 @@ impl Game {
   /// carried, a press starts a drag, which acts on release; a second press
   /// on the slot that was just picked up is a double click and gathers the
   /// matching stacks. A left press with Shift held moves the stack under the
-  /// cursor to the other side and starts a quick drag.
+  /// cursor to the other side and starts a quick drag. On the Survival
+  /// Inventory tab of the Creative inventory, a press on the other tab
+  /// shows Item Selection (R561).
   pub(crate) fn container_press(
     &mut self,
     button: Key,
   ) -> Result<(), GameError> {
+    // R561: the tabs above the Survival Inventory are taken here, before
+    // `choose_click`, which knows no button of the inventory window.
+    if self.survival_tab_press()? {
+      return Ok(());
+    }
     if button == Key::MouseLeft {
       if let Some(action) = self.choice_under_cursor() {
         return self.apply_action(action);
@@ -144,8 +151,11 @@ impl Game {
 
   /// Draws in `frame` what releasing `drag` would give: the items in the
   /// slots passed over and the count left on the cursor (R551). Nothing
-  /// moves until the release, which follows the same plan. A quick drag
-  /// has already moved its stacks, so it shows nothing more.
+  /// moves until the release, which follows the same plan. A drag over
+  /// one slot is let go as a click, and `Menu::drag_preview` then gives
+  /// what the click puts down or swaps; what a click takes from an output
+  /// slot is not shown (R564). A quick drag has already moved its stacks,
+  /// so it shows nothing more.
   pub(crate) fn show_drag(&self, frame: &mut UiFrame, drag: &ContainerDrag) {
     if drag.quick() {
       return;
@@ -216,9 +226,15 @@ impl Game {
     let (x, y) = self.cursor;
     let (canvas_w, canvas_h) = self.canvas();
     let frame = self.ui_frame(canvas_w, canvas_h);
-    let inside = frame.prims.iter().any(
-      |prim| matches!(prim, UiPrim::Panel { rect } if rect.contains(x, y)),
-    );
+    // The window of a container screen is a `Window` (R569); a `Panel`
+    // is the window of any other screen.
+    let inside = frame.prims.iter().any(|prim| {
+      matches!(
+        prim,
+        UiPrim::Panel { rect } | UiPrim::Window { rect, .. }
+          if rect.contains(x, y)
+      )
+    });
     if inside {
       return Ok(());
     }
@@ -264,8 +280,14 @@ impl Game {
   /// Applies `action` to the open menu, and drops what it spilled into the
   /// world, with the experience it released. An enchanting purchase is paid
   /// here (`buy_enchant`), and the table's seed moves to the session when
-  /// the purchase happens (Spec 7.9.3).
-  fn apply_action(&mut self, action: ClickAction) -> Result<(), GameError> {
+  /// the purchase happens (Spec 7.9.3). When the wear of a take leaves no
+  /// anvil, or finds none, the screen closes and gives back what it held
+  /// (R572). APPROX: the spec names no rule for the screen of an anvil
+  /// that is destroyed (L3059).
+  pub(crate) fn apply_action(
+    &mut self,
+    action: ClickAction,
+  ) -> Result<(), GameError> {
     let session = self.session.as_mut().ok_or(GameError::NoSession)?;
     let Some(menu) = session.player.menu.as_mut() else {
       return Ok(());
@@ -311,13 +333,20 @@ impl Game {
       let spent = i32::try_from(levels).expect("a cost fits an i32");
       session.player.experience.add_levels(-spent);
     }
-    if anvil_wear {
+    let gone = if anvil_wear {
       let pos = anvil_at.expect("an anvil take has its anvil");
-      wear_anvil(&mut session.world, self.content, pos);
-    }
-    let at = session.player.body.pos;
+      wear_anvil(&mut session.world, self.content, pos)
+    } else {
+      false
+    };
+    let at = session.player.saved_feet();
     session.entities.drop_stacks(at, dropped, &mut session.rng);
     session.entities.drop_xp(at, xp);
+    if gone {
+      return self.close_container();
+    }
+    // R568: the chest of a boat takes what the click left in its screen.
+    session.sync_boat_chest();
     Ok(())
   }
 
@@ -330,9 +359,14 @@ impl Game {
       .is_some_and(|m| m.cursor.is_some())
   }
 
-  /// Whether the container screen is the one on top.
+  /// Whether a screen with slots is the one on top: a container, or the
+  /// Item Selection screen, whose hotbar row takes the same clicks and
+  /// drags (R561).
   fn container_open(&self) -> bool {
-    matches!(self.screens.last(), Some(Screen::Container))
+    matches!(
+      self.screens.last(),
+      Some(Screen::Container | Screen::CreativeInventory { .. })
+    )
   }
 
   /// The game time, which dates the double-click window.
@@ -425,17 +459,20 @@ fn takes_anvil_result(action: &ClickAction) -> bool {
 /// Damaged Anvil is destroyed. The worn anvil keeps its facing (APPROX:
 /// the spec names no facing rule for the worn forms).
 ///
+/// Returns whether no anvil is left at `pos`: this take destroyed it, or a
+/// blast or a fall took it away behind its open screen (R572).
+///
 /// # Panics
 ///
-/// When the block at `pos` is not an anvil that wears, or the world
-/// refuses the write (the anvil's chunk is loaded while its menu is open).
-fn wear_anvil(world: &mut World, c: &Content, pos: BlockPos) {
+/// When the anvil's chunk is not loaded, since a chunk that unloads closes
+/// the menu of its blocks first.
+fn wear_anvil(world: &mut World, c: &Content, pos: BlockPos) -> bool {
   let state = world.block(pos).expect("an anvil take has its anvil loaded");
   let next = match c.blocks.kind_of(state) {
     BlockKind::Anvil => BlockKind::ChippedAnvil,
     BlockKind::ChippedAnvil => BlockKind::DamagedAnvil,
     BlockKind::DamagedAnvil => BlockKind::Air,
-    other => panic!("{other:?} is not an anvil that wears"),
+    _ => return true,
   };
   let base = c.blocks.default_state(next);
   let facing = c.blocks.value(state, PropertyKey::HorizontalFacing);
@@ -448,6 +485,7 @@ fn wear_anvil(world: &mut World, c: &Content, pos: BlockPos) {
   world
     .set_block(pos, next_state, SetBlockFlags::DEFAULT)
     .expect("the anvil's chunk is loaded");
+  next == BlockKind::Air
 }
 
 /// Marks the slots a drag has passed over as hovered, so that the window

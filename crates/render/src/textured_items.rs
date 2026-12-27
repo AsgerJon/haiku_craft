@@ -13,6 +13,7 @@ use haiku_world::World;
 
 use crate::compass_needle::{NeedleView, GLOW_FRAME};
 use crate::display_pose::GROUND_FLAT;
+use crate::item_layer::look_layers;
 use crate::item_model::ItemModel;
 use crate::potion_look::{potion_look, tint_of};
 use crate::texture_atlas::TextureAtlas;
@@ -139,6 +140,16 @@ pub(crate) fn push_floating_stack(
     let light = if frame == GLOW_FRAME { GLOW_LIGHT } else { light };
     let model = atlas.compass_model(frame);
     push_sprite(batch, model, (centre, spin, size), light);
+    return true;
+  }
+  // A dyed or a trimmed item is its own pictures, each in its colour
+  // (R565, R566).
+  let layers = look_layers(stack, c, atlas);
+  if !layers.is_empty() {
+    for layer in layers {
+      let tinted = layer.model.tinted(tint_of(layer.tint));
+      push_sprite(batch, &tinted, (centre, spin, size), light);
+    }
     return true;
   }
   let Some(model) = atlas.item_model(c.items.id(kind)) else {
@@ -708,5 +719,61 @@ mod tests {
     for tri in bottle {
       assert_eq!(tri.tint, NO_TINT, "the glass is not tinted");
     }
+  }
+
+  #[test]
+  fn r566_a_dropped_dyed_piece_draws_its_three_pictures_in_their_colours() {
+    use haiku_content::{
+      ArmorMaterial, ArmorPiece, ArmorTrim, TrimMaterial, TrimPattern,
+    };
+    let content = Content::get();
+    let white = || flat_png([0xFF, 0xFF, 0xFF]);
+    // The stitches are the right half, so the leather shows on the left.
+    let half: Vec<u8> = (0..256)
+      .flat_map(|i| [0xFF, 0xFF, 0xFF, if i % 16 < 8 { 0 } else { 0xFF }])
+      .collect();
+    let half = encode_png(16, 16, png::ColorType::Rgba, &half);
+    let files = vec![
+      ("leather_boots.png".to_string(), white()),
+      ("leather_boots_overlay.png".to_string(), half),
+      ("boots_trim.png".to_string(), white()),
+    ];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), files).expect("loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let dye = haiku_core::Rgb::from_hex(0xFE_D8_3D);
+    let trim = ArmorTrim {
+      pattern: TrimPattern::Tide,
+      material: TrimMaterial::Emerald,
+    };
+    let kind = ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Leather);
+    let stack = ItemStack::of(kind, 1, content)
+      .with_dyed(dye, content)
+      .with_trim(trim, content);
+    let layers = look_layers(&stack, content, &atlas);
+    assert_eq!(layers.len(), 3, "the leather, the stitches and the trim");
+    let mut batch = TexturedBatch::new();
+    assert!(push_floating_stack(
+      &mut batch,
+      &stack,
+      (Vec3::ZERO, 0.0, 1.0),
+      (0.0, 0.0),
+      &atlas,
+      (content, &view())
+    ));
+    let mut seen = 0;
+    for layer in &layers {
+      let tile = layer.tile.index() as u32;
+      let drawn = batch.triangles().iter().filter(|t| t.tile == tile);
+      let tints: Vec<[f32; 3]> = drawn.map(|t| t.tint).collect();
+      assert_eq!(tints.len(), layer.model.triangles().len());
+      assert!(!tints.is_empty(), "each picture is drawn");
+      let want = tint_of(layer.tint);
+      assert!(tints.iter().all(|&tint| tint == want), "{want:?}");
+      seen += tints.len();
+    }
+    assert_eq!(seen, batch.triangles().len(), "nothing else is drawn");
+    assert_eq!(layers[0].tint, dye);
+    assert_eq!(tint_of(layers[1].tint), NO_TINT, "the stitches");
   }
 }

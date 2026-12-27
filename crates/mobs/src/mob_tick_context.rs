@@ -24,7 +24,8 @@ use haiku_world::World;
 pub struct MobTickContext<'a> {
   /// The world the mobs stand in.
   pub world: &'a mut World,
-  /// The player, the only creature a mob hunts.
+  /// The player. The other creatures that a mob hunts are found by the
+  /// store (`EntityStore::prey_of`, R576).
   pub player: &'a mut Player,
   /// The loaded `Full` chunks whose entities tick this tick (R57).
   pub ticking: &'a [ChunkPos],

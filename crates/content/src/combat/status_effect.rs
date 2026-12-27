@@ -77,6 +77,10 @@ pub enum StatusEffect {
   /// Infested (potion spec, Potion table; R547). Carried, shown and
   /// timed only.
   Infested,
+  /// Hero of the Village (villager document, 9.4 and 10.3; R575): the
+  /// villagers sell cheaper to the player who has it and give him things.
+  /// Raids do not exist, so only a command gives it.
+  HeroOfTheVillage,
 }
 
 // --------------------------------------------------------------------------
@@ -86,7 +90,7 @@ pub enum StatusEffect {
 impl StatusEffect {
   /// Every member in declaration order. The save format keys effects by
   /// their index here, so new members are appended and never inserted.
-  pub const ALL: [StatusEffect; 23] = [
+  pub const ALL: [StatusEffect; 24] = [
     StatusEffect::Regeneration,
     StatusEffect::Absorption,
     StatusEffect::Resistance,
@@ -110,6 +114,7 @@ impl StatusEffect {
     StatusEffect::Weaving,
     StatusEffect::Oozing,
     StatusEffect::Infested,
+    StatusEffect::HeroOfTheVillage,
   ];
 
   /// Whether the effect acts once when applied and is never kept as an
@@ -178,6 +183,7 @@ mod tests {
       StatusEffect::NightVision,
       StatusEffect::Invisibility,
       StatusEffect::InstantHealth,
+      StatusEffect::HeroOfTheVillage,
     ];
     for e in beneficial {
       assert_eq!(e.category(), EffectCategory::Beneficial, "{e:?}");

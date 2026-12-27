@@ -31,8 +31,9 @@ pub const PERIOD: u64 = 20;
 /// pass, and when that was (R534).
 ///
 /// A pass is due when the near stronghold changes, when a chunk of its
-/// cells comes or goes, when the record changed, when a fight asked for
-/// one, and every `PERIOD` ticks. The pass itself is
+/// box comes or goes (R549: of the whole box, not only one that holds a
+/// cell), when the record changed, when a fight asked for one, and every
+/// `PERIOD` ticks. The pass itself is
 /// `StrongholdCells::reconcile`, which writes only the cells that differ,
 /// so a pass that finds everything right costs one block read per cell.
 #[derive(Clone, Debug, Default)]
@@ -117,6 +118,13 @@ impl StrongholdSync {
     self.passes
   }
 
+  /// The loaded-chunk mask of the last pass, 0 before the first pass of
+  /// a plan (R549). A chunk whose bit is set now and was not then has
+  /// loaded since.
+  pub fn mask(&self) -> u64 {
+    self.mask
+  }
+
   /// The cells held, if a plan is near.
   pub fn cells(&self) -> Option<&Arc<StrongholdCells>> {
     self.cells.as_ref()
@@ -155,5 +163,16 @@ mod tests {
     sync.made(0b101, 101);
     assert!(!sync.is_due(0b101, false, 102), "the request is spent");
     assert_eq!(sync.passes(), 2);
+  }
+
+  #[test]
+  fn r549_the_mask_of_the_last_pass_tells_the_chunks_that_came() {
+    let mut sync = StrongholdSync::new();
+    assert_eq!(sync.mask(), 0, "before the first pass");
+    sync.made(0b0101, 10);
+    assert_eq!(sync.mask(), 0b0101);
+    assert_eq!(0b0111 & !sync.mask(), 0b0010, "one chunk came");
+    sync.clear();
+    assert_eq!(sync.mask(), 0, "a new plan reads every chunk");
   }
 }

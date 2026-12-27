@@ -6,10 +6,10 @@
 //! driven by the store: `merge_due` picks the ticks, `can_merge` the
 //! pairs, and `merge_from` moves the count.
 //!
-//! The free functions `step_fall`, `ground_scale`, and `hazard_at` are
-//! shared by the other entity types of this crate. Hazard damage, the
-//! air drag, the ground slide, the thrower hold, and the stationary test
-//! are our own tunables (APPROX, R92, R93).
+//! The free functions `step_fall`, `ground_scale`, `hazard_at`, and
+//! `is_tangible` are shared by the other entity types of this crate.
+//! Hazard damage, the air drag, the ground slide, the thrower hold, and
+//! the stationary test are our own tunables (APPROX, R92, R93).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -18,7 +18,7 @@
 use haiku_content::{BlockKind, Content};
 use haiku_core::{BlockPos, EntityId, Rng, Vec3};
 use haiku_items::ItemStack;
-use haiku_player::{Body, BodyParams, Player};
+use haiku_player::{Body, BodyParams, GameMode, Player};
 use haiku_world::World;
 
 use crate::entity_event::EntityEvent;
@@ -63,7 +63,8 @@ pub(crate) const PICKUP_REACH_SIDE: f64 = 1.0;
 /// touching it, in blocks (own choice, R151).
 pub(crate) const PICKUP_REACH_UP: f64 = 0.5;
 
-/// Horizontal distance within which stacks merge, in blocks (L3816).
+/// Horizontal distance within which stacks merge, in blocks (L3816), and
+/// the largest difference in height (APPROX, R572: see `can_merge`).
 pub(crate) const MERGE_RADIUS: f64 = 0.5;
 
 /// Ticks between merge checks of a stationary item (L3816).
@@ -195,7 +196,7 @@ impl ItemEntity {
     );
     if self.pickup_delay == 0
       && !held
-      && !player.dead
+      && is_tangible(player)
       && body.aabb().intersects(&reach)
     {
       let before = self.stack.count;
@@ -247,7 +248,11 @@ impl ItemEntity {
   /// Whether `other` may merge into this item (L3816).
   ///
   /// Both stacks must match, their centres must lie within
-  /// `MERGE_RADIUS` horizontally, and this stack must have room.
+  /// `MERGE_RADIUS` horizontally and in height, and this stack must have
+  /// room. APPROX (R572): the spec says "nearby" and gives the horizontal
+  /// figure only, so the height takes the same figure. An item that lasts
+  /// forever merges only with one that does too, so that neither loses or
+  /// gains the mark (R536).
   pub(crate) fn can_merge(
     &self,
     other: &ItemEntity,
@@ -258,9 +263,15 @@ impl ItemEntity {
     if !self.stack.stacks_with(&other.stack) {
       return false;
     }
+    if self.no_expire != other.no_expire {
+      return false;
+    }
     let dx = mine.pos.x - theirs.pos.x;
     let dz = mine.pos.z - theirs.pos.z;
     if dx * dx + dz * dz > MERGE_RADIUS * MERGE_RADIUS {
+      return false;
+    }
+    if (mine.pos.y - theirs.pos.y).abs() > MERGE_RADIUS {
       return false;
     }
     self.stack.count < self.stack.max_stack(c)
@@ -281,6 +292,13 @@ impl ItemEntity {
     other.stack.count -= moved;
     other.stack.count == 0
   }
+}
+
+/// Whether the things of the world meet the player's body: the player is
+/// alive, and is no spectator, who "cannot interact with blocks or items"
+/// (L4177; R572).
+pub(crate) fn is_tangible(player: &Player) -> bool {
+  !player.dead && player.game_mode != GameMode::Spectator
 }
 
 /// The block kind at `pos`, or `None` when its chunk is not loaded.
@@ -364,16 +382,19 @@ pub(crate) fn step_fall(
 mod tests {
   use super::*;
   use haiku_content::ItemKind;
-  use haiku_player::GameMode;
 
   /// One tick of a stick lying `gap` blocks past the player's side: the
   /// removal flag and the events the tick pushed. The player stands on the
   /// origin, and the item lies on the ground at the same height and depth.
   fn tick_across(gap: f64) -> (bool, Vec<EntityEvent>) {
+    tick_beside(gap, GameMode::Survival)
+  }
+
+  /// As `tick_across`, with the player in `mode` (R572).
+  fn tick_beside(gap: f64, mode: GameMode) -> (bool, Vec<EntityEvent>) {
     let content = Content::get();
     let world = World::new(1, Rng::new(1), content);
-    let mut player =
-      Player::new(Vec3::new(0.0, 0.0, 0.0), GameMode::Survival, content);
+    let mut player = Player::new(Vec3::new(0.0, 0.0, 0.0), mode, content);
     let edge = player.body.aabb().max.x;
     let half = ItemEntity::body_params().width / 2.0;
     let stack = ItemStack::of(ItemKind::Stick, 1, content);
@@ -414,5 +435,46 @@ mod tests {
   #[test]
   fn a_stick_past_the_reach_is_left_on_the_ground() {
     assert!(!picked_up_across(1.5));
+  }
+
+  #[test]
+  fn r572_a_spectator_picks_up_no_item() {
+    // L4177: a spectator "cannot interact with blocks or items".
+    let (removed, events) = tick_beside(0.8, GameMode::Spectator);
+    assert!(!removed, "the stick stays on the ground");
+    assert!(events.is_empty());
+    assert!(tick_beside(0.8, GameMode::Creative).0, "the others do");
+    assert!(tick_beside(0.8, GameMode::Adventure).0, "the others do");
+  }
+
+  /// Whether a stick takes in another one that lies `off` away from it,
+  /// the other lasting forever when `eternal` is set (R572).
+  fn merges_at(off: Vec3, eternal: bool) -> bool {
+    let content = Content::get();
+    let stick = ItemStack::of(ItemKind::Stick, 1, content);
+    let mine = ItemEntity::new(stick.clone(), None);
+    let mut theirs = ItemEntity::new(stick, None);
+    theirs.no_expire = eternal;
+    let at = Vec3::new(0.5, 64.0, 0.5);
+    let here = Body::new(at, ItemEntity::body_params());
+    let there = Body::new(at + off, ItemEntity::body_params());
+    mine.can_merge(&theirs, &here, &there, content)
+  }
+
+  #[test]
+  fn r572_stacks_on_two_floors_of_one_column_stay_apart() {
+    assert!(merges_at(Vec3::new(0.25, 0.0, 0.25), false), "side by side");
+    assert!(merges_at(Vec3::new(0.0, 0.25, 0.0), false), "on a carpet");
+    assert!(!merges_at(Vec3::new(0.0, 3.0, 0.0), false), "a floor above");
+    assert!(!merges_at(Vec3::new(0.0, -40.0, 0.0), false), "down a shaft");
+  }
+
+  #[test]
+  fn r572_an_item_that_lasts_forever_keeps_out_of_one_that_does_not() {
+    // R536: a landed eye of ender is never lost, so an ordinary dropped
+    // eye beside it must not take it in and expire with it.
+    let beside = Vec3::new(0.25, 0.0, 0.0);
+    assert!(merges_at(beside, false));
+    assert!(!merges_at(beside, true));
   }
 }

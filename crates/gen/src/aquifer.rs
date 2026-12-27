@@ -164,13 +164,19 @@ impl Aquifer {
   /// `surface_y` is the preliminary surface of the column
   /// (`TerrainShaper::preliminary_surface`). Above it the global fluid
   /// applies, so ocean and lake water sit on the sea floor. Aquifers
-  /// cancelled by the exclusion rule are dry, with lava only below Y -54.
+  /// cancelled by the exclusion rule are dry. Below Y -54 every empty
+  /// block is lava, whatever aquifer or wall lies there (L499, L778; R572).
   pub fn fluid_at(
     &self,
     pos: BlockPos,
     c: &ClimateSample,
     surface_y: i32,
   ) -> Option<Option<FluidKind>> {
+    // The levels of the aquifers are never below `LEVEL_MIN`, so without
+    // this each of them would keep its water or its air down here.
+    if pos.y < LAVA_LEVEL {
+      return Some(Some(FluidKind::Lava));
+    }
     if pos.y > surface_y {
       return Some(Aquifer::global_fluid(pos.y));
     }
@@ -362,6 +368,25 @@ mod tests {
     assert_eq!(at(0), Some(None));
     assert_eq!(at(-30), Some(None));
     assert_eq!(at(-60), Some(Some(FluidKind::Lava)));
+  }
+
+  #[test]
+  fn r572_every_empty_block_below_minus_54_is_lava() {
+    let aq = Aquifer::new(41);
+    let c = climate(0.0, 1.0);
+    for x in -40..40 {
+      for y in -63..LAVA_LEVEL {
+        let at = BlockPos::new(x, y, -x);
+        let answer = aq.fluid_at(at, &c, 120);
+        assert_eq!(answer, Some(Some(FluidKind::Lava)), "at {at:?}");
+      }
+    }
+    // From Y -54 up the aquifers still decide: not every answer is lava.
+    let above = (-40..40).any(|x| {
+      let at = BlockPos::new(x, LAVA_LEVEL, -x);
+      aq.fluid_at(at, &c, 120) != Some(Some(FluidKind::Lava))
+    });
+    assert!(above, "the aquifers no longer decide at Y {LAVA_LEVEL}");
   }
 
   #[test]

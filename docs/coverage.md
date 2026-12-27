@@ -7,7 +7,8 @@ spec's summaries). Owner "-" means no crate builds it: the row is DEFER
 or Reference only, or its consumer is absent (the R number points to
 section 12 of [architecture.md](architecture.md)). Waves: W1 core and
 content, W2 world and items, W3 gen and player, W4 mobs and save, W5
-render and game, W6 haiku_craft. A row with several owners is done when
+render and game, W6 haiku_craft, W7 the work after v1. A row with several
+owners is done when
 every owner's gate passes; its wave is the latest of theirs. Every
 owned SHOULD row has its pre-approved contract members, with the same
 owners, in section 3.12 of architecture.md (R51). Status (R66): an
@@ -28,7 +29,7 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 1.1.3 (chunks, sections, random ticks) | MUST | haiku_world | W2 | done |
 | 1.2.1 (Overworld) | MUST | haiku_core | W1 | done |
 | 1.4.1, 1.4.2, 1.4.3, 1.4.5 (clock, day and night, keyframes) | MUST | haiku_world | W2 | done |
-| 1.4.4 (villager schedule, no v1 consumer, R16) | MUST | - | - | n/a |
+| 1.4.4 (villager schedule; R574) | MUST | haiku_content, haiku_mobs | W7 | pending |
 | 1.5.1 to 1.5.5 (weather, snow, ice, rain on fire) | MUST | haiku_world | W2 | done |
 | 1.5.6 (thunder and lightning; mobs pick the target, R28, R53) | MUST | haiku_world, haiku_mobs | W4 | pending |
 | 1.6.1, 1.6.3, 1.6.4 (who can sleep, beds and respawn, dark enough to sleep) | MUST | haiku_player | W3 | pending |
@@ -123,7 +124,7 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 6.6.1, 6.6.2 (bow, arrows) | MUST | haiku_player | W3 | pending |
 | 6.8.1, 6.8.2, 6.8.4 (hunger basics, eating, food effects) | MUST | haiku_player | W3 | pending |
 | 6.8.3 (food table) | MUST | haiku_content | W1 | done |
-| 6.8.5 (villager food values; villagers are DEFER, R16, R61) | MUST | - | - | n/a |
+| 6.8.5 (villager food values; R575) | MUST | haiku_content, haiku_mobs | W7 | pending |
 | 6.11 (other items MUST systems use) | MUST | haiku_content | W1 | done |
 | 6.3.5 (spears); 6.3.6 (mace) | SHOULD | haiku_content, haiku_player, haiku_render | W5 | pending |
 | 6.3.7; 6.5.5, 6.5.6; 6.6.3, 6.6.4; 6.7; 6.9; 6.10 | DEFER | - | - | deferred |
@@ -244,7 +245,8 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 12.10.3 (tutorial hints; their toasts, 12.5.10, are DEFER; R61) | MUST | - | - | n/a |
 | 12.11.1 (F3 debug overlay; R61) | MUST | haiku_game | W5 | pending |
 | 12.12 (field of view, camera) | MUST | haiku_render | W5 | pending |
-| 12.4.2 (creative inventory); 12.5.12 and 12.11.3 (spectator menu, mode switcher, F4) | SHOULD | haiku_items, haiku_game | W5 | pending |
+| 12.4.2 (creative inventory; R561) | SHOULD | haiku_items, haiku_game | W7 | pending |
+| 12.5.12 and 12.11.3 (spectator menu, mode switcher, F4) | SHOULD | haiku_items, haiku_game | W5 | pending |
 | 12.11.2 (Debug Options screen, F3+F6; R61) | SHOULD | haiku_game | W5 | pending |
 | 12.5.7 (action text, titles); 12.5.11 (player list); 12.8.1 (formatting codes); 12.12 (smoothing) | SHOULD | haiku_render, haiku_game, haiku_craft | W6 | pending |
 | 12.2.1; 12.2.5; 12.3.3 to 12.3.9; 12.4.1; 12.4.3; 12.5.4 (locator, jump bar); 12.5.6; 12.5.10; 12.5.13 (vignette, portal swirl, pumpkin, spyglass, autosave indicator, demo; R62); 12.6; 12.8.4 (credits, end poem; R61); 12.9.1; 12.9.2; 12.9.3 to 12.9.6 and 12.9.8 (every other option; R63); 12.9.7; 12.10.2 (F3 with A, I, L, S, T, V, X, 1 to 4, Esc; R65); 12.13; 12.14 | DEFER | - | - | deferred |

@@ -425,7 +425,8 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
   // resistance 0.6 (only the hardness is stated). APPROX: a drop of itself,
   // as the spec gives none. APPROX: opacity 0, as the chest, since its four
   // walls are not an opaque cube (README). Its walls are drawn by
-  // `BlockModel::Composter`. Composting and bone meal are not built (R231).
+  // `BlockModel::Composter`. A farmer fills and empties it (R575), and the
+  // player cannot (a gap, R231).
   // APPROX: requires_tool is false, as the axe is effective and the spec
   // states no gate (R236). APPROX: the SOLID flag, as the spec names none
   // (R236).
@@ -534,10 +535,9 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     properties: PropertySpec::NOTE_BLOCK,
     ..BlockRow::SOLID
   },
-  // [L1741][L1779][L2433] Jukebox, axe. Hardness 2 (L1741, "2 / 6 axe").
-  // APPROX: resistance 2.5, as the other axe stations of L1747. The spec
-  // gives 6, but resistance is not break time, so it is left (R462 open
-  // point). APPROX: a drop of itself (the disc drop is not built). Light 0
+  // [L1741][L1779][L2433] Jukebox, axe. Hardness 2 and resistance 6
+  // (L1741, "2 / 6 axe"; R572 closes the gap that R462 left).
+  // APPROX: a drop of itself (the disc drop is not built). Light 0
   // and no facing, as the spec gives none. Its disc playing and its
   // comparator reading (L2153) are not built (R233).
   BlockRow {
@@ -545,7 +545,7 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     name: "jukebox",
     display_name: "Jukebox",
     hardness: 2.0,
-    resistance: 2.5,
+    resistance: 6.0,
     mineable: Some(ToolKind::Axe),
     ..BlockRow::SOLID
   },

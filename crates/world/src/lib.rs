@@ -10,6 +10,7 @@
 // --------------------------------------------------------------------------
 
 mod arrow_fill;
+mod bell;
 mod block_hit;
 mod block_updates;
 mod break_context;
@@ -56,6 +57,7 @@ mod piston;
 mod piston_cell;
 mod place_context;
 mod place_error;
+mod place_index;
 mod portal_frame;
 mod pressure_plate;
 mod rail;
@@ -82,6 +84,7 @@ mod weather_kind;
 mod world;
 mod world_error;
 mod world_event;
+mod composter;
 
 pub use arrow_fill::ArrowFill;
 pub use block_hit::BlockHit;

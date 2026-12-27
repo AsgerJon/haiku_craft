@@ -295,14 +295,15 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
   },
   // [L1679][L1683] Azalea: a plant on vegetation ground or clay (L1683).
   // Hardness 0 and resistance 0 are APPROX, as the spec gives none; burns
-  // 60 / 100 as the bushes do (APPROX). Its azalea tree is not built.
+  // 30 / 60 (L1487, L2040; R572). Its azalea tree is not built.
   BlockRow {
     kind: BlockKind::Azalea,
     name: "azalea",
     display_name: "Azalea",
     hardness: 0.0,
     resistance: 0.0,
-    ..BURNING_PLANT
+    flammability: Some(Flammability::LEAVES),
+    ..BlockRow::PLANT
   },
   // [L1679][L1683] Flowering Azalea: as Azalea (R218).
   BlockRow {
@@ -311,7 +312,8 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     display_name: "Flowering Azalea",
     hardness: 0.0,
     resistance: 0.0,
-    ..BURNING_PLANT
+    flammability: Some(Flammability::LEAVES),
+    ..BlockRow::PLANT
   },
   // [L1685][L2045] Open Eyeblossom: a small flower, the night form, burns
   // 60 / 100 (L2045). It has no stew effect (L1685). Opening and closing
@@ -1376,10 +1378,10 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
   // no tint, the spawn and redstone flags at their defaults. Not solid, as
   // plants have no collision (L1683). APPROX: washable, as a flimsy plant
   // (L1862). APPROX: default age 0 (L1687 gives the range only). No block
-  // item: the Nether Wart item places it. APPROX: the crop rules of L1690
-  // (random growth, light 9 to grow, death below light 8 with no sky, bone
-  // meal) are reused, though L1690 names crops only, so in the Nether it
-  // needs light 9 and dies below 8. Gaps: the stage pictures (stage 3 is
+  // item: the Nether Wart item places it. APPROX: the growth chance and the
+  // bone meal of L1690 are reused, though L1690 names crops only. Its two
+  // light rules are not: the plant needs no light (R572, `crop` in the
+  // random ticks of haiku_world). Gaps: the stage pictures (stage 3 is
   // not in the pack, and no crop draws its pack stages), fortune (L1687
   // names none), the sounds (L6285, L6295), the brewing use (L2963, built
   // in R402 as a brewing reagent),

@@ -91,7 +91,9 @@ impl SpawnCategory {
   /// Population cap for the whole dimension, over all loaded mobs.
   ///
   /// `category_cap` in natural_spawner.rs uses this value as it is, with no
-  /// scaling by the spawn area (owner, 2026-12-03).
+  /// scaling by the spawn area (owner, 2026-12-03). The monsters of the
+  /// Nether are the exception: `monster_cap` in nether_pass.rs takes this
+  /// value times the spawnable chunks over 289 (R555).
   pub fn cap(self) -> u32 {
     match self {
       SpawnCategory::Monster => MONSTER_CAP,

@@ -89,7 +89,7 @@ pub(crate) fn plan(w: &mut World, e: Explosion) -> ExplosionPlan {
     }
   }
   // R531: a portal framed by Warded Obsidian cannot be put out (design
-  // 13.3), though its portal blocks have blast resistance 0.
+  // 13.3), though a blast reads the resistance of its blocks, -1, as 0.
   hit.retain(|&cell| !crate::nether_portal::is_warded_portal(w, cell));
   let mut blocks: Vec<BlockPos> = hit.into_iter().collect();
   blocks.sort_by_key(|b| (b.x, b.y, b.z));

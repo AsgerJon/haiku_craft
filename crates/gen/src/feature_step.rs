@@ -7,7 +7,7 @@
 use haiku_content::{
   Biome, BlockKind, BlockStateId, FluidKind, RockKind,
 };
-use haiku_core::{BlockPos, DimensionHeights, Direction, Rng, CHUNK_WIDTH};
+use haiku_core::{BlockPos, DimensionHeights, Rng, CHUNK_WIDTH};
 use haiku_world::ChunkRegion;
 
 use crate::carver::Carver;
@@ -20,13 +20,15 @@ use crate::monster_room;
 use crate::ore_feature::OreFeature;
 use crate::structure_start::StructureStart;
 use crate::structure_starts;
+use crate::terrain_shaper::SEA_LEVEL;
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// Y of the top water block at sea level (L423).
-const TOP_WATER_Y: i32 = 62;
+/// Y of the top water block at sea level: the world fills Y 63 with water
+/// too (L499, R522), where L423 names 62 (R572).
+const TOP_WATER_Y: i32 = SEA_LEVEL;
 
 /// Temperature below which water freezes (L614).
 const FREEZE_TEMPERATURE: f64 = 0.15;
@@ -249,9 +251,12 @@ fn is_magma_floor(kind: BlockKind) -> bool {
 
 /// Freezes the still water of the centre chunk that is cold enough (L614).
 ///
-/// A top water block that is a source, lies under open sky, has a
-/// temperature below the freezing limit, and is not surrounded by water on
-/// all four sides turns into ice, with a snow layer on top.
+/// A top water block that is a source, lies under open sky and has a
+/// temperature below the freezing limit turns into ice, with a snow layer
+/// on top. Its neighbours do not count: "only edges freeze" is a rule of
+/// the weather (L253), not of this pass, and reading them made the ice
+/// depend on the order in which the chunks were decorated (R572). The
+/// holes in the ice of a frozen ocean come from the temperature (L613).
 ///
 /// The block-light test of the rule (below 10) is not coded: no block
 /// emits light before this step, so block light is zero at generation.
@@ -275,9 +280,6 @@ fn freeze_top_layer(
         continue;
       }
       if temperature(pos) >= FREEZE_TEMPERATURE {
-        continue;
-      }
-      if surrounded_by_water(region, pos) {
         continue;
       }
       region.set_block(pos, ice);
@@ -309,16 +311,6 @@ fn is_still_water(region: &ChunkRegion, pos: BlockPos) -> bool {
       .is_some_and(|f| f.is_source())
 }
 
-/// Whether all four horizontal neighbours of `pos` are water.
-///
-/// A neighbour outside the region is not water.
-fn surrounded_by_water(region: &ChunkRegion, pos: BlockPos) -> bool {
-  Direction::HORIZONTAL.into_iter().all(|d| {
-    let n = pos.offset(d);
-    region.contains(n) && kind_at(region, n) == BlockKind::Water
-  })
-}
-
 /// The kind of the block at `pos`.
 ///
 /// # Panics
@@ -334,7 +326,7 @@ fn kind_at(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
 
 #[cfg(test)]
 mod tests {
-  use super::{FeatureStep, MAGMA_BIOMES};
+  use super::{ocean_floor_y, FeatureStep, MAGMA_BIOMES, SEA_LEVEL};
   use crate::biome_source::STAGE_A_FOLD;
   use crate::lake::Lake;
   use crate::lake_kind::LakeKind;
@@ -554,6 +546,66 @@ mod tests {
     let mut region = region_with_pool();
     run_top_layer(&mut region, 0.5);
     assert_eq!(kind(&region, BlockPos::new(5, 62, 5)), BlockKind::Water);
+  }
+
+  /// Puts one layer of still water at Y 61 over the region's nine chunks,
+  /// a sea with no shore in reach, and ice on the columns `frozen` names.
+  fn sea_region(frozen: &dyn Fn(i32, i32) -> bool) -> ChunkRegion {
+    let mut region = region_with_pool();
+    let content = region.content();
+    let water = content.blocks.default_state(BlockKind::Water);
+    let ice = content.blocks.default_state(BlockKind::Ice);
+    let air = content.blocks.default_state(BlockKind::Air);
+    // The pool of the shared region stands one block higher.
+    region.set_block(BlockPos::new(5, 62, 5), air);
+    for z in -16..32 {
+      for x in -16..32 {
+        let state = if frozen(x, z) { ice } else { water };
+        region.set_block(BlockPos::new(x, 61, z), state);
+      }
+    }
+    region
+  }
+
+  #[test]
+  fn r572_cold_open_water_freezes_whole_whatever_its_neighbours_hold() {
+    // A sea with no shore, and the same sea beside a chunk in the west
+    // that was decorated first and holds ice: the centre is the same.
+    let open = |_: i32, _: i32| false;
+    let west = |x: i32, _: i32| x < 0;
+    let cases: [&dyn Fn(i32, i32) -> bool; 2] = [&open, &west];
+    for frozen in cases {
+      let mut region = sea_region(frozen);
+      run_top_layer(&mut region, 0.0);
+      for z in 0..16 {
+        for x in 0..16 {
+          let at = BlockPos::new(x, 61, z);
+          assert_eq!(kind(&region, at), BlockKind::Ice, "{at:?}");
+          let snow = at.add(0, 1, 0);
+          assert_eq!(kind(&region, snow), BlockKind::SnowLayer, "{at:?}");
+        }
+      }
+      // The pass writes the centre chunk only.
+      let east = BlockPos::new(16, 61, 8);
+      assert_eq!(kind(&region, east), BlockKind::Water);
+    }
+  }
+
+  #[test]
+  fn r572_a_floor_just_under_the_top_water_block_is_an_ocean_floor() {
+    let mut region = region_with_pool();
+    let content = region.content();
+    let rock = BlockKind::Rock(RockKind::Stone);
+    let stone = content.blocks.default_state(rock);
+    let water = content.blocks.default_state(BlockKind::Water);
+    // The generator fills the sea up to SEA_LEVEL, so the heights come
+    // from there and not from the TOP_WATER_Y that is under test.
+    let floor = SEA_LEVEL - 1;
+    for y in 61..=floor {
+      region.set_block(BlockPos::new(5, y, 5), stone);
+    }
+    region.set_block(BlockPos::new(5, SEA_LEVEL, 5), water);
+    assert_eq!(ocean_floor_y(&region, 5, 5), Some(floor));
   }
 
   #[test]

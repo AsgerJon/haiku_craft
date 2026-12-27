@@ -40,6 +40,16 @@ impl PriceMultiplier {
       PriceMultiplier::Equipment => 0.2,
     }
   }
+
+  /// The multiplier in twentieths: 1 or 4. The price formula works with
+  /// whole numbers, so that its rounding down is exact (villager document,
+  /// 10.3; R573).
+  pub fn twentieths(self) -> i64 {
+    match self {
+      PriceMultiplier::Ordinary => 1,
+      PriceMultiplier::Equipment => 4,
+    }
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -55,5 +65,12 @@ mod tests {
     // [L3135] 0.05 for ordinary trades, 0.2 for equipment.
     assert_eq!(PriceMultiplier::Ordinary.value(), 0.05);
     assert_eq!(PriceMultiplier::Equipment.value(), 0.2);
+  }
+
+  #[test]
+  fn r573_twentieths_and_value_are_the_same_multiplier() {
+    for m in [PriceMultiplier::Ordinary, PriceMultiplier::Equipment] {
+      assert!((m.twentieths() as f64 / 20.0 - m.value()).abs() < 1e-12);
+    }
   }
 }

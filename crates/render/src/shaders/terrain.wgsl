@@ -51,7 +51,7 @@ const TILE_SIDE: f32 = 32.0;
 // The alpha at which a cutout texel is kept (CUTOUT_ALPHA in renderer.rs).
 const CUTOUT_ALPHA: f32 = 0.5;
 
-// The light level of the brightest cell (MAX_LIGHT in renderer.rs).
+// The light level of the brightest cell (MAX_LEVEL in light_map.rs).
 const MAX_LEVEL: f32 = 15.0;
 
 @vertex

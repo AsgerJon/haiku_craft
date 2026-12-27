@@ -124,7 +124,8 @@ counts over the 5 seconds.
 - `tick`: the number of the tick in the current world.
 - `total_ms`: the whole tick, input included.
 - Then each phase of that tick that took more than 0.1 ms. `MobTicks`,
-  `ItemTicks`, `EntitySweep`, and `Breeding` are parts of `EntityTick`, so
+  `ItemTicks`, `EntitySweep`, `Breeding`, and `VillagerRoutes` are parts of
+  `EntityTick`, so
   they are a share of it and must not be added to it. `Other` is the time
   of the tick that no top-level phase covers.
 - `ChunkPoll`, `ChunkDecorate`, `ChunkFinish`, `ChunkRead`, and
@@ -174,7 +175,7 @@ Every phase the log can write, in the order of the summary's list:
 - `BlockEntities`: furnaces, stands, chests, and hoppers. Large: many of
   them in ticking chunks.
 - `EntityTick`: the tick of every entity. Large: many entities. Read its
-  four parts below to see which kind.
+  five parts below to see which kind.
 - `MobTicks`: the steps of mobs, inside `EntityTick`. Large: many mobs in
   ticking chunks.
 - `ItemTicks`: item drops and experience orbs, inside `EntityTick`. Large:
@@ -183,6 +184,9 @@ Every phase the log can write, in the order of the summary's list:
   `EntityTick`. Large: many mobs outside the ticking chunks.
 - `Breeding`: breeding of animals, inside `EntityTick`. Large: many
   animals in one place.
+- `VillagerRoutes`: the searches of the villagers for a way, inside
+  `EntityTick` (R577). Large: many villagers that look for a way at once,
+  or places that no way leads to.
 - `EntityRoute`: entity events and explosions. Large: many explosions in
   one tick.
 - `Spawner`: natural mob spawning. Large: many mobs around the player.
@@ -247,7 +251,7 @@ Every phase the log can write, in the order of the summary's list:
 Three points about the phases:
 
 - Nested phases are parts of the phase they sit in. Never add them to it.
-  `EntityTick` minus its four parts is the time of projectiles, primed
+  `EntityTick` minus its five parts is the time of projectiles, primed
   TNT, falling blocks, and lightning bolts. `ChunkLoad` minus its five
   steps is the time of completing a respawn or a portal trip once its
   chunks are ready.

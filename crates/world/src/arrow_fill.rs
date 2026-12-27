@@ -3,7 +3,7 @@
 //! Generation cannot roll loot, and the arrows of a jungle temple's
 //! dispenser are a fixed content, not a loot table (L1366, R359). The
 //! session writes the stacks into the first slots of the dispenser once
-//! its chunk finishes.
+//! its chunk is decorated (R572).
 
 // --------------------------------------------------------------------------
 // Imports

@@ -54,6 +54,9 @@ impl BookRecipe {
       BookRecipe::Crafting(id) => match c.recipes.get(id) {
         Recipe::Shaped(r) => r.cells.iter().flatten().collect(),
         Recipe::Shapeless(r) => r.ingredients.iter().collect(),
+        // APPROX: the book lists a dye recipe as the item and one dye,
+        // the least it takes; the spec says nothing of the book (R565).
+        Recipe::Dye(r) => vec![&r.base, &r.dye],
       },
       BookRecipe::Cooking(j) => vec![&c.cooking.all()[j].input],
     }

@@ -8,14 +8,15 @@ use haiku_content::{Content, CookingStation};
 use haiku_core::{text_width, Rgb};
 use haiku_items::{
   level_name, BlockEntities, BlockEntity, BrewingStand, Furnace, ItemStack,
-  Menu, MenuKind, PlayerInventory, SlotRef, TradeList, BREW_TICKS,
-  FUEL_USES_PER_POWDER, SIGN_LINES, SIGN_LINE_UNITS,
+  Menu, MenuKind, PlayerInventory, SlotRef, TradeList, TradeVisit,
+  BREW_TICKS, FUEL_USES_PER_POWDER, SIGN_LINES, SIGN_LINE_UNITS,
 };
 use haiku_player::{GameMode, MainHand};
 use haiku_world::Difficulty;
 
 use crate::action::Action;
 use crate::create_world_options::CreateWorldOptions;
+use crate::creative_list::{CreativeList, CREATIVE_COLUMNS, CREATIVE_ROWS};
 use crate::debug_option::DebugOption;
 use crate::debug_options::DebugOptions;
 use crate::key::Key;
@@ -51,6 +52,10 @@ const TEXT: Rgb = Rgb::from_hex(0xFFFFFF);
 
 /// The colour of secondary text (R113).
 const MUTED: Rgb = Rgb::from_hex(0xAAAAAA);
+
+/// Why the Game Mode button of World Options is disabled. Own text: the
+/// document names the reason and not the words (L5475, R572).
+const NO_MODE_REASON: &str = "No permission: commands are off";
 
 /// The loading overlay, opaque black (R113).
 const LOADING_ARGB: u32 = 0xFF00_0000;
@@ -482,6 +487,68 @@ const BREW_FUEL_X: i32 = 17;
 /// The brewing fuel gauge's top in its window (R402). APPROX.
 const BREW_FUEL_Y: i32 = 36;
 
+/// The title of the item panel of the Creative inventory (L5545).
+const CREATIVE_TITLE: &str = "Item Selection";
+
+/// The tabs of the Creative inventory, in order (L5547). APPROX: the
+/// spec does not confirm which tabs appear (L5953); these two are the
+/// ones the catalog data supports, since an item has no category (R561).
+const CREATIVE_TABS: [&str; 2] = ["Search Items", "Survival Inventory"];
+
+/// The width of a tab of the Creative inventory. APPROX: the spec's tabs
+/// are 26 by 32 units with a picture (L5547); ours carry their names
+/// (R561).
+const CREATIVE_TAB_W: i32 = 116;
+
+/// The gap between the tabs and the window under them (APPROX; R561).
+const CREATIVE_TAB_GAP: i32 = 2;
+
+/// The hint of the search box, the word of the world list's box.
+const CREATIVE_HINT: &str = "Search...";
+
+/// The top of the search box, from the window's corner (APPROX; R561).
+const CREATIVE_SEARCH_Y: i32 = 17;
+
+/// The top of the item area, from the window's corner (APPROX; R561).
+const CREATIVE_GRID_TOP: i32 = 32;
+
+/// The width of the item area and of the search box: nine slots (L5546).
+const CREATIVE_GRID_W: i32 = CREATIVE_COLUMNS as i32 * SLOT_PITCH;
+
+/// The top of the hotbar row and of the Destroy Item slot, under the
+/// item area (L5546; the gap is APPROX; R561).
+const CREATIVE_HOTBAR_TOP: i32 =
+  CREATIVE_GRID_TOP + CREATIVE_ROWS as i32 * SLOT_PITCH + 4;
+
+/// The left edge of the column beside the item area, which holds the
+/// scroll bar and the Destroy Item slot (APPROX; R561).
+const CREATIVE_SIDE_X: i32 = LEFT + CREATIVE_GRID_W + 4;
+
+/// The width of the Item Selection window (APPROX; R561).
+const CREATIVE_W: i32 = CREATIVE_SIDE_X + SLOT_PITCH + 6;
+
+/// The height of the Item Selection window (APPROX; R561).
+const CREATIVE_H: i32 = CREATIVE_HOTBAR_TOP + WINDOW_BOTTOM;
+
+/// The width of the scroll bar, which is the scroller's (L5546).
+const CREATIVE_BAR_W: i32 = 12;
+
+/// The height of the scroller (L5546).
+const CREATIVE_THUMB_H: i32 = 15;
+
+/// The colour of the scroller. Own colour, R561.
+const CREATIVE_THUMB_ARGB: u32 = 0xFFC6_C6C6;
+
+/// The colour of the scroller when every row fits: greyed (L5546).
+const CREATIVE_THUMB_OFF_ARGB: u32 = 0xFF60_6060;
+
+/// The mark on the Destroy Item slot. APPROX: no trash picture is
+/// drawn (R561).
+const CREATIVE_DESTROY_MARK: &str = "X";
+
+/// The name of the Destroy Item slot, shown as its tooltip (L5550).
+const CREATIVE_DESTROY_NAME: &str = "Destroy Item";
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -513,8 +580,8 @@ impl ScreenLayout {
   /// # Panics
   ///
   /// When the canvas is smaller than 320 by 240 units (L5409). The game
-  /// keeps the GUI scale within that limit, so this is a broken
-  /// invariant.
+  /// widens the canvas of a smaller window to that size first (R572),
+  /// so this is a broken invariant.
   pub fn new(
     canvas: (i32, i32),
     cursor: (i32, i32),
@@ -815,10 +882,14 @@ impl ScreenLayout {
   ///
   /// The game rules list is absent: coverage.md has no row for a rule
   /// editor on 12.3.1 (game rules are set by command, 9.12).
+  ///
+  /// The Game Mode button is disabled unless `may_change_mode` is set,
+  /// and a tooltip over it says why (L5475, R572).
   pub fn world_options(
     &self,
     difficulty: Difficulty,
     mode: GameMode,
+    may_change_mode: bool,
   ) -> UiFrame {
     let mut frame = UiFrame::new();
     self.background(&mut frame);
@@ -830,9 +901,19 @@ impl ScreenLayout {
     let difficulty_rect = self.column_rect(top, 0);
     self.button(&mut frame, difficulty_rect, &difficulty_text, true);
     let mode_rect = self.column_rect(top, 1);
-    self.button(&mut frame, mode_rect, &mode_text, true);
+    self.button(&mut frame, mode_rect, &mode_text, may_change_mode);
     let done = self.column_rect(top, 2);
     self.button(&mut frame, done, "Done", true);
+    if !may_change_mode && mode_rect.contains(self.cursor_x, self.cursor_y)
+    {
+      // It stands just below the button, which is wider than the line, so
+      // that the narrowest canvas holds it.
+      frame.push(UiPrim::Tooltip {
+        x: mode_rect.x,
+        y: mode_rect.y + mode_rect.h,
+        lines: vec![(NO_MODE_REASON.to_string(), TEXT)],
+      });
+    }
     frame
   }
 
@@ -1163,14 +1244,17 @@ impl ScreenLayout {
     let mut frame = UiFrame::new();
     self.background(&mut frame);
     let window = UiRect::new(x0, y0, WINDOW_W, height);
-    frame.push(UiPrim::Panel { rect: window });
+    // The painter draws the picture of the pack for this container, or
+    // the panel where the pack has none that fits (R569).
+    frame.push(UiPrim::Window { rect: window, kind });
     if let Some(title) = container_title(kind) {
       self.label(&mut frame, x0 + LEFT, y0 + 6, title, TEXT, 1);
     }
-    if let Some(list) = menu.trade_list() {
-      let title = trade_title(list);
+    let mut hovered_goods: Option<Vec<(String, Rgb)>> = None;
+    if let Some(visit) = menu.trade_visit() {
+      let title = trade_title(&visit.list);
       self.label(&mut frame, x0 + LEFT, y0 + 6, &title, TEXT, 1);
-      self.trade_buttons(&mut frame, (x0, y0), list, c);
+      hovered_goods = self.trade_buttons(&mut frame, (x0, y0), visit, c);
     }
     let mut hovered_name: Option<&str> = None;
     let mut hovered_issued = false;
@@ -1261,8 +1345,182 @@ impl ScreenLayout {
         y: self.cursor_y - TOOLTIP_OFFSET,
         lines,
       });
+    } else if let Some(lines) = hovered_goods {
+      frame.push(UiPrim::Tooltip {
+        x: self.cursor_x + TOOLTIP_OFFSET,
+        y: self.cursor_y - TOOLTIP_OFFSET,
+        lines,
+      });
     }
     frame
+  }
+
+  /// The Item Selection screen of Creative mode (12.4.2, L5545 to L5550;
+  /// R561): the two tabs, the title, the search box, the Destroy Item
+  /// slot, the item area of 9 by 5 cells with its scroll bar, and the
+  /// hotbar row, then the carried stack or a tooltip.
+  ///
+  /// The cells are buttons, as the Stonecutter's recipes are, so the
+  /// slots of the frame are the slots of `menu` and nothing else
+  /// (APPROX: the spec calls the cells slots and gives no look). A
+  /// press finds a cell with `UiFrame::button_at` and a hotbar slot with
+  /// `UiFrame::slot_at`. The buttons come in this order: the two tabs,
+  /// the Destroy Item slot, then the 45 cells row by row. A cell past
+  /// the end of `list` is drawn disabled.
+  ///
+  /// # Panics
+  ///
+  /// When `menu` has a slot that is not a player slot, which only a menu
+  /// other than `Menu::creative` has.
+  pub(crate) fn creative(
+    &self,
+    menu: &Menu,
+    inv: &PlayerInventory,
+    c: &Content,
+    list: &CreativeList,
+    search: &TextEdit,
+    typing: bool,
+  ) -> UiFrame {
+    let (x0, y0) = self.creative_origin();
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    for tab in self.creative_tabs(y0, 0) {
+      frame.push(tab);
+    }
+    let window = UiRect::new(x0, y0, CREATIVE_W, CREATIVE_H);
+    frame.push(UiPrim::Panel { rect: window });
+    self.label(&mut frame, x0 + LEFT, y0 + 6, CREATIVE_TITLE, TEXT, 1);
+    let search_rect = UiRect::new(
+      x0 + LEFT,
+      y0 + CREATIVE_SEARCH_Y,
+      CREATIVE_GRID_W,
+      CHAT_INPUT_H,
+    );
+    frame.push(UiPrim::TextField {
+      rect: search_rect,
+      text: search.text().to_string(),
+      hint: CREATIVE_HINT.to_string(),
+      focused: typing,
+      cursor: search.caret(),
+      selection: search.selection(),
+    });
+    let destroy = UiRect::new(
+      x0 + CREATIVE_SIDE_X,
+      y0 + CREATIVE_HOTBAR_TOP,
+      SLOT_PITCH,
+      SLOT_PITCH,
+    );
+    self.button(&mut frame, destroy, CREATIVE_DESTROY_MARK, true);
+    let mut hovered_name: Option<&str> = None;
+    let mut hovered_issued = false;
+    if destroy.contains(self.cursor_x, self.cursor_y) {
+      hovered_name = Some(CREATIVE_DESTROY_NAME);
+    }
+    for cell in 0..CREATIVE_COLUMNS * CREATIVE_ROWS {
+      let column = (cell % CREATIVE_COLUMNS) as i32;
+      let row = (cell / CREATIVE_COLUMNS) as i32;
+      let rect = UiRect::new(
+        x0 + LEFT + column * SLOT_PITCH,
+        y0 + CREATIVE_GRID_TOP + row * SLOT_PITCH,
+        SLOT_PITCH,
+        SLOT_PITCH,
+      );
+      let item = list.item_at(cell);
+      self.button(&mut frame, rect, "", item.is_some());
+      let Some(item) = item else {
+        continue;
+      };
+      let stack = ItemStack::new(item, 1, c);
+      if rect.contains(self.cursor_x, self.cursor_y) {
+        hovered_name = Some(stack.def(c).display_name);
+      }
+      let (x, y) = (rect.x + 1, rect.y + 1);
+      frame.push(UiPrim::Item { x, y, stack });
+    }
+    self.creative_bar(&mut frame, list);
+    for slot in menu.slots() {
+      let SlotRef::Player(index) = slot else {
+        panic!("{slot:?} is no hotbar slot of the Item Selection screen");
+      };
+      let (dx, dy) =
+        player_offset(index, CREATIVE_HOTBAR_TOP, CREATIVE_HOTBAR_TOP);
+      let (x, y) = (x0 + dx, y0 + dy);
+      let stack = inv.slot(index).cloned();
+      let item_rect = UiRect::new(x, y, ITEM_SIZE, ITEM_SIZE);
+      let hovered = item_rect.contains(self.cursor_x, self.cursor_y);
+      if let Some(item) = stack.as_ref().filter(|_| hovered) {
+        hovered_name = Some(item.def(c).display_name);
+        hovered_issued = item.issued;
+      }
+      frame.push(UiPrim::Slot {
+        x,
+        y,
+        stack,
+        hovered,
+      });
+    }
+    if let Some(held) = menu.cursor.clone() {
+      let x = self.cursor_x - ITEM_SIZE / 2;
+      let y = self.cursor_y - ITEM_SIZE / 2;
+      frame.push(UiPrim::Item { x, y, stack: held });
+    } else if let Some(name) = hovered_name {
+      let mut lines = vec![(name.to_string(), TEXT)];
+      if hovered_issued {
+        // R535 (design 10.4): the tooltip of an issued item says so.
+        lines.push((ISSUED_LINE.to_string(), MUTED));
+      }
+      frame.push(UiPrim::Tooltip {
+        x: self.cursor_x + TOOLTIP_OFFSET,
+        y: self.cursor_y - TOOLTIP_OFFSET,
+        lines,
+      });
+    }
+    frame
+  }
+
+  /// The Survival Inventory tab of the Creative inventory (12.4.2,
+  /// L5547; R561): the inventory window of `container`, with the two
+  /// tabs above it, the second one shown. The tabs go in right after the
+  /// background, so the carried stack and the tooltip stay on top of
+  /// them, and they are the only buttons of the frame. APPROX: the spec
+  /// says "a normal-looking inventory view with armor slots and a
+  /// model"; ours is the whole inventory window, crafting grid included.
+  ///
+  /// # Panics
+  ///
+  /// As `container`.
+  pub fn survival_tab(
+    &self,
+    menu: &Menu,
+    inv: &PlayerInventory,
+    e: &BlockEntities,
+    c: &Content,
+  ) -> UiFrame {
+    let mut frame = self.container(menu, inv, e, c);
+    let top = (self.canvas_h - window_height(menu.kind)) / 2;
+    for (offset, tab) in self.creative_tabs(top, 1).into_iter().enumerate()
+    {
+      frame.prims.insert(1 + offset, tab);
+    }
+    frame
+  }
+
+  /// The scroll that a press at the cursor asks of the scroll bar of
+  /// the Item Selection screen, for a list that scrolls `max_scroll`
+  /// rows: the row whose scroller place is nearest (L5546; APPROX: the
+  /// spec does not say what a press on the bar does; R561). `None` when
+  /// the cursor is off the bar or every row fits.
+  pub fn creative_bar_scroll(&self, max_scroll: usize) -> Option<usize> {
+    let track = self.creative_track();
+    if max_scroll == 0 || !track.contains(self.cursor_x, self.cursor_y) {
+      return None;
+    }
+    let span = track.h - CREATIVE_THUMB_H;
+    let along =
+      (self.cursor_y - track.y - CREATIVE_THUMB_H / 2).clamp(0, span);
+    let last = i32::try_from(max_scroll).expect("a row count fits an i32");
+    let row = (along * last + span / 2) / span;
+    Some(usize::try_from(row).expect("a row on the bar is 0 or more"))
   }
 
   /// The recipe buttons of a Stonecutter window at `origin`: one per
@@ -1308,6 +1566,8 @@ impl ScreenLayout {
   /// the order the villager lists them, two to a row (APPROX, see
   /// `TRADE_COLUMNS`). Each shows the payment, an arrow, and the result
   /// (L5539). A sold-out offer draws a disabled button and a red cross.
+  /// The payment is what this player pays (`OfferState::payment`; R573).
+  /// Returns the tooltip lines of the goods under the cursor, if any.
   ///
   /// # Panics
   ///
@@ -1316,16 +1576,17 @@ impl ScreenLayout {
     &self,
     frame: &mut UiFrame,
     origin: (i32, i32),
-    list: &TradeList,
+    visit: &TradeVisit,
     c: &Content,
-  ) {
-    let offers = list.offers();
+  ) -> Option<Vec<(String, Rgb)>> {
+    let offers = visit.list.offers();
     assert!(
       offers.len() <= TRADE_COLUMNS * TRADE_ROWS,
       "{} offers have no room in the grid",
       offers.len()
     );
     let (x0, y0) = origin;
+    let mut hovered = None;
     for (index, offer) in offers.iter().enumerate() {
       let column = (index % TRADE_COLUMNS) as i32;
       let row = (index / TRADE_COLUMNS) as i32;
@@ -1336,8 +1597,7 @@ impl ScreenLayout {
       self.button(frame, rect, "", !sold_out);
       let y = rect.y + 1;
       let mut x = rect.x + 1;
-      for (kind, count) in offer.payment(c) {
-        let stack = ItemStack::of(kind, count, c);
+      for stack in offer.payment(&visit.terms, c) {
         frame.push(UiPrim::Item { x, y, stack });
         x += TRADE_PAY_STEP;
       }
@@ -1347,15 +1607,17 @@ impl ScreenLayout {
         ("->", TEXT)
       };
       self.label(frame, x + 2, rect.y + 5, arrow, colour, 1);
-      let (kind, count) = offer.trade().gives;
-      let stack = ItemStack::of(kind, count, c);
       let result_x = rect.x + TRADE_BUTTON_W - ITEM_SIZE - 1;
       frame.push(UiPrim::Item {
         x: result_x,
         y,
-        stack,
+        stack: offer.gives().clone(),
       });
+      if rect.contains(self.cursor_x, self.cursor_y) {
+        hovered = Some(goods_lines(offer.gives(), c));
+      }
     }
+    hovered
   }
 
   /// The offer buttons of an Enchanting Table window at `origin`: one per
@@ -1393,6 +1655,77 @@ impl ScreenLayout {
         self.label(frame, rect.x + ENCHANT_INSET, y, text, color, 1);
       }
     }
+  }
+
+  /// The top left corner of the Item Selection window (R561). The
+  /// window is centred across the canvas. Its top edge is the inventory
+  /// window's, which is the taller of the two, so the tabs above stay in
+  /// place when the tab changes (APPROX: the spec gives no place).
+  fn creative_origin(&self) -> (i32, i32) {
+    let x0 = (self.canvas_w - CREATIVE_W) / 2;
+    let y0 = (self.canvas_h - window_height(MenuKind::Inventory)) / 2;
+    (x0, y0)
+  }
+
+  /// The two tabs of the Creative inventory, for a window whose top
+  /// edge is `window_top`: Search Items, then Survival Inventory (L5547;
+  /// R561). They are centred across the canvas and both windows have the
+  /// same top edge (`creative_origin`), so they stay in place when the
+  /// tab changes. The tab shown, `active`, is drawn disabled, as the
+  /// tabs of Create World are.
+  fn creative_tabs(&self, window_top: i32, active: usize) -> Vec<UiPrim> {
+    let top = window_top - BUTTON_H - CREATIVE_TAB_GAP;
+    let count = CREATIVE_TABS.len() as i32;
+    let rects = self.button_row(top, CREATIVE_TAB_W, count);
+    rects
+      .into_iter()
+      .zip(CREATIVE_TABS)
+      .enumerate()
+      .map(|(index, (rect, label))| UiPrim::Button {
+        rect,
+        label: label.to_string(),
+        hovered: rect.contains(self.cursor_x, self.cursor_y),
+        enabled: index != active,
+      })
+      .collect()
+  }
+
+  /// The track of the scroll bar of the Item Selection screen, beside
+  /// the item area (R561).
+  fn creative_track(&self) -> UiRect {
+    let (x0, y0) = self.creative_origin();
+    UiRect::new(
+      x0 + CREATIVE_SIDE_X,
+      y0 + CREATIVE_GRID_TOP,
+      CREATIVE_BAR_W,
+      CREATIVE_ROWS as i32 * SLOT_PITCH,
+    )
+  }
+
+  /// The scroll bar of the Item Selection screen: its track, and the
+  /// scroller at the place of the scroll of `list`, greyed when every
+  /// row fits (L5546; R561).
+  fn creative_bar(&self, frame: &mut UiFrame, list: &CreativeList) {
+    let track = self.creative_track();
+    frame.push(UiPrim::Fill {
+      rect: track,
+      argb: BAR_TRACK_ARGB,
+    });
+    let last = list.max_scroll();
+    let span = track.h - CREATIVE_THUMB_H;
+    let (offset, argb) = if last == 0 {
+      (0, CREATIVE_THUMB_OFF_ARGB)
+    } else {
+      let offset = span * list.scroll() as i32 / last as i32;
+      (offset, CREATIVE_THUMB_ARGB)
+    };
+    let thumb = UiRect::new(
+      track.x,
+      track.y + offset,
+      CREATIVE_BAR_W,
+      CREATIVE_THUMB_H,
+    );
+    frame.push(UiPrim::Fill { rect: thumb, argb });
   }
 
   /// Dims the world behind an in-world menu, or turns the panorama.
@@ -1659,10 +1992,14 @@ fn hotbar_top(kind: MenuKind) -> i32 {
 
 /// The title above a window of `kind`, or none for the inventory, for the
 /// Stonecutter, which L5531 gives no title, and for the Trading window,
-/// whose title comes from its villager (`trade_title`).
+/// whose title comes from its villager (`trade_title`). The Item
+/// Selection screen draws its own title (`creative`; R561).
 fn container_title(kind: MenuKind) -> Option<&'static str> {
   match kind {
-    MenuKind::Inventory | MenuKind::Stonecutter | MenuKind::Trading => None,
+    MenuKind::Inventory
+    | MenuKind::Stonecutter
+    | MenuKind::Trading
+    | MenuKind::Creative => None,
     MenuKind::Crafting => Some("Crafting"),
     MenuKind::BrewingStand => Some("Brewing Stand"),
     MenuKind::Furnace(station) => Some(match station {
@@ -1695,6 +2032,26 @@ fn container_title(kind: MenuKind) -> Option<&'static str> {
 /// spec name, which the Debug form gives.
 fn trade_title(list: &TradeList) -> String {
   format!("{:?} - {}", list.profession(), level_name(list.level()))
+}
+
+/// The tooltip of the goods of an offer: the item's name, then each of its
+/// enchantments and potion effects with the level (R573). Without it one
+/// enchanted book could not be told from another. A suspicious stew names
+/// its effect (L2393).
+fn goods_lines(goods: &ItemStack, c: &Content) -> Vec<(String, Rgb)> {
+  let mut lines = vec![(goods.def(c).display_name.to_string(), TEXT)];
+  for &(enchantment, level) in &goods.enchants {
+    let name = enchantment.display_name();
+    lines.push((format!("{name} {}", level_text(level)), MUTED));
+  }
+  for fx in goods.potion_effects() {
+    let name = fx.effect.display_name();
+    lines.push((format!("{name} {}", level_text(fx.amplifier + 1)), MUTED));
+  }
+  if let Some((effect, _)) = goods.stew_effect {
+    lines.push((effect.display_name().to_string(), MUTED));
+  }
+  lines
 }
 
 /// The level of a clue as a Roman numeral from I to X, and as digits
@@ -1936,11 +2293,14 @@ mod tests {
       TextEdit::new(&options.seed_text, MAX_FIELD_CHARS),
     )
   }
-  use haiku_content::Profession;
+  use haiku_content::{
+    Enchantment, FoodKind, Profession, StatusEffect, TradeSwitches,
+    VillagerType,
+  };
   use haiku_core::EntityId;
   use haiku_content::{BlockKind, ItemKind, RockKind, ToolKind, ToolMaterial};
   use haiku_core::{BlockPos, Rng};
-  use haiku_items::{ClickAction, Container};
+  use haiku_items::{ClickAction, Container, TradeTerms};
 
   #[test]
   fn loading_bar_fills_in_proportion_to_the_progress() {
@@ -2020,6 +2380,36 @@ mod tests {
     let world = ScreenLayout::new((320, 240), (0, 0), true, 0.0);
     let frame = world.pause();
     assert_eq!(frame.prims[0], UiPrim::Dim);
+  }
+
+  #[test]
+  fn r572_the_mode_button_of_world_options_needs_permission() {
+    let options = |layout: ScreenLayout, may: bool| {
+      layout.world_options(Difficulty::Easy, GameMode::Survival, may)
+    };
+    assert!(enabled(&options(layout(), true), "Game Mode: Survival"));
+    let closed = options(layout(), false);
+    assert!(!enabled(&closed, "Game Mode: Survival"));
+    assert!(enabled(&closed, "Difficulty: Easy"));
+    assert!(enabled(&closed, "Done"));
+    // With the cursor on the button a tooltip says why it is disabled.
+    let rect = closed
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Button { rect, .. } => Some(*rect),
+        _ => None,
+      })
+      .nth(1)
+      .expect("the Game Mode button is the second");
+    let cursor = (rect.x + 1, rect.y + 1);
+    let over = ScreenLayout::new((320, 240), cursor, true, 0.0);
+    let tip = |frame: &UiFrame| {
+      frame.prims.iter().any(|p| matches!(p, UiPrim::Tooltip { .. }))
+    };
+    assert!(tip(&options(over, false)));
+    assert!(!tip(&options(over, true)));
+    assert!(!tip(&closed), "the cursor is elsewhere");
   }
 
   #[test]
@@ -2215,6 +2605,40 @@ mod tests {
   }
 
   #[test]
+  fn r569_a_container_screen_has_a_window_of_its_kind_before_its_slots() {
+    let content = Content::get();
+    let menu = Menu::inventory();
+    let inv = PlayerInventory::new();
+    let e = BlockEntities::new();
+    let frame = layout().container(&menu, &inv, &e, content);
+    let window = frame
+      .prims
+      .iter()
+      .position(|prim| matches!(prim, UiPrim::Window { .. }))
+      .expect("the screen has a window");
+    // The window is centred on the 320 by 240 canvas, as the panel was.
+    let rect = UiRect::new((320 - 176) / 2, (240 - 167) / 2, 176, 167);
+    let expected = UiPrim::Window {
+      rect,
+      kind: MenuKind::Inventory,
+    };
+    assert_eq!(frame.prims[window], expected);
+    let first_slot = frame
+      .prims
+      .iter()
+      .position(|prim| matches!(prim, UiPrim::Slot { .. }))
+      .expect("the screen has slots");
+    assert!(window < first_slot, "the slots are laid into the window");
+    // The window stands in the place of the panel of the screen.
+    let panels = frame
+      .prims
+      .iter()
+      .filter(|prim| matches!(prim, UiPrim::Panel { .. }))
+      .count();
+    assert_eq!(panels, 0);
+  }
+
+  #[test]
   fn spec_12_4_large_chest_draws_54_container_slots() {
     let content = Content::get();
     let left = BlockPos::new(0, 0, 0);
@@ -2227,6 +2651,11 @@ mod tests {
     let inv = PlayerInventory::new();
     let frame = layout().container(&menu, &inv, &e, content);
     assert_eq!(slots(&frame), 54 + 36);
+    // The window names the rows of the chest, for its picture (R569).
+    let named = frame.prims.iter().any(|prim| {
+      matches!(prim, UiPrim::Window { kind, .. } if *kind == menu.kind)
+    });
+    assert!(named, "the window does not name the large chest");
   }
 
   #[test]
@@ -2654,8 +3083,12 @@ mod tests {
   fn trading(
     profession: Profession,
   ) -> (Menu, PlayerInventory, BlockEntities) {
-    let list = TradeList::new(profession, &mut Rng::new(5));
-    let menu = Menu::trading(EntityId(1), list);
+    let (home, switches) = (VillagerType::Plains, TradeSwitches::default());
+    let c = Content::get();
+    let list =
+      TradeList::new(profession, home, switches, c, &mut Rng::new(5));
+    let terms = TradeTerms::new(home, switches);
+    let menu = Menu::trading(EntityId(1), list, terms);
     (menu, PlayerInventory::new(), BlockEntities::new())
   }
 
@@ -2669,8 +3102,53 @@ mod tests {
   #[test]
   fn r431_the_trading_title_names_the_profession_and_level() {
     // [L5539] "(profession) - (level name)".
-    let list = TradeList::new(Profession::Armorer, &mut Rng::new(5));
-    assert_eq!(trade_title(&list), "Armorer - Novice");
+    let (menu, ..) = trading(Profession::Armorer);
+    let list = menu.trade_list().expect("a trading menu");
+    assert_eq!(trade_title(list), "Armorer - Novice");
+  }
+
+  #[test]
+  fn r573_the_tooltip_of_an_offer_names_the_enchantments() {
+    let c = Content::get();
+    let book = ItemStack::of(ItemKind::EnchantedBook, 1, c)
+      .with_enchants(vec![(Enchantment::Unbreaking, 3)], c);
+    let name = book.def(c).display_name.to_string();
+    let texts = |goods: &ItemStack| -> Vec<String> {
+      goods_lines(goods, c).into_iter().map(|(text, _)| text).collect()
+    };
+    assert_eq!(texts(&book), [name, "Unbreaking III".to_string()]);
+    let stick = ItemStack::of(ItemKind::Stick, 4, c);
+    assert_eq!(texts(&stick).len(), 1, "a plain item has its name only");
+  }
+
+  #[test]
+  fn r573_the_tooltip_of_an_offer_names_the_effect_of_a_stew() {
+    // [L2393] A tooltip shows the stew effects, so a stew with poison can
+    // be told from one with night vision before it is bought.
+    let c = Content::get();
+    let kind = ItemKind::Food(FoodKind::SuspiciousStew);
+    let mut stew = ItemStack::of(kind, 1, c);
+    stew.stew_effect = Some((StatusEffect::Poison, 280));
+    let name = stew.def(c).display_name.to_string();
+    let lines = goods_lines(&stew, c);
+    assert_eq!(lines, [(name, TEXT), ("Poison".to_string(), MUTED)]);
+  }
+
+  #[test]
+  fn r573_the_goods_under_the_cursor_have_a_tooltip() {
+    let c = Content::get();
+    let (menu, inv, e) = trading(Profession::Armorer);
+    let x = (320 - WINDOW_W) / 2 + LEFT + 2;
+    let y =
+      (240 - window_height(MenuKind::Trading)) / 2 + GRID_TOP + 2;
+    let tooltips = |cursor: (i32, i32)| {
+      let layout = ScreenLayout::new((320, 240), cursor, false, 0.0);
+      let frame = layout.container(&menu, &inv, &e, c);
+      let is_tooltip = |p: &&UiPrim| matches!(p, UiPrim::Tooltip { .. });
+      frame.prims.iter().filter(is_tooltip).count()
+    };
+    assert_eq!(tooltips((x, y)), 1, "over the first offer");
+    assert_eq!(tooltips((0, 0)), 0, "beside the window");
   }
 
   #[test]
@@ -2758,5 +3236,340 @@ mod tests {
       let (x, y) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
       assert_eq!(frame.button_at(x, y), Some(index));
     }
+  }
+
+  /// The Item Selection frame of `list` on a 320 by 240 canvas in a
+  /// world, with the cursor at `cursor`, over `menu` and `inv` (R561).
+  fn creative_with(
+    list: &CreativeList,
+    cursor: (i32, i32),
+    menu: &Menu,
+    inv: &PlayerInventory,
+  ) -> UiFrame {
+    let layout = ScreenLayout::new((320, 240), cursor, true, 0.0);
+    layout.creative(menu, inv, Content::get(), list, &blank(), false)
+  }
+
+  /// As `creative_with`, with nothing carried and an empty hotbar.
+  fn creative_frame(list: &CreativeList, cursor: (i32, i32)) -> UiFrame {
+    creative_with(list, cursor, &Menu::creative(), &PlayerInventory::new())
+  }
+
+  /// The stacks that `frame` draws without a slot, in draw order.
+  fn drawn_items(frame: &UiFrame) -> Vec<ItemStack> {
+    frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Item { stack, .. } => Some(stack.clone()),
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// The solid rectangles of `frame` with their colours, in draw order.
+  /// An Item Selection frame has two: the track of its scroll bar, then
+  /// the scroller.
+  fn fills(frame: &UiFrame) -> Vec<(UiRect, u32)> {
+    frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Fill { rect, argb } => Some((*rect, *argb)),
+        _ => None,
+      })
+      .collect()
+  }
+
+  /// The centre of `rect`.
+  fn centre(rect: UiRect) -> (i32, i32) {
+    (rect.x + rect.w / 2, rect.y + rect.h / 2)
+  }
+
+  #[test]
+  fn r561_item_selection_draws_the_hotbar_slots_and_45_cells() {
+    let c = Content::get();
+    let list = CreativeList::new(c, "", 0);
+    let frame = creative_frame(&list, (0, 0));
+    assert_eq!(slots(&frame), 9, "the hotbar row only");
+    let drawn = buttons(&frame);
+    assert_eq!(drawn.len(), 48, "two tabs, Destroy Item, 45 cells");
+    assert_eq!(drawn[0], ("Search Items".to_string(), false));
+    assert_eq!(drawn[1], ("Survival Inventory".to_string(), true));
+    assert_eq!(drawn[2], ("X".to_string(), true));
+    for (label, on) in &drawn[3..] {
+      assert!(label.is_empty() && *on, "a cell is a bare, enabled button");
+    }
+    let items = drawn_items(&frame);
+    assert_eq!(items.len(), 45);
+    for (cell, stack) in items.iter().enumerate() {
+      assert_eq!(Some(stack.item), list.item_at(cell), "cell {cell}");
+      assert_eq!(stack.count, 1);
+    }
+    assert!(label_texts(&frame).contains(&"Item Selection".to_string()));
+    let fields: Vec<(bool, String)> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::TextField { focused, hint, .. } => {
+          Some((*focused, hint.clone()))
+        }
+        _ => None,
+      })
+      .collect();
+    assert_eq!(fields, vec![(false, "Search...".to_string())]);
+    assert!(!matches!(frame.prims.last(), Some(UiPrim::Tooltip { .. })));
+  }
+
+  #[test]
+  fn r561_the_search_box_shows_its_text_and_its_focus() {
+    let c = Content::get();
+    let layout = ScreenLayout::new((320, 240), (0, 0), true, 0.0);
+    let list = CreativeList::new(c, "dia", 0);
+    let typed = TextEdit::new("dia", MAX_FIELD_CHARS);
+    let menu = Menu::creative();
+    let inv = PlayerInventory::new();
+    let frame = layout.creative(&menu, &inv, c, &list, &typed, true);
+    let found = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::TextField {
+        text,
+        focused,
+        cursor,
+        ..
+      } => Some((text.clone(), *focused, *cursor)),
+      _ => None,
+    });
+    assert_eq!(found, Some(("dia".to_string(), true, 3)));
+  }
+
+  #[test]
+  fn r561_a_short_list_draws_its_empty_cells_disabled() {
+    let c = Content::get();
+    let list = CreativeList::new(c, "diamond", 0);
+    let listed = list.shown().len();
+    assert!(listed > 0 && listed < 45, "{listed} matches");
+    let frame = creative_frame(&list, (0, 0));
+    let drawn = buttons(&frame);
+    assert_eq!(drawn.len(), 48, "the cells stay, so the indices hold");
+    for (cell, (_, on)) in drawn[3..].iter().enumerate() {
+      assert_eq!(*on, cell < listed, "cell {cell}");
+    }
+    assert_eq!(drawn_items(&frame).len(), listed);
+  }
+
+  #[test]
+  fn r561_the_scroller_is_greyed_when_every_row_fits() {
+    let c = Content::get();
+    let short = creative_frame(&CreativeList::new(c, "diamond", 0), (0, 0));
+    let bar = fills(&short);
+    assert_eq!(bar.len(), 2, "the track and the scroller");
+    let (track, track_argb) = bar[0];
+    let (thumb, thumb_argb) = bar[1];
+    assert_eq!(track_argb, BAR_TRACK_ARGB);
+    assert_eq!((track.w, track.h), (12, 90));
+    assert_eq!(thumb_argb, CREATIVE_THUMB_OFF_ARGB, "greyed (L5546)");
+    assert_eq!((thumb.w, thumb.h), (12, 15), "the scroller of L5546");
+    assert_eq!((thumb.x, thumb.y), (track.x, track.y));
+    let full = creative_frame(&CreativeList::new(c, "", 0), (0, 0));
+    assert_eq!(fills(&full)[1].1, CREATIVE_THUMB_ARGB);
+  }
+
+  #[test]
+  fn r561_the_scroller_follows_the_scroll() {
+    let c = Content::get();
+    let top = CreativeList::new(c, "", 0);
+    let end = CreativeList::new(c, "", usize::MAX);
+    assert!(end.scroll() > 0, "the catalogue scrolls");
+    let at_top = fills(&creative_frame(&top, (0, 0)));
+    let at_end = fills(&creative_frame(&end, (0, 0)));
+    let track = at_top[0].0;
+    assert_eq!(at_top[1].0.y, track.y);
+    assert_eq!(at_end[1].0.y, track.y + track.h - 15);
+  }
+
+  #[test]
+  fn r561_a_press_on_the_scroll_bar_gives_its_row() {
+    let c = Content::get();
+    let frame = creative_frame(&CreativeList::new(c, "", 0), (0, 0));
+    let track = fills(&frame)[0].0;
+    assert_eq!((track.x, track.y), (61 + 174, 36 + 32));
+    let at = |x: i32, y: i32| {
+      ScreenLayout::new((320, 240), (x, y), true, 0.0)
+        .creative_bar_scroll(10)
+    };
+    let x = track.x + 1;
+    assert_eq!(at(x, track.y), Some(0), "the top of the bar");
+    assert_eq!(at(x, track.y + track.h / 2), Some(5), "the middle");
+    assert_eq!(at(x, track.y + track.h - 1), Some(10), "the bottom");
+    assert_eq!(at(x, track.y + track.h), None, "under the bar");
+    assert_eq!(at(track.x - 1, track.y), None, "beside the bar");
+    assert_eq!(at(0, 0), None);
+    let fits = ScreenLayout::new((320, 240), (x, track.y), true, 0.0);
+    assert_eq!(fits.creative_bar_scroll(0), None, "every row fits");
+  }
+
+  #[test]
+  fn r561_the_item_selection_window_fits_the_smallest_canvas() {
+    let c = Content::get();
+    let frame = creative_frame(&CreativeList::new(c, "", 0), (0, 0));
+    let panel = frame
+      .prims
+      .iter()
+      .find_map(|prim| match prim {
+        UiPrim::Panel { rect } => Some(*rect),
+        _ => None,
+      })
+      .expect("the window has a panel");
+    // Centred across; the top edge is the inventory window's.
+    assert_eq!(panel, UiRect::new(61, 36, 198, 151));
+    let rects = button_rects(&frame);
+    for rect in &rects {
+      assert!(rect.x >= 0 && rect.x + rect.w <= 320, "{rect:?}");
+      assert!(rect.y >= 0 && rect.y + rect.h <= 240, "{rect:?}");
+    }
+    // The tabs sit above the window; everything else lies inside it.
+    for rect in &rects[..2] {
+      assert!(rect.y + rect.h <= panel.y, "{rect:?}");
+    }
+    let bar = fills(&frame);
+    let inner = rects[2..].iter().copied().chain(bar.iter().map(|f| f.0));
+    for rect in inner {
+      assert!(rect.x >= panel.x && rect.y >= panel.y, "{rect:?}");
+      assert!(rect.x + rect.w <= panel.x + panel.w, "{rect:?}");
+      assert!(rect.y + rect.h <= panel.y + panel.h, "{rect:?}");
+    }
+  }
+
+  #[test]
+  fn r561_a_press_finds_the_cell_and_the_hotbar_slot_drawn_under_it() {
+    let c = Content::get();
+    let frame = creative_frame(&CreativeList::new(c, "", 0), (0, 0));
+    let rects = button_rects(&frame);
+    for (index, rect) in rects.iter().enumerate().skip(1) {
+      let (x, y) = centre(*rect);
+      assert_eq!(frame.button_at(x, y), Some(index), "button {index}");
+      assert_eq!(frame.slot_at(x, y), None, "no slot lies under a button");
+    }
+    // The tab shown is drawn disabled, so a press does not find it.
+    let (x, y) = centre(rects[0]);
+    assert_eq!(frame.button_at(x, y), None);
+    let places: Vec<(i32, i32)> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Slot { x, y, .. } => Some((*x, *y)),
+        _ => None,
+      })
+      .collect();
+    for (index, (x, y)) in places.into_iter().enumerate() {
+      assert_eq!(frame.slot_at(x + 8, y + 8), Some(index));
+      assert_eq!(frame.button_at(x + 8, y + 8), None);
+    }
+  }
+
+  #[test]
+  fn r561_the_hotbar_row_shows_the_stacks_of_the_inventory() {
+    let c = Content::get();
+    let list = CreativeList::new(c, "", 0);
+    let mut inv = PlayerInventory::new();
+    let sticks = ItemStack::of(ItemKind::Stick, 7, c);
+    *inv.slot_mut(3) = Some(sticks.clone());
+    // A main slot is not shown on this screen.
+    *inv.slot_mut(9) = Some(ItemStack::of(ItemKind::Diamond, 1, c));
+    let frame = creative_with(&list, (0, 0), &Menu::creative(), &inv);
+    let shown: Vec<Option<ItemStack>> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Slot { stack, .. } => Some(stack.clone()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(shown.len(), 9);
+    for (index, stack) in shown.iter().enumerate() {
+      let want = (index == 3).then(|| sticks.clone());
+      assert_eq!(*stack, want, "hotbar slot {index}");
+    }
+  }
+
+  #[test]
+  fn r561_the_survival_tab_adds_the_two_tabs_to_the_inventory_window() {
+    let c = Content::get();
+    let menu = Menu::inventory();
+    let inv = PlayerInventory::new();
+    let e = BlockEntities::new();
+    let plain = layout().container(&menu, &inv, &e, c);
+    let mut tabbed = layout().survival_tab(&menu, &inv, &e, c);
+    let drawn = buttons(&tabbed);
+    assert_eq!(drawn.len(), 2, "the tabs are the only buttons");
+    assert_eq!(drawn[0], ("Search Items".to_string(), true));
+    assert_eq!(drawn[1], ("Survival Inventory".to_string(), false));
+    assert_eq!(slots(&tabbed), 46, "the slots are the inventory's");
+    let top = (240 - window_height(MenuKind::Inventory)) / 2;
+    for rect in button_rects(&tabbed) {
+      assert!(rect.y >= 0 && rect.y + rect.h <= top, "{rect:?}");
+      assert!(rect.x >= 0 && rect.x + rect.w <= 320, "{rect:?}");
+    }
+    // The tabs are in the same place on both screens.
+    let list = CreativeList::new(c, "", 0);
+    let selection = button_rects(&creative_frame(&list, (0, 0)));
+    assert_eq!(button_rects(&tabbed)[..], selection[..2]);
+    // Without the two tabs the frame is the inventory window's.
+    tabbed.prims.remove(1);
+    tabbed.prims.remove(1);
+    assert_eq!(tabbed, plain);
+  }
+
+  #[test]
+  fn r561_a_hovered_cell_names_its_item() {
+    let c = Content::get();
+    let list = CreativeList::new(c, "", 0);
+    let cell = button_rects(&creative_frame(&list, (0, 0)))[3];
+    let frame = creative_frame(&list, centre(cell));
+    let first = list.item_at(0).expect("the catalogue has items");
+    let name = c.items.def(first).display_name;
+    match frame.prims.last() {
+      Some(UiPrim::Tooltip { lines, .. }) => {
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, name);
+      }
+      other => panic!("no tooltip is on top: {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r561_the_destroy_slot_names_itself_and_a_carried_stack_hides_names() {
+    let c = Content::get();
+    let list = CreativeList::new(c, "", 0);
+    let destroy = button_rects(&creative_frame(&list, (0, 0)))[2];
+    let frame = creative_frame(&list, centre(destroy));
+    match frame.prims.last() {
+      Some(UiPrim::Tooltip { lines, .. }) => {
+        assert_eq!(lines[0].0, "Destroy Item");
+      }
+      other => panic!("no tooltip is on top: {other:?}"),
+    }
+    let mut menu = Menu::creative();
+    let held = ItemStack::of(ItemKind::Stick, 5, c);
+    menu.cursor = Some(held.clone());
+    let inv = PlayerInventory::new();
+    let carrying = creative_with(&list, centre(destroy), &menu, &inv);
+    let (x, y) = centre(destroy);
+    let on_cursor = UiPrim::Item {
+      x: x - ITEM_SIZE / 2,
+      y: y - ITEM_SIZE / 2,
+      stack: held,
+    };
+    assert_eq!(carrying.prims.last(), Some(&on_cursor));
+    assert_eq!(drawn_items(&carrying).len(), 46, "45 cells and the cursor");
+  }
+
+  #[test]
+  #[should_panic(expected = "is no hotbar slot of the Item Selection")]
+  fn r561_item_selection_draws_no_menu_but_the_creative_one() {
+    let c = Content::get();
+    let list = CreativeList::new(c, "", 0);
+    let inv = PlayerInventory::new();
+    creative_with(&list, (0, 0), &Menu::inventory(), &inv);
   }
 }

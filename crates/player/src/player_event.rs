@@ -155,8 +155,9 @@ pub enum PlayerEvent {
   /// The player finished a meal: the food was eaten and its item used
   /// up (Spec 9.3.5). The game plays the burp from it (R523).
   Ate,
-  /// The player died. Items and experience are empty under
-  /// `keep_inventory` (Spec 9.9.1).
+  /// The player died. Under `keep_inventory` the experience is 0, and the
+  /// items are only what the open screen held and the inventory had no
+  /// room for (Spec 9.9.1; R572).
   Died {
     /// The death message, with the victim's name filled in.
     message: String,
@@ -186,6 +187,37 @@ pub enum PlayerEvent {
   RespawnSet {
     /// The Respawn Anchor block.
     pos: BlockPos,
+  },
+  /// A boat with a chest was set on water or land (R568).
+  ChestBoatPlaced {
+    /// The wood of the boat.
+    wood: WoodType,
+    /// The middle of its bottom.
+    feet: Vec3,
+    /// The yaw of its bow.
+    yaw: f32,
+  },
+  /// A splash or lingering potion was thrown from the hand (potion spec,
+  /// Forms; R548). The launch speed is the pearl's, as for the other
+  /// thrown items (APPROX: the potion spec does not cover the throw).
+  PotionThrown {
+    /// Which thrown potion it is: `ThrownKind::SplashPotion` or
+    /// `ThrownKind::LingeringPotion`.
+    kind: ThrownKind,
+    /// The potion that left the hand, as a stack of one.
+    stack: ItemStack,
+    /// Where the bottle starts: the player's eye.
+    pos: Vec3,
+    /// The launch velocity in blocks per tick.
+    velocity: Vec3,
+  },
+  /// A bow shot a tipped arrow (potion spec, Forms; R548).
+  TippedArrowShot {
+    /// The arrow as it leaves the bow, as for `ArrowShot`.
+    shot: BowShot,
+    /// The tipped arrow that was shot, as a stack of one. It carries the
+    /// potion, and it is what a player picks up again.
+    arrow: ItemStack,
   },
 }
 

@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_core::Rgb;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -95,8 +97,75 @@ impl DyeColor {
       DyeColor::Black => "black",
     }
   }
+
+  /// The diffuse colour of the dye, which dyeing an item mixes (elytra
+  /// spec, "Dye diffuse colours"; R565). It is not the colour of a dyed
+  /// block, which the renderer keeps for itself.
+  pub fn diffuse(self) -> Rgb {
+    match self {
+      DyeColor::White => Rgb::from_hex(0xF9FFFE),
+      DyeColor::Orange => Rgb::from_hex(0xF9801D),
+      DyeColor::Magenta => Rgb::from_hex(0xC74EBD),
+      DyeColor::LightBlue => Rgb::from_hex(0x3AB3DA),
+      DyeColor::Yellow => Rgb::from_hex(0xFED83D),
+      DyeColor::Lime => Rgb::from_hex(0x80C71F),
+      DyeColor::Pink => Rgb::from_hex(0xF38BAA),
+      DyeColor::Gray => Rgb::from_hex(0x474F52),
+      DyeColor::LightGray => Rgb::from_hex(0x9D9D97),
+      DyeColor::Cyan => Rgb::from_hex(0x169C9C),
+      DyeColor::Purple => Rgb::from_hex(0x8932B8),
+      DyeColor::Blue => Rgb::from_hex(0x3C44AA),
+      DyeColor::Brown => Rgb::from_hex(0x835432),
+      DyeColor::Green => Rgb::from_hex(0x5E7C16),
+      DyeColor::Red => Rgb::from_hex(0xB02E26),
+      DyeColor::Black => Rgb::from_hex(0x1D1D21),
+    }
+  }
 }
 
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::collections::HashSet;
+
+  #[test]
+  fn r565_the_16_diffuse_colours_follow_the_table() {
+    let table = [
+      (DyeColor::White, 0xF9FFFE),
+      (DyeColor::Orange, 0xF9801D),
+      (DyeColor::Magenta, 0xC74EBD),
+      (DyeColor::LightBlue, 0x3AB3DA),
+      (DyeColor::Yellow, 0xFED83D),
+      (DyeColor::Lime, 0x80C71F),
+      (DyeColor::Pink, 0xF38BAA),
+      (DyeColor::Red, 0xB02E26),
+      (DyeColor::Gray, 0x474F52),
+      (DyeColor::LightGray, 0x9D9D97),
+      (DyeColor::Cyan, 0x169C9C),
+      (DyeColor::Purple, 0x8932B8),
+      (DyeColor::Blue, 0x3C44AA),
+      (DyeColor::Brown, 0x835432),
+      (DyeColor::Green, 0x5E7C16),
+      (DyeColor::Black, 0x1D1D21),
+    ];
+    assert_eq!(table.len(), DyeColor::ALL.len(), "one row per dye");
+    for (dye, hex) in table {
+      assert_eq!(dye.diffuse().to_u32(), hex, "{dye:?}");
+    }
+    let listed: HashSet<DyeColor> =
+      table.iter().map(|&(dye, _)| dye).collect();
+    assert_eq!(listed.len(), 16, "the table names each dye once");
+  }
+
+  #[test]
+  fn r565_a_diffuse_colour_splits_into_its_channels() {
+    let red = DyeColor::Red.diffuse();
+    assert_eq!((red.r, red.g, red.b), (176, 46, 38));
+    let white = DyeColor::White.diffuse();
+    assert_eq!((white.r, white.g, white.b), (249, 255, 254));
+  }
+}

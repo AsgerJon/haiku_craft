@@ -30,7 +30,8 @@
 use haiku_content::{BlockKind, PropertyKey};
 use haiku_core::{Aabb, BlockPos, Direction, Vec3};
 use haiku_items::{
-  BlockEntities, BlockEntity, Container, HopperFace, ItemStack,
+  BlockEntities, BlockEntity, BrewingStand, Container, HopperFace,
+  ItemStack,
 };
 use haiku_mobs::{EntityKind, EntityStore};
 use haiku_world::World;
@@ -250,8 +251,15 @@ fn take_from_store(
 /// Pushes one item from the hopper at `pos` into the brewing stand at
 /// `front`, by the table "Hopper access" of the potion spec (R547): a
 /// hopper above fills the ingredient slot, a hopper beside fills the
-/// bottle slots and the fuel slot. A stand with no entry yet gets an empty
-/// one. Returns whether an item moved.
+/// bottle slots and the fuel slot. A stand with no entry yet is asked as
+/// an empty stand, and gets its entry only when it takes the item, so a
+/// refused item leaves no entry behind (R549). Returns whether an item
+/// moved.
+///
+/// APPROX: the documents say nothing of block entities. An empty entry
+/// that an older save already holds is left alone: it is a valid state
+/// (a stand whose screen was opened has one too), and nothing tells the
+/// two apart.
 fn push_to_stand(
   pos: BlockPos,
   front: BlockPos,
@@ -269,20 +277,25 @@ fn push_to_stand(
     return false;
   };
   let one = one_of(store, slot);
+  // R549: the stand is asked before its entry is made. A stand with no
+  // entry answers as the empty stand that `empty_for` would make.
+  // APPROX: a stand cell that holds an entry of another kind takes
+  // nothing, as before.
+  let target = match blocks.get(front) {
+    Some(BlockEntity::BrewingStand(stand)) => {
+      stand.hopper_slot_for(face, &one, content)
+    }
+    Some(_) => None,
+    None => BrewingStand::new().hopper_slot_for(face, &one, content),
+  };
+  let Some(target) = target else {
+    return false;
+  };
   if blocks.get(front).is_none() {
     let stand = BlockEntity::empty_for(BlockKind::BrewingStand)
       .expect("a brewing stand keeps an entry");
     blocks.insert(front, stand);
   }
-  let target = match blocks.get(front) {
-    Some(BlockEntity::BrewingStand(stand)) => {
-      stand.hopper_slot_for(face, &one, content)
-    }
-    _ => None,
-  };
-  let Some(target) = target else {
-    return false;
-  };
   hopper_store_mut(blocks, pos)
     .take_one(slot)
     .expect("the slot holds an item");

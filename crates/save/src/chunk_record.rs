@@ -96,14 +96,15 @@ impl ChunkRecord {
 
   /// Decodes the record for loading at `game_time`.
   ///
-  /// Each stored tick becomes absolute: `due = game_time + stored`.
+  /// Each stored tick becomes absolute: `due = game_time + stored`, and
+  /// tick 0 when that lies before it (`absolute_due`).
   /// Block or item names with no content are skipped and listed in
   /// `unknown` (Spec 11.9, R13).
   ///
   /// # Errors
   ///
   /// A `CodecError` when a part is malformed, the stored position is not
-  /// `self.pos`, or a tick would fall before tick 0.
+  /// `self.pos`, or a tick would fall after the last tick a `u64` holds.
   pub(crate) fn decode(
     &self,
     game_time: u64,
@@ -193,11 +194,17 @@ fn relative_due(due: u64, game_time: u64) -> i64 {
 
 /// The absolute due time of a stored delay read at `game_time`.
 ///
+/// A tick that was overdue when it was stored has a delay below 0. The
+/// game time can be earlier now than it was then, when the session ended
+/// after the chunk was written and before the level was. A tick that
+/// would then fall before tick 0 is due at tick 0: it is overdue still,
+/// and the chunk is not refused for it (R572).
+///
 /// # Errors
 ///
-/// `CodecError::InvalidValue` when the result would fall before tick 0.
+/// `CodecError::InvalidValue` when the result does not fit in a `u64`.
 fn absolute_due(stored: i64, game_time: u64) -> Result<u64, CodecError> {
-  let due = i128::from(game_time) + i128::from(stored);
+  let due = (i128::from(game_time) + i128::from(stored)).max(0);
   u64::try_from(due).map_err(|_| CodecError::InvalidValue {
     what: "scheduled tick due",
     value: stored.unsigned_abs(),
@@ -279,6 +286,29 @@ mod tests {
     assert_eq!(later.ticks[0].due, 2_100);
     let same = record.decode(900, c).expect("decodes");
     assert_eq!(same.ticks[0].due, 1_000);
+  }
+
+  #[test]
+  fn r572_an_overdue_tick_loads_at_an_earlier_game_time() {
+    // The tick waited 400 ticks in a chunk that did not tick. The level
+    // was never written, so the world opens at tick 0 again.
+    let c = content();
+    let chunk = stone_chunk(c);
+    let tick = ScheduledTick {
+      pos: BlockPos::new(36, 60, -43),
+      block: c.blocks.id(BlockKind::Rock(RockKind::Stone)),
+      due: 100,
+    };
+    let record =
+      ChunkRecord::capture(&chunk, &[], &[tick], 500, Vec::new(), c);
+    let young = record.decode(0, c).expect("the chunk is kept");
+    assert_eq!(young.chunk, chunk);
+    assert_eq!(young.ticks.len(), 1);
+    assert_eq!(young.ticks[0].due, 0, "due at once");
+    let later = record.decode(450, c).expect("decodes");
+    assert_eq!(later.ticks[0].due, 50, "still overdue by 400 ticks");
+    // A due time that no u64 holds is refused as before.
+    assert!(absolute_due(1, u64::MAX).is_err());
   }
 
   #[test]

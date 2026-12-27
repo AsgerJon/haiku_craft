@@ -29,6 +29,15 @@ const RGBA: usize = 4;
 /// buffer is made (R195).
 const MAX_PICTURE_SIDE: u32 = 2048;
 
+/// The most texels a strip of frames may hold, and the most that the tiles
+/// of its frames may hold together, as a narrow frame still becomes a
+/// whole tile. It bounds the memory one strip can take, and is checked
+/// before the decode buffer is made. A strip has no cap on its height
+/// alone: the flow strip of a pack with tiles of 64 texels is 128 by 4096
+/// (R564, APPROX: our own budget, 128 frames of the widest texture, 32
+/// frames of the widest flow strip, or 32768 tiles).
+const MAX_STRIP_TEXELS: u64 = 1 << 25;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -68,7 +77,7 @@ pub(crate) fn decode_frames(
   file: &str,
   bytes: &[u8],
 ) -> Result<Vec<Vec<u32>>, TexturePackError> {
-  let picture = decode_image(file, bytes)?;
+  let picture = decode_strip(file, bytes)?;
   let (width, height) = (picture.width(), picture.height());
   check_shape(file, width, height)?;
   Ok(
@@ -143,18 +152,53 @@ pub(crate) fn average(texels: impl Iterator<Item = u32>) -> u32 {
 ///
 /// # Errors
 ///
-/// `Png` when the bytes are not a PNG and `Colour` for a colour type the
-/// loader does not read.
+/// `Png` when the bytes are not a PNG, `Colour` for a colour type the
+/// loader does not read, and `Shape` for a picture that is empty or has a
+/// side past `MAX_PICTURE_SIDE`.
 pub(crate) fn decode_image(
   file: &str,
   bytes: &[u8],
+) -> Result<PackImage, TexturePackError> {
+  decode_within(file, bytes, check_picture_size)
+}
+
+/// The strip of frames of the PNG `bytes` at the size of its file, as
+/// 0xAARRGGBB. It is read as `decode_image` reads a picture, but its size
+/// is held by `MAX_STRIP_TEXELS` and not by a cap on each side, so a strip
+/// of many frames is read whatever its height (R564).
+///
+/// # Errors
+///
+/// `Png` when the bytes are not a PNG, `Colour` for a colour type the
+/// loader does not read, and `Shape` for a strip that is empty or that
+/// holds, itself or in its tiles, more than `MAX_STRIP_TEXELS` texels.
+pub(crate) fn decode_strip(
+  file: &str,
+  bytes: &[u8],
+) -> Result<PackImage, TexturePackError> {
+  decode_within(file, bytes, check_strip_size)
+}
+
+/// The picture of the PNG `bytes` at the size of its file, as 0xAARRGGBB,
+/// when `check` passes its width and height. `check` runs on the header,
+/// before the decode buffer is made, so it bounds the memory of the decode
+/// (R195, R564).
+///
+/// # Errors
+///
+/// `Png` when the bytes are not a PNG, `Colour` for a colour type the
+/// loader does not read, and the error of `check`.
+fn decode_within(
+  file: &str,
+  bytes: &[u8],
+  check: fn(&str, u32, u32) -> Result<(), TexturePackError>,
 ) -> Result<PackImage, TexturePackError> {
   let mut decoder = png::Decoder::new(bytes);
   decoder.set_transformations(png::Transformations::normalize_to_color8());
   let mut reader =
     decoder.read_info().map_err(|err| png_error(file, err))?;
   let (width, height) = (reader.info().width, reader.info().height);
-  check_picture_size(file, width, height)?;
+  check(file, width, height)?;
   let mut buf = vec![0_u8; reader.output_buffer_size()];
   let info = reader
     .next_frame(&mut buf)
@@ -185,6 +229,34 @@ fn check_picture_size(
   let fits = (1..=MAX_PICTURE_SIDE).contains(&width)
     && (1..=MAX_PICTURE_SIDE).contains(&height);
   if fits {
+    return Ok(());
+  }
+  Err(TexturePackError::Shape {
+    file: file.to_string(),
+    width,
+    height,
+  })
+}
+
+/// Checks that a strip of `width` by `height` texels is not empty, and
+/// that neither it nor the tiles of its square frames hold more than
+/// `MAX_STRIP_TEXELS` texels (R564). The shape of its frames is the
+/// caller's to check.
+///
+/// # Errors
+///
+/// `Shape` for a strip outside that budget.
+fn check_strip_size(
+  file: &str,
+  width: u32,
+  height: u32,
+) -> Result<(), TexturePackError> {
+  let texels = u64::from(width) * u64::from(height);
+  // Each frame becomes a whole tile, however narrow the strip is. A width
+  // of 0 is refused by the texels.
+  let frames = u64::from(height / width.max(1));
+  let tiles = frames * u64::from(TILE_SIDE * TILE_SIDE);
+  if (1..=MAX_STRIP_TEXELS).contains(&texels) && tiles <= MAX_STRIP_TEXELS {
     return Ok(());
   }
   Err(TexturePackError::Shape {
@@ -389,6 +461,50 @@ mod tests {
     let frames = decode_frames("a.png", &bytes).expect("it decodes");
     assert_eq!(frames.len(), 2);
     assert!(frames[1].iter().all(|&t| t == 0xFF00_00FF));
+  }
+
+  #[test]
+  fn r564_a_strip_taller_than_a_picture_gives_all_its_frames() {
+    // 256 frames of 16 texels: twice the cap on the side of a picture.
+    let height = 2 * MAX_PICTURE_SIDE;
+    let mut data = vec![0x40_u8; (16 * (height - 16) * 4) as usize];
+    data.extend(solid_rgba(16, [0x00, 0x00, 0xFF, 0xFF]));
+    let bytes = encode_png(16, height, png::ColorType::Rgba, &data);
+    let frames = decode_frames("flow.png", &bytes).expect("it decodes");
+    assert_eq!(frames.len(), 256);
+    assert!(frames[0].iter().all(|&t| t == 0x4040_4040));
+    assert!(frames[255].iter().all(|&t| t == 0xFF00_00FF));
+    let tile = decode_tile("flow.png", &bytes).expect("it decodes");
+    assert_eq!(tile, frames[0]);
+  }
+
+  #[test]
+  fn r564_a_strip_is_held_by_its_texels_and_not_by_its_height() {
+    // The flow strip of a pack with tiles of 512 texels, and one twice
+    // as tall.
+    assert!(check_strip_size("flow.png", 1024, 1 << 15).is_ok());
+    let over = check_strip_size("flow.png", 1024, 1 << 16);
+    assert!(matches!(
+      over,
+      Err(TexturePackError::Shape {
+        width: 1024,
+        height: 65_536,
+        ..
+      })
+    ));
+    assert!(check_strip_size("none.png", 0, 16).is_err());
+    assert!(check_strip_size("wide.png", u32::MAX, u32::MAX).is_err());
+  }
+
+  #[test]
+  fn r564_a_narrow_strip_is_held_by_the_tiles_of_its_frames() {
+    // 32768 frames of 16 texels fill the budget with their tiles.
+    assert!(check_strip_size("tall.png", 16, 1 << 19).is_ok());
+    assert!(check_strip_size("tall.png", 16, (1 << 19) + 16).is_err());
+    // These two hold 2^25 texels, which is in the budget, but 2^17 and
+    // 2^23 frames, whose tiles would take 512 MiB and 32 GiB.
+    assert!(check_strip_size("tall.png", 16, 1 << 21).is_err());
+    assert!(check_strip_size("thin.png", 2, 1 << 24).is_err());
   }
 
   #[test]

@@ -300,6 +300,47 @@ fn r551_a_held_drag_shows_the_items_before_the_release() {
   }
 }
 
+/// A stack of `n` Dirt, which does not merge with Stone.
+fn dirt(n: u8) -> ItemStack {
+  let kind = ItemKind::Block(haiku_content::BlockKind::Dirt);
+  ItemStack::of(kind, n, Content::get())
+}
+
+#[test]
+fn r564_a_held_press_on_another_stack_shows_the_swap() {
+  // A drag over one slot is let go as a click (R174), and the click swaps
+  // the carried stack with a stack that does not merge. The held press
+  // showed the plan of a drag instead, which leaves both where they are.
+  for button in [Key::MouseLeft, Key::MouseRight] {
+    let mut game = open("swap");
+    {
+      let session = game.session_mut().expect("world");
+      *session.player.inventory.slot_mut(9) = Some(stone(5));
+      *session.player.inventory.slot_mut(10) = Some(dirt(3));
+    }
+    open_inventory(&mut game);
+    let at = slot_point(&game, SlotRef::Player(9));
+    point_at(&mut game, at);
+    press(&mut game, Key::MouseLeft);
+    release(&mut game, Key::MouseLeft);
+    assert_eq!(cursor_count(&game), Some(5), "the Stone is carried");
+    let at = slot_point(&game, SlotRef::Player(10));
+    point_at(&mut game, at);
+    press(&mut game, button);
+    // The picture: the 5 Stone in the slot and the 3 Dirt on the cursor.
+    assert_eq!(drawn(&game, 10), (Some(5), Some(3)), "{button:?} held");
+    // Nothing has moved yet.
+    assert_eq!(inventory_count(&game, 10), Some(3));
+    assert_eq!(cursor_count(&game), Some(5));
+    release(&mut game, button);
+    assert_eq!(drawn(&game, 10), (Some(5), Some(3)), "{button:?} let go");
+    let session = game.session().expect("world");
+    assert_eq!(session.player.inventory.slot(10), Some(&stone(5)));
+    let menu = session.player.menu.as_ref().expect("an open menu");
+    assert_eq!(menu.cursor, Some(dirt(3)));
+  }
+}
+
 #[test]
 fn a_double_click_gathers_the_matching_stacks() {
   let mut game = open("gather");
@@ -361,4 +402,36 @@ fn a_click_outside_the_window_drops_the_carried_stack() {
     None,
     "the carried stack was not dropped"
   );
+}
+
+#[test]
+fn r569_a_click_inside_the_window_beside_the_slots_keeps_the_stack() {
+  let mut game = open("inside");
+  *game
+    .session_mut()
+    .expect("world")
+    .player
+    .inventory
+    .slot_mut(9) = Some(stone(64));
+  open_inventory(&mut game);
+  let at = slot_point(&game, SlotRef::Player(9));
+  point_at(&mut game, at);
+  press(&mut game, Key::MouseLeft);
+  release(&mut game, Key::MouseLeft);
+  assert_eq!(cursor_count(&game), Some(64));
+  // The window of a container screen is a `Window` primitive (R569). Its
+  // corner holds no slot: the first slot lies 8 units in.
+  let frame = game.ui_frame(CANVAS.0, CANVAS.1);
+  let corner = frame
+    .prims
+    .iter()
+    .find_map(|prim| match prim {
+      UiPrim::Window { rect, .. } => Some((rect.x + 2, rect.y + 2)),
+      _ => None,
+    })
+    .expect("the screen has a window");
+  point_at(&mut game, corner);
+  press(&mut game, Key::MouseLeft);
+  release(&mut game, Key::MouseLeft);
+  assert_eq!(cursor_count(&game), Some(64), "the stack was dropped");
 }

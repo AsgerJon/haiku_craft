@@ -186,7 +186,8 @@ mod tests {
     let waited = session.world.game_time - before;
     assert!(waited >= 80, "the portal delay applies, waited {waited}");
     run_until(&mut session, "the arrival", None, |s| !s.arriving());
-    // The game takes the facing into its look in the tick that lands him.
+    // The game takes the facing into its look before its next input. A
+    // portal gives no pitch, so the player keeps his own (R572).
     let facing = session.take_facing();
     run(&mut session, 40);
     let arrival = sanctuary
@@ -199,7 +200,8 @@ mod tests {
     assert!((body.pos.z - feet(arrival).z).abs() < 0.01, "{:?}", body.pos);
     assert!((body.pos.y - feet(arrival).y).abs() < 0.01, "{:?}", body.pos);
     assert!(body.on_ground, "he stands on the roof's building");
-    assert_eq!(facing, Some(180.0), "out of the portal, north");
+    let north = Some((180.0, None));
+    assert_eq!(facing, north, "out of the portal, north");
     assert_eq!(session.stronghold_index(), Some(site.index));
     assert!(session.player.health >= session.player.max_health() - 0.01);
     assert!(session.world.brightness(arrival).expect("loaded") > 0);
@@ -228,7 +230,7 @@ mod tests {
     let body = &session.player.body;
     assert!((body.pos.x - feet(deep).x).abs() < 0.01, "{:?}", body.pos);
     assert!((body.pos.z - feet(deep).z).abs() < 0.01, "{:?}", body.pos);
-    assert_eq!(facing, Some(0.0), "toward the camp, south");
+    assert_eq!(facing, Some((0.0, None)), "toward the camp, south");
     assert_eq!(session.take_facing(), None, "it is taken once");
     assert_eq!(session.stronghold_index(), Some(site.index));
     assert!(session.level.portals.is_empty(), "still no portal recorded");

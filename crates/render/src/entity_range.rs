@@ -1,11 +1,11 @@
 //! Entity culling: the entities of a frame that may be drawn.
 //!
 //! An entity is drawn only when its box reaches the chunk square that
-//! the terrain is drawn in, when some part of it lies in front of the
-//! eye, and when its box, grown by the reach of a model, is not wholly
-//! past one side of the view (lag stage 16b). The tests are
-//! conservative: an entity inside the render distance whose model can
-//! reach the screen is never left out.
+//! the terrain is drawn in, and when its box, grown by the reach of a
+//! model, has some part in front of the eye and is not wholly past one
+//! side of the view (lag stage 16b, R564). The tests are conservative:
+//! an entity inside the render distance whose model can reach the screen
+//! is never left out.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -23,10 +23,17 @@ use crate::renderer::{view_basis, Axes};
 
 /// How far a model may reach past the body box of its entity, in blocks
 /// (own tunable, lag stage 16b). The box is grown by this much before it
-/// is tested against the sides of the view, so that raised arms, a dying
-/// mob lying on its side, and the hearts over an animal are not cut off
-/// at the edge of the screen. The largest reach today is under one block.
-const MODEL_REACH: f64 = 1.0;
+/// is tested against the eye plane and the sides of the view, so that a
+/// head ahead of the box, a dying mob lying on its side, and the hearts
+/// over an animal are not cut off at the edge of the screen.
+///
+/// APPROX: the largest reach today is 2.46 blocks, the head of a dying
+/// camel, which lies 3.31 blocks from its feet against a half width of
+/// 0.85. A standing camel reaches 1.31, a dying wither skeleton 2.09 and
+/// a dying llama 1.98 (R564; the value was 1 until then, less than any of
+/// these). The test `r564_no_mob_leaves_its_box_by_more_than_the_reach`
+/// of `entity_model.rs` holds every model to it.
+pub(crate) const MODEL_REACH: f64 = 2.5;
 
 // --------------------------------------------------------------------------
 // Types
@@ -62,6 +69,8 @@ pub(crate) fn in_render_range(
 /// with no part in front of that plane cannot reach the screen.
 ///
 /// Only the eye plane is tested here. `outside_view` tests the sides.
+/// `draw_list` passes the box grown by `MODEL_REACH`, as a model may
+/// reach ahead of its box (R564).
 pub(crate) fn behind_eye(aabb: &Aabb, eye: Vec3, forward: Vec3) -> bool {
   // The corner of the box that lies farthest along the view.
   let ahead = Vec3::new(
@@ -123,10 +132,11 @@ pub(crate) fn outside_view(
 ///
 /// `tangents` are the tangents of half the horizontal and vertical field
 /// of the frame (`half_tangents`). An entity is left out when its box
-/// lies outside the render distance, wholly behind the eye, or, grown by
-/// the reach of a model, wholly past one side of the view. The list is a
-/// subsequence of the ids that `EntityStore::ids` gives, so no entity is
-/// added or reordered.
+/// lies outside the render distance or, grown by the reach of a model,
+/// wholly behind the eye or wholly past one side of the view (R564: the
+/// eye plane was tested with the bare box, which cut off the head of an
+/// animal that stood just behind it). The list is a subsequence of the
+/// ids that `EntityStore::ids` gives, so no entity is added or reordered.
 pub(crate) fn draw_list(
   entities: &EntityStore,
   cam: &Camera,
@@ -145,7 +155,8 @@ pub(crate) fn draw_list(
     if !in_render_range(&aabb, eye, radius) {
       continue;
     }
-    if behind_eye(&aabb, cam.eye, forward) {
+    let grown = aabb.inflate(MODEL_REACH, MODEL_REACH, MODEL_REACH);
+    if behind_eye(&grown, cam.eye, forward) {
       continue;
     }
     if outside_view(&aabb, cam.eye, axes, tangents) {
@@ -250,10 +261,26 @@ mod tests {
   fn lag16b_an_entity_just_past_the_edge_is_kept_for_its_model() {
     // At 10 blocks ahead the edge of the view is 12.448 blocks to the
     // side. A box just past it is within the reach of a model, so it is
-    // kept. A box more than the reach past the edge is left out.
+    // kept. A box more than the reach past the edge is left out. The far
+    // box stood at x 16 while the reach was 1 block; with 2.5 blocks the
+    // box grown toward the eye ends at z 12.625, where the edge is at
+    // x 15.72, so the far box must start beyond x 18.22 (R564).
     let mut store = EntityStore::new(Content::get());
     let near = store.shoot_pearl(Vec3::new(13.2, 64.0, 10.0), Vec3::ZERO);
-    let far = store.shoot_pearl(Vec3::new(16.0, 64.0, 10.0), Vec3::ZERO);
+    let far = store.shoot_pearl(Vec3::new(20.0, 64.0, 10.0), Vec3::ZERO);
+    let ids = draw_list(&store, &camera(0.0), RADIUS, TANGENTS);
+    assert!(ids.contains(&near), "{ids:?}");
+    assert!(!ids.contains(&far), "{ids:?}");
+  }
+
+  #[test]
+  fn r564_an_entity_just_behind_the_eye_is_kept_for_its_model() {
+    // The head of a camel ends 1.3 blocks ahead of its box, so a box that
+    // ends less than the reach behind the eye plane is kept, and one that
+    // ends farther behind it is left out.
+    let mut store = EntityStore::new(Content::get());
+    let near = store.shoot_pearl(Vec3::new(1.0, 64.0, -1.0), Vec3::ZERO);
+    let far = store.shoot_pearl(Vec3::new(1.0, 64.0, -4.0), Vec3::ZERO);
     let ids = draw_list(&store, &camera(0.0), RADIUS, TANGENTS);
     assert!(ids.contains(&near), "{ids:?}");
     assert!(!ids.contains(&far), "{ids:?}");

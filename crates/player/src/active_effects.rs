@@ -21,7 +21,7 @@ const RESIST_STEP: f32 = 5.0;
 const RESIST_TOTAL: f32 = 25.0;
 
 /// Absorption: the absorption points each level allows (L4934).
-const ABSORPTION_PER_LEVEL: f32 = 4.0;
+pub(crate) const ABSORPTION_PER_LEVEL: f32 = 4.0;
 
 /// Speed: the movement speed fraction each level adds (Spec 10.9.2).
 const SPEED_STEP: f64 = 0.2;

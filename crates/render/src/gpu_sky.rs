@@ -5,6 +5,11 @@
 //! depth for clouds. The star pass draws one-pixel points with depth
 //! compare GreaterEqual, so stars show only on clear sky (architecture
 //! section 8).
+//!
+//! Both read the sky sheet too: the pictures of the sun, the moon, and
+//! the End sky that a resource pack gives, as `SkyArt` lays them out
+//! (R570). The sheet is read texel by texel, with no sampler, as the
+//! skin sheet is.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -14,6 +19,7 @@ use haiku_core::Vec3;
 use wgpu::util::DeviceExt;
 
 use crate::gpu_sky_uniform::{GpuSkyUniform, UNIFORM_BYTES};
+use crate::sky_art::SkyArt;
 use crate::sky_input::SkyInput;
 use crate::sky_renderer::{SkyRenderer, KEY_X, KEY_Z};
 
@@ -35,6 +41,10 @@ const STAR_STRIDE: u64 = 16;
 /// The vertices of the full-screen triangle (structural, R123).
 const TRIANGLE_VERTICES: u32 = 3;
 
+/// The bytes of one texel of the sky sheet: red, green, blue, and alpha
+/// (structural, R570).
+const SHEET_TEXEL_BYTES: u32 = 4;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -49,7 +59,10 @@ pub(crate) struct GpuSky {
   sky_pipeline: wgpu::RenderPipeline,
   /// The star point pass, with depth compare GreaterEqual.
   star_pipeline: wgpu::RenderPipeline,
-  /// The one bind group that holds the uniform block.
+  /// The layout of the one bind group, kept to bind a new sky sheet
+  /// (R570).
+  layout: wgpu::BindGroupLayout,
+  /// The one bind group: the uniform block and the sky sheet.
   bind_group: wgpu::BindGroup,
   /// The uniform block, rewritten by each `write`.
   uniform_buffer: wgpu::Buffer,
@@ -61,6 +74,12 @@ pub(crate) struct GpuSky {
   fancy: bool,
   /// Whether the last `write` left any star visible.
   stars_on: bool,
+  /// The pictures of the sky whose sheet is bound, which give the
+  /// uniform the places of the pictures (R570).
+  art: SkyArt,
+  /// The revision of the CPU sky's art that `art` was taken at, or
+  /// None before the first `sync` (R570).
+  art_revision: Option<u64>,
 }
 
 // --------------------------------------------------------------------------
@@ -71,9 +90,12 @@ impl GpuSky {
   /// The sky pipelines, uniform, and star buffer, built once.
   ///
   /// `colour_format` must be blendable, as Rgba8Unorm is, and
-  /// `depth_format` a depth format, as Depth32Float is.
+  /// `depth_format` a depth format, as Depth32Float is. The sky sheet
+  /// starts as the art of no pack, so the sky is the built-in one until
+  /// `sync` takes the pictures of a pack (R570).
   pub(crate) fn new(
     device: &wgpu::Device,
+    queue: &wgpu::Queue,
     colour_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     fancy_clouds: bool,
@@ -91,25 +113,35 @@ impl GpuSky {
     let layout =
       device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sky bind group layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-          binding: 0,
-          visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-          ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
+        entries: &[
+          wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+              ty: wgpu::BufferBindingType::Uniform,
+              has_dynamic_offset: false,
+              min_binding_size: None,
+            },
+            count: None,
           },
-          count: None,
-        }],
+          // The sky sheet, read with textureLoad by the fragment stages
+          // (R570).
+          wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+              sample_type: wgpu::TextureSampleType::Float {
+                filterable: false,
+              },
+              view_dimension: wgpu::TextureViewDimension::D2,
+              multisampled: false,
+            },
+            count: None,
+          },
+        ],
       });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-      label: Some("sky bind group"),
-      layout: &layout,
-      entries: &[wgpu::BindGroupEntry {
-        binding: 0,
-        resource: uniform_buffer.as_entire_binding(),
-      }],
-    });
+    let art = SkyArt::default();
+    let bind_group = bind_art(device, queue, &layout, &uniform_buffer, &art);
     let pipeline_layout =
       device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("sky pipeline layout"),
@@ -202,13 +234,36 @@ impl GpuSky {
     GpuSky {
       sky_pipeline,
       star_pipeline,
+      layout,
       bind_group,
       uniform_buffer,
       star_buffer,
       star_count,
       fancy: fancy_clouds,
       stars_on: false,
+      art,
+      art_revision: None,
     }
+  }
+
+  /// Takes the pictures of the sky from `sky`, the CPU sky of the same
+  /// renderer, when they changed since the last call (R570). The sheet
+  /// is uploaded again, and the uniform of the frames that follow reads
+  /// the places of its pictures.
+  pub(crate) fn sync(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sky: &SkyRenderer,
+  ) {
+    let revision = sky.art_revision();
+    if self.art_revision == Some(revision) {
+      return;
+    }
+    self.bind_group =
+      bind_art(device, queue, &self.layout, &self.uniform_buffer, sky.art());
+    self.art = sky.art().clone();
+    self.art_revision = Some(revision);
   }
 
   /// Switches between flat (Fast) and thick (Fancy) clouds.
@@ -225,7 +280,8 @@ impl GpuSky {
   /// When the input breaks a precondition of the CPU sky, as
   /// `GpuSkyUniform::of` documents.
   pub(crate) fn write(&mut self, queue: &wgpu::Queue, input: &SkyInput<'_>) {
-    let uniform = GpuSkyUniform::of(input, self.fancy);
+    let uniform =
+      GpuSkyUniform::of(input, self.fancy).with_pictures(&self.art, input);
     self.stars_on = uniform.stars_on();
     queue.write_buffer(&self.uniform_buffer, 0, &uniform.to_bytes());
   }
@@ -246,6 +302,64 @@ impl GpuSky {
       pass.draw(0..self.star_count, 0..1);
     }
   }
+}
+
+/// The bind group of the sky: the uniform block `uniform`, and a new
+/// texture that holds the sheet of `art`, four bytes a texel (R570).
+fn bind_art(
+  device: &wgpu::Device,
+  queue: &wgpu::Queue,
+  layout: &wgpu::BindGroupLayout,
+  uniform: &wgpu::Buffer,
+  art: &SkyArt,
+) -> wgpu::BindGroup {
+  let (width, height) = art.size();
+  let extent = wgpu::Extent3d {
+    width,
+    height,
+    depth_or_array_layers: 1,
+  };
+  let texture = device.create_texture(&wgpu::TextureDescriptor {
+    label: Some("sky sheet"),
+    size: extent,
+    mip_level_count: 1,
+    sample_count: 1,
+    dimension: wgpu::TextureDimension::D2,
+    format: wgpu::TextureFormat::Rgba8Unorm,
+    usage: wgpu::TextureUsages::TEXTURE_BINDING
+      | wgpu::TextureUsages::COPY_DST,
+    view_formats: &[],
+  });
+  queue.write_texture(
+    wgpu::TexelCopyTextureInfo {
+      texture: &texture,
+      mip_level: 0,
+      origin: wgpu::Origin3d::ZERO,
+      aspect: wgpu::TextureAspect::All,
+    },
+    art.bytes(),
+    wgpu::TexelCopyBufferLayout {
+      offset: 0,
+      bytes_per_row: Some(width * SHEET_TEXEL_BYTES),
+      rows_per_image: Some(height),
+    },
+    extent,
+  );
+  let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+  device.create_bind_group(&wgpu::BindGroupDescriptor {
+    label: Some("sky bind group"),
+    layout,
+    entries: &[
+      wgpu::BindGroupEntry {
+        binding: 0,
+        resource: uniform.as_entire_binding(),
+      },
+      wgpu::BindGroupEntry {
+        binding: 1,
+        resource: wgpu::BindingResource::TextureView(&view),
+      },
+    ],
+  })
 }
 
 /// The depth state of a sky pass or a star pass.
@@ -654,6 +768,7 @@ mod tests {
     let device = GpuDevice::new()?;
     let mut sky = GpuSky::new(
       &device.device,
+      &device.queue,
       wgpu::TextureFormat::Rgba8Unorm,
       wgpu::TextureFormat::Depth32Float,
       true,
@@ -699,6 +814,180 @@ mod tests {
       );
       let gpu_path = dir.join(format!("sky_{name}_gpu.png"));
       let cpu_path = dir.join(format!("sky_{name}_cpu.png"));
+      write_png(&gpu, &gpu_path).expect("the GPU shot should write");
+      write_png(&cpu, &cpu_path).expect("the CPU shot should write");
+      report(name, &gpu, &cpu);
+    }
+    Ok(())
+  }
+
+  use crate::pack_image::PackImage;
+  use crate::sky_art::MOON_PHASES;
+
+  /// The names of the fields of the WGSL struct SkyUniform in `source`,
+  /// in the order of the struct (R570).
+  ///
+  /// # Panics
+  ///
+  /// When a field is not one vec4 of f32, since the uniform block is
+  /// written as rows of four f32 with no gap.
+  fn uniform_fields(source: &str) -> Vec<&str> {
+    let start = source
+      .find("struct SkyUniform {")
+      .expect("the shader has the struct SkyUniform");
+    let body = &source[start..];
+    let end = body.find('}').expect("the struct ends");
+    body[..end]
+      .lines()
+      .skip(1)
+      .map(|line| {
+        line
+          .trim()
+          .strip_suffix(": vec4<f32>,")
+          .unwrap_or_else(|| panic!("{line:?} is not one vec4 of f32"))
+      })
+      .collect()
+  }
+
+  #[test]
+  fn r570_the_shader_reads_the_uniform_rows_in_the_order_written() {
+    // The order of `GpuSkyUniform::rows`: the shader must list the same
+    // fields in the same order, or it reads one row as another.
+    let rows = [
+      "eye_near",
+      "forward",
+      "right",
+      "up",
+      "view",
+      "sun",
+      "moon",
+      "moon_shape",
+      "zenith",
+      "horizon",
+      "cloud_bright",
+      "cloud_side",
+      "sun_disc",
+      "moon_disc",
+      "glow",
+      "cloud",
+      "params",
+      "flags",
+      "sun_art",
+      "moon_art",
+      "end_art",
+      "art_right",
+      "art_up",
+      "art_params",
+    ];
+    let fields = uniform_fields(include_str!("shaders/sky.wgsl"));
+    assert_eq!(fields, rows);
+    // Each field is one vec4 of f32: 16 bytes, aligned to 16, so the
+    // struct has no gap and is as long as the bytes written.
+    assert_eq!(fields.len() * 16, UNIFORM_BYTES);
+  }
+
+  #[test]
+  fn r570_the_shader_binds_the_sky_sheet_beside_the_uniform() {
+    // The bind group layout of `GpuSky::new` has the uniform block at
+    // binding 0 and the sky sheet at binding 1 of group 0.
+    let source = include_str!("shaders/sky.wgsl");
+    let uniform = "@group(0) @binding(0) var<uniform> sky: SkyUniform;";
+    let sheet = "@group(0) @binding(1) var sky_sheet: texture_2d<f32>;";
+    assert!(source.contains(uniform), "the uniform block is binding 0");
+    assert!(source.contains(sheet), "the sky sheet is binding 1");
+  }
+
+  /// A picture of `side` by `side` texels for the shots with pictures:
+  /// a body of the colour `body` in the middle quarter, a grey mark in
+  /// the top left corner that shows how the picture is turned, and
+  /// black elsewhere (own test art, R570).
+  fn shot_picture(side: u32, body: u32) -> PackImage {
+    let middle = side * 3 / 8..side * 5 / 8;
+    let mut texels = Vec::with_capacity((side * side) as usize);
+    for y in 0..side {
+      for x in 0..side {
+        let texel = if middle.contains(&x) && middle.contains(&y) {
+          body
+        } else if x < side / 8 && y < side / 8 {
+          0xFF40_4040
+        } else {
+          0xFF00_0000
+        };
+        texels.push(texel);
+      }
+    }
+    PackImage::new(side, side, texels)
+  }
+
+  #[test]
+  #[ignore = "needs a GPU and HAIKU_GPU_SHOT_DIR; run with --ignored"]
+  fn r570_sky_shots_with_pictures_match_the_cpu() -> Result<(), GpuError> {
+    let dir = std::env::var("HAIKU_GPU_SHOT_DIR").unwrap_or_else(|_| {
+      panic!("set HAIKU_GPU_SHOT_DIR to the directory for the sky PNGs")
+    });
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)
+      .expect("the shot directory should be creatable");
+    let sun = shot_picture(16, 0xFFFF_F0C0);
+    let moons: Vec<PackImage> = (0..8_u32)
+      .map(|phase| shot_picture(16, 0xFF60_6060 + phase * 0x0010_1010))
+      .collect();
+    let end = shot_picture(32, 0xFFA0_60C0);
+    let mut moon = [None; MOON_PHASES];
+    for (slot, picture) in moon.iter_mut().zip(&moons) {
+      *slot = Some(picture);
+    }
+    let mut cpu_sky = SkyRenderer::new(true);
+    cpu_sky.set_art(SkyArt::new(Some(&sun), moon, Some(&end)));
+    let device = GpuDevice::new()?;
+    let mut sky = GpuSky::new(
+      &device.device,
+      &device.queue,
+      wgpu::TextureFormat::Rgba8Unorm,
+      wgpu::TextureFormat::Depth32Float,
+      true,
+    );
+    sky.sync(&device.device, &device.queue, &cpu_sky);
+    // The scenes of the Overworld, then the first one again in the End.
+    let end_scene: [(&str, u64, f32, f32, bool); 1] =
+      [("end", 4_500, 270.0, -40.0, false)];
+    let scenes = SHOT_SCENES.iter().chain(&end_scene);
+    for &(name, ticks, yaw, pitch, fancy) in scenes {
+      let end_sky = name == "end";
+      let mut clock = Clock::new();
+      clock.set(ticks);
+      let cam = Camera {
+        eye: Vec3::new(0.0, 0.0, 0.0),
+        yaw,
+        pitch,
+        roll: 0.0,
+        fov_y_degrees: SHOT_FOV_DEGREES,
+        near: 0.05,
+        far: 512.0,
+      };
+      let input = SkyInput {
+        cam: &cam,
+        clock: &clock,
+        rain: 0.0,
+        colours: (SHOT_SKY, SHOT_FOG),
+        partial: 0.0,
+        size: (SHOT_WIDTH, SHOT_HEIGHT),
+        plain: false,
+        end_sky,
+      };
+      sky.set_fancy_clouds(fancy);
+      cpu_sky.set_fancy_clouds(fancy);
+      let gpu = render_gpu(&device, &mut sky, &input)?;
+      let mut cpu = Framebuffer::new(SHOT_WIDTH, SHOT_HEIGHT);
+      cpu.clear(Rgb::from_hex(0));
+      if end_sky {
+        cpu_sky.draw_end(&mut cpu, &cam);
+      } else {
+        let colours = (SHOT_SKY, SHOT_FOG);
+        cpu_sky.draw(&mut cpu, &cam, &clock, 0.0, colours, 0.0);
+      }
+      let gpu_path = dir.join(format!("sky_art_{name}_gpu.png"));
+      let cpu_path = dir.join(format!("sky_art_{name}_cpu.png"));
       write_png(&gpu, &gpu_path).expect("the GPU shot should write");
       write_png(&cpu, &cpu_path).expect("the CPU shot should write");
       report(name, &gpu, &cpu);

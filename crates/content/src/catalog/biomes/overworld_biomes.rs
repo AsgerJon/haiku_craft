@@ -4,6 +4,10 @@
 //!
 //! One `BiomeDef` per `Biome` (R7).
 //!
+//! The rows name the Zombie Villager and the Witch as not built. R576 made
+//! both kinds, but no list names them yet, so neither appears by itself (a
+//! gap: L3376).
+//!
 //! Row format and naming: crates/content/README.md.
 
 // --------------------------------------------------------------------------

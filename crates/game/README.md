@@ -41,6 +41,11 @@ of the shrine, `SINK_TICKS`), `PortalLink` (where a portal of a
 stronghold leads), `Session::reveal_run`, `Session::take_facing` (the
 yaw a trip turned the player to; the game takes it into its look), and
 the End exit service (`session/end_exit.rs`).
+From R561 the Creative inventory (`creative_input.rs`,
+`creative_list.rs`). From R572 every screen closes through
+`Session::close_menu`, and `session/saving.rs` holds what a session does
+round its saves. From R576 `Session::watch_trade` ends a visit to a
+villager that is gone.
 
 ## When done
 

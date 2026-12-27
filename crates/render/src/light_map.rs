@@ -174,15 +174,25 @@ fn cell_colour(
   let block_bright = bright(block);
   let sky_bright = bright(sky);
   let mix = WHITE_MIX * (2.0 * block - 1.0).powi(2);
-  let mut out = [0_u8; 3];
-  for (k, slot) in out.iter_mut().enumerate() {
+  let mut lit = [0.0_f32; 3];
+  for (k, slot) in lit.iter_mut().enumerate() {
     let warm = tint[k] + (1.0 - tint[k]) * mix;
-    let lit = ambient[k]
+    let sum = ambient[k]
       + sky_colour[k] * sky_bright * sky_factor
       + block_bright * warm;
-    let c = lit.clamp(0.0, 1.0);
-    let lifted = 1.0 - (1.0 - c).powi(LIFT_POWER);
-    let blended = c + (lifted - c) * gamma;
+    *slot = sum.clamp(0.0, 1.0);
+  }
+  // Step 7 lifts the strongest channel, and the other two keep their share
+  // of it, so the light keeps its hue (L6005, R572).
+  let strongest = lit[0].max(lit[1]).max(lit[2]);
+  let lift = if strongest > 0.0 {
+    (1.0 - (1.0 - strongest).powi(LIFT_POWER)) / strongest
+  } else {
+    1.0
+  };
+  let mut out = [0_u8; 3];
+  for (slot, c) in out.iter_mut().zip(lit) {
+    let blended = c + (c * lift - c) * gamma;
     *slot = (blended.clamp(0.0, 1.0) * BYTE_MAX).round() as u8;
   }
   Rgb {
@@ -284,6 +294,24 @@ mod tests {
     let map = LightMap::build(1.0, Rgb::from_hex(0xFFFFFF), 0.0);
     assert!(map.colour(15, 0).r > map.colour(1, 0).r);
     assert!(map.colour(0, 15).r > map.colour(0, 1).r);
+  }
+
+  #[test]
+  fn r572_the_brightness_lift_keeps_the_hue_of_the_light() {
+    // A torch at a middle level, warm and far from full on each channel.
+    let white = Rgb::from_hex(0xFF_FFFF);
+    let plain = LightMap::build(0.0, white, 0.0).colour(10, 0);
+    let bright = LightMap::build(0.0, white, 1.0).colour(10, 0);
+    assert!(plain.r > plain.g && plain.g > plain.b, "{plain:?}");
+    let share = |weak: u8, strong: u8| f32::from(weak) / f32::from(strong);
+    let green = share(bright.g, bright.r) - share(plain.g, plain.r);
+    let blue = share(bright.b, bright.r) - share(plain.b, plain.r);
+    assert!(green.abs() < 0.01, "green {green}: {plain:?} {bright:?}");
+    assert!(blue.abs() < 0.01, "blue {blue}: {plain:?} {bright:?}");
+    // The strongest channel is lifted by the curve of step 7.
+    let c = f32::from(plain.r) / BYTE_MAX;
+    let lifted = (1.0 - (1.0 - c).powi(LIFT_POWER)) * BYTE_MAX;
+    assert!((f32::from(bright.r) - lifted).abs() < 2.0, "{bright:?}");
   }
 
   #[test]

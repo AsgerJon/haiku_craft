@@ -21,7 +21,7 @@ use crate::file_header::{
   open_payload, seal_payload, FileHeader, MAGIC_LEVEL, MAGIC_PLAYER,
 };
 use crate::level_data::LevelData;
-use crate::region_file::RegionFile;
+use crate::region_file::{quarantine_beside, RegionFile};
 use crate::region_pos::RegionPos;
 use crate::save_error::SaveError;
 use crate::save_layout::{SaveLayout, LEVEL_FILE, LEVEL_OLD_FILE};
@@ -366,6 +366,26 @@ impl WorldSave {
     };
     let kept = region.quarantine(pos, &reason, record.payload())?;
     Ok(ChunkLoad::Quarantined { kept, reason })
+  }
+
+  /// Keeps the entity blob `blob` of the chunk at `pos` in the quarantine
+  /// file of its region, for the session, which decodes the blob and
+  /// could not (R54, R572). Returns the quarantine file path.
+  ///
+  /// # Errors
+  ///
+  /// `Io` when the quarantine file cannot be written.
+  pub fn quarantine_entities(
+    &self,
+    pos: ChunkPos,
+    reason: &str,
+    blob: &[u8],
+  ) -> Result<PathBuf, SaveError> {
+    let dir = region_dir(&self.dir, self.dimension);
+    // A chunk served from the unload queue may have no region yet.
+    make_dir(&dir)?;
+    let path = region_path(&dir, RegionPos::of(pos));
+    quarantine_beside(&path, pos, &format!("entities: {reason}"), blob)
   }
 
   /// The notices raised since the last call, such as fallbacks and set
@@ -863,6 +883,24 @@ mod tests {
       }
       other => panic!("expected a quarantined chunk, got {other:?}"),
     }
+    world.close().expect("closes");
+    remove_root(&l);
+  }
+
+  #[test]
+  fn r572_an_entity_blob_is_kept_in_the_quarantine_file() {
+    let c = content();
+    let l = layout("entity_blob");
+    let world =
+      WorldSave::create(&l, "world", &level("Zeta"), c).expect("creates");
+    // No region file of the chunk was ever written.
+    let kept = world
+      .quarantine_entities(ChunkPos::new(-40, 35), "bad tag", b"blob")
+      .expect("keeps the bytes");
+    let name = kept.to_string_lossy().into_owned();
+    assert!(name.ends_with("r.-2.1.hcr.corrupt"), "{name}");
+    let bytes = fs::read(&kept).expect("reads");
+    assert!(bytes.ends_with(b"\x00\x00\x00\x04blob"), "{bytes:?}");
     world.close().expect("closes");
     remove_root(&l);
   }

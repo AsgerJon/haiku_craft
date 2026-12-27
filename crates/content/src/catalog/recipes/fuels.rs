@@ -83,7 +83,8 @@ pub(crate) const FUELS: &[FuelRow] = &[
   // [L2915] Wooden planks, logs, stripped logs and wood, bookshelves,
   // chests, trapped chests (R242), barrels, composters (R231), lecterns
   // (R246), crafting table, ladder, fences, fence gates, and stairs burn 300
-  // ticks, for each wood type. Other members have no variant.
+  // ticks, for each wood type. The stations of R233 follow below (R572).
+  // Other members have no variant.
   FuelRow {
     item: IngredientRow::AnyOf(&[
       ItemKind::Block(BlockKind::Planks(WoodType::Oak)),
@@ -372,6 +373,19 @@ pub(crate) const FUELS: &[FuelRow] = &[
     item: IngredientRow::Item(ItemKind::Block(BlockKind::DaylightDetector)),
     ticks: 300,
   },
+  // [L2915] The Jukebox, the Note Block, the Loom, and the Cartography,
+  // Fletching, and Smithing Tables burn 300 ticks (R572).
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Jukebox),
+      ItemKind::Block(BlockKind::NoteBlock),
+      ItemKind::Block(BlockKind::Loom),
+      ItemKind::Block(BlockKind::CartographyTable),
+      ItemKind::Block(BlockKind::FletchingTable),
+      ItemKind::Block(BlockKind::SmithingTable),
+    ]),
+    ticks: 300,
+  },
   // [L2921] Wool blocks (all 16 colours) burn 100 ticks.
   FuelRow {
     item: IngredientRow::Tag(ItemTag::Wool),
@@ -409,6 +423,24 @@ pub(crate) const FUELS: &[FuelRow] = &[
   FuelRow {
     item: IngredientRow::Item(ItemKind::Block(BlockKind::Scaffolding)),
     ticks: 50,
+  },
+  // [L2912] Boats and rafts with a chest burn 1200 ticks, as the plain
+  // ones do (R568).
+  FuelRow {
+    item: IngredientRow::AnyOf(&[
+      ItemKind::ChestBoat(WoodType::Oak),
+      ItemKind::ChestBoat(WoodType::Spruce),
+      ItemKind::ChestBoat(WoodType::Birch),
+      ItemKind::ChestBoat(WoodType::Jungle),
+      ItemKind::ChestBoat(WoodType::Acacia),
+      ItemKind::ChestBoat(WoodType::Cherry),
+      ItemKind::ChestBoat(WoodType::DarkOak),
+      ItemKind::ChestBoat(WoodType::PaleOak),
+      ItemKind::ChestBoat(WoodType::Mangrove),
+      ItemKind::ChestBoat(WoodType::Poplar),
+      ItemKind::ChestBoat(WoodType::Bamboo),
+    ]),
+    ticks: 1200,
   },
 ];
 

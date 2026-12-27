@@ -271,21 +271,7 @@ impl RegionFile {
     reason: &str,
     bytes: &[u8],
   ) -> Result<PathBuf, SaveError> {
-    let kept = beside(&self.path, QUARANTINE_SUFFIX);
-    let mut record = BinWriter::new();
-    record.i32(pos.x);
-    record.i32(pos.z);
-    record.str(reason);
-    record.bytes(bytes);
-    let mut file = OpenOptions::new()
-      .create(true)
-      .append(true)
-      .open(&kept)
-      .map_err(|s| SaveError::io(&kept, s))?;
-    file
-      .write_all(&record.into_bytes())
-      .map_err(|s| SaveError::io(&kept, s))?;
-    Ok(kept)
+    quarantine_beside(&self.path, pos, reason, bytes)
   }
 
   /// Renames the damaged region file at `path` aside (architecture
@@ -351,6 +337,36 @@ impl RegionFile {
       )),
     }
   }
+}
+
+/// Appends `bytes` of the chunk at `pos` to the quarantine file beside
+/// the region file `region`, which need not exist (architecture section
+/// 7, R54). Returns the quarantine file path.
+///
+/// # Errors
+///
+/// `SaveError::Io` when the quarantine file cannot be written.
+pub(crate) fn quarantine_beside(
+  region: &Path,
+  pos: ChunkPos,
+  reason: &str,
+  bytes: &[u8],
+) -> Result<PathBuf, SaveError> {
+  let kept = beside(region, QUARANTINE_SUFFIX);
+  let mut record = BinWriter::new();
+  record.i32(pos.x);
+  record.i32(pos.z);
+  record.str(reason);
+  record.bytes(bytes);
+  let mut file = OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(&kept)
+    .map_err(|s| SaveError::io(&kept, s))?;
+  file
+    .write_all(&record.into_bytes())
+    .map_err(|s| SaveError::io(&kept, s))?;
+  Ok(kept)
 }
 
 /// The big-endian `u32` at byte `at` of `bytes`.

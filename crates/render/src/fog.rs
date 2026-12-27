@@ -4,9 +4,9 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Biome, BiomeDef};
-use haiku_core::Rgb;
-use haiku_player::Body;
+use haiku_content::{Biome, BiomeDef, BlockKind, FluidKind};
+use haiku_core::{BlockPos, Rgb, Vec3};
+use haiku_world::World;
 
 use crate::camera::Camera;
 use crate::framebuffer::Framebuffer;
@@ -79,25 +79,44 @@ impl Fog {
     self.environment
   }
 
-  /// The fog for an eye in `body`, in `biome`.
+  /// The fog for a camera at `eye` in `world`, in `biome`.
   ///
   /// `overworld` is the day and night fog colour of the open sky, used
   /// when the eye is in no fluid or powder snow (L6026).
-  pub fn for_view(body: &Body, biome: &BiomeDef, overworld: Rgb) -> Fog {
-    if body.in_lava {
+  ///
+  /// The place of the camera decides, from which the ramps are measured
+  /// (L6034, architecture section 8). In third person that is not the
+  /// eye of the player, and `Body::in_lava` and `Body::in_powder_snow`
+  /// are true as soon as the feet touch one, so no flag of the body is
+  /// read here (R572).
+  pub fn for_view(
+    world: &World,
+    eye: Vec3,
+    biome: &BiomeDef,
+    overworld: Rgb,
+  ) -> Fog {
+    let cell = BlockPos::containing(eye);
+    let held = world
+      .fluid(cell)
+      .filter(|f| f64::from(cell.y) + f64::from(f.height()) > eye.y)
+      .map(|f| f.kind);
+    let in_powder_snow = world.block(cell).is_some_and(|state| {
+      world.content().blocks.kind_of(state) == BlockKind::PowderSnow
+    });
+    if held == Some(FluidKind::Lava) {
       return Fog {
         colour: Rgb::from_hex(LAVA_FOG_HEX),
         environment: Some((LAVA_FOG_START, LAVA_FOG_END)),
       };
     }
-    if body.eyes_in_water {
+    if held == Some(FluidKind::Water) {
       let scale = water_scale(biome.biome);
       return Fog {
         colour: biome.water_fog_color,
         environment: Some((0.0, WATER_FOG_END * scale)),
       };
     }
-    if body.in_powder_snow {
+    if in_powder_snow {
       return Fog {
         colour: Rgb::from_hex(POWDER_SNOW_FOG_HEX),
         environment: Some((0.0, POWDER_SNOW_FOG_END)),
@@ -203,6 +222,45 @@ fn water_scale(biome: Biome) -> f64 {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use haiku_content::Content;
+  use haiku_core::{ChunkPos, DimensionHeights, Rng};
+  use haiku_player::{GameMode, Player};
+  use haiku_world::{Chunk, SetBlockFlags};
+
+  /// The environmental ramp for a player standing at (8.5, 70, 8.5) in a
+  /// column of `block`, `deep` cells deep from the feet up.
+  fn ramp_in(block: BlockKind, deep: i32) -> Option<(f64, f64)> {
+    let content = Content::get();
+    let mut world = World::new(1, Rng::new(1), content);
+    let at = ChunkPos::new(0, 0);
+    world.insert_chunk(Chunk::new(at, DimensionHeights::OVERWORLD));
+    let state = content.blocks.default_state(block);
+    for y in 70..70 + deep {
+      world
+        .set_block(BlockPos::new(8, y, 8), state, SetBlockFlags::RAW)
+        .expect("the cell is loaded");
+    }
+    let feet = Vec3::new(8.5, 70.0, 8.5);
+    let mut player = Player::new(feet, GameMode::Survival, content);
+    player.body.update_fluids(&world);
+    assert_eq!(player.body.in_lava, block == BlockKind::Lava);
+    let in_snow = player.body.in_powder_snow;
+    assert_eq!(in_snow, block == BlockKind::PowderSnow);
+    let sky = Rgb::from_hex(0xC0_D8_FF);
+    let biome = content.biome(Biome::Plains);
+    Fog::for_view(&world, player.eye_pos(), biome, sky).environment()
+  }
+
+  #[test]
+  fn r572_lava_and_powder_snow_fog_start_at_the_eye_and_not_the_feet() {
+    // The eye is 1.62 blocks up, in the second cell.
+    assert_eq!(ramp_in(BlockKind::Lava, 1), None);
+    assert_eq!(ramp_in(BlockKind::PowderSnow, 1), None);
+    let lava = Some((LAVA_FOG_START, LAVA_FOG_END));
+    assert_eq!(ramp_in(BlockKind::Lava, 2), lava);
+    let snow = Some((0.0, POWDER_SNOW_FOG_END));
+    assert_eq!(ramp_in(BlockKind::PowderSnow, 2), snow);
+  }
 
   #[test]
   fn ramp_is_zero_before_start_and_one_after_end() {

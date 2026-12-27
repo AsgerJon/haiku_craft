@@ -42,6 +42,14 @@ pub(crate) enum RecipeRow {
     /// How many are crafted.
     count: u8,
   },
+  /// One item plus one or more dyes, in any layout (elytra spec, Recipe
+  /// match; R565). One craft gives the item back, dyed.
+  Dye {
+    /// The item that is dyed.
+    target: ItemKind,
+    /// What counts as a dye.
+    dye: IngredientRow,
+  },
 }
 
 // --------------------------------------------------------------------------

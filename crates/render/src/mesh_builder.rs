@@ -242,6 +242,12 @@ const WHOLE_FACE: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
 /// of a block tall (water document section 11).
 const FILL_DIVISOR: f32 = 9.0;
 
+/// How far inside its cell the sides and the bottom of the water of a
+/// waterlogged block lie, in blocks (APPROX, own tunable, R572). The sides
+/// of the block itself lie on the edge of the cell, and in one plane the
+/// two would flicker.
+const HELD_FLUID_INSET: f32 = 1.0 / 256.0;
+
 /// The seed mixed into column noise (own value, R127).
 const COLUMN_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -460,7 +466,7 @@ impl<'a> MeshBuilder<'a> {
       // R457: water and lava are drawn to their fill height, with the top
       // corners blended with the cells around them (water document,
       // section 11). This supersedes the full cube of R144.
-      BlockModel::Fluid => self.fluid(cell, info),
+      BlockModel::Fluid => self.fluid(cell, info, 0.0),
       BlockModel::Slab
       | BlockModel::Stairs
       | BlockModel::Fence
@@ -518,6 +524,32 @@ impl<'a> MeshBuilder<'a> {
       }
       BlockModel::Invisible => {}
     }
+    if model != BlockModel::Fluid {
+      self.held_fluid(cell, info);
+    }
+  }
+
+  /// Emits the faces of the fluid that a block at `cell` holds beside its
+  /// own shape: the water around Seagrass and Kelp and of a waterlogged
+  /// block (L1512, R572). The cells of water around it draw no face toward
+  /// it (R457), so without these faces the surface has a hole there.
+  ///
+  /// A block that fills its whole cell, such as waterlogged leaves, shows
+  /// none of its water (APPROX).
+  fn held_fluid(&mut self, cell: [usize; 3], info: StateInfo) {
+    let Some(held) = info.fluid else {
+      return;
+    };
+    if info.flags.contains(StateFlags::FULL_CUBE) {
+      return;
+    }
+    let blocks = &self.content.blocks;
+    let source = blocks.default_state(match held.kind {
+      FluidKind::Water => BlockKind::Water,
+      FluidKind::Lava => BlockKind::Lava,
+    });
+    let fluid = *blocks.info(source);
+    self.fluid(cell, fluid, HELD_FLUID_INSET);
   }
 
   /// Emits the faces of a full cube at `cell` that are not hidden.
@@ -573,7 +605,7 @@ impl<'a> MeshBuilder<'a> {
         let area = [b[0][u], b[1][u], b[0][v], b[1][v]];
         let outside = if plane == edge {
           let neighbour = offset_cell(cell, offset_of(face));
-          if self.hides(self.state_at(neighbour), info, face, area) {
+          if self.hides(neighbour, info, face, area) {
             continue;
           }
           neighbour
@@ -662,34 +694,67 @@ impl<'a> MeshBuilder<'a> {
     }
   }
 
-  /// Whether neighbour `other` hides the face `face` of a box of `info`
-  /// that spans `area` in the plane of the face (Spec 13.1.2).
+  /// Whether the neighbour at snapshot cell `beyond` hides the face `face`
+  /// of a box of `info` that spans `area` in the plane of the face (Spec
+  /// 13.1.2).
   ///
   /// The neighbour's boxes lying flush against the shared plane must cover
   /// `area`, and the neighbour must be opaque (solid layer) or the same
   /// block, so glass does not hide stone. A slab or stairs neighbour
   /// covers by its boxes; any other neighbour covers only as a full cube.
+  /// A solid neighbour whose touching face is cut out for the holes of its
+  /// picture (`layer_for`) hides the faces of its own kind only, or the
+  /// holes would look into space that has no mesh (R564).
   fn hides(
     &self,
-    other: BlockStateId,
+    beyond: [usize; 3],
     info: StateInfo,
     face: Direction,
     area: [f32; 4],
   ) -> bool {
-    let neighbour = self.content.blocks.info(other);
-    let opaque = neighbour.render_layer == RenderLayer::Solid
-      || neighbour.block == info.block;
+    let neighbour = self.content.blocks.info(self.state_at(beyond));
+    let same = neighbour.block == info.block;
+    let opaque = neighbour.render_layer == RenderLayer::Solid || same;
     if !opaque {
       return false;
     }
     let content = self.content;
-    match content.blocks.def(neighbour.block).model {
+    let covered = match content.blocks.def(neighbour.block).model {
       BlockModel::Slab | BlockModel::Stairs => {
         let shape = content.blocks.shape(neighbour.outline);
         covers_area(area, &flush_areas(shape, face))
       }
       _ => neighbour.flags.contains(StateFlags::FULL_CUBE),
+    };
+    covered
+      && (same || self.drawn_solid(beyond, *neighbour, face.opposite()))
+  }
+
+  /// Whether the face `face` of the block of `info` at snapshot cell
+  /// `cell` is drawn in the solid layer, so that nothing shows through it
+  /// (R564). Its tile is the one that `boxed` draws on that face of a
+  /// whole cube, with the axis of a column and the front of any other
+  /// block but a piston, as the block is meshed. It is looked up only for
+  /// a block that has a tile with a hole: the question is asked for every
+  /// buried face, and nearly all of them lie on blocks without one.
+  fn drawn_solid(
+    &self,
+    cell: [usize; 3],
+    info: StateInfo,
+    face: Direction,
+  ) -> bool {
+    if !self.atlas.has_holes(info.block) {
+      return info.render_layer == RenderLayer::Solid;
     }
+    let state = self.state_at(cell);
+    let (axis, front) = match self.content.blocks.def(info.block).model {
+      BlockModel::Column => (Some(self.column_axis(state)), None),
+      BlockModel::Piston => (None, None),
+      _ => (None, self.front_of(state)),
+    };
+    let texture =
+      self.face_texture(cell, info, face, &UNIT_BOX, axis, front);
+    self.layer_for(info.render_layer, texture) == RenderLayer::Solid
   }
 
   /// Emits the faces of the water or lava cell at `cell` that are not
@@ -701,12 +766,14 @@ impl<'a> MeshBuilder<'a> {
   /// height per corner (`top_corner_heights`), each side rises from the
   /// base of the cell to the two corners of its edge, and the bottom is
   /// flat. The cube rule of `hides` still applies: to the top only when
-  /// all four of its corners are full.
+  /// all four of its corners are full. The sides and the bottom lie
+  /// `inset` blocks inside the cell, which is 0 for a cell of nothing but
+  /// the fluid (R572).
   ///
   /// # Panics
   ///
   /// When `info` holds no fluid, which a fluid model always does.
-  fn fluid(&mut self, cell: [usize; 3], info: StateInfo) {
+  fn fluid(&mut self, cell: [usize; 3], info: StateInfo, inset: f32) {
     let fluid = info.fluid.expect("a fluid model holds a fluid (R457)");
     let top = self.top_corner_heights(cell, fluid.kind);
     let flat_top = top.iter().flatten().all(|&h| h >= 1.0);
@@ -715,16 +782,23 @@ impl<'a> MeshBuilder<'a> {
       if self.fluid_kind_in(neighbour) == Some(fluid.kind) {
         continue;
       }
-      let covered =
-        self.hides(self.state_at(neighbour), info, face, WHOLE_FACE);
+      let covered = self.hides(neighbour, info, face, WHOLE_FACE);
       if covered && (face != Direction::Up || flat_top) {
         continue;
       }
-      let texture =
-        self.face_texture(cell, info, face, &UNIT_BOX, None, None);
+      // The cell may hold a plant or a waterlogged block, whose own picture
+      // rules (`face_texture`) say nothing about its water (R572).
+      let texture = TextureId::for_oriented(info.block, face, None, None);
       let tint = self.face_tint(info.tint, texture, cell);
+      let (axis, _, _) = plane_axes(face);
+      let inward = match face {
+        Direction::Up => 0.0,
+        _ if is_positive(face) => -inset,
+        _ => inset,
+      };
       for corner in quad_order(face) {
-        let p = fluid_corner(face, &top, corner);
+        let mut p = fluid_corner(face, &top, corner);
+        p[axis] += inward;
         let vertex = self.corner(face, cell, neighbour, p, texture, tint);
         self.layer_mut(info.render_layer).push(vertex);
       }
@@ -1930,6 +2004,8 @@ fn horizontal_unit(d: Direction) -> [f32; 2] {
 mod tests {
   use super::*;
   use crate::section_snapshot::SIDE;
+  use crate::texture_pack::TexturePack;
+  use crate::texture_pack_image::encode_png;
   use haiku_content::{
     BlockKind, CopperStage, DyeColor, PropertyKey, RockKind, WoodType,
   };
@@ -2187,6 +2263,82 @@ mod tests {
     assert!(!capped, "the lower lava cell draws a top face");
     let water_faces = mesh.layer(RenderLayer::Translucent);
     assert_eq!(water_faces.len(), 6 * 6);
+  }
+
+  #[test]
+  fn r572_the_water_around_seagrass_closes_the_surface() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let water = content.blocks.default_state(BlockKind::Water);
+    let grass = content.blocks.default_state(BlockKind::Seagrass);
+    // Seagrass between two cells of water, in water one block deep.
+    let snap = snapshot_with(&[
+      ([8, 9, 9], water),
+      ([9, 9, 9], grass),
+      ([10, 9, 9], water),
+    ]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let verts = mesh.layer(RenderLayer::Translucent);
+    // Each of the three cells has a top, a bottom and two long sides, and
+    // the row has two ends. No face lies between two of them.
+    assert_eq!(verts.len(), (3 * 4 + 2) * 6);
+    let tops = top_heights(verts);
+    assert_eq!(tops.len(), 3 * 6);
+    assert!(tops.iter().all(|&h| near(h, 8.0 / 9.0)), "{tops:?}");
+    assert!(!mesh.layer(RenderLayer::Cutout).is_empty(), "the plant");
+  }
+
+  #[test]
+  fn r572_seagrass_under_water_draws_no_water_top() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let water = content.blocks.default_state(BlockKind::Water);
+    let grass = content.blocks.default_state(BlockKind::Seagrass);
+    let snap = snapshot_with(&[([9, 9, 9], grass), ([9, 10, 9], water)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let verts = mesh.layer(RenderLayer::Translucent);
+    // As two cells of water: the lower one has no top, and the upper one
+    // no bottom.
+    assert_eq!(verts.len(), 10 * 6);
+    let tops = top_heights(verts);
+    assert_eq!(tops.len(), 6);
+    assert!(tops.iter().all(|&h| near(h, 1.0 + 8.0 / 9.0)), "{tops:?}");
+  }
+
+  #[test]
+  fn r572_a_waterlogged_slab_shows_its_water_inside_its_cell() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let wet = |slab| {
+      let dry = stone_slab(content, slab);
+      let state =
+        content.blocks.with_value(dry, PropertyKey::Waterlogged, 1);
+      snapshot_with(&[([9, 9, 9], state)])
+    };
+    let snap = wet(0);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    assert_eq!(mesh.layer(RenderLayer::Solid).len(), 6 * 6);
+    let verts = mesh.layer(RenderLayer::Translucent);
+    assert_eq!(verts.len(), 6 * 6);
+    let tops = top_heights(verts);
+    assert!(tops.iter().all(|&h| near(h, 8.0 / 9.0)), "{tops:?}");
+    // The faces show the tiles of water and not those of the slab.
+    let water = content.blocks.id(BlockKind::Water);
+    for face in Direction::ALL {
+      let tile = TextureId::for_face(water, face, None).index() as u32;
+      assert!(verts.iter().any(|v| v.tile == tile), "{face:?}");
+    }
+    // The sides stand a little inside the cell, behind those of the slab.
+    let sides = verts.iter().filter(|v| v.shade == SHADE_WEST_EAST);
+    let mut planes: Vec<f32> = sides.map(|v| v.position[0]).collect();
+    planes.sort_by(f32::total_cmp);
+    planes.dedup();
+    let inset = HELD_FLUID_INSET;
+    assert_eq!(planes, vec![8.0 + inset, 9.0 - inset]);
+    // A double slab fills its cell, so none of its water shows.
+    let snap = wet(2);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    assert!(mesh.layer(RenderLayer::Translucent).is_empty());
   }
 
   #[test]
@@ -3577,6 +3729,53 @@ mod tests {
   }
 
   #[test]
+  fn r572_touching_fluid_groups_hide_their_shared_face() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    // As the test above, with a fluid, which is never a full cube.
+    for kind in [BlockKind::Water, BlockKind::Lava] {
+      let fluid = content.blocks.default_state(kind);
+      let mut cells = Vec::new();
+      for x in 1..=4 {
+        for y in 1..=2 {
+          for z in 1..=2 {
+            cells.push(([x, y, z], fluid));
+          }
+        }
+      }
+      let snap = snapshot_with(&cells);
+      let mesh =
+        MeshBuilder::new(content, &atlas, &snap, false).build_lod(Lod::Mid);
+      assert_eq!(mesh.triangle_count(), 2 * 5 * 2, "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn r572_a_section_inside_an_ocean_has_no_coarse_faces() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let water = content.blocks.default_state(BlockKind::Water);
+    let kelp = content.blocks.default_state(BlockKind::Kelp);
+    // The section and its border are full of water. Kelp stands in the
+    // layer above it, and its cell holds water too.
+    let mut cells = Vec::new();
+    for x in 0..SIDE {
+      for y in 0..SIDE {
+        for z in 0..SIDE {
+          let planted = (x, y, z) == (5, SIDE - 1, 5);
+          cells.push(([x, y, z], if planted { kelp } else { water }));
+        }
+      }
+    }
+    let snap = snapshot_with(&cells);
+    for lod in [Lod::Mid, Lod::Far] {
+      let mesh =
+        MeshBuilder::new(content, &atlas, &snap, false).build_lod(lod);
+      assert!(mesh.is_empty(), "{lod:?}: {}", mesh.triangle_count());
+    }
+  }
+
+  #[test]
   fn r365_partial_models_are_left_out_at_lod_1() {
     let content = Content::get();
     let atlas = TextureAtlas::build(content);
@@ -3587,5 +3786,97 @@ mod tests {
       MeshBuilder::new(content, &atlas, &snap, false).build_lod(Lod::Mid);
     assert!(mesh.is_empty(), "a slab is left out at LOD 1");
     assert!(mesh.chests().is_empty());
+  }
+
+  /// The PNG of a 16 by 16 picture of `colour`, opaque, with a clear
+  /// square in its middle when `caged` (R564).
+  fn block_png(colour: [u8; 3], caged: bool) -> Vec<u8> {
+    let mut data = Vec::new();
+    for y in 0..16_u32 {
+      for x in 0..16_u32 {
+        let clear = caged && (4..12).contains(&x) && (4..12).contains(&y);
+        let alpha = if clear { 0 } else { 0xFF };
+        data.extend_from_slice(&[colour[0], colour[1], colour[2], alpha]);
+      }
+    }
+    encode_png(16, 16, png::ColorType::Rgba, &data)
+  }
+
+  /// The sheet of a pack that holds the block files `files`, each caged
+  /// or not (R564).
+  fn atlas_of(content: &Content, files: &[(&str, bool)]) -> TextureAtlas {
+    let files = files
+      .iter()
+      .map(|(name, caged)| {
+        ((*name).to_string(), block_png([0x40, 0x60, 0x80], *caged))
+      })
+      .collect();
+    let pack = TexturePack::from_files(content, files, Vec::new())
+      .expect("the pack loads");
+    TextureAtlas::with_pack(content, &pack)
+  }
+
+  #[test]
+  fn r564_a_caged_block_does_not_hide_the_floor_under_it() {
+    let content = Content::get();
+    let atlas = atlas_of(content, &[("spawner.png", true)]);
+    let spawner = content.blocks.default_state(BlockKind::Spawner);
+    let stone = content
+      .blocks
+      .default_state(BlockKind::Rock(RockKind::Stone));
+    let snap = snapshot_with(&[([9, 9, 9], stone), ([9, 10, 9], spawner)]);
+    let caged = |kind| atlas.has_holes(content.blocks.id(kind));
+    assert!(caged(BlockKind::Spawner));
+    assert!(!caged(BlockKind::Rock(RockKind::Stone)));
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let solid = mesh.layer(RenderLayer::Solid);
+    let cutout = mesh.layer(RenderLayer::Cutout);
+    // The top of the stone, at height 9, shows through the cage.
+    assert_eq!(on_plane(solid, 1, 9.0, SHADE_TOP), 6);
+    assert_eq!(solid.len(), 6 * 6);
+    // The cage is cut out, and its bottom lies on stone that hides it.
+    assert_eq!(on_plane(cutout, 1, 9.0, SHADE_BOTTOM), 0);
+    assert_eq!(cutout.len(), 5 * 6);
+  }
+
+  #[test]
+  fn r564_two_caged_blocks_hide_the_face_between_them() {
+    let content = Content::get();
+    let atlas = atlas_of(content, &[("spawner.png", true)]);
+    let spawner = content.blocks.default_state(BlockKind::Spawner);
+    let snap = snapshot_with(&[([9, 9, 9], spawner), ([10, 9, 9], spawner)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    assert!(mesh.layer(RenderLayer::Solid).is_empty());
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 10 * 6);
+  }
+
+  #[test]
+  fn r564_a_turned_log_with_clear_ends_hides_by_the_face_it_shows() {
+    let content = Content::get();
+    let atlas = atlas_of(
+      content,
+      &[("oak_log.png", false), ("oak_log_top.png", true)],
+    );
+    let upright = content
+      .blocks
+      .default_state(BlockKind::Log(WoodType::Oak));
+    // Axis 0 is x: the ends of the log face west and east.
+    let log = content.blocks.with_value(upright, PropertyKey::Axis, 0);
+    let stone = content
+      .blocks
+      .default_state(BlockKind::Rock(RockKind::Stone));
+    // Stone against the east end, whose picture has a hole: the west
+    // face of the stone, at x 9, is drawn.
+    let snap = snapshot_with(&[([9, 9, 9], log), ([10, 9, 9], stone)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let solid = mesh.layer(RenderLayer::Solid);
+    assert_eq!(on_plane(solid, 0, 9.0, SHADE_WEST_EAST), 6);
+    // Stone on the bark, which has no hole: both faces at height 9 are
+    // hidden.
+    let snap = snapshot_with(&[([9, 9, 9], log), ([9, 10, 9], stone)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let solid = mesh.layer(RenderLayer::Solid);
+    assert_eq!(on_plane(solid, 1, 9.0, SHADE_TOP), 0);
+    assert_eq!(on_plane(solid, 1, 9.0, SHADE_BOTTOM), 0);
   }
 }

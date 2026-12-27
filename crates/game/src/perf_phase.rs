@@ -21,8 +21,8 @@ pub const PHASE_COUNT: usize = Phase::ALL.len();
 ///
 /// `Input` through `Redstone` are parts of one session tick, and `Other`
 /// is the time of the tick that no top-level part covers. `MobTicks` to
-/// `Breeding` are parts of `EntityTick`, `ChunkPoll` to `ChunkUnload` are
-/// steps inside `ChunkLoad` (lag stage 24), and the render phases are
+/// `VillagerRoutes` are parts of `EntityTick`, `ChunkPoll` to `ChunkUnload`
+/// are steps inside `ChunkLoad` (lag stage 24), and the render phases are
 /// parts of `FrameRender`. `RenderUpload` to `RenderHand` are steps inside
 /// `RenderWorld` (lag stage 17). `TickTotal` is the whole tick, and
 /// `FrameTotal` the whole frame body.
@@ -47,6 +47,8 @@ pub enum Phase {
   EntitySweep,
   /// The breeding of animals, inside `EntityTick`.
   Breeding,
+  /// The searches of the villagers for a way, inside `EntityTick` (R577).
+  VillagerRoutes,
   /// Routing the events of the entity tick and its explosions.
   EntityRoute,
   /// Natural mob spawning.
@@ -111,7 +113,7 @@ pub enum Phase {
 
 impl Phase {
   /// Every phase, in declaration order.
-  pub const ALL: [Phase; 32] = [
+  pub const ALL: [Phase; 33] = [
     Phase::Input,
     Phase::PlayerTick,
     Phase::BlockTicks,
@@ -121,6 +123,7 @@ impl Phase {
     Phase::ItemTicks,
     Phase::EntitySweep,
     Phase::Breeding,
+    Phase::VillagerRoutes,
     Phase::EntityRoute,
     Phase::Spawner,
     Phase::ChunkLoad,
@@ -158,6 +161,7 @@ impl Phase {
       Phase::ItemTicks => "ItemTicks",
       Phase::EntitySweep => "EntitySweep",
       Phase::Breeding => "Breeding",
+      Phase::VillagerRoutes => "VillagerRoutes",
       Phase::EntityRoute => "EntityRoute",
       Phase::Spawner => "Spawner",
       Phase::ChunkLoad => "ChunkLoad",
@@ -221,6 +225,7 @@ impl Phase {
         | Phase::ItemTicks
         | Phase::EntitySweep
         | Phase::Breeding
+        | Phase::VillagerRoutes
         | Phase::ChunkPoll
         | Phase::ChunkDecorate
         | Phase::ChunkFinish
@@ -253,7 +258,7 @@ mod tests {
     for (i, phase) in Phase::ALL.iter().enumerate() {
       assert_eq!(phase.index(), i, "{}", phase.name());
     }
-    assert_eq!(PHASE_COUNT, 32);
+    assert_eq!(PHASE_COUNT, 33);
   }
 
   #[test]
@@ -289,7 +294,8 @@ mod tests {
       .copied()
       .filter(|p| p.is_nested())
       .collect();
-    assert_eq!(nested.len(), 18);
+    assert_eq!(nested.len(), 19);
+    assert!(Phase::VillagerRoutes.is_nested());
     assert!(Phase::RenderReadback.is_nested());
     assert!(Phase::Present.is_nested());
     assert!(!Phase::EntityTick.is_nested());
@@ -340,6 +346,7 @@ mod tests {
       Phase::ItemTicks,
       Phase::EntitySweep,
       Phase::Breeding,
+      Phase::VillagerRoutes,
       Phase::EntityRoute,
       Phase::Spawner,
       Phase::ChunkLoad,

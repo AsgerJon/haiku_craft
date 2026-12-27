@@ -41,8 +41,8 @@ const NOON: u64 = 6_000;
 const MIDNIGHT: u64 = 18_000;
 
 /// Ticks of natural spawning in a scenario. A pack starts at a random
-/// height of the whole column, so a few thousand ticks pass before one
-/// starts in the room.
+/// height between the bottom of the world and the surface (R572), so many
+/// ticks pass before one starts in the room.
 const TICKS: u32 = 20_000;
 
 /// The world position of the floor's top face: creatures stand at it.

@@ -64,6 +64,7 @@ use crate::screen_effects::ScreenEffects;
 use crate::section_mesh::SectionMesh;
 use crate::shown::Shown;
 use crate::sky_input::SkyInput;
+use crate::sky_renderer::SkyRenderer;
 use crate::texture_atlas::TextureAtlas;
 
 // --------------------------------------------------------------------------
@@ -184,8 +185,13 @@ impl GpuWorld {
     let terrain = GpuTerrain::new(&device.device, &layouts);
     let flat = GpuFlat::new(&device.device, &layouts);
     let skins = GpuSkins::new(&device.device, &device.queue, &layouts);
-    let sky =
-      GpuSky::new(&device.device, COLOUR_FORMAT, DEPTH_FORMAT, fancy);
+    let sky = GpuSky::new(
+      &device.device,
+      &device.queue,
+      COLOUR_FORMAT,
+      DEPTH_FORMAT,
+      fancy,
+    );
     let gpu_atlas = GpuAtlas::new(&device.device, &device.queue, atlas);
     let light = GpuLight::new(&device.device);
     let present = GpuPresent::new(&device.device);
@@ -280,6 +286,12 @@ impl GpuWorld {
     self
       .skins
       .sync(&self.device.device, &self.device.queue, models);
+  }
+
+  /// Takes the pictures of the sky from `sky`, the CPU sky of the
+  /// renderer, when they changed since the last call (R570).
+  pub(crate) fn sync_sky(&mut self, sky: &SkyRenderer) {
+    self.sky.sync(&self.device.device, &self.device.queue, sky);
   }
 
   /// Uploads the layers of `mesh`, replacing the section's older buffers.

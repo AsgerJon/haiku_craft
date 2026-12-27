@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,12 +16,14 @@ use haiku_core::{
   Aabb, BlockPos, ChunkPos, Rgb, SectionPos, Vec3, CHUNK_WIDTH, SECTION_SIZE,
 };
 use haiku_items::{Hand, ItemStack};
-use haiku_mobs::EntityKind;
+use haiku_mobs::{Entity, EntityKind};
 use haiku_player::{MainHand, Perspective, FULL_DRAW_TICKS};
 use haiku_world::{ChunkStatus, World};
 
 use crate::adapter_report::AdapterReport;
-use crate::boat_model::push_boat;
+use crate::mob_look::MobLook;
+use crate::armour_looks::ArmourLooks;
+use crate::boat_model::{push_boat, seated_creature};
 use crate::camera::Camera;
 use crate::compass_needle::{NeedleView, GLOW_FRAME};
 use crate::eat_motion::eat_shift;
@@ -38,6 +40,7 @@ use crate::gpu_world::GpuWorld;
 use crate::gpu_world_frame::WorldFrame;
 use crate::gui_painter::GuiPainter;
 use crate::hud::draw as draw_hud_overlay;
+use crate::item_layer::look_layers;
 use crate::hud_state::HudState;
 use crate::light_map::{
   night_vision_floor, LightMap, NETHER_AMBIENT, OVERWORLD_AMBIENT,
@@ -64,6 +67,7 @@ use crate::section_snapshot::SectionSnapshot;
 use crate::shown::Shown;
 use crate::sign_face::push_sign_text;
 use crate::skin::Skin;
+use crate::sky_art::SkyArt;
 use crate::sky_input::SkyInput;
 use crate::sky_renderer::{fog_colour, SkyRenderer, END_FOG_COLOUR};
 use crate::texture_atlas::TextureAtlas;
@@ -125,9 +129,6 @@ const MAX_FRAME_PIXELS: u64 = 2_100_000;
 /// The largest render scale the budget may raise a window to (R160).
 const MAX_RENDER_SCALE: u32 = 8;
 
-/// The highest light level, 15, of the light map (L5999).
-const MAX_LIGHT: f32 = 15.0;
-
 /// Where the Nether's fog starts, in blocks from the eye (Spec 13.1.5
 /// (L6035)).
 const NETHER_FOG_START: f64 = 10.0;
@@ -141,12 +142,19 @@ const NETHER_FOG_END: f64 = 96.0;
 /// 13.4, R538).
 const NETHER_ROOF_Y: f64 = 128.0;
 
-/// Sky light levels a rainy sky loses at full rain (R10, own rounding).
-const RAIN_DARKENING: f32 = 3.0;
+/// How far full rain blends the light of the sky toward that of the night
+/// (L246).
+const RAIN_BLEND: f32 = 0.3125;
 
-/// Sky light levels a thundering sky loses at full thunder (R10, own
-/// rounding).
-const THUNDER_DARKENING: f32 = 5.0;
+/// How far full thunder blends the light of the sky toward that of the
+/// night (L246).
+const THUNDER_BLEND: f32 = 0.527_343_75;
+
+/// The colour of the sky's light at night (L204).
+const NIGHT_LIGHT_RGB: Rgb = Rgb::from_hex(0x7A_7AFF);
+
+/// The factor of the sky's light at night (L204).
+const NIGHT_LIGHT_FACTOR: f32 = 0.24;
 
 /// The largest colour channel value, 255 (structural, R123).
 const BYTE_MAX: f32 = 255.0;
@@ -387,6 +395,10 @@ impl Renderer {
 
   /// Sets the picture of a sheep's white wool, or None to draw it plain
   /// (R557).
+  ///
+  /// # Panics
+  ///
+  /// When the picture does not hold the nets of the wool (R564).
   pub fn set_wool(&mut self, picture: Option<&PackImage>) {
     self.models.set_wool(picture);
   }
@@ -398,6 +410,13 @@ impl Renderer {
   /// When the picture is in no layout of the wings.
   pub fn set_wings(&mut self, picture: Option<PackImage>) {
     self.models.set_wings(picture);
+  }
+
+  /// Sets the pictures of worn armour that is dyed or trimmed (R565, R566).
+  /// Without them dyed leather is the built-in one in the colour of the
+  /// dye, and a trim shows nothing.
+  pub fn set_armour_looks(&mut self, looks: ArmourLooks) {
+    self.models.set_armour_looks(looks);
   }
 
   /// Sets the texture of worn armour of `piece` in `material`, or None for
@@ -417,6 +436,35 @@ impl Renderer {
     self.models.mob_skin(kind)
   }
 
+  /// Sets the picture that a creature of the look `look` is drawn with: a
+  /// baby, or a cold or a warm coat (R571). None draws it with a nearer
+  /// picture. Returns false, and keeps nothing, for a picture that does
+  /// not hold the layout of the look.
+  ///
+  /// # Panics
+  ///
+  /// When `look` is a plain one, whose picture `set_mob_skin` sets.
+  pub fn set_look_skin(
+    &mut self,
+    look: MobLook,
+    skin: Option<PackImage>,
+  ) -> bool {
+    self.models.set_look_skin(look, skin)
+  }
+
+  /// Sets the picture of a lamb's white wool, or None to draw it plain
+  /// (R571). Returns false, and keeps nothing, for a picture that does
+  /// not hold the layout of the lamb's wool.
+  pub fn set_baby_wool(&mut self, picture: Option<&PackImage>) -> bool {
+    self.models.set_baby_wool(picture)
+  }
+
+  /// The picture a creature of the look `look` is drawn with, or None
+  /// when it has none of its own (R571).
+  pub fn look_skin(&self, look: MobLook) -> Option<&PackImage> {
+    self.models.look_skin(look)
+  }
+
   /// Replaces the render settings used from the next frame on.
   ///
   /// A new `render_scale` resizes the framebuffer and its overlay at
@@ -431,6 +479,15 @@ impl Renderer {
       self.size_frame(fw, fh);
     }
     self.settings = s;
+  }
+
+  /// Sets the pictures of the sky that a resource pack gives: the sun,
+  /// the moon of each phase, and the End sky (R570). A part without a
+  /// picture keeps its built-in look, and the art of no pack
+  /// (`SkyArt::default`) gives the whole built-in sky back. Both ways of
+  /// drawing take the pictures from the next frame on.
+  pub fn set_sky_art(&mut self, art: SkyArt) {
+    self.sky.set_art(art);
   }
 
   /// Draws the world of `scene` into the framebuffer.
@@ -469,6 +526,8 @@ impl Renderer {
       gpu.write_slots(&self.atlas, &changed);
       // The skin sheet follows the pictures of the models (lag stage 16).
       gpu.sync_skins(&self.models);
+      // The sky sheet follows the pictures of the sky (R570).
+      gpu.sync_sky(&self.sky);
     }
     let cam = Camera::of(scene, &self.settings);
     let biome = eye_biome(scene.world, cam.eye, self.content);
@@ -477,7 +536,8 @@ impl Renderer {
     self.needle = Some(needle);
     let rain = scene.world.weather.rain(partial);
     let thunder = scene.world.weather.thunder(partial);
-    let (light_colour, tint_factor) = scene.world.clock.light_tint();
+    let (light_colour, sky_factor) =
+      weathered_light(scene.world.clock.light_tint(), rain, thunder);
     // A dimension with no sky (the Nether) has no daylight, a warm light
     // floor, a fixed fog colour, and its own fog band (Spec 13.1.3,
     // 13.1.5, R249).
@@ -497,7 +557,7 @@ impl Renderer {
     } else {
       let ambient = night_vision_floor(OVERWORLD_AMBIENT, night);
       LightMap::build_in(
-        tint_factor * weather_factor(rain, thunder),
+        sky_factor,
         light_colour,
         self.settings.gamma,
         ambient,
@@ -512,8 +572,17 @@ impl Renderer {
       fog_colour(biome.fog_color, factor)
     };
     let ramp = if plain { nether_fog(cam.eye.y) } else { None };
-    let fog = Fog::for_view(&scene.player.body, biome, overworld)
+    let fog = Fog::for_view(scene.world, cam.eye, biome, overworld)
       .with_dimension_ramp(ramp);
+    // Inside a fluid or powder snow the sky lies past the end of the fog,
+    // so it is the fog colour alone, as in a dimension with no sky (L6034,
+    // R572).
+    let flat_sky = plain || fog.environment().is_some();
+    let sky_fog = if flat_sky {
+      fog.colour()
+    } else {
+      biome.fog_color
+    };
     let render_blocks =
       f64::from(self.settings.render_distance) * f64::from(CHUNK_WIDTH);
     let eye_chunk = BlockPos::containing(cam.eye).chunk();
@@ -547,6 +616,7 @@ impl Renderer {
       let Some(entity) = scene.entities.get(id) else {
         continue;
       };
+      let mark = self.world_batch.mark();
       if let EntityKind::Item(item) = &entity.kind {
         let textured = push_dropped_item(
           &mut self.textured,
@@ -578,6 +648,9 @@ impl Renderer {
         entities_drawn += 1;
         continue;
       }
+      // A creature in the back seat of a boat is drawn seated (R568).
+      let seated = seated_creature(scene.entities, entity, self.content);
+      let entity: &Entity = &seated;
       let mut drawn =
         self
           .models
@@ -590,6 +663,17 @@ impl Renderer {
         partial,
         (&self.atlas, scene.world),
       );
+      // A model takes the light of its place, but a lightning bolt and an
+      // experience orb glow (L5997, R572).
+      let glows = matches!(
+        entity.kind,
+        EntityKind::LightningBolt(_) | EntityKind::ExperienceOrb(_)
+      );
+      if !glows {
+        let place = body_cell(&entity.body, partial);
+        let lit = lit_colour(scene.world, &light, place);
+        self.world_batch.darken_since(mark, lit);
+      }
       if drawn > 0 {
         entities_drawn += 1;
       }
@@ -628,12 +712,16 @@ impl Renderer {
       scene.player.effects.get(StatusEffect::Invisibility).is_some();
     if !first_person && !invisible {
       let time = scene.world.game_time as f64 + f64::from(partial);
+      let mark = self.world_batch.mark();
       triangles += self.models.draw_player(
         &mut self.world_batch,
         scene.player,
         time,
         partial,
       );
+      let place = body_cell(&scene.player.body, partial);
+      let lit = lit_colour(scene.world, &light, place);
+      self.world_batch.darken_since(mark, lit);
     }
     let hand_shown = first_person && !scene.hide_hand;
     if hand_shown {
@@ -646,6 +734,10 @@ impl Renderer {
         self.settings.main_hand,
         scene,
       );
+      // The bare arm takes the light at the eye, as a held item does.
+      let place = BlockPos::containing(cam.eye);
+      let lit = lit_colour(scene.world, &light, place);
+      self.hand_batch.darken_since((0, 0), lit);
     }
     if let Some(mining) = scene.player.mining {
       // No crack shows before a tenth of the progress (the block
@@ -678,11 +770,11 @@ impl Renderer {
       cam: &cam,
       clock: &scene.world.clock,
       rain,
-      colours: (biome.sky_color, biome.fog_color),
+      colours: (biome.sky_color, sky_fog),
       partial,
       size: (self.frame.width, self.frame.height),
-      plain,
-      end_sky,
+      plain: flat_sky,
+      end_sky: end_sky && !flat_sky,
     };
     let sections_drawn =
       u32::try_from(order.len()).expect("the section count fits in a u32");
@@ -721,8 +813,8 @@ impl Renderer {
       draws += calls;
       parts = gpu_parts;
     } else {
-      if plain {
-        self.frame.clear(biome.fog_color);
+      if flat_sky {
+        self.frame.clear(sky_fog);
       } else {
         self.frame.clear(BLACK);
         if end_sky {
@@ -1250,8 +1342,8 @@ impl Renderer {
   /// Takes the finished meshes, then submits the nearest stale sections.
   ///
   /// Each section asks for the level of detail its distance gives (R365).
-  /// It draws that level once its mesh is current, and until then it keeps
-  /// drawing the level it has. At most `SUBMIT_BUDGET` meshes are
+  /// It draws that level once a mesh of it has arrived, and until then it
+  /// keeps drawing the level it has. At most `SUBMIT_BUDGET` meshes are
   /// submitted per frame. A section whose chunk border is not loaded yet
   /// is retried on a later frame.
   ///
@@ -1274,6 +1366,7 @@ impl Renderer {
     let finished = self.workers.take_finished();
     let built = u64::try_from(finished.len())
       .expect("a mesh count fits in a u64");
+    let mut arrived = HashSet::new();
     for mesh in finished {
       let key = (mesh.pos(), mesh.lod());
       // A mesh whose revision is no longer pending was superseded or
@@ -1283,6 +1376,7 @@ impl Renderer {
       }
       self.pending.remove(&key);
       self.store_mesh(mesh);
+      arrived.insert(key);
     }
     let mut wanted = Vec::new();
     let mut done = 0;
@@ -1294,6 +1388,11 @@ impl Renderer {
         done += 1;
         self.show_level(pos, lod, scene.seconds);
         continue;
+      }
+      // The section changed while its mesh was made. The mesh is shown all
+      // the same (R507), and a newer one is asked for below (R572).
+      if !section.empty && arrived.contains(&(pos, lod)) {
+        self.show_level(pos, lod, scene.seconds);
       }
       let in_flight = self.pending.get(&(pos, lod)).copied();
       match MeshNeed::of(section.empty, in_flight, revision, distance) {
@@ -1553,13 +1652,38 @@ fn eye_biome(
   content.biome(biome)
 }
 
-/// The sky light multiplier left after rain and thunder (R10).
-///
-/// Full rain takes `RAIN_DARKENING` levels off the 15 sky levels, and
-/// full thunder takes `THUNDER_DARKENING`.
-fn weather_factor(rain: f32, thunder: f32) -> f32 {
-  let lost = RAIN_DARKENING * rain + THUNDER_DARKENING * thunder;
-  ((MAX_LIGHT - lost) / MAX_LIGHT).clamp(0.0, 1.0)
+/// The colour and the factor of the sky's light after the weather: `clear`,
+/// those of the clock, blended toward those of the night by the stronger of
+/// `rain` and `thunder` (L246, R572). `Weather::thunder` is already scaled
+/// by the rain, so in a storm both are high, and their sum would darken
+/// twice.
+fn weathered_light(
+  clear: (Rgb, f32),
+  rain: f32,
+  thunder: f32,
+) -> (Rgb, f32) {
+  let (colour, factor) = clear;
+  let blend = (RAIN_BLEND * rain).max(THUNDER_BLEND * thunder);
+  (
+    colour.lerp(NIGHT_LIGHT_RGB, blend),
+    factor + (NIGHT_LIGHT_FACTOR - factor) * blend,
+  )
+}
+
+/// The cell at the middle of `body` at `partial` of the way to the next
+/// tick, whose light its model takes (APPROX, R572: the documents name no
+/// cell).
+fn body_cell(body: &haiku_player::Body, partial: f32) -> BlockPos {
+  let aabb = body.aabb();
+  let half = 0.5 * (aabb.max.y - aabb.min.y);
+  let middle = body.lerp_pos(partial) + Vec3::new(0.0, half, 0.0);
+  BlockPos::containing(middle)
+}
+
+/// The colour that `light` gives a surface in the cell `pos` (L5997).
+fn lit_colour(world: &World, light: &LightMap, pos: BlockPos) -> Rgb {
+  let (block, sky) = light_at(world, pos);
+  light.sample(block, sky)
 }
 
 /// The sections of the `Full` chunks within `radius` chunks of `eye`,
@@ -1775,7 +1899,7 @@ pub(crate) fn texel_colour(
 
 /// `colour` with each channel scaled by its own factor, rounded and
 /// clamped to a byte.
-fn scale_channels(colour: Rgb, factor: [f32; 3]) -> Rgb {
+pub(crate) fn scale_channels(colour: Rgb, factor: [f32; 3]) -> Rgb {
   let mul = |c: u8, f: f32| -> u8 {
     (f32::from(c) * f).round().clamp(0.0, BYTE_MAX) as u8
   };
@@ -1965,6 +2089,17 @@ fn draw_held(
     let light = if frame == GLOW_FRAME { (15.0, 15.0) } else { light };
     let model = atlas.compass_model(frame);
     models.push_held_model(textured, cam, side, model, light, swing);
+    return 0;
+  }
+  // A dyed or a trimmed item is held as its own pictures, each in its
+  // colour (R565, R566).
+  let layers = look_layers(stack, content, atlas);
+  if !layers.is_empty() {
+    for layer in layers {
+      let look = (swing, tint_of(layer.tint));
+      models
+        .push_held_tinted(textured, cam, side, layer.model, light, look);
+    }
     return 0;
   }
   // A bow that is being drawn shows its pull (R553).
@@ -2199,11 +2334,27 @@ mod tests {
     assert!(!in_frustum(&behind, &cam, tangents));
   }
 
+  // This replaces `weather_takes_r10_levels_off_the_sky_light`: R10 counts
+  // the levels of the game rules, and the light that is drawn follows L246.
   #[test]
-  fn weather_takes_r10_levels_off_the_sky_light() {
-    assert_eq!(weather_factor(0.0, 0.0), 1.0);
-    assert!((weather_factor(1.0, 0.0) - 12.0 / 15.0).abs() < 1e-6);
-    assert!((weather_factor(0.0, 1.0) - 10.0 / 15.0).abs() < 1e-6);
+  fn r572_weather_blends_the_sky_light_toward_that_of_the_night() {
+    let white = Rgb::from_hex(0xFF_FF_FF);
+    let factor = |clear: f32, rain: f32, thunder: f32| {
+      weathered_light((white, clear), rain, thunder).1
+    };
+    assert_eq!(factor(1.0, 0.0, 0.0), 1.0);
+    assert!((factor(1.0, 1.0, 0.0) - 0.7625).abs() < 1e-6);
+    // In a storm the rain is full too, and only the thunder counts.
+    assert!((factor(1.0, 1.0, 1.0) - 0.599_219).abs() < 1e-5);
+    // The night is as dark as the light of the sky gets.
+    for (rain, thunder) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)] {
+      let night = factor(NIGHT_LIGHT_FACTOR, rain, thunder);
+      assert!((night - NIGHT_LIGHT_FACTOR).abs() < 1e-6, "{night}");
+    }
+    let (clear, _) = weathered_light((white, 1.0), 0.0, 0.0);
+    assert_eq!(clear, white);
+    let (storm, _) = weathered_light((white, 1.0), 1.0, 1.0);
+    assert_eq!(storm, white.lerp(NIGHT_LIGHT_RGB, THUNDER_BLEND));
   }
 
   #[test]
@@ -2836,6 +2987,149 @@ mod tests {
     assert!(r.world_batch.faces().is_empty());
   }
 
+  /// The brightest channel of the flat triangles of `batch` (R572).
+  fn brightest(batch: &FlatBatch) -> u8 {
+    batch
+      .triangles()
+      .iter()
+      .map(|t| t.colour.r.max(t.colour.g).max(t.colour.b))
+      .max()
+      .expect("the model has flat triangles")
+  }
+
+  #[test]
+  fn r572_a_creature_the_player_and_the_arm_take_the_light() {
+    use crate::skin::SKIN_SIDE;
+    use haiku_items::BlockEntities;
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    let at = ChunkPos::new(0, 0);
+    // The chunk is not lit, so it is dark at noon.
+    let mut world = world_of(&[(at, ChunkStatus::Full)]);
+    world.clock.set(6_000);
+    let feet = Vec3::new(8.5, 71.0, 0.5);
+    let mut player = Player::new(feet, GameMode::Survival, content);
+    let blocks = BlockEntities::new();
+    let mut entities = EntityStore::new(content);
+    let mut mob = haiku_mobs::Mob::new(
+      haiku_content::MobKind::Zombie,
+      content,
+      &mut haiku_core::Rng::new(3),
+    );
+    mob.clear_equipment();
+    put_mob(&mut entities, mob, Vec3::new(8.5, 70.0, 6.0));
+    let mut r = cpu_renderer(64, 48);
+    r.draw_world(&gear_scene(&world, &player, &entities, &blocks));
+    // The light map of a dark cell is about a tenth of full light.
+    let zombie = brightest(&r.world_batch);
+    assert!(zombie < 30, "the zombie in the dark: {zombie}");
+    let arm = brightest(&r.hand_batch);
+    assert!(arm < 30, "the arm in the dark: {arm}");
+    // The skin faces of the player from outside carry the light too.
+    let texels = vec![0xFF_80_80_80; (SKIN_SIDE * SKIN_SIDE) as usize];
+    r.set_skin(Some(Skin::from_texels(texels)));
+    player.perspective = Perspective::ThirdPersonBack;
+    r.draw_world(&gear_scene(&world, &player, &entities, &blocks));
+    let faces = r.world_batch.faces();
+    assert!(!faces.is_empty(), "the player has skin faces");
+    assert!(faces.iter().all(|face| face.light < 0.12));
+    // By daylight nothing is darkened.
+    world.finish_chunk(at);
+    assert_eq!(world.sky_light(BlockPos::new(8, 71, 6)), Some(15));
+    r.draw_world(&gear_scene(&world, &player, &entities, &blocks));
+    assert!(brightest(&r.world_batch) > 100, "the zombie by day");
+    let faces = r.world_batch.faces();
+    assert!(faces.iter().any(|face| face.light == 1.0), "a lit top");
+    assert!(faces.iter().all(|face| face.light > 0.39), "the ambient");
+  }
+
+  #[test]
+  fn r572_the_sky_is_the_fog_colour_for_an_eye_in_water() {
+    use haiku_items::BlockEntities;
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    // The neighbours of the chunk are missing, so nothing is meshed and
+    // the whole frame is sky.
+    let mut world = world_of(&[(ChunkPos::new(0, 0), ChunkStatus::Full)]);
+    let feet = Vec3::new(8.5, 71.0, 8.5);
+    let mut player = Player::new(feet, GameMode::Survival, content);
+    let entities = EntityStore::new(content);
+    let blocks = BlockEntities::new();
+    let mut r = cpu_renderer(64, 48);
+    let water = content.biome(Biome::Plains).water_fog_color.to_u32();
+    for under in [false, true] {
+      if under {
+        // The eye is 1.62 blocks up, in this cell.
+        world
+          .set_block(
+            BlockPos::new(8, 72, 8),
+            content.blocks.default_state(haiku_content::BlockKind::Water),
+            haiku_world::SetBlockFlags::RAW,
+          )
+          .expect("the cell is loaded");
+        player.body.update_fluids(&world);
+      }
+      assert_eq!(player.body.eyes_in_water, under);
+      let mut scene = gear_scene(&world, &player, &entities, &blocks);
+      scene.hide_hand = true;
+      r.draw_world(&scene);
+      let flat = r.frame.color.iter().all(|&c| c == water);
+      assert_eq!(flat, under, "an eye under water: {under}");
+    }
+    // From outside the camera is 4 blocks behind the eye, in the air, so
+    // the sky in the corner of the frame is that of the open air.
+    player.perspective = Perspective::ThirdPersonBack;
+    r.draw_world(&gear_scene(&world, &player, &entities, &blocks));
+    assert_ne!(r.frame.color[0], water, "a camera out of the water");
+  }
+
+  #[test]
+  fn r572_a_mesh_overtaken_on_its_way_is_shown_all_the_same() {
+    use haiku_content::{BlockKind, RockKind};
+    use haiku_items::BlockEntities;
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    // The changing section is two chunks from the eye, where one job at a
+    // time is in flight (R507), and its neighbours are loaded.
+    let chunks: Vec<(ChunkPos, ChunkStatus)> = (0..=3)
+      .flat_map(|x| {
+        (-1..=1).map(move |z| (ChunkPos::new(x, z), ChunkStatus::Full))
+      })
+      .collect();
+    let mut world = world_of(&chunks);
+    let feet = Vec3::new(8.5, 71.0, 8.5);
+    let player = Player::new(feet, GameMode::Survival, content);
+    let entities = EntityStore::new(content);
+    let blocks = BlockEntities::new();
+    let mut r = cpu_renderer(64, 48);
+    let cell = BlockPos::new(40, 70, 8);
+    let states = [
+      content.blocks.default_state(BlockKind::Dirt),
+      content
+        .blocks
+        .default_state(BlockKind::Rock(RockKind::Stone)),
+    ];
+    // The section changes before every frame, so the mesh that arrives
+    // in a frame is never that of the section as it is now.
+    let mut shown = None;
+    for frame in 0..400 {
+      world
+        .set_block(cell, states[frame % 2], haiku_world::SetBlockFlags::RAW)
+        .expect("the cell is loaded");
+      r.draw_world(&gear_scene(&world, &player, &entities, &blocks));
+      shown = r.meshes.shown(cell.section()).map(|(m, _)| m.revision());
+      if shown.is_some() {
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(shown.is_some(), "the section was never drawn");
+    assert_ne!(shown, world.section_revision(cell.section()));
+  }
+
   #[test]
   fn r537_a_zombie_with_a_sword_and_a_helmet_draws_both() {
     use haiku_items::{BlockEntities, EquipmentSlot, ItemStack};
@@ -2972,5 +3266,48 @@ mod tests {
     r.draw_world(&scene);
     let back = r.atlas.compass_tile(0).index() as u32;
     assert!(r.hand_textured.triangles().iter().all(|t| t.tile == back));
+  }
+
+  #[test]
+  fn r565_a_held_dyed_piece_is_drawn_in_its_dye() {
+    use haiku_content::ItemKind;
+    use haiku_items::{BlockEntities, Hand, ItemStack};
+    use haiku_mobs::EntityStore;
+    use haiku_player::{GameMode, Player};
+    let content = Content::get();
+    let data = [0xFF_u8; 16 * 16 * 4];
+    let png = crate::texture_pack_image::encode_png(
+      16,
+      16,
+      png::ColorType::Rgba,
+      &data,
+    );
+    let files = vec![("leather_helmet.png".to_string(), png)];
+    let pack = crate::texture_pack::TexturePack::from_files(
+      content,
+      Vec::new(),
+      files,
+    )
+    .expect("the sprite loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let settings = RenderSettings {
+      render_scale: 1,
+      ..RenderSettings::default()
+    };
+    let mut r = Renderer::with_atlas(content, settings, 64, 48, atlas);
+    let world = world_of(&[(ChunkPos::new(0, 0), ChunkStatus::Full)]);
+    let mut player =
+      Player::new(Vec3::new(8.5, 71.0, 0.5), GameMode::Survival, content);
+    let dye = Rgb::from_hex(0x89_32_B8);
+    let kind = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Leather);
+    let helmet = ItemStack::of(kind, 1, content).with_dyed(dye, content);
+    *player.inventory.hand_mut(Hand::Main) = Some(helmet);
+    let entities = EntityStore::new(content);
+    let blocks = BlockEntities::new();
+    let scene = gear_scene(&world, &player, &entities, &blocks);
+    r.draw_world(&scene);
+    let held = r.hand_textured.triangles();
+    assert!(!held.is_empty(), "the helmet is held");
+    assert!(held.iter().all(|t| t.tint == tint_of(dye)));
   }
 }

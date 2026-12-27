@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use haiku_audio::{Audio, BlockAction, BlockSound, Gait, Listener, Sound};
 use haiku_content::{
-  BlockKind, Content, ItemDrop, ItemKind, ItemUse, Job, MobKind,
-  Profession, PropertyKey, SpawnCategory, JOB_SITE_RANGE,
+  BlockKind, Content, ItemDrop, ItemKind, ItemUse, MobKind, PropertyKey,
+  SpawnCategory, StatusEffect,
 };
 use haiku_core::{
   mix64, Aabb, BlockPos, ChunkPos, DimensionId, EntityId, Rng, Vec3,
@@ -20,8 +20,8 @@ use haiku_core::{
 };
 use haiku_gen::{FortressMap, Generator};
 use haiku_items::{
-  drops_with_contents, BlockEntities, BlockEntity, Container, Hand,
-  ItemStack, Menu, TradeList,
+  drops_with_contents, BlockEntities, BlockEntity, BookDraw, Container,
+  Hand, ItemStack, Menu, TradeTerms,
   LootTable, MenuKind, ABANDONED_CAMP_BARREL, ABANDONED_CAMP_CHEST,
   ABANDONED_CAMP_SECRET_CHEST, ANCIENT_CITY_CHEST,
   ANCIENT_CITY_ICE_BOX_CHEST, BASTION_BRIDGE_CHEST,
@@ -44,6 +44,7 @@ use haiku_items::{
   VILLAGE_TOOLSMITH_CHEST, VILLAGE_WEAPONSMITH_CHEST,
   WOODLAND_MANSION_CHEST,
 };
+use haiku_items::END_SHIP_CHEST;
 use haiku_mobs::{
   EntityEvent, EntityKind, EntityStore, MobTickContext, NaturalSpawner,
   SpawnReason,
@@ -52,8 +53,7 @@ use haiku_player::{
   GameMode, Player, PlayerEvent, PlayerInput, PlayerTickContext, SleepState,
 };
 use haiku_save::{
-  ChunkLoad, ChunkRecord, LevelData, LoadedChunk, RecordChange, SaveError,
-  WorldSave,
+  ChunkLoad, ChunkRecord, LevelData, LoadedChunk, RecordChange, WorldSave,
 };
 use haiku_world::{
   ArrowFill, BlockHit, ChestLoot, Chunk, ChunkRegion, ChunkStatus,
@@ -81,9 +81,11 @@ use crate::tick_stats::TickStats;
 use crate::triggered;
 use crate::world_info::now_ms;
 
+mod boat_chest;
 mod end_exit;
 mod eye;
 mod fights;
+mod join;
 mod link;
 mod lore;
 mod pedestals;
@@ -93,6 +95,7 @@ mod respawn;
 mod reveal;
 #[cfg(test)]
 mod reward_tests;
+mod saving;
 mod spawners;
 mod stronghold;
 mod stronghold_cmd;
@@ -101,6 +104,10 @@ mod stronghold_fixture;
 mod travel;
 mod vault;
 mod wards;
+mod end_ship_cmd;
+#[cfg(test)]
+mod menu_tests;
+mod trade_watch;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -187,6 +194,11 @@ pub const AUTOSAVE_SECONDS: u32 = 300;
 /// The shortest autosave period, in ticks (L5270).
 pub const AUTOSAVE_MIN_TICKS: u32 = 100;
 
+/// The ticks before a save that the disk refused is tried again (R572).
+/// APPROX: the spec has a failed save logged and play go on (L5273), and
+/// names no time for the next try; 200 ticks are 10 seconds.
+const SAVE_RETRY_TICKS: u32 = 200;
+
 /// Light queue steps per tick, the step cap of architecture section 6.
 /// The value is our own tunable (R112).
 pub const LIGHT_STEPS_PER_TICK: usize = 2_048;
@@ -258,6 +270,10 @@ const DISPENSER_SLOTS: usize = 9;
 /// The salt of a generated chest's loot stream (own value, R191).
 const CHEST_LOOT_SALT: u64 = 50_200;
 
+/// The salt of the stream of the extra book of a chest under the trade
+/// rebalance (own value, R573).
+const CHEST_BOOK_SALT: u64 = 57_300;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -297,6 +313,9 @@ pub struct Session {
   pub paused: bool,
   /// Ticks until the next autosave (L5270).
   pub autosave_in: u32,
+  /// Ticks until the unload queue is written again after a write that the
+  /// disk refused, or 0 (R572).
+  save_retry_in: u32,
   /// The block under the crosshair after the last tick.
   pub target: Option<BlockHit>,
   /// The render distance in chunks, from the settings. It only decides
@@ -325,21 +344,21 @@ pub struct Session {
   stats: TickStats,
   /// Sleeping players seen at the last tick, for the chat tally.
   slept_tally: i64,
-  /// Chests that decoration placed and `finish_ready` fills, by the
-  /// centre chunk that holds them (Spec 3.14.4, L1372).
+  /// Chests that decoration placed, by the centre chunk that holds them
+  /// (Spec 3.14.4, L1372). They are filled as soon as the chunk is back in
+  /// the world (`keep_decorated`), so none waits when a tick ends (R572).
   pending_chests: BTreeMap<ChunkPos, Vec<(BlockPos, ChestLoot)>>,
-  /// The fixed arrows of the dispensers that generation placed, which
-  /// `finish_ready` writes with the pending chests (R359).
+  /// The fixed arrows of the dispensers that generation placed, which are
+  /// written with the pending chests (R359).
   pending_arrows: BTreeMap<ChunkPos, Vec<(BlockPos, ArrowFill)>>,
-  /// The pending chests of the dimensions the player is not in (R249).
-  stashed_chests: BTreeMap<DimensionId, PendingChests>,
   /// The dimension the player is in, the only one loaded (R249).
   dimension: DimensionId,
   /// The terrain worker count, for the workers of a new dimension.
   threads: usize,
   /// The player's portal time and cooldown (Spec 1.3.4, R249).
   portal_timer: PortalTimer,
-  /// A portal trip waiting for its destination chunks (R249).
+  /// A portal trip waiting for its destination chunks (R249). While it
+  /// waits, `save_all` leaves the files as the trip found them (R572).
   arrival: Option<Arrival>,
   /// Dimension changes so far this session (R249).
   travels: u64,
@@ -376,16 +395,14 @@ pub struct Session {
   /// The cells of the stronghold near the player, and when their blocks
   /// are next made to agree with the record (R534).
   sync: StrongholdSync,
-  /// The sinking of a shrine that is under way (R538). Runtime only.
+  /// The sinking of a shrine that is under way (R538). A save keeps its
+  /// start in the stronghold record, and a load takes it up again (R549).
   reveal_run: Option<RevealRun>,
-  /// A yaw that a trip turned the player to, until the game takes it
-  /// into its look (R538). Runtime only.
-  facing: Option<f32>,
+  /// The yaw that a trip or a respawn turned the player to, and the
+  /// pitch if it set one, until the game takes them into its look (R538,
+  /// R572). Runtime only.
+  facing: Option<(f32, Option<f32>)>,
 }
-
-/// Chests waiting for their chunks to finish, by the chunk that holds
-/// them.
-type PendingChests = BTreeMap<ChunkPos, Vec<(BlockPos, ChestLoot)>>;
 
 // --------------------------------------------------------------------------
 // Implementation
@@ -454,6 +471,10 @@ impl Session {
     let fortresses = FortressMap::new(Arc::clone(&generator));
     let session_rng =
       Rng::new(mix64(seed ^ level.game_time ^ SESSION_RNG_SALT));
+    // R549: a sinking that the save was made in the middle of goes on.
+    // APPROX: its sound is not played again; half a sinking with the
+    // whole sound from its beginning would be wrong too.
+    let reveal_run = level.strongholds.sinking().map(RevealRun::resumed);
     Ok(Session {
       world,
       player,
@@ -468,6 +489,7 @@ impl Session {
       enchant_seed: mix64(seed ^ ENCHANT_SEED_SALT),
       paused: false,
       autosave_in: autosave_interval(),
+      save_retry_in: 0,
       target: None,
       render_distance: DEFAULT_RENDER_DISTANCE,
       simulation_distance: SIMULATION_DISTANCE,
@@ -481,7 +503,6 @@ impl Session {
       slept_tally: 0,
       pending_chests: BTreeMap::new(),
       pending_arrows: BTreeMap::new(),
-      stashed_chests: BTreeMap::new(),
       dimension,
       threads,
       portal_timer: PortalTimer::default(),
@@ -499,7 +520,7 @@ impl Session {
       record_changes: Vec::new(),
       fight: None,
       sync: StrongholdSync::new(),
-      reveal_run: None,
+      reveal_run,
       facing: None,
     })
   }
@@ -510,7 +531,8 @@ impl Session {
   ///
   /// # Errors
   ///
-  /// `GameError::Save` when a write or a chunk read fails.
+  /// `GameError::Save` when a chunk read fails, or a save fails at a
+  /// change of dimension or for another reason than the disk (R572).
   ///
   /// # Panics
   ///
@@ -529,7 +551,8 @@ impl Session {
   ///
   /// # Errors
   ///
-  /// `GameError::Save` when a write or a chunk read fails.
+  /// `GameError::Save` when a chunk read fails, or a save fails at a
+  /// change of dimension or for another reason than the disk (R572).
   ///
   /// # Panics
   ///
@@ -600,6 +623,8 @@ impl Session {
     }
     let mark = Instant::now();
     let entity_events = self.tick_entities(&ticking);
+    // R568: the screen of a boat's chest follows its boat.
+    self.sync_boat_chest();
     self.perf.record(Phase::EntityTick, mark.elapsed());
     let mark = Instant::now();
     let explosions = self.route_entity_events(entity_events);
@@ -615,6 +640,9 @@ impl Session {
     for event in self.world.drain_events() {
       self.route_world_event(event, &ticking);
     }
+    // R576: a trading screen ends with its villager, also when lightning,
+    // which is one of these events, has changed it.
+    self.watch_trade();
     self.world.process_light(LIGHT_STEPS_PER_TICK);
     self.tick_portal()?;
     let mark = Instant::now();
@@ -628,6 +656,12 @@ impl Session {
 
   /// Writes the changed chunks, the player, and the level record.
   ///
+  /// It writes nothing while a portal trip waits for its destination
+  /// (R572). The files then hold the world as `switch_dimension` saved it
+  /// at the start of the trip, with the player in the portal, so a world
+  /// that opens again makes the trip again. The trip itself is not saved:
+  /// a player saved at its target would have no portal and no platform.
+  ///
   /// # Errors
   ///
   /// `GameError::Save` when a write fails.
@@ -637,6 +671,9 @@ impl Session {
   /// When a chunk marked dirty is not loaded, which a consistent session
   /// never has.
   pub fn save_all(&mut self) -> Result<(), GameError> {
+    if self.arrival.is_some() {
+      return Ok(());
+    }
     for pos in self.entities.take_dirty_chunks() {
       if let Some(chunk) = self.world.chunk_mut(pos) {
         chunk.dirty = true;
@@ -722,6 +759,11 @@ impl Session {
     }
     self.pending_respawn = false;
     let outcome = self.player.respawn(&mut self.world);
+    // R572: the game owns the look, so it takes the one of the respawn,
+    // which its own would replace: the yaw of the bed, the anchor or the
+    // world spawn, and a level pitch.
+    let (yaw, pitch) = (self.player.body.yaw, self.player.body.pitch);
+    self.facing = Some((yaw, Some(pitch)));
     if outcome.bed_missing {
       self.chat.push(NO_HOME_BED_MESSAGE.to_owned());
     }
@@ -770,7 +812,8 @@ impl Session {
       && self.respawn_chunks(RESPAWN_KEEP_RING).contains(&pos)
   }
 
-  /// Saves the world and releases the session lock.
+  /// Saves the world, every loaded chunk of it, and releases the session
+  /// lock (L5274).
   ///
   /// # Errors
   ///
@@ -781,6 +824,14 @@ impl Session {
   /// When a terrain worker thread panicked.
   pub fn close(self) -> Result<(), GameError> {
     let mut session = self;
+    // R572: the save holds no menu, so what an open one holds goes back
+    // to the inventory first, and the rest drops at the player.
+    session.close_menu();
+    // R572: the light queue is not saved, and a chunk that is saved as
+    // `Full` is never lit from the start again, so the work is finished
+    // before the last save.
+    session.world.process_light(usize::MAX);
+    session.mark_all_changed();
     session.save_all()?;
     let Session { save, loader, .. } = session;
     loader.shutdown();
@@ -941,6 +992,11 @@ impl Session {
     self.level.rules = self.world.rules.clone();
     self.level.dimension = self.dimension;
     self.level.last_played_ms = now_ms();
+    // R549: the sinking under way rides with the record. APPROX: it is
+    // written here, when the level is saved, and not at each start and
+    // end of a sinking; while the game runs `reveal_run` is the truth.
+    let kept = self.reveal_run.as_ref().map(RevealRun::kept);
+    self.level.strongholds.set_sinking(kept);
   }
 
   /// Step 2: takes finished terrain, decorates and finishes chunks, loads
@@ -1098,7 +1154,8 @@ impl Session {
   }
 
   /// Inserts a chunk read from the save with its ticks, block entities,
-  /// and entities.
+  /// and entities. Entities that do not decode are left out and reported
+  /// (`skip_entities`, R572).
   fn adopt(&mut self, loaded: LoadedChunk) -> Result<(), GameError> {
     let LoadedChunk {
       chunk,
@@ -1119,13 +1176,9 @@ impl Session {
     self.place_lore(chunk_pos);
     self.seed_ring_spawners(chunk_pos);
     let mut ctx = haiku_content::DecodeContext::new(self.world.content());
-    let path = self.save.dir().to_path_buf();
-    self
-      .entities
-      .load_chunk(&entity_blob, &mut ctx)
-      .map_err(|source| {
-        GameError::Save(SaveError::Codec { path, source })
-      })?;
+    if let Err(source) = self.entities.load_chunk(&entity_blob, &mut ctx) {
+      self.skip_entities(chunk_pos, &entity_blob, &source.to_string())?;
+    }
     let names = unknown
       .iter()
       .chain(ctx.unknown_blocks.iter())
@@ -1188,15 +1241,16 @@ impl Session {
         .take_region(pos)
         .expect("a chunk ready to decorate has its nine chunks loaded");
       self.generator.decorate(&mut region);
-      self.stash_pending_chests(&mut region);
-      self.world.put_region(region);
+      self.keep_decorated(region);
       self.perf.add(Counter::ChunksDecorated, 1);
+      // R572: the ground of the spawn point is final only now.
+      self.settle_new_player(pos);
     }
   }
 
   /// Keeps the chests and the arrow fills that decorating `region` left
-  /// pending, under the centre chunk that holds them, until `finish_ready`
-  /// fills them (R359).
+  /// pending, under the centre chunk that holds them, until
+  /// `fill_pending_chests` fills them (R359).
   ///
   /// # Panics
   ///
@@ -1279,6 +1333,8 @@ impl Session {
       if !budget.allows() {
         break;
       }
+      // R572: decoration has filled its own chests by now. This fills
+      // what was put in the lists by hand.
       self.fill_pending_chests(pos);
       // R536: the lore signs go in before the first light is made.
       self.place_lore(pos);
@@ -1306,13 +1362,14 @@ impl Session {
   fn fill_pending_chests(&mut self, pos: ChunkPos) {
     let seed = self.world.seed;
     let c = self.world.content();
+    let rebalance = self.world.rules.trade_rebalance;
     for (at, loot) in self.pending_chests.remove(&pos).unwrap_or_default() {
       let state = self
         .world
         .block(at)
         .expect("a pending chest lies in a loaded chunk");
       let kind = c.blocks.kind_of(state);
-      let entity = filled_entity(loot, seed, at, kind, c);
+      let entity = filled_entity(loot, seed, at, kind, c, rebalance);
       self.block_entities.insert(at, entity);
     }
     for (at, fill) in self.pending_arrows.remove(&pos).unwrap_or_default() {
@@ -1377,12 +1434,27 @@ impl Session {
   }
 
   /// Removes the chunk at `pos` with its scheduled ticks, block entities,
-  /// and entities, and returns its save record.
+  /// and entities, and returns its save record. A menu that shows a block
+  /// of the chunk closes first, since its block entity leaves with the
+  /// chunk (R572), and so does the trading screen of a villager in it
+  /// (R574).
   ///
   /// # Panics
   ///
   /// When the position is not loaded.
   fn capture_unload(&mut self, pos: ChunkPos) -> ChunkRecord {
+    let shown = self.player.menu.as_ref().is_some_and(|menu| {
+      // R574: the trades are saved with the villager, so the visit ends
+      // while it is still here to take them back.
+      let trader = menu
+        .trade_visit()
+        .and_then(|visit| self.entities.get(visit.trader));
+      menu.targets.iter().any(|target| target.chunk() == pos)
+        || trader.is_some_and(|entity| entity.chunk() == pos)
+    });
+    if shown {
+      self.close_menu();
+    }
     let ticks = self.world.take_scheduled(pos);
     let owned = self.block_entities.take_chunk(pos);
     let blocks: Vec<(BlockPos, &BlockEntity)> =
@@ -1598,16 +1670,32 @@ impl Session {
     let look = self.player.look();
     let entity_to = eye + look * self.player.entity_reach();
     let vehicle = self.player.vehicle;
-    let target = self.entities.raycast_past(eye, entity_to, vehicle);
+    // A swing stops at the block in front of the creature, as a use does
+    // (R572; R431). APPROX: the spec gives the reach only (L4535); the
+    // block's outline counts, so tall grass shields what stands behind
+    // it. A sleeper lies still and has nothing under his crosshair. Nor
+    // has a spectator, who only looks (L4177).
+    let touches = self.player.sleep == SleepState::Awake
+      && self.player.game_mode != GameMode::Spectator;
+    let target = self
+      .entities
+      .raycast_past(eye, entity_to, vehicle)
+      .filter(|t| touches && !self.block_nearer(eye, look, t.distance));
     let mut input = *input;
+    // R568: a use on the boat the player sits in opens its chest.
+    if input.use_item && self.use_own_boat(eye, look) {
+      input.use_item = false;
+      input.use_held = false;
+    }
     // A use on a villager opens its trades, and a use on an animal with
     // its breeding food feeds it. Either takes the use (R431; R432). A
     // use the animal does not take may tame it, saddle it, or ride it
-    // (R433). A use on a boat boards it (R554).
+    // (R433). A use on a boat boards it (R554), or, sneaking, opens its
+    // chest or puts the creature in it out (R568).
     if let Some(hit) = target {
       let nearer_block = self.block_nearer(eye, look, hit.distance);
       if input.use_item && !nearer_block {
-        let traded = self.entities.board(hit.id, &mut self.player)
+        let traded = self.use_boat(hit.id, input.sneak)
           || self.open_trade(hit.id);
         let fed = !traded && self.feed_animal(hit.id, ticking);
         let used = !traded && !fed && self.use_on_animal(hit.id, ticking);
@@ -1677,13 +1765,15 @@ impl Session {
 
   /// Plays the sounds that the player's state of this tick calls for
   /// (R523): the strike on the block being mined, the bites of a meal
-  /// and the gulps of a drink, and the hurt.
+  /// and the gulps of a drink, the hurt, and the break of a worn armour
+  /// piece (R560).
   ///
   /// A block being mined is struck on every `HIT_INTERVAL_TICKS`-th tick
   /// of progress (the block breaking spec, section 7 rule 5). A meal and
   /// a drink sound on every `CHEW_INTERVAL_TICKS`-th tick of the use. The
   /// hurt plays when the health is lower than at the last look, whatever
-  /// took it; a dead player makes no sound.
+  /// took it; a dead player makes no sound. The break of a worn piece is
+  /// heard also after a hit that killed.
   fn play_player_sounds(&mut self) {
     if let Some(mining) = self.player.mining {
       let struck =
@@ -1710,6 +1800,13 @@ impl Session {
       self.play_sound(Sound::Hurt, self.player.eye_pos());
     }
     self.heard_health = health;
+    // R560: worn armour that broke since the last tick is heard once,
+    // however many pieces broke. APPROX: the documents name the sound of
+    // a breaking item (L6272) and not where or how often it plays; it
+    // plays at the eye, also when the same hit killed the player.
+    if self.player.take_broken() > 0 {
+      self.play_sound(Sound::ItemBreak, self.player.eye_pos());
+    }
   }
 
   /// Sets the wind that a glider hears: it grows with the square of the
@@ -1730,8 +1827,9 @@ impl Session {
     self.audio.set_wind(self.wind);
   }
 
-  /// Silences the wind, for a pause or the end of the session. It comes
-  /// back with the next tick of a glide (R558).
+  /// Silences the wind, for a pause, the start of a portal trip (R564),
+  /// or the end of the session. It comes back with the next tick of a
+  /// glide (R558).
   pub(crate) fn hush(&mut self) {
     self.wind = 0.0;
     self.audio.set_wind(0.0);
@@ -1762,9 +1860,11 @@ impl Session {
   }
 
   /// Whether the block under the look ray lies nearer than `distance`, so
-  /// that a villager behind it cannot be used (R431).
+  /// that a creature behind it cannot be used (R431) or struck (R572).
+  /// The ray runs to `distance`, since a creature in Creative is in reach
+  /// beyond the reach of blocks (L4535).
   fn block_nearer(&self, eye: Vec3, look: Vec3, distance: f64) -> bool {
-    let to = eye + look * self.player.block_reach();
+    let to = eye + look * distance;
     match self.world.raycast(eye, to, FluidMode::Ignore) {
       Some(hit) => (hit.point - eye).length() < distance,
       None => false,
@@ -1809,11 +1909,15 @@ impl Session {
 
   /// Opens the trading screen of the villager `id` (R431; Spec 7.11.5).
   /// Returns whether `id` is a villager, so its use is taken even when no
-  /// screen opens: the villager has no job (L3104), or a screen is open.
+  /// screen opens: the villager has no job (L3104), it is a child, a nitwit
+  /// or asleep (villager document, 10.1; R574), it panics or hides (13.1,
+  /// 13.2; R576), or a screen is open.
   ///
-  /// The trades of a villager are drawn from its profession the first time
-  /// its screen opens, and kept on the mob. The restock is checked on each
-  /// opening (APPROX timing, see `TradeList::refresh`).
+  /// The offers are those that the villager drew when it took its job at a
+  /// job site, and it restocks there, so an opening changes nothing (R574).
+  /// The prices of the visit are fixed here, by what the villager thinks of
+  /// the player at this moment, and by his Hero of the Village effect
+  /// (villager document, section 10; R573, R575).
   fn open_trade(&mut self, id: EntityId) -> bool {
     let Some(entity) = self.entities.get(id) else {
       return false;
@@ -1827,55 +1931,27 @@ impl Session {
     if self.player.menu.is_some() {
       return true;
     }
-    let centre = BlockPos::containing(entity.body.pos);
-    let existing = mob.trades.clone();
-    let list = match existing {
-      Some(list) => Some(list),
-      None => match Job::from_sites(&self.workstations_near(centre)) {
-        Job::Unemployed => None,
-        Job::Profession(profession) => {
-          Some(TradeList::new(profession, &mut self.rng))
-        }
-      },
+    let villager = mob.villager().expect("a villager keeps its state");
+    let busy = villager.is_asleep()
+      || villager.is_panicking()
+      || villager.is_hiding();
+    if busy || mob.is_baby() {
+      return true;
+    }
+    // Neither an unemployed villager nor a nitwit has trades.
+    let Some(list) = villager.trades() else {
+      return true;
     };
-    if let Some(mut list) = list {
-      list.refresh(self.world.game_time);
-      self.player.menu = Some(Menu::trading(id, list));
-    }
+    // The amplifier of an effect counts from 0, and its level from 1.
+    let hero = self.player.effects.get(StatusEffect::HeroOfTheVillage);
+    let terms = TradeTerms {
+      home: villager.land().expect("a villager that trades is settled"),
+      switches: self.world.rules.trade_switches(),
+      reputation: villager.reputation(),
+      hero_level: hero.map_or(0, |hero| hero.amplifier.saturating_add(1)),
+    };
+    self.player.menu = Some(Menu::trading(id, list.clone(), terms));
     true
-  }
-
-  /// The workstation blocks within `JOB_SITE_RANGE` of `centre`, each with
-  /// its distance, for `Job::from_sites` (L3104, L3106).
-  ///
-  /// APPROX: the search is the cube of the range around `centre`, kept to
-  /// the blocks within the range's sphere. A block in an unloaded chunk
-  /// does not count.
-  fn workstations_near(&self, centre: BlockPos) -> Vec<(BlockKind, f64)> {
-    let content = self.world.content();
-    let reach = JOB_SITE_RANGE.floor() as i32;
-    let mut sites = Vec::new();
-    for dx in -reach..=reach {
-      for dy in -reach..=reach {
-        for dz in -reach..=reach {
-          let squared = dx * dx + dy * dy + dz * dz;
-          let distance = f64::from(squared).sqrt();
-          if distance > JOB_SITE_RANGE {
-            continue;
-          }
-          let pos =
-            BlockPos::new(centre.x + dx, centre.y + dy, centre.z + dz);
-          let Some(state) = self.world.block(pos) else {
-            continue;
-          };
-          let kind = content.blocks.kind_of(state);
-          if Profession::for_job_site(kind).is_some() {
-            sites.push((kind, distance));
-          }
-        }
-      }
-    }
-    sites
   }
 
   /// Step 10: routes one player event to the crate that handles it.
@@ -1902,6 +1978,8 @@ impl Session {
       }
       PlayerEvent::BlockPlaced { pos, kind, .. } => {
         self.play_block(kind, BlockAction::Place, pos);
+        // R577: villagers near a bed or job site may claim it first.
+        self.entities.note_block_placed(pos, &self.world);
       }
       PlayerEvent::Ate => {
         self.play_sound(Sound::Burp, self.player.eye_pos());
@@ -1976,7 +2054,14 @@ impl Session {
         );
       }
       PlayerEvent::ItemsSpilled { pos, stacks } => {
-        self.entities.drop_stacks(pos, stacks, &mut self.rng);
+        // R564: a block use spills at the feet, which for a rider are at
+        // the seat, and that lies in the ground on land.
+        let at = if self.player.vehicle.is_some() {
+          self.player.saved_feet()
+        } else {
+          pos
+        };
+        self.entities.drop_stacks(at, stacks, &mut self.rng);
       }
       PlayerEvent::TntIgnited { pos } => {
         self.entities.prime_tnt(pos, false, &mut self.rng);
@@ -1998,6 +2083,23 @@ impl Session {
         self.player_died(message, drops, xp)
       }
       PlayerEvent::Message(text) => self.chat.push(text),
+      PlayerEvent::ChestBoatPlaced { wood, feet, yaw } => {
+        self.entities.set_chest_boat(wood, feet, yaw);
+      }
+      // A thrown splash or lingering potion flies with its stack, and a
+      // tipped arrow leaves the bow with its potion (R548).
+      PlayerEvent::PotionThrown {
+        kind,
+        stack,
+        pos,
+        velocity,
+      } => {
+        self.entities.throw_potion(kind, stack, pos, velocity);
+      }
+      PlayerEvent::TippedArrowShot { shot, arrow } => {
+        self.entities.shoot_tipped_bow(&shot, arrow, &mut self.rng);
+        self.play_sound(Sound::Bow, shot.pos);
+      }
     }
   }
 
@@ -2016,14 +2118,17 @@ impl Session {
       return;
     };
     if let Some(rest) = self.player.inventory.insert(stack, c) {
-      let at = self.player.body.pos;
+      let at = self.player.saved_feet();
       self.entities.drop_stacks(at, vec![rest], &mut self.rng);
     }
   }
 
   /// Starts a sleep in `bed` and posts the respawn line when the bed set
-  /// the respawn point (L4116).
+  /// the respawn point (L4116). A villager that sleeps in it wakes and
+  /// makes room (villager document, 7; R574). APPROX: also when the sleep
+  /// is then refused.
   fn sleep_in(&mut self, bed: BlockPos) {
+    self.entities.free_bed(bed, &mut self.world);
     let area = sleep_area(bed);
     let monsters = self.entities.monsters_near(area);
     if let Err(why) =
@@ -2040,14 +2145,18 @@ impl Session {
   }
 
   /// Drops what a death leaves, posts the death message when the rule is
-  /// on, and respawns at once when the rule says so (Spec 9.9).
+  /// on, and respawns at once when the rule says so (Spec 9.9). The open
+  /// menu closes first: `Player::report_death` has emptied it, and a
+  /// villager's trades are written back here (R572).
   fn player_died(
     &mut self,
     message: String,
     drops: Vec<ItemStack>,
     xp: u32,
   ) {
-    let at = self.player.body.pos;
+    self.close_menu();
+    // R564: not the seat of a rider, which lies in the ground on land.
+    let at = self.player.saved_feet();
     self.entities.drop_stacks(at, drops, &mut self.rng);
     self.entities.drop_xp(at, xp);
     if self.world.rules.death_messages && !message.is_empty() {
@@ -2079,6 +2188,7 @@ impl Session {
     self.perf.record(Phase::ItemTicks, timing.item_ticks);
     self.perf.record(Phase::EntitySweep, timing.sweep);
     self.perf.record(Phase::Breeding, timing.breeding);
+    self.perf.record(Phase::VillagerRoutes, timing.routes);
     events
   }
 
@@ -2103,6 +2213,10 @@ impl Session {
         EntityEvent::DefenderDied { tag, .. } => {
           self.note_defender_died(tag);
         }
+        // The bottle of a thrown potion broke (R548).
+        EntityEvent::PotionBroke(at) => {
+          self.play_sound(Sound::PotionBreak, at);
+        }
       }
     }
     explosions
@@ -2110,10 +2224,11 @@ impl Session {
 
   /// Step 11b: settles each pressure plate that an entity stands in, and
   /// each plate still powered from an earlier press (Spec 5.7.2; R302).
-  /// Every entity presses a wooden or weighted plate, items and projectiles
-  /// included, and only the living (mobs and the player) press a stone
-  /// plate. The count comes from the entities' boxes, so the plates are
-  /// found from the entities and not scanned in the world.
+  /// Every entity but an effect cloud (R548) presses a wooden or weighted
+  /// plate, items and projectiles included, and only the living (mobs and
+  /// the player) press a stone plate. The count comes from the entities'
+  /// boxes, so the plates are found from the entities and not scanned in
+  /// the world.
   fn tick_pressure_plates(&mut self) {
     let mut occupied: HashMap<BlockPos, (u32, u32)> = HashMap::new();
     let mut bodies = self.entities.occupant_boxes();
@@ -2150,9 +2265,10 @@ impl Session {
 
   /// Step 11c: settles each Tripwire string that an entity touches, and
   /// each string touched at the last tick (Spec 5.8.7; R311). Every entity
-  /// touches a string, items and arrows included, and so does the player
-  /// (L2217). The strings are found from the entities' boxes, as the plates
-  /// are, so the world is not scanned for them.
+  /// but an effect cloud (R548) touches a string, items and arrows
+  /// included, and so does the player (L2217). The strings are found from
+  /// the entities' boxes, as the plates are, so the world is not scanned
+  /// for them.
   fn tick_tripwires(&mut self) {
     let mut touched: HashSet<BlockPos> = HashSet::new();
     let mut bodies = self.entities.occupant_boxes();
@@ -2278,12 +2394,28 @@ impl Session {
           .generator
           .grow_tree(&mut self.world, pos, wood, &mut self.rng);
       }
+      // R576: a bell rings (L2173), and the villagers that hear it hide
+      // (villager document, 13.2).
+      WorldEvent::BellRung { pos } => {
+        self.play_sound(Sound::Bell, block_centre(pos));
+        self.entities.ring(pos, &mut self.world);
+      }
     }
   }
 
   /// Removes a block entity whose block was replaced, and drops its
-  /// contents (Spec 4.4.12).
+  /// contents (Spec 4.4.12). A menu that shows the block closes first,
+  /// since its screen reads the entity on every frame (R572). That holds
+  /// too when a blast took the entity before this event came.
   fn lose_entry(&mut self, pos: BlockPos) {
+    let shown = self
+      .player
+      .menu
+      .as_ref()
+      .is_some_and(|menu| menu.targets.contains(&pos));
+    if shown {
+      self.close_menu();
+    }
     let Some(entity) = self.block_entities.remove(pos) else {
       return;
     };
@@ -2325,21 +2457,28 @@ impl Session {
   }
 
   /// Step 15: writes the oldest unload records once enough wait, then
-  /// autosaves when the timer runs out (L5266, L5270).
+  /// autosaves when the timer runs out (L5266, L5270). Play goes on when
+  /// the disk refuses a write, which is tried again later (L5273, R572).
+  ///
+  /// # Errors
+  ///
+  /// `GameError::Save` when a save fails for another reason than the disk
+  /// (`goes_on_without`).
   fn save_schedule(&mut self) -> Result<(), GameError> {
-    if self.save.queued_len() >= UNLOAD_WRITE_BATCH {
-      self
-        .save
-        .write_queued(UNLOAD_WRITE_BATCH)
-        .map_err(GameError::Save)?;
-      self
-        .perf
-        .add(Counter::ChunksSaved, UNLOAD_WRITE_BATCH as u64);
+    self.save_retry_in = self.save_retry_in.saturating_sub(1);
+    let waiting = self.save.queued_len() >= UNLOAD_WRITE_BATCH;
+    if waiting && self.save_retry_in == 0 {
+      match self.save.write_queued(UNLOAD_WRITE_BATCH) {
+        Ok(()) => self
+          .perf
+          .add(Counter::ChunksSaved, UNLOAD_WRITE_BATCH as u64),
+        Err(error) => self.goes_on_without(GameError::Save(error))?,
+      }
     }
     self.autosave_in = self.autosave_in.saturating_sub(1);
     if self.autosave_in == 0 {
-      self.save_all()?;
       self.autosave_in = autosave_interval();
+      self.save_or_wait()?;
     }
     Ok(())
   }
@@ -2580,6 +2719,7 @@ fn chest_table(loot: ChestLoot) -> Option<&'static LootTable> {
     ChestLoot::BastionHoglinStable => Some(&BASTION_HOGLIN_STABLE_CHEST),
     ChestLoot::BastionTreasure => Some(&BASTION_TREASURE_CHEST),
     ChestLoot::MonsterRoom => None,
+    ChestLoot::EndShip => Some(&END_SHIP_CHEST),
   }
 }
 
@@ -2626,13 +2766,15 @@ fn fill_container(
 
 /// The block entity that a pending loot fills at `at`, sized for `kind`:
 /// a dispenser holds its 9 slots (R359), and any other container a chest's
-/// `CHEST_SLOTS`.
+/// `CHEST_SLOTS`. With the trade rebalance on, a chest of one of the five
+/// kinds also has its chance at a book (`add_book`; R573).
 fn filled_entity(
   loot: ChestLoot,
   seed: i64,
   at: BlockPos,
   kind: BlockKind,
   c: &Content,
+  rebalance: bool,
 ) -> BlockEntity {
   match kind {
     BlockKind::Dispenser => {
@@ -2644,7 +2786,53 @@ fn filled_entity(
         DISPENSER_SLOTS,
       ))
     }
-    _ => BlockEntity::Chest(fill_chest(loot, seed, at, c)),
+    _ => {
+      let mut chest = fill_chest(loot, seed, at, c);
+      if rebalance {
+        add_book(&mut chest, loot, seed, at, c);
+      }
+      BlockEntity::Chest(chest)
+    }
+  }
+}
+
+/// The extra book of a chest of the kind `loot` under the trade rebalance,
+/// or `None` for a kind that has none (villager document, 12.3; R573).
+/// APPROX: of the two Ancient City chests the main one has it, not the ice
+/// box, since the document names one chest.
+fn chest_book(loot: ChestLoot) -> Option<BookDraw> {
+  match loot {
+    ChestLoot::Mineshaft => Some(BookDraw::MINESHAFT),
+    ChestLoot::DesertPyramid => Some(BookDraw::DESERT_PYRAMID),
+    ChestLoot::JungleTemple => Some(BookDraw::JUNGLE_TEMPLE),
+    ChestLoot::PillagerOutpost => Some(BookDraw::PILLAGER_OUTPOST),
+    ChestLoot::AncientCity => Some(BookDraw::ANCIENT_CITY),
+    _ => None,
+  }
+}
+
+/// Puts the extra book of `loot` into the filled `chest`, when its draw
+/// wins one (villager document, 12.3; R573). The draw has a stream of its
+/// own, so the ordinary loot is the same with the rebalance on and off.
+///
+/// # Panics
+///
+/// When the chest has no free slot, which the table sizes rule out.
+fn add_book(
+  chest: &mut Container,
+  loot: ChestLoot,
+  seed: i64,
+  at: BlockPos,
+  c: &Content,
+) {
+  let Some(draw) = chest_book(loot) else {
+    return;
+  };
+  let mut rng = Rng::for_block(seed, CHEST_BOOK_SALT, at);
+  if let Some(book) = draw.roll(&mut rng, c) {
+    let free = (0..chest.len()).find(|&i| chest.slot(i).is_none());
+    let i = free.expect("a generated chest has a slot for its book");
+    *chest.slot_mut(i) = Some(book);
   }
 }
 
@@ -2680,10 +2868,11 @@ mod tests {
   use crate::command::Command;
   use haiku_content::{
     BlockKind, FoodKind, ItemKind, PotionBase, PotionTier, PotionType,
-    RockKind,
+    Profession, RockKind, VillagerType,
   };
   use haiku_core::{Axis, DimensionHeights};
-  use haiku_items::{BrewingStand, Hopper};
+  use haiku_items::{BrewingStand, Hopper, TradeList};
+  use haiku_player::EffectInstance;
   use haiku_save::SaveLayout;
   use haiku_world::{
     Chunk, Clock, Difficulty, GameRules, SetBlockFlags, Weather,
@@ -2872,8 +3061,11 @@ mod tests {
     finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
-    let expected = fill_chest(ChestLoot::Mineshaft, 7, at, c);
-    assert_eq!(entity, Some(&BlockEntity::Chest(expected)));
+    // The trade rebalance is on by default, so the chest had its chance at
+    // a book (R573).
+    let loot = ChestLoot::Mineshaft;
+    let expected = filled_entity(loot, 7, at, BlockKind::Chest, c, true);
+    assert_eq!(entity, Some(&expected));
     drop(session);
     std::fs::remove_dir_all(&dir).expect("scratch dir removed");
   }
@@ -3124,8 +3316,11 @@ mod tests {
     finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
-    let expected = fill_chest(ChestLoot::DesertPyramid, 7, at, c);
-    assert_eq!(entity, Some(&BlockEntity::Chest(expected)));
+    // The trade rebalance is on by default, so the chest had its chance at
+    // a book (R573).
+    let loot = ChestLoot::DesertPyramid;
+    let expected = filled_entity(loot, 7, at, BlockKind::Chest, c, true);
+    assert_eq!(entity, Some(&expected));
     drop(session);
     std::fs::remove_dir_all(&dir).expect("scratch dir removed");
   }
@@ -3143,10 +3338,237 @@ mod tests {
     finish_all(&mut session);
     let entity = session.block_entities.get(at);
     let c = Content::get();
-    let expected = fill_chest(ChestLoot::JungleTemple, 7, at, c);
-    assert_eq!(entity, Some(&BlockEntity::Chest(expected)));
+    // The trade rebalance is on by default, so the chest had its chance at
+    // a book (R573).
+    let loot = ChestLoot::JungleTemple;
+    let expected = filled_entity(loot, 7, at, BlockKind::Chest, c, true);
+    assert_eq!(entity, Some(&expected));
     drop(session);
     std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  /// The stacks of a chest of the kind `loot` with the trade rebalance on
+  /// or off, in slot order.
+  fn chest_stacks(
+    loot: ChestLoot,
+    seed: i64,
+    rebalance: bool,
+  ) -> Vec<ItemStack> {
+    let c = Content::get();
+    let at = BlockPos::new(9, 63, 9);
+    let kind = BlockKind::Chest;
+    match filled_entity(loot, seed, at, kind, c, rebalance) {
+      BlockEntity::Chest(chest) => {
+        (0..chest.len()).filter_map(|i| chest.slot(i).cloned()).collect()
+      }
+      other => panic!("a chest is filled, not {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r573_the_rebalance_adds_at_most_one_book_to_five_kinds_of_chest() {
+    // Villager document 12.3. The ordinary loot is the same either way.
+    use haiku_content::Enchantment;
+    let rows = [
+      (ChestLoot::Mineshaft, Enchantment::Efficiency),
+      (ChestLoot::DesertPyramid, Enchantment::Unbreaking),
+      (ChestLoot::JungleTemple, Enchantment::Unbreaking),
+      (ChestLoot::PillagerOutpost, Enchantment::QuickCharge),
+      (ChestLoot::AncientCity, Enchantment::Mending),
+    ];
+    for (loot, enchantment) in rows {
+      let mut books = 0;
+      for seed in 0..400 {
+        let plain = chest_stacks(loot, seed, false);
+        let mut with = chest_stacks(loot, seed, true);
+        if with.len() > plain.len() {
+          let book = with.pop().expect("one stack more");
+          assert_eq!(book.enchants.len(), 1, "{loot:?}");
+          assert_eq!(book.enchants[0].0, enchantment, "{loot:?}");
+          books += 1;
+        }
+        assert_eq!(with, plain, "{loot:?} seed {seed}");
+      }
+      assert!((1..400).contains(&books), "{loot:?} gave {books} books");
+    }
+    for seed in 0..40 {
+      let loot = ChestLoot::BuriedTreasure;
+      let plain = chest_stacks(loot, seed, false);
+      assert_eq!(chest_stacks(loot, seed, true), plain);
+    }
+  }
+
+  /// Summons a villager at (8, 64, 8) and returns it with the trades of a
+  /// new Novice cleric of the plains, which it does not have yet (R574).
+  fn villager_and_trades(session: &mut Session) -> (EntityId, TradeList) {
+    let id = session
+      .entities
+      .summon(
+        MobKind::Villager,
+        Vec3::new(8.5, 64.0, 8.5),
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    let list = TradeList::new(
+      Profession::Cleric,
+      VillagerType::Plains,
+      session.world.rules.trade_switches(),
+      Content::get(),
+      &mut session.rng,
+    );
+    (id, list)
+  }
+
+  /// Gives the villager `id` the profession of `list` with its offers, as
+  /// a job site does (R574).
+  fn employ(session: &mut Session, id: EntityId, list: TradeList) {
+    match session.entities.get_mut(id).map(|e| &mut e.kind) {
+      Some(EntityKind::Mob(mob)) => mob.set_trades(list),
+      _ => panic!("the villager is in the store"),
+    }
+  }
+
+  #[test]
+  fn r573_a_villager_trades_by_the_switches_and_keeps_its_offers() {
+    // Villager document, section 2 and test 24: a flip of a switch leaves
+    // the offers that exist alone. The offers are drawn at the job site
+    // since R574, so the test gives them.
+    let dir = scratch("r573_switches");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let (villager, list) = villager_and_trades(&mut session);
+    employ(&mut session, villager, list.clone());
+    for rebalance in [true, false] {
+      session.world.rules.trade_rebalance = rebalance;
+      assert!(session.open_trade(villager), "a villager takes the use");
+      let menu = session.player.menu.as_ref().expect("the screen opens");
+      let visit = menu.trade_visit().expect("a trading menu");
+      assert_eq!(visit.terms.switches.rebalance, rebalance);
+      assert_eq!(visit.list, list, "the flip changed no offer");
+      session.close_menu();
+      assert!(session.player.menu.is_none());
+    }
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r575_the_prices_go_by_what_the_villager_thinks_of_the_player() {
+    // Villager document 9.1 and 10.3: two trades raise the business by 4,
+    // and one blow brings an anger of 25. Both count from the next opening
+    // of the screen on.
+    let dir = scratch("r575_prices");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let (villager, list) = villager_and_trades(&mut session);
+    employ(&mut session, villager, list.clone());
+    let reputation = |session: &mut Session, id: EntityId| {
+      assert!(session.open_trade(id), "a villager takes the use");
+      let menu = session.player.menu.as_ref().expect("the screen opens");
+      let visit = menu.trade_visit().expect("a trading menu");
+      visit.terms.reputation
+    };
+    assert_eq!(reputation(&mut session, villager), 0);
+    session.close_menu();
+    let now = session.world.game_time;
+    assert!(session.entities.end_trade(villager, list, 4, now));
+    assert_eq!(reputation(&mut session, villager), 4);
+    session.close_menu();
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut ctx = mob_context(
+      &mut session.world,
+      &mut session.player,
+      &ticking,
+      &ticking,
+      &mut session.rng,
+    );
+    let blow = haiku_content::DamageSource::new(
+      haiku_content::DamageType::PlayerAttack,
+    )
+    .by(EntityId::PLAYER, true);
+    let hurt = session.entities.hurt(villager, &blow, 1.0, &mut ctx);
+    assert!(hurt.is_some(), "the blow lands");
+    // It panics now and opens no screen (13.1; R576). A villager that has
+    // just been loaded is calm, and remembers the blow.
+    assert!(session.open_trade(villager), "a villager takes the use");
+    assert!(session.player.menu.is_none(), "it runs");
+    let blob = session.entities.take_chunk(ticking[0]);
+    let mut read = haiku_content::DecodeContext::new(Content::get());
+    let loaded = session.entities.load_chunk(&blob, &mut read);
+    loaded.expect("the blob decodes");
+    let back = session.entities.ids()[0];
+    assert_eq!(reputation(&mut session, back), 4 - 25);
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r575_the_hero_of_the_village_pays_less() {
+    // Villager document 10.3: H goes by the level of the effect.
+    let dir = scratch("r575_hero");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let (villager, list) = villager_and_trades(&mut session);
+    employ(&mut session, villager, list);
+    for level in [0_u8, 1, 5] {
+      if let Some(amplifier) = level.checked_sub(1) {
+        let effect = StatusEffect::HeroOfTheVillage;
+        let hero = EffectInstance::timed(effect, amplifier, 9_000);
+        session.player.effects.add(hero);
+      }
+      assert!(session.open_trade(villager), "a villager takes the use");
+      let menu = session.player.menu.as_ref().expect("the screen opens");
+      let visit = menu.trade_visit().expect("a trading menu");
+      assert_eq!(visit.terms.hero_level, level);
+      session.close_menu();
+    }
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r574_a_villager_without_a_job_opens_no_screen() {
+    // Villager document 10.1: unemployed villagers do not trade. A lectern
+    // next to it gives no job at a distance: it has to walk there.
+    let dir = scratch("r574_jobless");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let (villager, list) = villager_and_trades(&mut session);
+    put_block(&mut session, BlockPos::new(9, 64, 8), BlockKind::Lectern);
+    assert!(session.open_trade(villager), "it takes the use all the same");
+    assert!(session.player.menu.is_none());
+    assert!(!session.entities.set_trades(villager, list.clone()));
+    employ(&mut session, villager, list);
+    assert!(session.open_trade(villager));
+    assert!(session.player.menu.is_some());
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r574_the_mark_of_a_sleeper_that_is_gone_does_not_bar_the_bed() {
+    // A villager that a command removed in its sleep leaves its bed marked
+    // as occupied. The use of the bed by the player clears that.
+    let mut session = r503_session_before_a_wall("r574_bed");
+    let c = Content::get();
+    // A bed faces north by default: its head is north of its foot.
+    let (foot, bed) = (BlockPos::new(1, 64, 3), BlockPos::new(1, 64, 2));
+    let kind = BlockKind::Bed(haiku_content::DyeColor::Red);
+    let half = c.blocks.default_state(kind);
+    let head = c.blocks.with_value(half, PropertyKey::BedPart, 1);
+    let taken = c.blocks.with_value(head, PropertyKey::Occupied, 1);
+    for (cell, state) in [(foot, half), (bed, taken)] {
+      session
+        .world
+        .set_block(cell, state, SetBlockFlags::RAW)
+        .expect("the bed lies in a loaded chunk");
+    }
+    session.world.clock.set(18_000);
+    session.sleep_in(bed);
+    let sleep = session.player.sleep;
+    assert_eq!(sleep, SleepState::Asleep { bed, ticks: 0 });
   }
 
   #[test]
@@ -4139,6 +4561,37 @@ mod tests {
   }
 
   #[test]
+  fn r549_a_refused_item_makes_no_entry_on_the_stand() {
+    let dir = scratch("hopper_stand_refused");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let c = Content::get();
+    let hop = BlockPos::new(4, 64, 4);
+    let stand = BlockPos::new(4, 64, 3);
+    put_hopper(&mut session, hop, 1);
+    put_block(&mut session, stand, BlockKind::BrewingStand);
+    // A stick is no bottle and no fuel: the stand beside takes none.
+    hopper_holding(&mut session, hop, ItemStack::of(ItemKind::Stick, 1, c));
+    run_hopper_ticks(&mut session, 20);
+    assert!(
+      session.block_entities.get(stand).is_none(),
+      "a refused item makes no entry"
+    );
+    assert_eq!(store_total(&session, hop), 1, "the stick stays");
+    assert_eq!(cooldown_of(&session, hop), 0, "no transfer, no wait");
+    // An item the stand takes makes the entry.
+    let powder = ItemStack::of(ItemKind::BlazePowder, 1, c);
+    hopper_holding(&mut session, hop, powder);
+    run_hopper_ticks(&mut session, 1);
+    let Some(BlockEntity::BrewingStand(entry)) =
+      session.block_entities.get(stand)
+    else {
+      panic!("an item that is taken makes the entry");
+    };
+    assert_eq!(entry.fuel.as_ref().map(|s| s.count), Some(1));
+  }
+
+  #[test]
   fn r308_a_dropper_drops_its_item_into_the_hopper_in_front() {
     let dir = scratch("dropper_hopper");
     let mut session = empty_session(&dir);
@@ -4441,6 +4894,166 @@ mod tests {
     assert_eq!(session.sound_count, 1, "healing is silent");
   }
 
+  /// Swings once, and returns whether the swing struck the creature `id`.
+  fn r572_strikes(session: &mut Session, id: EntityId) -> bool {
+    let swing = PlayerInput {
+      attack: true,
+      ..PlayerInput::default()
+    };
+    let events = session.tick_player(&swing, &[]);
+    events.iter().any(|event| {
+      matches!(
+        event,
+        PlayerEvent::Attacked { target, .. } if *target == id
+      )
+    })
+  }
+
+  #[test]
+  fn r572_a_swing_stops_at_the_block_before_a_creature() {
+    // The skeleton stands 1.7 blocks from the eye, within the reach of 3.
+    // A zombie may be a baby, which the level look would pass over.
+    let mut session = r503_session_before_a_wall("r572_swing");
+    let skeleton = session
+      .entities
+      .summon(
+        MobKind::Skeleton,
+        Vec3::new(0.5, 64.0, 2.5),
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    let strikes = |s: &mut Session| r572_strikes(s, skeleton);
+    assert!(strikes(&mut session), "one in the open is struck");
+    // A block at the height of the eye, between the two.
+    let wall = BlockPos::new(0, 65, 1);
+    put_block(&mut session, wall, BlockKind::Rock(RockKind::Stone));
+    assert!(!strikes(&mut session), "it is struck through the wall");
+    // A sleeper strikes nothing, whatever lies under his crosshair.
+    put_block(&mut session, wall, BlockKind::Air);
+    session.player.sleep = SleepState::Asleep {
+      bed: BlockPos::new(0, 64, 0),
+      ticks: 0,
+    };
+    assert!(!strikes(&mut session), "a sleeper strikes");
+  }
+
+  #[test]
+  fn r572_a_creative_swing_stops_at_a_pane_beyond_the_block_reach() {
+    // [L4535]: blocks are in reach to 4.5, creatures in Creative to 5.0.
+    // The skeleton's box starts 4.9 from the eye, and the post of the
+    // pane between the two at 4.625.
+    let mut session = r503_session_before_a_wall("r572_creative");
+    put_block(&mut session, BlockPos::new(0, 65, 3), BlockKind::Air);
+    session.player.set_game_mode(GameMode::Creative);
+    session.player.body.pos = Vec3::new(0.5, 64.0, 0.75);
+    let skeleton = session
+      .entities
+      .summon(
+        MobKind::Skeleton,
+        Vec3::new(0.5, 64.0, 5.95),
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    assert!(r572_strikes(&mut session, skeleton), "it is in reach");
+    let pane = BlockPos::new(0, 65, 5);
+    put_block(&mut session, pane, BlockKind::GlassPane);
+    assert!(!r572_strikes(&mut session, skeleton), "struck through it");
+  }
+
+  #[test]
+  fn r572_a_spectator_uses_nothing_on_a_creature() {
+    // [L4177]: he "cannot interact with blocks or items". Before R572 the
+    // cow took his wheat.
+    let mut session = r503_session_before_a_wall("r572_spectator");
+    session
+      .entities
+      .summon(
+        MobKind::Cow,
+        Vec3::new(0.5, 64.0, 2.0),
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    let wheat = ItemStack::of(ItemKind::Wheat, 2, Content::get());
+    *session.player.inventory.hand_mut(Hand::Main) = Some(wheat);
+    // The look meets the cow, which is lower than the eye.
+    session.player.body.pitch = 40.0;
+    let press = PlayerInput {
+      use_item: true,
+      use_held: true,
+      pitch: 40.0,
+      ..PlayerInput::default()
+    };
+    for (mode, left) in [(GameMode::Spectator, 2), (GameMode::Survival, 1)] {
+      session.player.set_game_mode(mode);
+      session.tick_player(&press, &[]);
+      assert_eq!(r503_count(&session, Hand::Main), left, "{mode:?}");
+    }
+  }
+
+  #[test]
+  fn r572_a_teleport_gets_the_sleeper_up_and_frees_his_bed() {
+    // The bed's chunk unloads after a far teleport, so the bed is freed
+    // before it. Before R572 the next night skip panicked on it.
+    let mut session = r503_session_before_a_wall("r572_teleport");
+    let c = Content::get();
+    // A bed faces north by default: its head is north of its foot.
+    let (foot, bed) = (BlockPos::new(1, 64, 3), BlockPos::new(1, 64, 2));
+    let kind = BlockKind::Bed(haiku_content::DyeColor::Red);
+    let half = c.blocks.default_state(kind);
+    let head = c.blocks.with_value(half, PropertyKey::BedPart, 1);
+    let taken = c.blocks.with_value(head, PropertyKey::Occupied, 1);
+    for (cell, state) in [(foot, half), (bed, taken)] {
+      session
+        .world
+        .set_block(cell, state, SetBlockFlags::RAW)
+        .expect("the bed lies in a loaded chunk");
+    }
+    session.player.sleep = SleepState::Asleep { bed, ticks: 50 };
+    session.level.commands_allowed = true;
+    Command::parse("tp 3000 64 0", c)
+      .expect("the line is a command")
+      .execute(&mut session)
+      .expect("the player is teleported");
+    let state = session.world.block(bed).expect("the bed is loaded");
+    assert_eq!(c.blocks.value(state, PropertyKey::Occupied), Some(0));
+    let up = SleepState::Waking { ticks: 0 };
+    assert_eq!(session.player.sleep, up, "he does not sleep on");
+  }
+
+  #[test]
+  fn r560_a_worn_piece_that_breaks_is_heard_once() {
+    use haiku_content::{
+      ArmorMaterial, ArmorPiece, DamageSource, DamageType,
+    };
+    let c = Content::get();
+    let mut session = r503_session_before_a_wall("r560_break");
+    r523_settle(&mut session);
+    let kind = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Leather);
+    let mut helmet = ItemStack::of(kind, 1, c);
+    helmet.damage = 54;
+    *session.player.inventory.worn_mut(ArmorPiece::Helmet) = Some(helmet);
+    assert_eq!(session.sound_count, 0, "no sound before the hit");
+    // A cactus hit of 1 point: no push, and armour applies.
+    let src = DamageSource::new(DamageType::Cactus);
+    let mut rng = Rng::new(0);
+    session.player.hurt(&src, 1.0, &mut session.world, &mut rng);
+    // The hurt is not what this test listens for.
+    session.heard_health = session.player.health;
+    let idle = PlayerInput::default();
+    session.tick(&idle).expect("the tick runs");
+    let head = session.player.inventory.worn_mut(ArmorPiece::Helmet);
+    assert!(head.is_none(), "the helmet broke");
+    assert_eq!(session.sound_count, 1, "the break");
+    session.tick(&idle).expect("the tick runs");
+    assert_eq!(session.sound_count, 1, "it is heard once");
+  }
+
   #[test]
   fn r503_main_hand_food_is_eaten_before_an_off_hand_block_is_placed() {
     // The owner tried to eat cooked beef with a block at hand and saw no
@@ -4506,6 +5119,70 @@ mod tests {
     let level = session.player.food.level;
     assert!(level > 10, "the new press began no meal: {level}");
     assert_eq!(r503_count(&session, Hand::Off), 1, "one beef is eaten");
+  }
+
+  /// Whether the cell that the second placing of a hold before the wall
+  /// of `r503_session_before_a_wall` fills holds stone (R562). The third
+  /// cell holds the player.
+  fn r562_second_cell_is_stone(session: &Session) -> bool {
+    let state = session
+      .world
+      .block(BlockPos::new(0, 65, 1))
+      .expect("the cell lies in a loaded chunk");
+    let stone = BlockKind::Rock(RockKind::Stone);
+    Content::get().blocks.kind_of(state) == stone
+  }
+
+  /// The inputs of a press of the use button and of a tick that keeps it
+  /// held, with the repeat `every` (R562).
+  fn r562_press_and_hold(every: u32) -> (PlayerInput, PlayerInput) {
+    let hold = PlayerInput {
+      use_held: true,
+      use_repeat: Some(every),
+      ..PlayerInput::default()
+    };
+    let press = PlayerInput {
+      use_item: true,
+      ..hold
+    };
+    (press, hold)
+  }
+
+  #[test]
+  fn r562_a_held_mouse_button_places_the_next_block_four_ticks_on() {
+    // The owner's issue right_click: 5 blocks a second on a mouse button.
+    let c = Content::get();
+    let mut session = r503_session_before_a_wall("r562_mouse");
+    let stone = BlockKind::Rock(RockKind::Stone);
+    *session.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(ItemKind::Block(stone), 5, c));
+    let (press, hold) = r562_press_and_hold(4);
+    session.tick(&press).expect("the tick runs");
+    assert_eq!(r503_count(&session, Hand::Main), 4, "the press places");
+    assert!(r503_wall_cell_is_stone(&session), "no stone was placed");
+    for _ in 0..3 {
+      session.tick(&hold).expect("the tick runs");
+    }
+    assert_eq!(r503_count(&session, Hand::Main), 4, "placed too soon");
+    session.tick(&hold).expect("the tick runs");
+    assert_eq!(r503_count(&session, Hand::Main), 3, "the fourth tick");
+    assert!(r562_second_cell_is_stone(&session), "the next cell is air");
+  }
+
+  #[test]
+  fn r562_a_held_key_places_a_block_on_the_next_tick() {
+    // The owner's issue right_click: 20 blocks a second on a keyboard key.
+    let c = Content::get();
+    let mut session = r503_session_before_a_wall("r562_key");
+    let stone = BlockKind::Rock(RockKind::Stone);
+    *session.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(ItemKind::Block(stone), 5, c));
+    let (press, hold) = r562_press_and_hold(1);
+    session.tick(&press).expect("the tick runs");
+    assert_eq!(r503_count(&session, Hand::Main), 4, "the press places");
+    session.tick(&hold).expect("the tick runs");
+    assert_eq!(r503_count(&session, Hand::Main), 3, "the next tick");
+    assert!(r562_second_cell_is_stone(&session), "the next cell is air");
   }
 
   #[test]
@@ -4697,6 +5374,7 @@ mod tests {
     assert_eq!(interval.count(Phase::ItemTicks), 1);
     assert_eq!(interval.count(Phase::EntitySweep), 1);
     assert_eq!(interval.count(Phase::Breeding), 1);
+    assert_eq!(interval.count(Phase::VillagerRoutes), 1);
   }
 
   #[test]
@@ -5251,6 +5929,193 @@ mod tests {
     // times, so their sum cannot be longer on a clock that never runs
     // backwards.
     assert!(inside <= span.total(Phase::ChunkLoad));
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r564_a_rider_on_land_drops_his_things_at_the_bottom_of_the_boat() {
+    // boat-2. A boat on a stone floor whose top is at y 61: the seat of
+    // its rider lies in the stone.
+    let dir = scratch("r564_rider_drops");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let c = Content::get();
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    for x in -3..=3 {
+      for z in -3..=3 {
+        session
+          .world
+          .set_block(BlockPos::new(x, 60, z), stone, SetBlockFlags::DEFAULT)
+          .expect("the floor is written");
+      }
+    }
+    let bottom = Vec3::new(0.5, 61.0, 0.5);
+    let wood = haiku_content::WoodType::Oak;
+    let boat = session.entities.set_boat(wood, bottom, 0.0);
+    assert!(session.entities.board(boat, &mut session.player));
+    let seat = session.player.body.pos;
+    assert!(seat.y < 60.7, "the seat is in the ground: {seat:?}");
+    // What a block use spills with a full inventory falls from the bottom
+    // of the boat, and so does what a death leaves.
+    let spill = PlayerEvent::ItemsSpilled {
+      pos: seat,
+      stacks: vec![ItemStack::of(ItemKind::WaterBucket, 1, c)],
+    };
+    session.route_player_event(spill, &[]);
+    let sticks = ItemStack::of(ItemKind::Stick, 3, c);
+    session.player_died(String::new(), vec![sticks], 0);
+    let dropped = item_ids(&session);
+    assert_eq!(dropped.len(), 2);
+    for id in dropped {
+      let item = session.entities.get(id).expect("the item");
+      let at = item.body.pos;
+      assert!((at - bottom).length() < 1e-9, "dropped at {at:?}");
+    }
+    // The command that removes every entity lifts him out first.
+    session.level.commands_allowed = true;
+    Command::Kill(crate::kill_target::KillTarget::Entities)
+      .execute(&mut session)
+      .expect("the entities go");
+    assert!(session.entities.is_empty());
+    assert_eq!(session.player.vehicle, None);
+    let feet = session.player.body.pos;
+    assert!(feet.y >= 61.0, "he is left in the ground: {feet:?}");
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r548_thrown_potions_and_tipped_arrows_keep_their_potion() {
+    let dir = scratch("r548_potions");
+    let mut session = empty_session(&dir);
+    let c = Content::get();
+    let poison = PotionType::new(PotionBase::Poison, PotionTier::Normal);
+    let item =
+      |kind: ItemKind| ItemStack::of(kind, 1, c).with_potion(poison, c);
+    let bottle = item(ItemKind::LingeringPotion);
+    let tip = item(ItemKind::TippedArrow);
+    let pos = Vec3::new(0.5, 70.0, 0.5);
+    let throw = PlayerEvent::PotionThrown {
+      kind: haiku_content::ThrownKind::LingeringPotion,
+      stack: bottle.clone(),
+      pos,
+      velocity: Vec3::ZERO,
+    };
+    session.route_player_event(throw, &[]);
+    assert_eq!(session.sound_count, 0, "a throw is silent");
+    let shot = haiku_player::BowShot {
+      pos,
+      velocity: Vec3::new(0.0, 0.0, 3.0),
+      critical: false,
+      power: 0,
+      punch: 0,
+      flame: false,
+      pickup: true,
+    };
+    let loosed = PlayerEvent::TippedArrowShot {
+      shot,
+      arrow: tip.clone(),
+    };
+    session.route_player_event(loosed, &[]);
+    assert_eq!(session.sound_count, 1, "the bow sounds");
+    let mut carried = Vec::new();
+    for id in session.entities.ids() {
+      match &session.entities.get(id).expect("a live entity").kind {
+        EntityKind::Thrown(thrown) => carried.push(thrown.potion.clone()),
+        EntityKind::Arrow(arrow) => carried.push(arrow.tip.clone()),
+        other => panic!("no such entity was added: {other:?}"),
+      }
+    }
+    assert_eq!(carried, vec![Some(bottle), Some(tip)]);
+    // The breaking bottle sounds and is no explosion.
+    let broke = vec![EntityEvent::PotionBroke(pos)];
+    assert!(session.route_entity_events(broke).is_empty());
+    assert_eq!(session.sound_count, 2, "the bottle breaks");
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r576_a_ringing_bell_is_heard() {
+    // L2173, and villager document 13.2.
+    let dir = scratch("bell_sound");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let (villager, list) = villager_and_trades(&mut session);
+    employ(&mut session, villager, list);
+    let pos = BlockPos::new(2, 64, 2);
+    session.route_world_event(WorldEvent::BellRung { pos }, &[]);
+    assert_eq!(session.sound_count, 1, "the bell sounds");
+    assert!(session.open_trade(villager), "a villager takes the use");
+    assert!(session.player.menu.is_none(), "it hides and does not trade");
+    drop(session);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r576_the_screen_closes_when_its_villager_turns_or_is_far() {
+    // Villager document 13.1 and 13.4.
+    let c = Content::get();
+    let dir = scratch("r576_turned");
+    let mut session = empty_session(&dir);
+    decorated_nine(&mut session, ChunkPos::new(0, 0));
+    let (villager, list) = villager_and_trades(&mut session);
+    employ(&mut session, villager, list.clone());
+    session.player.body.pos = Vec3::new(8.5, 64.0, 5.5);
+    assert!(session.open_trade(villager), "a villager takes the use");
+    session.watch_trade();
+    let menu = session.player.menu.as_ref().expect("3 blocks are near");
+    let terms = menu.trade_visit().expect("a trading menu").terms;
+    session.player.body.pos = Vec3::new(8.5, 64.0, -0.5);
+    session.watch_trade();
+    assert!(session.player.menu.is_none(), "9 blocks are not");
+    // He buys something, and then a zombie kills the villager.
+    let mut sold = list;
+    let mut inventory = haiku_items::PlayerInventory::new();
+    for stack in sold.offers()[0].payment(&terms, c) {
+      assert!(inventory.insert(stack, c).is_none(), "the payment fits");
+    }
+    sold
+      .trade(0, &terms, &mut inventory, c, &mut Rng::new(1))
+      .expect("the price is held");
+    session.player.body.pos = Vec3::new(8.5, 64.0, 5.5);
+    session.player.menu = Some(Menu::trading(villager, sold.clone(), terms));
+    let zombie = session
+      .entities
+      .summon(
+        MobKind::Zombie,
+        Vec3::new(10.5, 64.0, 8.5),
+        SpawnReason::Command,
+        &session.world,
+        &mut session.rng,
+      )
+      .expect("the spot is free");
+    session.world.difficulty = Difficulty::Hard;
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut ctx = mob_context(
+      &mut session.world,
+      &mut session.player,
+      &ticking,
+      &ticking,
+      &mut session.rng,
+    );
+    let bite = haiku_content::DamageSource::new(
+      haiku_content::DamageType::MobAttack,
+    )
+    .by(zombie, false);
+    let outcome = session.entities.hurt(villager, &bite, 100.0, &mut ctx);
+    assert!(outcome.is_some_and(|outcome| outcome.killed));
+    session.watch_trade();
+    assert!(session.player.menu.is_none(), "nobody trades there now");
+    match session.entities.get(villager).map(|entity| &entity.kind) {
+      Some(EntityKind::Mob(mob)) => {
+        assert_eq!(mob.kind, MobKind::ZombieVillager);
+        let kept = mob.villager().and_then(|state| state.trades());
+        assert_eq!(kept, Some(&sold), "the sale counts after a cure");
+      }
+      _ => panic!("the villager is in the store"),
+    }
     drop(session);
     std::fs::remove_dir_all(&dir).expect("scratch dir removed");
   }

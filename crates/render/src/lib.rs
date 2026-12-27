@@ -122,6 +122,25 @@ mod textured_triangle;
 mod ui_sprite;
 mod vertex;
 mod wing_model;
+mod baby_model;
+mod coat_model;
+mod look_pictures;
+mod mob_look;
+mod end_portal_face;
+mod sky_art;
+mod sky_bodies;
+mod gui_skin;
+mod nine_slice;
+mod pack_font;
+mod pack_glyph;
+mod window_art;
+mod armour_looks;
+mod dye_look;
+mod item_layer;
+mod look_tiles;
+mod trim_look;
+mod worn_piece;
+mod stranded_sign;
 
 pub use adapter_report::AdapterReport;
 pub use camera::Camera;
@@ -149,6 +168,9 @@ pub use texture_atlas::TextureAtlas;
 pub use texture_pack::{ArmourTextures, TexturePack};
 pub use texture_pack_error::TexturePackError;
 pub use ui_sprite::UiSprite;
+pub use mob_look::MobLook;
+pub use sky_art::SkyArt;
+pub use armour_looks::ArmourLooks;
 
 // --------------------------------------------------------------------------
 // Constants

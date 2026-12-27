@@ -1,10 +1,11 @@
-//! Trade: one offer of a villager's trade pool (Spec 7.11.2, 7.11.5).
+//! Trade: one entry of a villager's trade pool (villager document, 11 and
+//! 12).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::{ItemKind, PriceMultiplier};
+use crate::{ItemKind, PriceMultiplier, TradeGoods, VillagerType};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -14,26 +15,30 @@ use crate::{ItemKind, PriceMultiplier};
 // Types
 // --------------------------------------------------------------------------
 
-/// One offer of a profession's trade pool (L3127, L3148).
+/// One entry of the pool of a profession at one career level (villager
+/// document, sections 3, 11 and 12; R431, R573).
 ///
-/// The player pays `pay` and gets `gives`. Each entry is an item and a
-/// count. A row with two payment items (such as "6 Raw Cod plus 1
-/// Emerald", L3186) lists both. A listed alternative, such as Granite or
-/// Diorite (L3217), is a row of its own, because the spec counts the
-/// alternatives as separate entries of a pool ("Pick 2 of 33", L3218).
+/// An entry is not an offer yet: drawing it rolls its random part. A row
+/// of the document that says "per colour" is one entry for each colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Trade {
-  /// The payment items with their counts (P). The first is the one
-  /// whose price the demand moves (L3135).
-  pub pay: &'static [(ItemKind, u8)],
-  /// The item the player gets, with its count (G).
-  pub gives: (ItemKind, u8),
-  /// Uses before the trade locks until a restock (U, default 4, L3129).
+  /// The first wanted item and its base price, the only part whose price
+  /// moves (10.3). For goods that roll the whole price the count is 0
+  /// (`TradeGoods::rolls_price`); for gear with an E it is the part before
+  /// the E.
+  pub wants: (ItemKind, u8),
+  /// The second wanted item and its count, which never changes (10.3).
+  pub also: Option<(ItemKind, u8)>,
+  /// What the villager gives.
+  pub gives: TradeGoods,
+  /// Uses before the offer locks until a restock.
   pub max_uses: u8,
-  /// Trade experience given to the villager (X, default 1, L3129).
+  /// Villager experience of one trade (6.3).
   pub xp: u8,
-  /// The multiplier of the demand part of the price (M, L3135).
+  /// The multiplier of demand and reputation (section 3).
   pub multiplier: PriceMultiplier,
+  /// The biome types of the villagers that have the entry in their pool.
+  pub homes: &'static [VillagerType],
 }
 
 // --------------------------------------------------------------------------
@@ -41,22 +46,17 @@ pub struct Trade {
 // --------------------------------------------------------------------------
 
 impl Trade {
-  /// A trade of `pay` for `gives`, with `max_uses` uses, `xp` trade
-  /// experience, and the price multiplier `multiplier`.
-  pub const fn new(
-    pay: &'static [(ItemKind, u8)],
-    gives: (ItemKind, u8),
-    max_uses: u8,
-    xp: u8,
-    multiplier: PriceMultiplier,
-  ) -> Trade {
+  /// The same entry with a second wanted item.
+  pub(crate) const fn and(self, item: ItemKind, count: u8) -> Trade {
     Trade {
-      pay,
-      gives,
-      max_uses,
-      xp,
-      multiplier,
+      also: Some((item, count)),
+      ..self
     }
+  }
+
+  /// The same entry for villagers of the types `homes` only.
+  pub(crate) const fn only(self, homes: &'static [VillagerType]) -> Trade {
+    Trade { homes, ..self }
   }
 }
 
@@ -67,18 +67,25 @@ impl Trade {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::Profession;
+  use crate::{Profession, TradeSwitches};
 
   #[test]
   fn r431_a_trade_keeps_its_fields() {
-    // [L3151] Coal 15 for 1 Emerald (U16, X2, M0.05). A purchase: the
-    // player pays 15 Coal and gets 1 Emerald, as the Butcher "buys Coal
-    // 15 for 1 emerald" (8.7.2 and [L3159]) reads.
-    let trade = Profession::Armorer.trades(1)[0];
-    assert_eq!(trade.pay, &[(ItemKind::Coal, 15)]);
-    assert_eq!(trade.gives, (ItemKind::Emerald, 1));
-    assert_eq!(trade.max_uses, 16);
-    assert_eq!(trade.xp, 2);
-    assert_eq!(trade.multiplier, PriceMultiplier::Ordinary);
+    // Villager document 11.1 and 12.2: 15 Coal for 1 Emerald, 16 uses, 2
+    // experience, multiplier 0.05, the same with the rebalance on or off.
+    for rebalance in [false, true] {
+      let switches = TradeSwitches {
+        rebalance,
+        reduced_master_books: false,
+      };
+      let trade = Profession::Armorer.trades(1, switches)[0];
+      assert_eq!(trade.wants, (ItemKind::Coal, 15));
+      assert_eq!(trade.also, None);
+      assert_eq!(trade.gives, TradeGoods::Plain(ItemKind::Emerald, 1));
+      assert_eq!(trade.max_uses, 16);
+      assert_eq!(trade.xp, 2);
+      assert_eq!(trade.multiplier, PriceMultiplier::Ordinary);
+      assert_eq!(trade.homes, &VillagerType::ALL);
+    }
   }
 }

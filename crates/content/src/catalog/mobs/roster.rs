@@ -1,8 +1,9 @@
-//! Spec 8.3, 8.6 (L3468-L3588)(L3666-L3700): expected rows 17 (the eight
+//! Spec 8.3, 8.6 (L3468-L3588)(L3666-L3700): expected rows 21 (the seven
 //! MUST creatures, the villager of R430, the wolf, cat, and horse of
 //! R433, the rabbit of R440, the fox of R441, the armadillo of R442, the
 //! llama of R444, and the camel of R445), and the wither skeleton of the
-//! four-creatures spec (section 8), and the vex of R540.
+//! four-creatures spec (section 8), the vex of R540, and the iron golem,
+//! the zombie villager and the witch of R576.
 //!
 //! One `MobDef` per `MobKind`; sizes are our own (R11).
 //!
@@ -531,11 +532,13 @@ pub(crate) const ROSTER: &[MobDef] = &[
     // [L1161][L3301] Placed by village structures and spawn eggs, and no
     // biome list names it, so natural spawning never places one.
     spawn_rule: SpawnRule::Structure,
-    // APPROX: the spec gives no reward for a villager (L3734 names only
-    // animals), so the animal range of 1 to 3 is used.
-    xp: XpReward::Between(1, 3),
-    // [L3582] A villager breeds by food threshold (Spec 8.7), which
-    // is a gap: no threshold is built, so no food is listed.
+    // APPROX: no document gives a reward for a villager (L3734 names only
+    // animals), so it gives none, as it drops nothing of its own (villager
+    // document, 4.2; R574).
+    xp: XpReward::None,
+    // [L3582] A villager breeds by the food points of its own pack, and
+    // nobody feeds it by hand (villager document, 8.3 and 8.4), so no food
+    // is listed here. The foods are in `mobs/villager_food.rs` (R575).
     breed_foods: &[],
     tame: None,
     // [L3730] No standard loot table drops.
@@ -630,8 +633,8 @@ pub(crate) const ROSTER: &[MobDef] = &[
     width: 0.6,
     height: 0.7,
     eye_height: 0.6,
-    // [L4583] Not immune to fall damage.
-    fall_immune: false,
+    // [L4583][L1939] Immune to fall damage (R572).
+    fall_immune: true,
     // [L4904] Not undead.
     undead: false,
     // [L4841] Not in the Bane of Arthropods list.
@@ -851,9 +854,11 @@ pub(crate) const ROSTER: &[MobDef] = &[
     spawn_rule: SpawnRule::FoxFloor,
     // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
     xp: XpReward::Between(1, 3),
-    // [L3627] Sweet Berries (R441). APPROX: Glow Berries is a gap, since
-    // no Glow Berries item is built.
-    breed_foods: &[ItemKind::Food(FoodKind::SweetBerries)],
+    // [L3627] Sweet Berries (R441) and Glow Berries (R572).
+    breed_foods: &[
+      ItemKind::Food(FoodKind::SweetBerries),
+      ItemKind::Food(FoodKind::GlowBerries),
+    ],
     tame: None,
     // [L3730] No standard loot table drops (Spec 8.6.2).
     loot: &[],
@@ -1056,6 +1061,258 @@ pub(crate) const ROSTER: &[MobDef] = &[
     // [L3730] No standard loot table drops.
     loot: &[],
   },
+  // [L3509] Iron Golem: health 100, speed 0.25, attack 15, follow 16
+  // (R576). Knockback does not move it (`Mob::knockback_resistance`), and
+  // an iron ingot heals it by 25 (`EntityStore::use_on`).
+  MobDef {
+    kind: MobKind::IronGolem,
+    name: "iron_golem",
+    display_name: "Iron Golem",
+    // APPROX: L3307 lists golems as Miscellaneous, a category that this
+    // game does not have. The creature category is as friendly and as
+    // persistent, and `EntityStore::count` leaves golems out of its cap.
+    category: SpawnCategory::Creature,
+    max_health: 100.0,
+    movement_speed: 0.25,
+    attack: MobAttack::Melee { damage: 15.0 },
+    follow_range: 16.0,
+    // APPROX: the spec gives no armor for it, so 0.
+    armor: 0.0,
+    // APPROX: our own size, as high as its model and as wide as its body
+    // and a part of its arms (R11).
+    width: 1.4,
+    height: 2.7,
+    eye_height: 2.4,
+    // [L1939][L4583] Immune to fall damage.
+    fall_immune: true,
+    // [L4904] Not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Does not burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] Not on the Peaceful exclusion list.
+    allowed_in_peaceful: true,
+    // Villagers call it (villager document, 13.3), and no biome list names
+    // it, so natural spawning never places one.
+    spawn_rule: SpawnRule::Structure,
+    // APPROX: L3734 names monsters and animals, and a golem is neither, so
+    // it gives no reward.
+    xp: XpReward::None,
+    // [L3613] Not in the breeding list.
+    breed_foods: &[],
+    tame: None,
+    // [L3710] Poppy 0 to 2, Iron Ingot 3 to 5.
+    loot: &[
+      LootEntry {
+        item: LootItem::Item(ItemKind::Block(BlockKind::Flower(
+          SmallFlower::Poppy,
+        ))),
+        min: 0,
+        max: 2,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::IronIngot),
+        min: 3,
+        max: 5,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+    ],
+  },
+  // [L3530] Zombie Villager: health 20, speed 0.23, melee 3, follow 35,
+  // armor 2, as the zombie (R576).
+  MobDef {
+    kind: MobKind::ZombieVillager,
+    name: "zombie_villager",
+    display_name: "Zombie Villager",
+    // [L3300] Hostile monster.
+    category: SpawnCategory::Monster,
+    max_health: 20.0,
+    movement_speed: 0.23,
+    attack: MobAttack::Melee { damage: 3.0 },
+    follow_range: 35.0,
+    // [L3530] Natural armor 2.
+    armor: 2.0,
+    // APPROX: the size and the eye height of the zombie (R11).
+    width: 0.6,
+    height: 1.95,
+    eye_height: 1.75,
+    // [L4583] Not immune to fall damage.
+    fall_immune: false,
+    // [L4904] Undead, as a variant of the zombie.
+    undead: true,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Burns in daylight.
+    burns_in_daylight: true,
+    // [L3317] Not allowed in Peaceful.
+    allowed_in_peaceful: false,
+    // [L3337][L3345] Standard hostile, monster light rule. GAP: no biome
+    // list names it yet, though L3376 does with weight 5, so it does not
+    // appear by itself.
+    spawn_rule: SpawnRule::MonsterLight,
+    // [L3734] Monster default 5.
+    xp: XpReward::Fixed(5),
+    // [L3613] Hostile monsters are not in the breeding list.
+    breed_foods: &[],
+    tame: None,
+    // [L3679] Rotten Flesh 0 to 2; rare iron, carrot or potato, with the
+    // chances of the zombie's row (APPROX: L3679 says only "rare").
+    loot: &[
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::RottenFlesh)),
+        min: 0,
+        max: 2,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::IronIngot),
+        min: 1,
+        max: 1,
+        chance: 0.0083,
+        player_kill_only: true,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::Carrot)),
+        min: 1,
+        max: 1,
+        chance: 0.0083,
+        player_kill_only: true,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::Potato)),
+        min: 1,
+        max: 1,
+        chance: 0.0083,
+        player_kill_only: true,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+    ],
+  },
+  // [L3541] Witch: health 26, speed 0.25, follow 16 (R576).
+  MobDef {
+    kind: MobKind::Witch,
+    name: "witch",
+    display_name: "Witch",
+    // [L3300] Hostile monster.
+    category: SpawnCategory::Monster,
+    max_health: 26.0,
+    movement_speed: 0.25,
+    // GAP: L3541 gives it potions to throw, which are not built. A bottle
+    // of this game belongs to the player (R548), so a witch needs an owner
+    // of its own there first. Until then it strolls and harms nobody.
+    attack: MobAttack::None,
+    follow_range: 16.0,
+    // APPROX: the spec gives no armor for it, so 0.
+    armor: 0.0,
+    // APPROX: the size and the eye height of the villager it was (R11).
+    width: 0.6,
+    height: 1.95,
+    eye_height: 1.62,
+    // [L4583] Not immune to fall damage.
+    fall_immune: false,
+    // [L4904] Not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Does not burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] Not allowed in Peaceful.
+    allowed_in_peaceful: false,
+    // Lightning makes it of a villager (villager document, 13.6). GAP: the
+    // biome lists that name it, and the hut of a swamp (L1369), do not
+    // place it yet.
+    spawn_rule: SpawnRule::Structure,
+    // [L3734] Monster default 5.
+    xp: XpReward::Fixed(5),
+    // [L3613] Hostile monsters are not in the breeding list.
+    breed_foods: &[],
+    tame: None,
+    // [L3700] 1 to 3 rolls of six items, the stick twice as likely, 0 to 2
+    // each, and Redstone 4 to 8. APPROX: an entry has no rolls, so each has
+    // the chance that it has in 2 rolls, the mean: 2 in 7, and 4 in 7 for
+    // the stick.
+    loot: &[
+      LootEntry {
+        item: LootItem::Item(ItemKind::GlowstoneDust),
+        min: 0,
+        max: 2,
+        chance: 2.0 / 7.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Sugar),
+        min: 0,
+        max: 2,
+        chance: 2.0 / 7.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::SpiderEye)),
+        min: 0,
+        max: 2,
+        chance: 2.0 / 7.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::GlassBottle),
+        min: 0,
+        max: 2,
+        chance: 2.0 / 7.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Gunpowder),
+        min: 0,
+        max: 2,
+        chance: 2.0 / 7.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Stick),
+        min: 0,
+        max: 2,
+        chance: 4.0 / 7.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Redstone),
+        min: 4,
+        max: 8,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+    ],
+  },
 ];
 
 // --------------------------------------------------------------------------
@@ -1088,6 +1345,7 @@ mod tests {
     assert_eq!(row.follow_range, 16.0);
     assert_eq!(row.spawn_rule, SpawnRule::Structure);
     assert!(row.loot.is_empty());
+    assert_eq!(row.xp, XpReward::None, "R574");
   }
 
   #[test]
@@ -1366,6 +1624,8 @@ mod tests {
     assert!(row.loot.is_empty(), "no standard loot table drops (L3730)");
   }
 
+  // R572: L3627 names Glow Berries too, and the item is built, so the list
+  // that R441 pinned with Sweet Berries alone holds both.
   #[test]
   fn r441_the_fox_breeds_on_sweet_berries() {
     let row = ROSTER
@@ -1374,7 +1634,10 @@ mod tests {
       .expect("the roster has a fox row");
     assert_eq!(
       row.breed_foods,
-      &[ItemKind::Food(FoodKind::SweetBerries)],
+      &[
+        ItemKind::Food(FoodKind::SweetBerries),
+        ItemKind::Food(FoodKind::GlowBerries),
+      ],
       "L3627"
     );
   }
@@ -1408,6 +1671,71 @@ mod tests {
       &[ItemKind::Food(FoodKind::SpiderEye)],
       "L3631"
     );
+  }
+
+  /// The roster row of `kind`.
+  fn row_of(kind: MobKind) -> &'static MobDef {
+    ROSTER
+      .iter()
+      .find(|d| d.kind == kind)
+      .expect("the roster has a row of every kind")
+  }
+
+  /// What `row` drops, as (item, fewest, most).
+  fn drops(row: &MobDef) -> Vec<(ItemKind, i8, i8)> {
+    row
+      .loot
+      .iter()
+      .map(|entry| match entry.item {
+        LootItem::Item(kind) => (kind, entry.min, entry.max),
+        LootItem::OwnWoolColor => panic!("only a sheep drops its wool"),
+      })
+      .collect()
+  }
+
+  #[test]
+  fn r576_the_iron_golem_row_matches_the_spec() {
+    let row = row_of(MobKind::IronGolem);
+    assert_eq!((row.max_health, row.movement_speed), (100.0, 0.25), "L3509");
+    assert_eq!(row.attack, MobAttack::Melee { damage: 15.0 }, "L3509");
+    assert_eq!(row.follow_range, 16.0, "L3509");
+    assert!(row.category.is_friendly(), "L3307");
+    assert!(row.fall_immune, "L1939");
+    assert!(row.allowed_in_peaceful, "L3317");
+    assert_eq!(row.spawn_rule, SpawnRule::Structure);
+    let poppy = ItemKind::Block(BlockKind::Flower(SmallFlower::Poppy));
+    let want = [(poppy, 0, 2), (ItemKind::IronIngot, 3, 5)];
+    assert_eq!(drops(row), want, "L3710");
+  }
+
+  #[test]
+  fn r576_the_zombie_villager_row_is_that_of_the_zombie() {
+    let row = row_of(MobKind::ZombieVillager);
+    let zombie = row_of(MobKind::Zombie);
+    let as_zombie = MobDef {
+      kind: zombie.kind,
+      name: zombie.name,
+      display_name: zombie.display_name,
+      ..row.clone()
+    };
+    assert_eq!(&as_zombie, zombie, "L3527, L3530, L3679");
+    assert!(row.undead && row.burns_in_daylight, "L208, L4904");
+  }
+
+  #[test]
+  fn r576_the_witch_row_matches_the_spec() {
+    let row = row_of(MobKind::Witch);
+    assert_eq!((row.max_health, row.movement_speed), (26.0, 0.25), "L3541");
+    assert_eq!(row.follow_range, 16.0, "L3541");
+    assert_eq!(row.attack, MobAttack::None, "its potions are a gap");
+    assert_eq!(row.category, SpawnCategory::Monster);
+    assert!(!row.allowed_in_peaceful && !row.undead, "L3317, L4904");
+    let loot = drops(row);
+    assert_eq!(loot.len(), 7, "L3700");
+    assert!(loot.contains(&(ItemKind::Redstone, 4, 8)), "L3700");
+    // Two rolls over seven shares, the stick with two of them.
+    let shares: f32 = row.loot[..6].iter().map(|entry| entry.chance).sum();
+    assert!((shares - 2.0).abs() < 1e-6, "{shares}");
   }
 
   /// The wither skeleton row, from the four-creatures spec 8.1 to 8.5.

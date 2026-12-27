@@ -4,6 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use crate::moon_phase::CYCLE_DAYS;
 use crate::{MoonPhase, TimeMarker};
 use haiku_core::{
   BinReader, BinWriter, Codec, CodecError, Rgb, TICKS_PER_DAY,
@@ -143,6 +144,17 @@ pub struct Clock {
 // --------------------------------------------------------------------------
 
 impl Clock {
+  /// The fastest rate a command may set, in clock ticks per game tick
+  /// (R572). APPROX: the spec gives the rate no bound (L180); this one is
+  /// about 41 days per game tick. A faster saved rate is read as this one.
+  pub const MAX_RATE: f64 = 1_000_000.0;
+
+  /// The largest total a command may move the clock to (R572). APPROX:
+  /// our own bound, half of what a `u64` holds. From here the clock runs
+  /// for more than 10,000 years at `MAX_RATE` before `add` would panic. A
+  /// larger saved total starts again in the first moon cycle (`decode`).
+  pub const MAX_TOTAL: u64 = u64::MAX / 2;
+
   /// A clock at tick 0, rate 1.0, running (Spec 1.4.1, 1.10.5).
   pub fn new() -> Clock {
     Clock {
@@ -188,6 +200,15 @@ impl Clock {
   pub fn set(&mut self, total: u64) {
     self.total_ticks = total;
     self.partial = 0.0;
+  }
+
+  /// The total `ticks` later, or `None` when that would pass
+  /// `MAX_TOTAL` (R572).
+  pub fn total_after(&self, ticks: u64) -> Option<u64> {
+    self
+      .total_ticks
+      .checked_add(ticks)
+      .filter(|&total| total <= Clock::MAX_TOTAL)
   }
 
   /// Moves the clock forward by `ticks`.
@@ -306,6 +327,10 @@ impl Default for Clock {
 }
 
 /// Total ticks `u64`, partial `f64`, rate `f64`, paused `bool`.
+///
+/// Builds before R572 let a command set any total and any rate, and a save
+/// may hold them. `decode` brings both into the range that `advance` can
+/// run from, since such a world would panic within seconds of each load.
 impl Codec for Clock {
   fn encode(&self, w: &mut BinWriter) {
     w.u64(self.total_ticks);
@@ -331,10 +356,17 @@ impl Codec for Clock {
       });
     }
     let paused = r.bool()?;
+    // APPROX: only the count of days is lost. The time of day and the moon
+    // phase stay, and the clock runs on from there after later loads too.
+    let total_ticks = if total_ticks > Clock::MAX_TOTAL {
+      total_ticks % (CYCLE_DAYS * TICKS_PER_DAY)
+    } else {
+      total_ticks
+    };
     Ok(Clock {
       total_ticks,
       partial,
-      rate,
+      rate: rate.min(Clock::MAX_RATE),
       paused,
     })
   }
@@ -571,5 +603,61 @@ mod tests {
     let bytes = w.into_bytes();
     let mut r = BinReader::new(&bytes);
     assert!(Clock::decode(&mut r).is_err());
+  }
+
+  #[test]
+  fn r572_a_total_past_the_largest_is_refused() {
+    let c = at(1);
+    assert_eq!(c.total_after(10), Some(11));
+    let most = Clock::MAX_TOTAL;
+    assert_eq!(c.total_after(most - 1), Some(most), "the last one");
+    assert_eq!(c.total_after(most), None, "one too many");
+    assert_eq!(c.total_after(u64::MAX), None, "the sum overflows");
+  }
+
+  #[test]
+  fn r572_the_fastest_clock_runs_on_from_the_largest_total() {
+    let mut c = at(Clock::MAX_TOTAL);
+    c.rate = Clock::MAX_RATE;
+    for _ in 0..1_000 {
+      c.advance(true);
+    }
+    assert_eq!(c.total_ticks, Clock::MAX_TOTAL + 1_000_000_000);
+  }
+
+  /// `c` after it was saved and loaded again (R572).
+  fn reloaded(c: Clock) -> Clock {
+    let mut w = BinWriter::new();
+    c.encode(&mut w);
+    let bytes = w.into_bytes();
+    let mut r = BinReader::new(&bytes);
+    Clock::decode(&mut r).expect("a clock that a save can hold")
+  }
+
+  #[test]
+  fn r572_a_wild_clock_of_an_older_save_runs_on() {
+    // Tick 6,000 of day 5 in one of the last moon cycles of a `u64`.
+    let into_cycle = 5 * 24_000 + 6_000;
+    let cycles = u64::MAX / 192_000 - 1;
+    let wild = Clock {
+      total_ticks: cycles * 192_000 + into_cycle,
+      partial: 0.5,
+      rate: 1e30,
+      paused: true,
+    };
+    let mut c = reloaded(wild);
+    assert_eq!(c.total_ticks, into_cycle);
+    assert_eq!(c.moon_phase(), wild.moon_phase());
+    assert_eq!((c.partial, c.paused), (0.5, true));
+    c.paused = false;
+    c.advance(true);
+    assert_eq!(c.total_ticks, into_cycle + 1_000_000);
+  }
+
+  #[test]
+  fn r572_a_clock_that_commands_can_set_is_loaded_as_it_was() {
+    let mut c = at(Clock::MAX_TOTAL);
+    c.rate = Clock::MAX_RATE;
+    assert_eq!(reloaded(c), c);
   }
 }

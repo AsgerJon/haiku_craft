@@ -15,7 +15,8 @@
 /// One slot of an open menu (Spec 12.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SlotRef {
-  /// A `PlayerInventory` slot: 0 to 35 in every menu, 36 to 40 (armor,
+  /// A `PlayerInventory` slot: 0 to 35 in every menu but the Item
+  /// Selection screen, which has 0 to 8 only (R561); 36 to 40 (armor,
   /// off-hand) in the inventory menu only.
   Player(usize),
   /// A crafting grid cell, row-major from the top left.
@@ -34,7 +35,8 @@ pub enum SlotRef {
   EnchantLapis,
   /// A chest slot.
   Container {
-    /// Index into `Menu::targets`; 0 is the top chest.
+    /// Index into `Menu::targets`; 0 is the top chest. The chest of a
+    /// boat is 0 too, with no target behind it (R568).
     target: usize,
     /// Slot of that chest, 0 to 26.
     index: usize,
@@ -46,12 +48,13 @@ pub enum SlotRef {
   AnvilRight,
   /// The anvil's result; take only (Spec 7.7; R401).
   AnvilResult,
-  /// The smithing table's template slot (Spec 7.5; R401).
+  /// The smithing table's template slot (Spec 7.5; R401). It takes the
+  /// netherite upgrade template and the trim templates (R566).
   SmithTemplate,
   /// The smithing table's base slot: the item upgraded (Spec 7.5; R401).
   SmithBase,
   /// The smithing table's addition slot: the Netherite Ingot (Spec 7.5;
-  /// R401).
+  /// R401) or another trim material (R566).
   SmithAddition,
   /// The smithing table's result; take only (Spec 7.5; R401).
   SmithResult,

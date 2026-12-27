@@ -120,6 +120,15 @@ impl BoardCut {
     self.cut(picture, self.board)
   }
 
+  /// Whether `picture` holds the board of this cut, and its post when it
+  /// has one (R564). `sides` and `ends` must be asked only of a picture
+  /// that does: a sheet of another layout has no such parts.
+  pub(crate) fn fits(self, picture: &PackImage) -> bool {
+    std::iter::once(self.board)
+      .chain(self.post)
+      .all(|part| part_in(part, picture, self.sheet).is_some())
+  }
+
   /// `part` of `picture` over a whole tile.
   fn cut(self, picture: &PackImage, part: Part) -> Vec<u32> {
     tile_of(picture, scaled(part, picture.width(), self.sheet))
@@ -149,6 +158,23 @@ pub(crate) fn scaled(part: Part, width: u32, measured: u32) -> Part {
   let (x, y, w, h) = part;
   let at = |v: u32| v * width / measured;
   (at(x), at(y), at(w), at(h))
+}
+
+/// `part`, measured for a picture `measured` texels wide, in the texels of
+/// `picture`, or None when the picture has no such part: at its size the
+/// part is empty, or it reaches outside the picture (R564). The picture is
+/// then a sheet of another layout, and the cut would read outside it.
+pub(crate) fn part_in(
+  part: Part,
+  picture: &PackImage,
+  measured: u32,
+) -> Option<Part> {
+  let (x, y, w, h) = scaled(part, picture.width(), measured);
+  let inside = w > 0
+    && h > 0
+    && x + w <= picture.width()
+    && y + h <= picture.height();
+  inside.then_some((x, y, w, h))
 }
 
 /// The files of the states of `kind` that have a picture each, as (role,
@@ -258,8 +284,8 @@ pub(crate) fn icon_sheet(kind: ItemKind) -> Option<&'static str> {
 
 /// The icon of `kind` cut from its sheet `picture`, with clear texels
 /// around it: the face of a head, or the front of the shield. None when the
-/// sheet is narrower than the parts are measured for, so that it is no
-/// sheet of that layout.
+/// sheet is narrower than the parts are measured for, or does not hold the
+/// part (`part_in`, R564), so that it is no sheet of that layout.
 pub(crate) fn icon_of(
   kind: ItemKind,
   picture: &PackImage,
@@ -274,7 +300,7 @@ pub(crate) fn icon_of(
   if picture.width() < measured || picture.height() < measured / 2 {
     return None;
   }
-  let cut = tile_of(picture, scaled(part, picture.width(), measured));
+  let cut = tile_of(picture, part_in(part, picture, measured)?);
   let (x0, y0, w, h) = (x0 * unit, y0 * unit, w * unit, h * unit);
   let icon = (0..TILE_SIDE * TILE_SIDE)
     .map(|i| {
@@ -377,5 +403,48 @@ mod tests {
     assert_eq!(at(4, 4), face);
     assert_eq!(at(27, 27), face);
     assert_eq!(at(28, 28), 0);
+  }
+
+  /// A picture of `width` by `height` texels, all of one opaque colour.
+  fn plain(width: u32, height: u32) -> PackImage {
+    let texels = vec![0xFF12_3456; (width * height) as usize];
+    PackImage::new(width, height, texels)
+  }
+
+  #[test]
+  fn r564_a_part_must_lie_inside_the_picture() {
+    // The pole of a banner in sheets of 64, 128, 64 by 32 and 16 texels.
+    assert_eq!(part_in(BANNER_POLE, &plain(64, 64), 64), Some(BANNER_POLE));
+    let double = part_in(BANNER_POLE, &plain(128, 128), 64);
+    assert_eq!(double, Some((92, 4, 4, 84)));
+    assert_eq!(part_in(BANNER_POLE, &plain(64, 32), 64), None);
+    assert_eq!(part_in(BANNER_POLE, &plain(16, 16), 64), None);
+    assert_eq!(part_in(BANNER_CLOTH, &plain(1, 1), 64), None);
+  }
+
+  #[test]
+  fn r564_a_sheet_of_another_layout_fits_no_cut() {
+    let (_, standing) =
+      banner_cut(BlockKind::Banner(DyeColor::Red)).expect("a banner");
+    let (_, wall) =
+      banner_cut(BlockKind::WallBanner(DyeColor::Red)).expect("a banner");
+    assert!(standing.fits(&plain(64, 64)));
+    assert!(standing.fits(&plain(128, 128)));
+    // A low sheet holds the cloth of a wall banner, but not the pole.
+    assert!(!standing.fits(&plain(64, 32)));
+    assert!(wall.fits(&plain(64, 32)));
+    assert!(!standing.fits(&plain(16, 16)));
+    assert!(!wall.fits(&plain(1, 1)));
+    // The cuts of a sheet that fits read inside it.
+    let sides = standing.sides(&plain(64, 64));
+    assert!(sides.iter().all(|&t| t == 0xFF12_3456));
+  }
+
+  #[test]
+  fn r564_a_shield_sheet_too_low_for_its_front_gives_no_icon() {
+    // 128 wide scales the front to rows 2 to 45, past a height of 32.
+    assert!(icon_of(ItemKind::Shield, &plain(128, 32)).is_none());
+    assert!(icon_of(ItemKind::Shield, &plain(128, 128)).is_some());
+    assert!(icon_of(ItemKind::Shield, &plain(64, 32)).is_some());
   }
 }

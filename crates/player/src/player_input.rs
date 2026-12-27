@@ -37,9 +37,20 @@ pub struct PlayerInput {
   /// Whether the use button went down this tick.
   pub use_item: bool,
   /// Whether the use button is held this tick. It continues an eating,
-  /// drinking or shield use, which releasing the button ends. Placing,
-  /// throwing, trading and feeding stay on `use_item`, the press edge.
+  /// drinking, shield or bow use, which releasing the button ends.
+  /// Throwing, trading and feeding stay on `use_item`, the press edge.
+  /// Placing a block is repeated while it is held, see `use_repeat`.
   pub use_held: bool,
+  /// The ticks between two placings of a block while the use button
+  /// stays held (R562), or `None` when a held button places nothing
+  /// after its press. The game sets it from the key the use action is
+  /// bound to: a mouse button or a keyboard key. Only the placing of a
+  /// block repeats. Zero ticks is not a period: the player refuses it.
+  ///
+  /// APPROX: the default is `None`, which is what a held button did
+  /// before R562. The game sends a period whenever the use action is
+  /// bound to a key.
+  pub use_repeat: Option<u32>,
   /// Whether the pick-block button went down this tick.
   pub pick_block: bool,
   /// A hotbar slot, 0 to 8, selected this tick.

@@ -128,6 +128,8 @@ mod world_counts;
 mod world_info;
 mod xp_op;
 mod xp_unit;
+mod creative_input;
+mod creative_list;
 
 // --------------------------------------------------------------------------
 // Constants

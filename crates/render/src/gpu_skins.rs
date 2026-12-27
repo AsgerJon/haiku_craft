@@ -11,6 +11,7 @@ use crate::flat_batch::FlatBatch;
 use crate::gpu_grow_buffer::GpuGrowBuffer;
 use crate::gpu_layouts::GpuLayouts;
 use crate::gpu_pipeline::{create_pipeline, PipelineDesc};
+use crate::potion_look::tint_of;
 use crate::skin_face::SkinFace;
 use crate::skin_key::SkinKey;
 use crate::skin_place::SkinPlace;
@@ -23,17 +24,18 @@ use crate::skin_place::SkinPlace;
 const SHADER: &str = include_str!("shaders/skin.wgsl");
 
 /// The bytes of one skin vertex: position, texel coordinate, texel
-/// rectangle, light, and overlay.
-pub(crate) const SKIN_VERTEX_BYTES: u64 = 56;
+/// rectangle, light, overlay, and tint (R565).
+pub(crate) const SKIN_VERTEX_BYTES: u64 = 68;
 
 /// The vertex attributes of a skin vertex, in the order of `VertexIn` in
 /// the shader.
-const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
   0 => Float32x3,
   1 => Float32x2,
   2 => Uint32x4,
   3 => Float32,
   4 => Float32x4,
+  5 => Float32x3,
 ];
 
 /// The bind group index of the skin sheet.
@@ -461,9 +463,12 @@ fn push_face(
     ],
     None => [0.0; 4],
   };
+  // A face without a tint is multiplied by white, which changes nothing.
+  let tint = face.tint.map_or([1.0; 3], tint_of);
   // The words that every vertex of the face shares, after its position
-  // and its texel coordinate: the rectangle, the light, and the overlay.
-  let shared: [[u8; 4]; 9] = [
+  // and its texel coordinate: the rectangle, the light, the overlay, and
+  // the tint.
+  let shared: [[u8; 4]; 12] = [
     rect[0].to_le_bytes(),
     rect[1].to_le_bytes(),
     rect[2].to_le_bytes(),
@@ -473,6 +478,9 @@ fn push_face(
     overlay[1].to_le_bytes(),
     overlay[2].to_le_bytes(),
     overlay[3].to_le_bytes(),
+    tint[0].to_le_bytes(),
+    tint[1].to_le_bytes(),
+    tint[2].to_le_bytes(),
   ];
   let mut bytes = [0_u8; FACE_BYTES];
   let (vertices, _) = bytes.as_chunks_mut::<VERTEX_BYTES>();
@@ -528,6 +536,7 @@ mod tests {
       key: SkinKey::Player,
       light: 0.75,
       overlay: Some((Rgb::from_hex(0xFF_00_00), 0.5)),
+      tint: None,
     }
   }
 
@@ -622,6 +631,24 @@ mod tests {
     let mut bytes = Vec::new();
     push_face(&mut bytes, &plain, (0, 0), Vec3::ZERO);
     assert_eq!(float_at(&bytes, 52), 0.0);
+  }
+
+  #[test]
+  fn r565_the_tint_rides_on_every_vertex_and_none_is_white() {
+    let dyed = SkinFace {
+      tint: Some(Rgb::from_hex(0xFF_00_33)),
+      ..face()
+    };
+    let stride = SKIN_VERTEX_BYTES as usize;
+    for (face, want) in [(dyed, [1.0, 0.0, 0.2]), (face(), [1.0; 3])] {
+      let mut bytes = Vec::new();
+      push_face(&mut bytes, &face, (0, 0), Vec3::ZERO);
+      for vertex in 0..FACE_VERTICES {
+        let base = vertex * stride + 56;
+        let tint = [0, 4, 8].map(|at| float_at(&bytes, base + at));
+        assert_eq!(tint, want, "vertex {vertex}");
+      }
+    }
   }
 
   #[test]

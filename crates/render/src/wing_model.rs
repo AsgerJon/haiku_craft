@@ -51,6 +51,14 @@ const CHEST: f64 = 1.0;
 /// box of 0.6 (L3934).
 pub(crate) const LYING_MIDDLE: f64 = 0.3;
 
+/// The pitch that `lie_down` turns onto the back, in degrees: a quarter turn
+/// backward from standing.
+const UPWARD: f64 = -180.0;
+
+/// How far the top of a sleeper's head lies from the middle of the head half
+/// of its bed, in blocks, so that a grown one just fits a bed (APPROX).
+const PILLOW: f64 = 0.45;
+
 /// The colour of built-in wings (own art).
 const PLAIN_WING: u32 = 0xFF_6C_74_80;
 
@@ -114,6 +122,21 @@ pub(crate) fn lie_down(parts: &mut [Part], share: f64, pitch: f64) {
 /// The degrees that `lie_down` turns a body forward.
 pub(crate) fn lying_turn(share: f64, pitch: f64) -> f64 {
   (90.0 + pitch) * share
+}
+
+/// Lays the standing body `parts` of a sleeper, `height` blocks high, on its
+/// back with its head away from its look `yaw`, in degrees. Returns the
+/// feet point to draw it at, for one that stands at `feet` in the middle of
+/// the head half of its bed and looks to the foot half (R574).
+pub(crate) fn lie_in_bed(
+  parts: &mut [Part],
+  feet: Vec3,
+  yaw: f32,
+  height: f64,
+) -> Vec3 {
+  lie_down(parts, 1.0, UPWARD);
+  let crown = height - CHEST;
+  feet + Vec3::from_angles(yaw, 0.0) * (crown - PILLOW)
 }
 
 /// The sheet `picture` of a pack with the bottom edge of its wing turned
@@ -202,6 +225,32 @@ mod tests {
       let at = pitched(Vec3::new(0.0, end, z) - *pivot, *angle) + *pivot;
       assert!((at.y - LYING_MIDDLE).abs() < 1e-9, "at height {}", at.y);
       assert!((at.z - far).abs() < 1e-9, "reaches {} forward", at.z);
+    }
+  }
+
+  #[test]
+  fn r574_a_sleeper_fits_its_bed_with_its_head_on_the_head_half() {
+    // The bed reaches from half a block behind the feet point to one and a
+    // half before it, along the look to the foot half, which is east here.
+    let feet = Vec3::new(3.5, 64.5625, 12.5);
+    for (height, end) in [(1.95, 1.5), (0.975, 0.525)] {
+      let aabb = Aabb::new(
+        Vec3::new(-0.25, 0.0, -0.125),
+        Vec3::new(0.25, height, 0.125),
+      );
+      let mut parts = [(aabb, Rgb::from_hex(0), Vec3::ZERO, 0.0)];
+      let at = lie_in_bed(&mut parts, feet, -90.0, height);
+      assert!((at.z - 12.5).abs() < 1e-6 && at.y == feet.y);
+      let (aabb, _, pivot, angle) = parts[0];
+      let place = |y: f64| {
+        let z = 0.5 * (aabb.min.z + aabb.max.z);
+        pitched(Vec3::new(0.0, y, z) - pivot, angle) + pivot
+      };
+      let (soles, crown) = (place(aabb.min.y), place(aabb.max.y));
+      let along = |p: Vec3| at.x - feet.x + p.z;
+      assert!((along(crown) + PILLOW).abs() < 1e-6, "{}", along(crown));
+      assert!((along(soles) - end).abs() < 1e-6, "{}", along(soles));
+      assert!((soles.y - LYING_MIDDLE).abs() < 1e-9);
     }
   }
 

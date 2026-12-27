@@ -5,6 +5,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_save::ShrineSinking;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -19,11 +21,10 @@ pub const SINK_TICKS: u64 = 200;
 
 /// The sinking of the shrine of one stronghold (design 13.2; R538).
 ///
-/// Runtime only. The record says `revealed` only when the sinking has
-/// run its 200 ticks, so a save in the middle of the sinking holds an
-/// unrevealed stronghold, which the blocks follow on the next load: the
-/// walls stand whole and, as the record still holds the credit of the
-/// last champion, the sinking begins again.
+/// The record says `revealed` only when the sinking has run its 200
+/// ticks. A save in the middle of it keeps the site, the start and the
+/// force in the record (`kept`), and the next load goes on from that
+/// start (`resumed`), so the walls are as far down as they were (R549).
 ///
 /// APPROX: the design gives the time and says the walls "sink into the
 /// dais". The walls go layer by layer from the roof down, each layer in
@@ -55,6 +56,26 @@ impl RevealRun {
       start,
       forced,
       shown: 0,
+    }
+  }
+
+  /// The sinking that the record kept through a save, going on from the
+  /// start it had (R549). No layer counts as shown yet, so its first
+  /// step after the load asks for a pass of the blocks.
+  ///
+  /// APPROX: the force is kept. Without it a forced sinking of a
+  /// stronghold that lacks the credit would end on the first tick after
+  /// the load, and its walls would stand whole again.
+  pub fn resumed(kept: ShrineSinking) -> RevealRun {
+    RevealRun::new(kept.site, kept.start, kept.forced)
+  }
+
+  /// What the record keeps of this sinking through a save (R549).
+  pub fn kept(&self) -> ShrineSinking {
+    ShrineSinking {
+      site: self.site,
+      start: self.start,
+      forced: self.forced,
     }
   }
 
@@ -139,5 +160,18 @@ mod tests {
     assert!(run.show(1));
     assert!(!run.show(1));
     assert!(run.show(2));
+  }
+
+  #[test]
+  fn r549_a_kept_sinking_goes_on_from_its_start() {
+    let mut run = RevealRun::new(7, 1000, true);
+    assert!(run.show(2), "two layers were shown before the save");
+    let kept = run.kept();
+    assert_eq!((kept.site, kept.start, kept.forced), (7, 1000, true));
+    let mut back = RevealRun::resumed(kept);
+    assert_eq!(back, RevealRun::new(7, 1000, true));
+    assert_eq!(back.layers_gone(1100, 5), 2, "counted from the start");
+    assert!(!back.is_done(1199) && back.is_done(1200));
+    assert!(back.show(2), "the first step after a load asks for a pass");
   }
 }

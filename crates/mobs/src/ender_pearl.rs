@@ -1,14 +1,15 @@
 //! EnderPearl: a thrown ender pearl that teleports the thrower to the point
 //! where it lands (Spec 8.x, L3843). Its flight follows the arrow's ray
-//! step: a block on the way stops it.
+//! step: a block on the way stops it. The thrower arrives beside the face
+//! that was hit, clear of the blocks (R572, `arrival`).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_core::Vec3;
-use haiku_player::{Body, BodyParams};
-use haiku_world::{FluidMode, World};
+use haiku_core::{Aabb, BlockPos, Direction, Vec3};
+use haiku_player::{Body, BodyParams, Pose};
+use haiku_world::{BlockHit, FluidMode, World};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -30,6 +31,28 @@ const PEARL_SIZE: f64 = 0.25;
 /// The fall damage on arrival (L3843).
 pub const ARRIVAL_DAMAGE: f32 = 5.0;
 
+/// The gap between the thrower's box and the face that the pearl hit, in
+/// blocks, so that rounding leaves no overlap (APPROX, own, R572).
+const CLEARANCE: f64 = 0.001;
+
+/// The height of the collision box of a closed gate, a fence and a wall, in
+/// blocks (24 pixels, L1555; for a fence and a wall APPROX, as in the shapes
+/// of crates/content). A pearl meets their outline, which is at most one
+/// block high (R572).
+const BARRIER_HEIGHT: f64 = 1.5;
+
+/// The steps on x and z from a cell to the eight cells around it (R572).
+const AROUND: [(f64, f64); 8] = [
+  (-1.0, 0.0),
+  (1.0, 0.0),
+  (0.0, -1.0),
+  (0.0, 1.0),
+  (-1.0, -1.0),
+  (-1.0, 1.0),
+  (1.0, -1.0),
+  (1.0, 1.0),
+];
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -46,7 +69,8 @@ pub struct EnderPearl {
 pub enum PearlStep {
   /// The pearl is still in the air.
   Flying,
-  /// The pearl stopped against a block, at this point.
+  /// The pearl stopped against a block, and the thrower's feet arrive at
+  /// this point (R572: `arrival`).
   Landed(Vec3),
   /// The pearl ran out of flight without landing.
   Expired,
@@ -81,8 +105,14 @@ impl EnderPearl {
   }
 
   /// Flies the pearl by one tick. A block on the way stops it at the hit
-  /// point. Otherwise it moves, drags, and falls.
-  pub fn tick(&mut self, body: &mut Body, w: &World) -> PearlStep {
+  /// point, and a thrower of the size `thrower` arrives there. Otherwise
+  /// it moves, drags, and falls.
+  pub fn tick(
+    &mut self,
+    body: &mut Body,
+    w: &World,
+    thrower: &BodyParams,
+  ) -> PearlStep {
     if self.flight >= MAX_FLIGHT {
       return PearlStep::Expired;
     }
@@ -93,7 +123,7 @@ impl EnderPearl {
     if let Some(hit) = w.raycast(from, to, FluidMode::Ignore) {
       body.pos = body.pos + (hit.point - from);
       body.velocity = Vec3::ZERO;
-      return PearlStep::Landed(hit.point);
+      return PearlStep::Landed(arrival(w, &hit, thrower));
     }
     body.prev_pos = body.pos;
     body.pos = body.pos + velocity;
@@ -103,6 +133,95 @@ impl EnderPearl {
   }
 }
 
+/// Where the feet of a thrower of the size `thrower` arrive when a pearl
+/// met `hit` (R572). A box that overlaps a block is not stopped by it, so
+/// feet on the hit point itself let the player walk through the wall.
+///
+/// The body stands clear of the face: half its width off a side face, its
+/// height below a ceiling. When another block is in the way there, it
+/// takes the first free of these places: the middle of the cell the pearl
+/// stopped in, the place before the face in the middle of that cell, and
+/// the eight places just off that cell, the nearest first. The last are
+/// for a thin block in its own cell, as a pane in a window is, and count
+/// only when a pearl could fly there straight from where it stopped, so
+/// none lies behind a wall. Each is tried at the height of the first place,
+/// on the bottom of the cell, with the head at the top of the cell, and
+/// over a fence. APPROX: the spec says only that the pearl teleports the
+/// thrower (L3843).
+fn arrival(w: &World, hit: &BlockHit, thrower: &BodyParams) -> Vec3 {
+  // A sleeper's box is tiny, but he stands up where he arrives.
+  let (wide, tall, _) = Pose::Standing.size();
+  let (width, height) = if thrower.width < wide {
+    (wide, tall)
+  } else {
+    (thrower.width, thrower.height)
+  };
+  let (nx, ny, nz) = hit.face.offset();
+  let normal = Vec3::new(f64::from(nx), f64::from(ny), f64::from(nz));
+  let stop = hit.point + normal * CLEARANCE;
+  let clear = match hit.face {
+    Direction::Up => 0.0,
+    Direction::Down => height,
+    Direction::North
+    | Direction::South
+    | Direction::West
+    | Direction::East => 0.5 * width,
+  };
+  let beside = stop + normal * clear;
+  let fits = |feet: Vec3| {
+    w.collisions(Aabb::of_body(feet, width, height)).is_empty()
+  };
+  if fits(beside) {
+    return beside;
+  }
+  let cell = BlockPos::containing(stop);
+  let middle = cell.center();
+  let across = Vec3::new(
+    if nx == 0 { middle.x } else { beside.x },
+    beside.y,
+    if nz == 0 { middle.z } else { beside.z },
+  );
+  let off = 0.5 + CLEARANCE + 0.5 * width;
+  let mut around: Vec<Vec3> = AROUND
+    .into_iter()
+    .map(|(x, z)| middle + Vec3::new(x * off, 0.0, z * off))
+    .filter(|spot| {
+      let way = Vec3::new(spot.x, stop.y, spot.z);
+      w.raycast(stop, way, FluidMode::Ignore).is_none()
+    })
+    .collect();
+  around.sort_by(|a, b| {
+    let far = |spot: Vec3| (spot - stop).length_sq();
+    far(*a).total_cmp(&far(*b))
+  });
+  let floor = f64::from(cell.y);
+  let head_under = floor + 1.0 - CLEARANCE - height;
+  // The fence, wall or gate is the block the pearl came down on, or it
+  // stands below the cell and reaches into it.
+  let barrier = if hit.face == Direction::Up {
+    hit.pos.y
+  } else {
+    cell.y - 1
+  };
+  let over = f64::from(barrier) + BARRIER_HEIGHT + CLEARANCE;
+  for spot in [middle, across].into_iter().chain(around) {
+    for y in [beside.y, floor, head_under, over] {
+      let feet = Vec3::new(spot.x, y, spot.z);
+      if fits(feet) {
+        return feet;
+      }
+    }
+  }
+  // Nothing there holds the whole body, as in a gap one cell high. The
+  // feet stay before the face, and never below the floor of the cell.
+  let y = if hit.face == Direction::Down {
+    floor
+  } else {
+    beside.y
+  };
+  Vec3::new(across.x, y, across.z)
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -110,6 +229,203 @@ impl EnderPearl {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::natural_spawner::tests::sealed_world;
+  use haiku_content::{BlockKind, Content, RockKind, WoodType};
+  use haiku_player::{GameMode, Player};
+  use haiku_world::SetBlockFlags;
+
+  /// A sealed room, y 64 to 69 of the chunk at the origin, with a stone
+  /// wall one block thick at x 8, from the floor to the ceiling (R572).
+  fn walled_room() -> World {
+    let mut world = sealed_world(BlockKind::Rock(RockKind::Stone));
+    for z in 0..16 {
+      for y in 64..70 {
+        put_stone(&mut world, BlockPos::new(8, y, z));
+      }
+    }
+    world
+  }
+
+  /// Puts a block of `kind` at `pos` of a loaded chunk.
+  fn put(world: &mut World, pos: BlockPos, kind: BlockKind) {
+    let state = world.content().blocks.default_state(kind);
+    world
+      .set_block(pos, state, SetBlockFlags::DEFAULT)
+      .expect("a loaded cell takes a block");
+  }
+
+  /// Puts stone at `pos` of a loaded chunk.
+  fn put_stone(world: &mut World, pos: BlockPos) {
+    put(world, pos, BlockKind::Rock(RockKind::Stone));
+  }
+
+  /// The size of a player in `pose`.
+  fn size_in(pose: Pose) -> BodyParams {
+    let feet = Vec3::new(2.5, 64.0, 2.5);
+    let player = Player::new(feet, GameMode::Survival, Content::get());
+    let mut size = player.body.params.clone();
+    (size.width, size.height, size.eye_height) = pose.size();
+    size
+  }
+
+  /// Where a thrower of the size `size` arrives when a pearl whose middle
+  /// is at `from` flies by `velocity` against a block of `world`.
+  fn lands_at(
+    world: &World,
+    from: Vec3,
+    velocity: Vec3,
+    size: &BodyParams,
+  ) -> Vec3 {
+    let feet = from - Vec3::new(0.0, 0.5 * PEARL_SIZE, 0.0);
+    let mut body = Body::new(feet, EnderPearl::body_params());
+    body.velocity = velocity;
+    let step = EnderPearl::thrown().tick(&mut body, world, size);
+    let PearlStep::Landed(at) = step else {
+      panic!("the pearl met no block: {step:?}");
+    };
+    at
+  }
+
+  /// Where a standing player arrives, as `lands_at` has it. The place must
+  /// be free of blocks.
+  fn arrives_at(world: &World, from: Vec3, velocity: Vec3) -> Vec3 {
+    let size = size_in(Pose::Standing);
+    let at = lands_at(world, from, velocity, &size);
+    let area = Aabb::of_body(at, size.width, size.height);
+    assert!(world.collisions(area).is_empty(), "inside a block: {at:?}");
+    at
+  }
+
+  /// Checks that `at` is `want` but for rounding.
+  fn assert_near(at: Vec3, want: Vec3) {
+    assert!((at - want).length() < 1e-6, "{at:?} is not {want:?}");
+  }
+
+  #[test]
+  fn r572_a_pearl_on_a_wall_leaves_the_player_on_his_side_of_it() {
+    // The west face of the wall is at x 8 and the player is 0.6 wide.
+    let world = walled_room();
+    let from = Vec3::new(6.5, 65.5, 8.5);
+    let at = arrives_at(&world, from, Vec3::new(2.0, 0.0, 0.0));
+    assert_near(at, Vec3::new(7.699, 65.5, 8.5));
+    // A walk at the wall is stopped: it is one block thick, and a box
+    // that overlapped it would pass.
+    let size = size_in(Pose::Standing);
+    let area = Aabb::of_body(at, size.width, size.height);
+    let walk = world.move_aabb(area, Vec3::new(2.0, 0.0, 0.0), 0.0);
+    assert!(walk.motion.x < 0.01, "he walked {} in", walk.motion.x);
+  }
+
+  #[test]
+  fn r572_a_pearl_on_the_floor_beside_a_wall_keeps_out_of_the_wall() {
+    // It lands 0.1 from the wall, so the player takes the middle of the
+    // cell. In the open he stands where the pearl landed.
+    let world = walled_room();
+    let down = Vec3::new(0.0, -2.0, 0.0);
+    let at = arrives_at(&world, Vec3::new(7.9, 65.0, 8.3), down);
+    assert_near(at, Vec3::new(7.5, 64.001, 8.5));
+    let open = arrives_at(&world, Vec3::new(4.4, 65.0, 8.3), down);
+    assert_near(open, Vec3::new(4.4, 64.001, 8.3));
+  }
+
+  #[test]
+  fn r572_a_pearl_on_the_ceiling_leaves_the_player_below_it() {
+    // The ceiling is at y 70 and the player is 1.8 tall.
+    let world = walled_room();
+    let up = Vec3::new(0.0, 3.0, 0.0);
+    let at = arrives_at(&world, Vec3::new(4.5, 68.0, 4.5), up);
+    assert_near(at, Vec3::new(4.5, 68.199, 4.5));
+  }
+
+  #[test]
+  fn r572_a_pearl_high_in_a_low_passage_puts_the_player_in_the_passage() {
+    // A roof at y 66 makes the way to the wall two cells high. The pearl
+    // hits the wall in the upper cell, where the player does not fit, so
+    // his head comes to the top of that cell and his feet 0.2 over the
+    // floor.
+    let mut world = walled_room();
+    for x in 5..8 {
+      for z in 7..10 {
+        put_stone(&mut world, BlockPos::new(x, 66, z));
+      }
+    }
+    let from = Vec3::new(6.5, 65.7, 8.5);
+    let at = arrives_at(&world, from, Vec3::new(2.0, 0.0, 0.0));
+    assert_near(at, Vec3::new(7.5, 64.199, 8.5));
+  }
+
+  #[test]
+  fn r572_a_pearl_on_a_window_leaves_the_player_in_front_of_it() {
+    // The pane stands in the middle of its cell, with stone over and under
+    // it, so the player has no room before it in the wall.
+    let mut world = walled_room();
+    put(&mut world, BlockPos::new(8, 65, 8), BlockKind::GlassPane);
+    let from = Vec3::new(6.5, 65.5, 8.5);
+    let at = arrives_at(&world, from, Vec3::new(2.0, 0.0, 0.0));
+    assert_near(at, Vec3::new(7.699, 65.5, 8.5));
+  }
+
+  #[test]
+  fn r572_a_pearl_on_the_floor_before_bars_stays_on_its_side_of_them() {
+    // Bars in place of the wall: the pearl comes down in their own cell,
+    // first to the west of them and then to the east.
+    let mut world = walled_room();
+    for z in 0..16 {
+      for y in 64..70 {
+        put(&mut world, BlockPos::new(8, y, z), BlockKind::IronBars);
+      }
+    }
+    let down = Vec3::new(0.0, -2.0, 0.0);
+    let west = arrives_at(&world, Vec3::new(8.2, 65.0, 8.4), down);
+    assert_near(west, Vec3::new(7.699, 64.001, 8.5));
+    let east = arrives_at(&world, Vec3::new(8.8, 65.0, 8.4), down);
+    assert_near(east, Vec3::new(9.301, 64.001, 8.5));
+  }
+
+  #[test]
+  fn r572_a_pearl_on_a_fence_puts_the_player_over_it() {
+    // The outline is one block high and the collision box half more.
+    let mut world = walled_room();
+    let fence = BlockKind::Fence(WoodType::Oak);
+    put(&mut world, BlockPos::new(4, 64, 4), fence);
+    let down = Vec3::new(0.0, -2.0, 0.0);
+    let at = arrives_at(&world, Vec3::new(4.5, 66.0, 4.5), down);
+    assert_near(at, Vec3::new(4.5, 65.501, 4.5));
+  }
+
+  #[test]
+  fn r572_a_pearl_under_a_gap_one_cell_high_keeps_the_floor() {
+    // A roof at y 65 over the floor at y 64: no place holds the player.
+    let mut world = walled_room();
+    for x in 2..7 {
+      for z in 2..7 {
+        put_stone(&mut world, BlockPos::new(x, 65, z));
+      }
+    }
+    let from = Vec3::new(4.5, 64.3, 4.5);
+    let up = Vec3::new(0.0, 2.0, 0.0);
+    let size = size_in(Pose::Standing);
+    let at = lands_at(&world, from, up, &size);
+    assert_near(at, Vec3::new(4.5, 64.0, 4.5));
+    // The floor holds him: feet inside it would sink through it.
+    let area = Aabb::of_body(at, size.width, size.height);
+    let fall = world.move_aabb(area, Vec3::new(0.0, -2.0, 0.0), 0.0);
+    assert!(fall.motion.y > -0.01, "he sank {}", fall.motion.y);
+    // A swimmer is flat enough for the gap, and keeps his own size.
+    let flat = lands_at(&world, from, up, &size_in(Pose::Swimming));
+    assert_near(flat, Vec3::new(4.5, 64.399, 4.5));
+  }
+
+  #[test]
+  fn r572_a_pearl_gives_a_sleeper_room_to_stand_up() {
+    // A sleeper is 0.2 wide and would fit 0.2 from the wall, but he is 0.6
+    // wide once he is awake.
+    let world = walled_room();
+    let from = Vec3::new(7.8, 65.0, 8.3);
+    let down = Vec3::new(0.0, -2.0, 0.0);
+    let at = lands_at(&world, from, down, &size_in(Pose::Sleeping));
+    assert_near(at, Vec3::new(7.5, 64.001, 8.5));
+  }
 
   #[test]
   fn a_resumed_pearl_keeps_its_flight() {

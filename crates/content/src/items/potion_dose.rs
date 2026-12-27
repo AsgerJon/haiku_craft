@@ -42,10 +42,11 @@ const ARROW_INSTANT_TICKS: u32 = 1;
 
 /// One effect as a form delivers it to one target (potion spec, Forms).
 ///
-/// The delivery code of a later unit (the thrown potion, the cloud and
-/// the arrow) builds these with `drunk`, `splash`, `cloud` and `arrow`,
-/// and the target applies them: a `Timed` dose joins its effects by the
-/// merge rule of "Effect application", an `Instant` dose acts once.
+/// The delivery code (drinking in haiku_player; the thrown potion, the
+/// cloud and the arrow in haiku_mobs, R548) builds these with `drunk`,
+/// `splash`, `cloud` and `arrow`, and the target applies them: a `Timed`
+/// dose joins its effects by the merge rule of "Effect application", an
+/// `Instant` dose acts once.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dose {
   /// An effect that lasts: it joins the target's effects for `ticks`.

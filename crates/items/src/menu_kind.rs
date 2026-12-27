@@ -73,6 +73,12 @@ pub enum MenuKind {
   /// inventory, titled "(profession) - (level name)" (Spec 7.11.5,
   /// 12.4.1, L5539). The offers are the villager's, not slots.
   Trading,
+  /// The Item Selection screen of Creative mode (Spec 12.4.2, L5545,
+  /// L5546; R561). The catalogue above the hotbar is not made of slots:
+  /// the game lists it and takes from it with
+  /// `ClickAction::CreativeTake`. The only slots are the nine of the
+  /// hotbar.
+  Creative,
 }
 
 // --------------------------------------------------------------------------

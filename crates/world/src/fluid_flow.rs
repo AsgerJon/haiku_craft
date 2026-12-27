@@ -303,7 +303,7 @@ fn spread(w: &mut World, pos: BlockPos, f: FluidState) {
   }
   let fell = if place(w, below, kind) {
     true
-  } else if kind == FluidKind::Lava && holds(w, below, FluidKind::Water) {
+  } else if kind == FluidKind::Lava && takes_stone(w, below) {
     // Lava falling into water makes stone (Spec 5.2.4 [L1899]).
     let stone = w
       .state_of(BlockKind::Rock(haiku_content::RockKind::Stone));
@@ -445,6 +445,20 @@ fn walkable(w: &World, p: BlockPos, kind: FluidKind) -> bool {
 /// inside a waterlogged block.
 fn holds(w: &World, p: BlockPos, kind: FluidKind) -> bool {
   w.fluid(p).is_some_and(|f| f.kind == kind)
+}
+
+/// Whether lava that comes down on `p` turns the cell to stone (Spec 5.2.4
+/// [L1899], WF 9): it holds water, and not inside a waterlogged object. A
+/// fluid does not replace such an object (L1512, WF 8.1, 8.3), so the
+/// object blocks the lava (R572). APPROX: seagrass and kelp do not count as
+/// such objects, since fluids destroy them (L1862), so their cell turns to
+/// stone.
+fn takes_stone(w: &World, p: BlockPos) -> bool {
+  let object = w.block(p).is_some_and(|s| {
+    let blocks = &w.content().blocks;
+    blocks.value(s, PropertyKey::Waterlogged).is_some()
+  });
+  holds(w, p, FluidKind::Water) && !object
 }
 
 /// Whether `p` holds a source of `kind`.
@@ -711,7 +725,7 @@ mod tests {
   use super::*;
   use crate::world::tests::{all_chunks, flat_world, put_kind, SURFACE};
   use crate::{World, WorldEvent};
-  use haiku_content::{Content, ItemDrop, ItemKind, RockKind};
+  use haiku_content::{Content, ItemDrop, ItemKind, RockKind, WoodType};
 
   /// Runs `n` game ticks of scheduled block updates.
   fn run(w: &mut World, n: u32) {
@@ -1115,5 +1129,58 @@ mod tests {
     assert!((nominal(source) - 8.0 / 9.0).abs() < 1e-12);
     assert!((nominal(falling) - 8.0 / 9.0).abs() < 1e-12);
     assert!((nominal(flowing) - 4.0 / 9.0).abs() < 1e-12);
+  }
+
+  #[test]
+  fn r572_lava_over_a_waterlogged_slab_leaves_the_slab() {
+    let mut w = flat_world();
+    w.rules.fire_spread_radius = 0;
+    let slab = BlockKind::WoodSlab(WoodType::Oak);
+    let wet = w.with(w.state_of(slab), PropertyKey::Waterlogged, 1);
+    raw_state(&mut w, at(0, 0), wet);
+    let lava = at(0, 0).offset(Direction::Up);
+    put_kind(&mut w, lava, BlockKind::Lava);
+    run(&mut w, 31);
+    assert_eq!(w.kind_at(at(0, 0)), Some(slab), "not turned to stone");
+    let beside = lava.offset(Direction::East);
+    assert_eq!(amount(&w, beside), Some(6), "the lava goes sideways");
+  }
+
+  #[test]
+  fn r572_stone_forms_in_a_water_cell_and_not_in_a_waterlogged_object() {
+    let mut w = flat_world();
+    let p = at(0, 0);
+    for (k, want) in [
+      (BlockKind::Water, true),
+      (BlockKind::Kelp, true),
+      (BlockKind::Air, false),
+      (BlockKind::Chest, false),
+    ] {
+      raw(&mut w, p, k);
+      assert_eq!(takes_stone(&w, p), want, "{k:?}");
+    }
+    let dry = w.state_of(BlockKind::Chest);
+    let wet = w.with(dry, PropertyKey::Waterlogged, 1);
+    raw_state(&mut w, p, wet);
+    assert!(holds(&w, p, FluidKind::Water), "the chest holds water");
+    assert!(!takes_stone(&w, p), "a waterlogged chest stays");
+  }
+
+  #[test]
+  fn r572_the_water_of_a_waterlogged_trapdoor_flows() {
+    let mut w = flat_world();
+    for d in Direction::HORIZONTAL {
+      let wall = at(0, 0).offset(d);
+      put_kind(&mut w, wall, BlockKind::Rock(RockKind::Stone));
+    }
+    let trap = BlockKind::WoodTrapdoor(WoodType::Oak);
+    let wet = w.with(w.state_of(trap), PropertyKey::Waterlogged, 1);
+    w.set_block(at(0, 0), wet, crate::SetBlockFlags::DEFAULT)
+      .expect("loaded");
+    run(&mut w, 10);
+    put_kind(&mut w, at(1, 0), BlockKind::Air);
+    run(&mut w, WATER_DELAY);
+    assert_eq!(amount(&w, at(1, 0)), Some(7), "it flows as a source");
+    assert_eq!(w.kind_at(at(0, 0)), Some(trap), "the trapdoor stays");
   }
 }

@@ -15,6 +15,7 @@ use haiku_content::{BlockKind, Content, RockKind};
 use haiku_core::{ChunkPos, DimensionHeights, OctaveNoise, Rng, CHUNK_WIDTH};
 use haiku_world::Chunk;
 
+use crate::end_causeway::EndCauseway;
 use crate::end_exit::EndExit;
 use crate::end_island::{EndIsland, CELL_WIDTH};
 
@@ -78,8 +79,9 @@ impl EndTerrain {
   /// The chunk has the End's height, 256 layers from 0, and holds End
   /// Stone only, in the layers below `NOISE_HEIGHT`. No liquid, bedrock
   /// floor, or feature is placed (gaps, R391), but the exit portal of the
-  /// central island (R538). The biome cells keep the chunk's default
-  /// biome, since the End biomes are not built (gap, R391).
+  /// central island (R538) and the causeway from the arrival platform
+  /// (R549). The biome cells keep the chunk's default biome, since the
+  /// End biomes are not built (gap, R391).
   ///
   /// # Panics
   ///
@@ -104,6 +106,10 @@ impl EndTerrain {
     }
     // R538: the way out of the End, on the central island.
     EndExit::write(&mut chunk, c);
+    // R549: the way on foot from the arrival platform to the island.
+    // APPROX: the generator writes it, as it does the exit, so that a
+    // new chunk holds its part before it is loaded.
+    EndCauseway::write(&mut chunk, c);
     chunk
   }
 

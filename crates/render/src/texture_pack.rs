@@ -9,18 +9,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use haiku_content::{
   ArmorMaterial, ArmorPiece, BlockKind, BlockModel, Content, CopperStage,
   CropKind, DyeColor, ItemId, MineralKind, MobKind, PropertyKey, RockKind,
-  WoodType,
+  TrimPattern, WoodType,
 };
 use haiku_core::Rgb;
 
+use crate::armour_looks::ArmourLooks;
 use crate::armour_sheet::{armour_file, armour_of, laid_over};
-use crate::armour_texture::armour_rgb;
+use crate::dye_look::{tinted_texels, LEATHER_RGB};
+use crate::look_tiles::{bake_looks, STITCH_FILES, TRIM_FILES};
+use crate::look_pictures::{read_baby_wool, read_looks};
+use crate::mob_look::MobLook;
+use crate::end_portal_face::end_portal_face;
+use crate::gui_skin::GuiSkin;
+use crate::creature_model::holds_wool;
 use crate::moving_tile::MovingTile;
 use crate::pack_image::PackImage;
 use crate::potion_look::tint_texel;
 use crate::resource_pack_stack::ResourcePackStack;
+use crate::sky_art::SkyArt;
+use crate::skin_key::SkinKey;
 use crate::stand_in::{
-  banner_cut, icon_of, icon_sheet, pot_top, scaled, sign_cut, state_files,
+  banner_cut, icon_of, icon_sheet, part_in, pot_top, sign_cut, state_files,
   Part,
 };
 use crate::texture_atlas::{
@@ -35,11 +44,13 @@ use crate::texture_id::{
 };
 use crate::texture_pack_error::TexturePackError;
 use crate::texture_pack_image::{
-  decode_frames, decode_image, decode_tile, tile_of,
+  decode_frames, decode_image, decode_strip, decode_tile, tile_of,
 };
 use crate::texture_pack_source::{
-  layer_file, read_pack_files, PackFiles, BLOCK_FOLDER,
+  first_layer, layer_file, read_pack_files, PackFiles, BLOCK_FOLDER,
+  ITEM_FOLDER,
 };
+use crate::trim_look::{trim_file, trim_shades};
 use crate::ui_sprite::UiSprite;
 
 // --------------------------------------------------------------------------
@@ -107,6 +118,13 @@ const VILLAGER_CLOTHES: &str =
 const ARMOUR_FOLDER: &str =
   "assets/minecraft/textures/entity/equipment";
 
+/// What the name of the stitches of leather adds to that of the leather,
+/// for icons and for sheets alike (R565).
+const OVERLAY_SUFFIX: &str = "_overlay.png";
+
+/// The pack folder of the trims of armour icons (R566).
+const TRIM_ICON_FOLDER: &str = "assets/minecraft/textures/trims/items";
+
 /// The pictures of the small entities, as (sheet under `MOB_FOLDER`, the
 /// width the part is measured for, the part): the side of an arrow, whose
 /// feathers are at the left, and an experience orb of middle size (R556).
@@ -130,8 +148,9 @@ const MOB_FOLDER: &str = "assets/minecraft/textures/entity";
 /// takes its own picture from the skeleton folder (four-creatures spec
 /// 8.1; R511: until then it took the skeleton's). The vex takes the
 /// illager folder's `vex.png` (R540; the pack's second picture,
-/// `vex_charging.png`, is not used).
-const MOB_SKINS: [(MobKind, &str); 18] = [
+/// `vex_charging.png`, is not used). The iron golem takes the picture
+/// without cracks, and the zombie villager the one without clothes (R576).
+const MOB_SKINS: [(MobKind, &str); 21] = [
   (MobKind::Pig, "pig/pig_temperate.png"),
   (MobKind::Cow, "cow/cow_temperate.png"),
   (MobKind::Sheep, "sheep/sheep.png"),
@@ -150,6 +169,12 @@ const MOB_SKINS: [(MobKind, &str); 18] = [
   (MobKind::Armadillo, "armadillo/armadillo.png"),
   (MobKind::Llama, "llama/llama_brown.png"),
   (MobKind::Camel, "camel/camel.png"),
+  (MobKind::IronGolem, "iron_golem/iron_golem.png"),
+  (
+    MobKind::ZombieVillager,
+    "zombie_villager/zombie_villager.png",
+  ),
+  (MobKind::Witch, "witch/witch.png"),
 ];
 
 /// The chest sheet each chest kind cuts its tiles from, as `(kind, file
@@ -612,6 +637,18 @@ const CRACKED_FILE_ALIASES: [(&str, [&str; 2]); 1] = [(
 /// no texture (R149, R152).
 type TexelTable = Vec<Option<Vec<u32>>>;
 
+/// The texels of a tile with the name of the block file they were read
+/// from (R564).
+type NamedTile = (Vec<u32>, String);
+
+/// A tile table whose tiles keep the names of their block files: a slot
+/// the pack gives no texture is None (R564).
+type NamedTable = Vec<Option<NamedTile>>;
+
+/// The name of the block file each tile was read from, by tile index, or
+/// None for a tile that no block file gave (R564).
+type TileFiles = Vec<Option<String>>;
+
 /// The textures of worn armour a pack gives, by piece and material (R556).
 pub type ArmourTextures = Vec<((ArmorPiece, ArmorMaterial), PackImage)>;
 
@@ -633,11 +670,13 @@ pub struct TexturePack {
   sprites: Vec<Option<Vec<u32>>>,
   /// The file names that name no item, sorted.
   item_unmatched: Vec<String>,
-  /// The texels of each destroy stage, from 0 to 9 (R155).
-  destroy: TexelTable,
+  /// The texels of each destroy stage, from 0 to 9 (R155), with the name
+  /// of its file (R564).
+  destroy: NamedTable,
   /// The stage pictures of each crop, by `CropKind::ALL` index, with one
-  /// slot per stage from 0 to the crop's `max_age` (R468).
-  crops: Vec<TexelTable>,
+  /// slot per stage from 0 to the crop's `max_age` (R468), each with the
+  /// name of its file (R564).
+  crops: Vec<NamedTable>,
   /// The interface pictures the stack gives, by `UiSprite` index (R195).
   ui: Vec<Option<PackImage>>,
   /// The skin picture of each roster mob, by `MobKind` index (R436).
@@ -664,6 +703,26 @@ pub struct TexturePack {
   /// The block pictures that move, from the strips with an animation file
   /// (R556).
   moving: Vec<MovingTile>,
+  /// The pictures of the babies and of the cold and warm coats (R571).
+  looks: Vec<(MobLook, PackImage)>,
+  /// The picture of a lamb's white wool (R571).
+  baby_wool: Option<PackImage>,
+  /// The pictures of the sky: the sun, the moon of each phase, and the
+  /// End sky (R570).
+  sky: SkyArt,
+  /// The scalings of the interface pictures and the font, from the files
+  /// beside the pictures and from the font sheet (R569).
+  skin: GuiSkin,
+  /// The block file each tile was read from, by tile index (R564). It
+  /// tells the tiles of a strip from other tiles with the same texels.
+  tile_files: TileFiles,
+  /// The block file of each strip of `moving`, in the same order (R564).
+  moving_files: Vec<String>,
+  /// The texels of the pictures that the icons of dyed and trimmed items
+  /// are put together from, by their place in look_tiles.rs (R565, R566).
+  look_texels: TexelTable,
+  /// The pictures of worn armour that is dyed or trimmed (R565, R566).
+  armour_looks: ArmourLooks,
 }
 
 // --------------------------------------------------------------------------
@@ -684,10 +743,17 @@ impl TexturePack {
     content: &Content,
   ) -> Result<TexturePack, TexturePackError> {
     let (blocks, items) = read_pack_files(stack)?;
-    let moving = read_moving(stack, &blocks)?;
-    let mut pack = TexturePack::from_files(content, blocks, items)?;
+    let items = with_look_files(stack, items)?;
+    let mut pack = TexturePack::from_files(content, blocks.clone(), items)?;
+    // The strips are read after the tiles, and only those that a tile, a
+    // destroy stage or a crop shows: a file that nothing uses must not
+    // stop the load (R564).
+    let (moving_files, moving) =
+      read_moving(stack, &blocks, &pack.shown_files())?;
+    pack.moving_files = moving_files;
     pack.moving = moving;
     pack.ui = read_ui(stack)?;
+    pack.skin = GuiSkin::read(stack, &pack.ui)?;
     pack.mobs = read_mobs(stack)?;
     pack.bake_chest(content, stack)?;
     pack.bake_decorated_pot(content, stack)?;
@@ -696,8 +762,9 @@ impl TexturePack {
     pack.bake_icons(content, stack)?;
     pack.bake_entities(stack)?;
     pack.armour = read_armour(stack)?;
+    pack.armour_looks = read_armour_looks(stack)?;
     pack.wool = match layer_file(stack, WOOL_SHEET)? {
-      Some(bytes) => Some(decode_image(WOOL_SHEET, &bytes)?),
+      Some(bytes) => wool_sheet(&bytes)?,
       None => None,
     };
     pack.wings = match layer_file(stack, WING_PICTURE)? {
@@ -705,12 +772,24 @@ impl TexturePack {
       None => None,
     };
     pack.dress_villager(stack)?;
+    pack.looks = read_looks(stack)?;
+    pack.baby_wool = read_baby_wool(stack)?;
+    pack.sky = SkyArt::load(stack)?;
+    // The top of the End Portal shows the portal's own picture, which
+    // is an entity picture (R570). A block file of the pack comes first.
+    let portal = content.blocks.id(BlockKind::EndPortal).index();
+    let portal_top = portal * ROLES_PER_BLOCK + ROLE_TOP;
+    if pack.tiles[portal_top].is_none() {
+      pack.tiles[portal_top] = end_portal_face(stack)?;
+    }
     Ok(pack)
   }
 
   /// Cuts the tiles of the signs from their block files and those of the
   /// banners from the banner sheet, in the banner's colour (R556). A pack
-  /// without the files keeps what the block has.
+  /// without the files keeps what the block has, and so does one whose
+  /// picture does not hold the parts of the cut, as a sheet of another
+  /// layout or a blank of one texel (R564).
   ///
   /// # Errors
   ///
@@ -732,10 +811,16 @@ impl TexturePack {
           continue;
         };
         let picture = decode_image(&file, &bytes)?;
+        if !cut.fits(&picture) {
+          continue;
+        }
         (cut.sides(&picture), cut.ends(&picture))
       } else if let (Some((colour, cut)), Some(sheet)) =
         (banner_cut(def.kind), banner.as_ref())
       {
+        if !cut.fits(sheet) {
+          continue;
+        }
         let dyed = dyed_cloth(sheet, colour);
         (cut.sides(&dyed), cut.ends(&dyed))
       } else {
@@ -788,7 +873,27 @@ impl TexturePack {
     self.wings.as_ref()
   }
 
-  /// Cuts the pictures of the small entities from their sheets (R556).
+  /// The pictures of the babies and of the cold and warm coats that the
+  /// pack gives, in the order of `MobLook::all` (R571).
+  pub fn mob_looks(&self) -> &[(MobLook, PackImage)] {
+    &self.looks
+  }
+
+  /// The picture of a lamb's white wool, or None when the pack has none
+  /// (R571).
+  pub fn baby_wool(&self) -> Option<&PackImage> {
+    self.baby_wool.as_ref()
+  }
+
+  /// The pictures of the sky that the pack gives (R570). A part of the
+  /// sky without a picture keeps its built-in look.
+  pub fn sky(&self) -> &SkyArt {
+    &self.sky
+  }
+
+  /// Cuts the pictures of the small entities from their sheets (R556). A
+  /// sheet that is narrower than its part is measured for, or does not
+  /// hold the part, is of another layout and is not used (R564).
   ///
   /// # Errors
   ///
@@ -805,9 +910,10 @@ impl TexturePack {
         continue;
       };
       let picture = decode_image(&file, &bytes)?;
-      let width = picture.width();
-      if width >= measured {
-        let part = scaled(part, width, measured);
+      if picture.width() < measured {
+        continue;
+      }
+      if let Some(part) = part_in(part, &picture, measured) {
         self.entities[place] = Some(tile_of(&picture, part));
       }
     }
@@ -824,6 +930,21 @@ impl TexturePack {
   /// material, in the layout of a player skin (R556).
   pub fn armour(&self) -> &[((ArmorPiece, ArmorMaterial), PackImage)] {
     &self.armour
+  }
+
+  /// The pictures of worn armour that is dyed or trimmed (R565, R566).
+  pub fn armour_looks(&self) -> &ArmourLooks {
+    &self.armour_looks
+  }
+
+  /// The texels of the look picture at `place`, as look_tiles.rs orders
+  /// them, or None when the pack has no picture for it (R565, R566).
+  ///
+  /// # Panics
+  ///
+  /// When `place` is past the last look picture.
+  pub(crate) fn look_tile(&self, place: usize) -> Option<&[u32]> {
+    self.look_texels[place].as_deref()
   }
 
   /// Puts earth in the top of the flower pots, when the pack gives the pot
@@ -985,7 +1106,7 @@ impl TexturePack {
   ) -> Result<TexturePack, TexturePackError> {
     let destroy = destroy_stages(&blocks)?;
     let (crops, crop_names) = crop_stages(&blocks)?;
-    let (mut tiles, unmatched) = block_tiles(content, blocks)?;
+    let (mut tiles, tile_files, unmatched) = block_tiles(content, blocks)?;
     colour_grey_tiles(content, &mut tiles);
     let unmatched = unmatched
       .into_iter()
@@ -995,15 +1116,22 @@ impl TexturePack {
     let (compass, compass_names) = compass_frames(&items)?;
     let liquid = named_tiles(&items, &LIQUID_FILES)?;
     let bow = named_tiles(&items, &BOW_FILES)?;
-    let mut entities = vec![None; ENTITY_PARTS.len()];
+    let mut entities: TexelTable = vec![None; ENTITY_PARTS.len()];
     entities.extend(named_tiles(&items, &TORN_WINGS)?);
-    let (sprites, item_unmatched) = item_sprites(content, items)?;
+    let stitches = named_tiles(&items, &STITCH_FILES)?;
+    let trims = named_tiles(&items, &TRIM_FILES)?;
+    let (mut sprites, item_unmatched) = item_sprites(content, items)?;
+    let torn = entities[ENTITY_PARTS.len()].as_deref();
+    let look_texels =
+      bake_looks(content, &mut sprites, torn, stitches, trims);
     let item_unmatched = item_unmatched
       .into_iter()
       .filter(|name| !compass_names.contains(name))
       .filter(|name| !LIQUID_FILES.contains(&name.as_str()))
       .filter(|name| !BOW_FILES.contains(&name.as_str()))
       .filter(|name| !TORN_WINGS.contains(&name.as_str()))
+      .filter(|name| !STITCH_FILES.contains(&name.as_str()))
+      .filter(|name| !TRIM_FILES.contains(&name.as_str()))
       .collect();
     Ok(TexturePack {
       tiles,
@@ -1018,10 +1146,18 @@ impl TexturePack {
       wings: None,
       armour: Vec::new(),
       moving: Vec::new(),
+      look_texels,
+      armour_looks: ArmourLooks::default(),
       destroy,
       crops,
       ui: vec![None; UiSprite::ALL.len()],
       mobs: vec![None; MobKind::ALL.len()],
+      looks: Vec::new(),
+      baby_wool: None,
+      sky: SkyArt::default(),
+      skin: GuiSkin::none(),
+      tile_files,
+      moving_files: Vec::new(),
     })
   }
 
@@ -1034,6 +1170,12 @@ impl TexturePack {
   /// The interface pictures by `UiSprite` index, for the atlas.
   pub(crate) fn ui_images(&self) -> &[Option<PackImage>] {
     &self.ui
+  }
+
+  /// The scalings of the interface pictures and the font (R569). A pack
+  /// made of files without a stack has neither.
+  pub(crate) fn gui_skin(&self) -> &GuiSkin {
+    &self.skin
   }
 
   /// The skin picture of `kind`, at its own size, or None when the pack
@@ -1055,7 +1197,8 @@ impl TexturePack {
   /// The texels of destroy stage `stage`, or None when the pack has
   /// no file for it (R155).
   pub(crate) fn destroy_stage(&self, stage: usize) -> Option<&[u32]> {
-    self.destroy.get(stage).and_then(Option::as_deref)
+    let (texels, _) = self.destroy.get(stage)?.as_ref()?;
+    Some(texels.as_slice())
   }
 
   /// The number of destroy stages the pack gives.
@@ -1074,6 +1217,17 @@ impl TexturePack {
     kind: CropKind,
     stage: u8,
   ) -> Option<&[u32]> {
+    let (texels, _) = self.crop_picture(kind, stage)?;
+    Some(texels.as_slice())
+  }
+
+  /// The picture of `kind` at `stage` with the name of its block file, or
+  /// None when the pack has no picture for that stage (R468, R564).
+  ///
+  /// # Panics
+  ///
+  /// When `stage` is past the last stage of `kind`.
+  fn crop_picture(&self, kind: CropKind, stage: u8) -> Option<&NamedTile> {
     let index = CropKind::ALL
       .iter()
       .position(|other| *other == kind)
@@ -1081,12 +1235,63 @@ impl TexturePack {
     let table = &self.crops[index];
     let stage = usize::from(stage);
     assert!(stage < table.len(), "{kind:?} has no stage {stage}");
-    table[stage].as_deref()
+    table[stage].as_ref()
   }
 
   /// The block pictures that move (R556).
   pub(crate) fn moving(&self) -> &[MovingTile] {
     &self.moving
+  }
+
+  /// The place in `moving` of the strip that tile `index` shows, or None
+  /// for a tile that stays as it is (R564).
+  ///
+  /// A tile moves when it was read from the file of the strip and still
+  /// shows its first frame. A tile of another file does not, even with
+  /// the same texels, and neither does one that was coloured or cut from
+  /// a sheet after it was read.
+  pub(crate) fn moving_of(&self, index: usize) -> Option<usize> {
+    let file = self.tile_files.get(index)?.as_ref()?;
+    let texels = self.tiles.get(index)?.as_ref()?;
+    let at = self.strip_of(file)?;
+    (self.moving[at].first() == texels.as_slice()).then_some(at)
+  }
+
+  /// The place in `moving` of the strip that destroy stage `stage` shows,
+  /// or None for a stage that stays as it is (R564).
+  pub(crate) fn moving_destroy(&self, stage: usize) -> Option<usize> {
+    let (_, file) = self.destroy.get(stage)?.as_ref()?;
+    self.strip_of(file)
+  }
+
+  /// The place in `moving` of the strip that `kind` shows at `stage`, or
+  /// None for a picture that stays as it is (R564).
+  ///
+  /// # Panics
+  ///
+  /// When `stage` is past the last stage of `kind`.
+  pub(crate) fn moving_crop(
+    &self,
+    kind: CropKind,
+    stage: u8,
+  ) -> Option<usize> {
+    let (_, file) = self.crop_picture(kind, stage)?;
+    self.strip_of(file)
+  }
+
+  /// The place in `moving` of the strip of the block file `file`, or None
+  /// for a file that does not move (R564).
+  fn strip_of(&self, file: &str) -> Option<usize> {
+    self.moving_files.iter().position(|name| name == file)
+  }
+
+  /// The names of the block files that a tile, a destroy stage, or a crop
+  /// stage shows (R564).
+  fn shown_files(&self) -> BTreeSet<&str> {
+    let stages = self.destroy.iter().chain(self.crops.iter().flatten());
+    let stages = stages.flatten().map(|(_, file)| file.as_str());
+    let tiles = self.tile_files.iter().flatten().map(String::as_str);
+    tiles.chain(stages).collect()
   }
 
   /// The texels that replace tile `index`, as 0xAARRGGBB, or None
@@ -1170,9 +1375,9 @@ impl TexturePack {
 }
 
 /// The armour textures of the stack, for every piece and material that has a
-/// sheet. The leather sheet is grey, and is coloured as the game's own
-/// leather armour is, under its stitches (R556, APPROX: leather armour
-/// cannot be dyed).
+/// sheet (R556). The leather sheet is light, and is multiplied by the brown
+/// of undyed leather, under its stitches (elytra spec, "Leather armor
+/// dyeing", Worn model; R565).
 ///
 /// # Errors
 ///
@@ -1180,31 +1385,21 @@ impl TexturePack {
 fn read_armour(
   stack: &ResourcePackStack,
 ) -> Result<ArmourTextures, TexturePackError> {
-  let read = |name: &str| -> Result<Option<PackImage>, TexturePackError> {
-    let file = format!("{ARMOUR_FOLDER}/{name}");
-    match layer_file(stack, &file)? {
-      Some(bytes) => Ok(Some(decode_image(&file, &bytes)?)),
-      None => Ok(None),
-    }
-  };
   let mut armour = Vec::new();
   for piece in ArmorPiece::ALL {
     for material in ArmorMaterial::ALL {
       let name = armour_file(piece, material);
-      let Some(mut sheet) = read(&name)? else {
+      let file = format!("{ARMOUR_FOLDER}/{name}");
+      let Some(mut sheet) = stack_image(stack, &file)? else {
         continue;
       };
       if material == ArmorMaterial::Leather {
         let (w, h) = (sheet.width(), sheet.height());
-        let mut texels: Vec<u32> =
-          (0..w * h).map(|i| sheet.texel(i % w, i / w)).collect();
-        colour_grey(&mut texels, armour_rgb(material));
-        sheet = PackImage::new(w, h, texels);
-        let stitches = name.replace(PNG_SUFFIX, "_overlay.png");
-        if let Some(over) = read(&stitches)? {
-          if (over.width(), over.height()) == (w, h) {
-            sheet = laid_over(&sheet, &over);
-          }
+        let brown = tinted_texels(sheet.texels(), LEATHER_RGB);
+        let stitches = stitches_of(stack, &file, &sheet)?;
+        sheet = PackImage::new(w, h, brown);
+        if let Some(over) = stitches {
+          sheet = laid_over(&sheet, &over);
         }
       }
       if let Some(picture) = armour_of(piece, &sheet) {
@@ -1213,6 +1408,128 @@ fn read_armour(
     }
   }
   Ok(armour)
+}
+
+/// The picture of a sheep's white wool from the PNG `bytes` of
+/// `WOOL_SHEET` (R557), or None for a sheet that does not hold the nets of
+/// the wool (`holds_wool`), such as a blank of one texel: the models would
+/// read outside it, or at the wrong places of it. The wool is then drawn
+/// plain, as in a pack without the sheet (R564, APPROX: as a creature
+/// picture and a banner sheet of another layout, which are not used).
+///
+/// # Errors
+///
+/// The decode errors of the picture.
+fn wool_sheet(bytes: &[u8]) -> Result<Option<PackImage>, TexturePackError> {
+  let sheet = decode_image(WOOL_SHEET, bytes)?;
+  Ok(holds_wool(sheet.width(), sheet.height()).then_some(sheet))
+}
+
+/// The picture `file` from the first pack of the stack that has it, or None
+/// when none has it (R565).
+///
+/// # Errors
+///
+/// `Io` when a read fails, and the decode errors of a picture.
+fn stack_image(
+  stack: &ResourcePackStack,
+  file: &str,
+) -> Result<Option<PackImage>, TexturePackError> {
+  match layer_file(stack, file)? {
+    Some(bytes) => Ok(Some(decode_image(file, &bytes)?)),
+    None => Ok(None),
+  }
+}
+
+/// The stitches that lie over the leather `sheet` of `file`, or None when
+/// the pack that gives the leather has none of its size (R565). Those of
+/// another pack are drawn for its own leather, so they are not used.
+///
+/// # Errors
+///
+/// `Io` when a read fails, and the decode errors of a picture.
+fn stitches_of(
+  stack: &ResourcePackStack,
+  file: &str,
+  sheet: &PackImage,
+) -> Result<Option<PackImage>, TexturePackError> {
+  let over = file.replace(PNG_SUFFIX, OVERLAY_SUFFIX);
+  if first_layer(stack, &over) != first_layer(stack, file) {
+    return Ok(None);
+  }
+  let size = |p: &PackImage| (p.width(), p.height());
+  let stitches = stack_image(stack, &over)?;
+  Ok(stitches.filter(|over| size(over) == size(sheet)))
+}
+
+/// The pictures of dyed and trimmed armour in the stack: the light leather
+/// with its stitches, and the trim of every pattern on every piece in the
+/// shades of a ramp (R565, R566). A picture the stack lacks, or one that is
+/// in no armour layout, is left out.
+///
+/// # Errors
+///
+/// `Io` when a read fails, and the decode errors of a picture.
+fn read_armour_looks(
+  stack: &ResourcePackStack,
+) -> Result<ArmourLooks, TexturePackError> {
+  let mut looks = ArmourLooks::default();
+  for piece in ArmorPiece::ALL {
+    let name = armour_file(piece, ArmorMaterial::Leather);
+    let file = format!("{ARMOUR_FOLDER}/{name}");
+    if let Some(sheet) = stack_image(stack, &file)? {
+      if let Some(leather) = armour_of(piece, &sheet) {
+        looks.set(SkinKey::Leather(piece), leather);
+      }
+      let over = stitches_of(stack, &file, &sheet)?;
+      if let Some(sewn) = over.and_then(|over| armour_of(piece, &over)) {
+        looks.set(SkinKey::Stitches(piece), sewn);
+      }
+    }
+    for pattern in TrimPattern::ALL {
+      let Some(sheet) = stack_image(stack, &trim_file(piece, pattern))?
+      else {
+        continue;
+      };
+      let (w, h) = (sheet.width(), sheet.height());
+      let shades = PackImage::new(w, h, trim_shades(sheet.texels()));
+      if let Some(trim) = armour_of(piece, &shades) {
+        looks.set(SkinKey::Trim(piece, pattern), trim);
+      }
+    }
+  }
+  Ok(looks)
+}
+
+/// The item files `items` with those that the icons of dyed and trimmed
+/// items need (R565, R566). The trims of the icons are added, which a pack
+/// keeps in a folder of their own. The stitches of a leather icon stay only
+/// when they come from the pack that gives the icon: a lower pack may draw
+/// a whole coat there, which would hide the leather of the higher one.
+///
+/// # Errors
+///
+/// `Io` when a read fails.
+fn with_look_files(
+  stack: &ResourcePackStack,
+  items: PackFiles,
+) -> Result<PackFiles, TexturePackError> {
+  let layer = |name: &str| {
+    first_layer(stack, &format!("{ITEM_FOLDER}/{name}"))
+  };
+  let belongs = |name: &str| {
+    let icon = name.replace(OVERLAY_SUFFIX, PNG_SUFFIX);
+    !STITCH_FILES.contains(&name) || layer(name) == layer(&icon)
+  };
+  let mut files: PackFiles =
+    items.into_iter().filter(|(name, _)| belongs(name)).collect();
+  for name in TRIM_FILES {
+    let file = format!("{TRIM_ICON_FOLDER}/{name}");
+    if let Some(bytes) = layer_file(stack, &file)? {
+      files.push((name.to_string(), bytes));
+    }
+  }
+  Ok(files)
 }
 
 /// The banner sheet `sheet` with its cloth in `colour`: each channel of the
@@ -1237,8 +1554,12 @@ fn dyed_cloth(sheet: &PackImage, colour: DyeColor) -> PackImage {
   PackImage::new(width, height, texels)
 }
 
-/// The moving pictures among the block files `blocks`: each strip that has
-/// an animation file, `<name>.png.mcmeta`, beside it (R556).
+/// The moving pictures among the block files `blocks`, with the name of
+/// the file of each: every strip that has an animation file,
+/// `<name>.png.mcmeta`, beside it (R556) and that is among the files
+/// `shown`, which a block, a destroy stage, or a crop shows. Any other
+/// file is counted, not used (R149), so neither its strip nor its
+/// animation file is read, and neither can stop the load (R564).
 ///
 /// # Errors
 ///
@@ -1247,9 +1568,14 @@ fn dyed_cloth(sheet: &PackImage, colour: DyeColor) -> PackImage {
 fn read_moving(
   stack: &ResourcePackStack,
   blocks: &PackFiles,
-) -> Result<Vec<MovingTile>, TexturePackError> {
+  shown: &BTreeSet<&str>,
+) -> Result<(Vec<String>, Vec<MovingTile>), TexturePackError> {
+  let mut files = Vec::new();
   let mut moving = Vec::new();
   for (name, bytes) in blocks {
+    if !shown.contains(name.as_str()) {
+      continue;
+    }
     let file = format!("{BLOCK_FOLDER}/{name}{META_SUFFIX}");
     let Some(meta) = layer_file(stack, &file)? else {
       continue;
@@ -1261,9 +1587,25 @@ fn read_moving(
     };
     let tile = MovingTile::from_meta(frames, &meta)
       .map_err(|reason| TexturePackError::Meta { file, reason })?;
-    moving.extend(tile);
+    if let Some(tile) = tile {
+      files.push(name.clone());
+      moving.push(tile);
+    }
   }
-  Ok(moving)
+  Ok((files, moving))
+}
+
+/// The first tile of the block file `file` with its name, as `block_tiles`
+/// keeps a tile (R564).
+///
+/// # Errors
+///
+/// As `decode_tile`.
+fn named_tile(
+  file: &str,
+  bytes: &[u8],
+) -> Result<NamedTile, TexturePackError> {
+  Ok((decode_tile(file, bytes)?, file.to_string()))
 }
 
 /// The tiles of a flow strip. A flow frame is two tiles wide and high, so
@@ -1277,7 +1619,7 @@ fn flow_frames(
   file: &str,
   bytes: &[u8],
 ) -> Result<Vec<Vec<u32>>, TexturePackError> {
-  let strip = decode_image(file, bytes)?;
+  let strip = decode_strip(file, bytes)?;
   let (width, height) = (strip.width(), strip.height());
   let half = width / 2;
   if half == 0 || !height.is_multiple_of(width) {
@@ -1396,8 +1738,9 @@ fn block_file_stem(name: &str) -> &str {
     .map_or(name, |(_, stem)| *stem)
 }
 
-/// The tile texels of the block files, by tile index, and the names of
-/// the files that name no block.
+/// The tile texels of the block files, by tile index, the name of the
+/// file each tile was read from (R564), and the names of the files that
+/// name no block.
 ///
 /// # Errors
 ///
@@ -1405,12 +1748,14 @@ fn block_file_stem(name: &str) -> &str {
 fn block_tiles(
   content: &Content,
   files: PackFiles,
-) -> Result<(TexelTable, Vec<String>), TexturePackError> {
+) -> Result<(TexelTable, TileFiles, Vec<String>), TexturePackError> {
   let defs = content.blocks.defs();
   let bytes_of: BTreeMap<String, Vec<u8>> = files.into_iter().collect();
   let mut named: BTreeSet<String> = BTreeSet::new();
-  let mut decoded: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-  let mut tiles = vec![None; defs.len() * ROLES_PER_BLOCK];
+  // Each tile is kept with the name of its file until the end, so that a
+  // tile copied to another role or block keeps the name too (R564).
+  let mut decoded: BTreeMap<String, NamedTile> = BTreeMap::new();
+  let mut tiles: NamedTable = vec![None; defs.len() * ROLES_PER_BLOCK];
   for (block, def) in defs.iter().enumerate() {
     let own = block_file_stem(def.name).to_string();
     let base = texture_base(def.kind).map(|kind| {
@@ -1482,7 +1827,7 @@ fn block_tiles(
         continue;
       };
       if !decoded.contains_key(&file) {
-        let texels = decode_tile(&file, &bytes_of[&file])?;
+        let texels = named_tile(&file, &bytes_of[&file])?;
         decoded.insert(file.clone(), texels);
       }
       tiles[block * ROLES_PER_BLOCK + role] = Some(decoded[&file].clone());
@@ -1496,7 +1841,7 @@ fn block_tiles(
         continue;
       };
       if !decoded.contains_key(&file) {
-        let texels = decode_tile(&file, bytes)?;
+        let texels = named_tile(&file, bytes)?;
         decoded.insert(file.clone(), texels);
       }
       tiles[block * ROLES_PER_BLOCK + role] = Some(decoded[&file].clone());
@@ -1521,7 +1866,8 @@ fn block_tiles(
     if let Some(file) = flow {
       named.insert(file.to_string());
       if let Some(bytes) = bytes_of.get(file) {
-        tiles[side] = Some(flow_frames(file, bytes)?.swap_remove(0));
+        let first = flow_frames(file, bytes)?.swap_remove(0);
+        tiles[side] = Some((first, file.to_string()));
       }
     }
     // The filled top of an End Portal Frame, shown while its eye is in
@@ -1534,7 +1880,7 @@ fn block_tiles(
       named.insert(file.clone());
       if let Some(bytes) = bytes_of.get(&file) {
         if !decoded.contains_key(&file) {
-          let texels = decode_tile(&file, bytes)?;
+          let texels = named_tile(&file, bytes)?;
           decoded.insert(file.clone(), texels);
         }
         let filled = block * ROLES_PER_BLOCK + ROLE_TOP_FILLED;
@@ -1550,7 +1896,7 @@ fn block_tiles(
       let open_file = "barrel_top_open.png";
       if let Some(bytes) = bytes_of.get(open_file) {
         if !decoded.contains_key(open_file) {
-          let texels = decode_tile(open_file, bytes)?;
+          let texels = named_tile(open_file, bytes)?;
           decoded.insert(open_file.to_string(), texels);
         }
         let front_lit = block * ROLES_PER_BLOCK + ROLE_FRONT_LIT;
@@ -1577,7 +1923,7 @@ fn block_tiles(
       named.insert(file.clone());
       if let Some(bytes) = bytes_of.get(&file) {
         if !decoded.contains_key(&file) {
-          let texels = decode_tile(&file, bytes)?;
+          let texels = named_tile(&file, bytes)?;
           decoded.insert(file.clone(), texels);
         }
         let front_lit = block * ROLES_PER_BLOCK + ROLE_FRONT_LIT;
@@ -1594,7 +1940,7 @@ fn block_tiles(
       named.insert(file.clone());
       if let Some(bytes) = bytes_of.get(&file) {
         if !decoded.contains_key(&file) {
-          let texels = decode_tile(&file, bytes)?;
+          let texels = named_tile(&file, bytes)?;
           decoded.insert(file.clone(), texels);
         }
         let vertical = block * ROLES_PER_BLOCK + ROLE_FRONT_VERTICAL;
@@ -1611,7 +1957,7 @@ fn block_tiles(
       named.insert(file.clone());
       if let Some(bytes) = bytes_of.get(&file) {
         if !decoded.contains_key(&file) {
-          let texels = decode_tile(&file, bytes)?;
+          let texels = named_tile(&file, bytes)?;
           decoded.insert(file.clone(), texels);
         }
         let front = block * ROLES_PER_BLOCK + ROLE_FRONT;
@@ -1631,7 +1977,7 @@ fn block_tiles(
         named.insert(file.to_string());
         if let Some(bytes) = bytes_of.get(file) {
           if !decoded.contains_key(file) {
-            let texels = decode_tile(file, bytes)?;
+            let texels = named_tile(file, bytes)?;
             decoded.insert(file.to_string(), texels);
           }
           tiles[block * ROLES_PER_BLOCK + role] =
@@ -1651,7 +1997,7 @@ fn block_tiles(
       named.insert(file.to_string());
       if let Some(bytes) = bytes_of.get(file) {
         if !decoded.contains_key(file) {
-          let texels = decode_tile(file, bytes)?;
+          let texels = named_tile(file, bytes)?;
           decoded.insert(file.to_string(), texels);
         }
         tiles[block * ROLES_PER_BLOCK + ROLE_INSIDE] =
@@ -1676,7 +2022,7 @@ fn block_tiles(
             continue;
           };
           if !decoded.contains_key(&file) {
-            let texels = decode_tile(&file, bytes)?;
+            let texels = named_tile(&file, bytes)?;
             decoded.insert(file.clone(), texels);
           }
           let role = ROLE_SPELEOTHEM_FIRST
@@ -1713,7 +2059,7 @@ fn block_tiles(
             continue;
           };
           if !decoded.contains_key(&file) {
-            let texels = decode_tile(&file, bytes)?;
+            let texels = named_tile(&file, bytes)?;
             decoded.insert(file.clone(), texels);
           }
           let role = ROLE_HYDRATION_FIRST + hydration * 3 + face;
@@ -1738,7 +2084,7 @@ fn block_tiles(
       let lit = block * ROLES_PER_BLOCK + ROLE_LIT;
       if let Some(bytes) = bytes_of.get(&file) {
         if !decoded.contains_key(&file) {
-          let texels = decode_tile(&file, bytes)?;
+          let texels = named_tile(&file, bytes)?;
           decoded.insert(file.clone(), texels);
         }
         tiles[lit] = Some(decoded[&file].clone());
@@ -1762,7 +2108,7 @@ fn block_tiles(
         let cracked = block * ROLES_PER_BLOCK + role;
         if let Some(bytes) = bytes_of.get(&file) {
           if !decoded.contains_key(&file) {
-            let texels = decode_tile(&file, bytes)?;
+            let texels = named_tile(&file, bytes)?;
             decoded.insert(file.clone(), texels);
           }
           tiles[cracked] = Some(decoded[&file].clone());
@@ -1783,7 +2129,7 @@ fn block_tiles(
       let part = block * ROLES_PER_BLOCK + role;
       if let Some(bytes) = bytes_of.get(&file) {
         if !decoded.contains_key(&file) {
-          let texels = decode_tile(&file, bytes)?;
+          let texels = named_tile(&file, bytes)?;
           decoded.insert(file.clone(), texels);
         }
         tiles[part] = Some(decoded[&file].clone());
@@ -1865,7 +2211,8 @@ fn block_tiles(
     .filter(|name| !named.contains(*name))
     .cloned()
     .collect();
-  Ok((tiles, unmatched))
+  let (tiles, tile_files) = tiles.into_iter().map(Option::unzip).unzip();
+  Ok((tiles, tile_files, unmatched))
 }
 
 /// The file stem of the state pictures of a pointed dripstone or sulfur
@@ -2035,18 +2382,19 @@ fn destroy_stage_index(name: &str) -> Option<usize> {
   (stage < DESTROY_STAGES).then_some(stage)
 }
 
-/// The texels of the destroy stage files in `files`, by stage (R155).
+/// The texels of the destroy stage files in `files`, each with the name of
+/// its file, by stage (R155, R564).
 ///
 /// # Errors
 ///
 /// `Png`, `Colour`, or `Shape` for a stage file the loader cannot read.
 fn destroy_stages(
   files: &PackFiles,
-) -> Result<TexelTable, TexturePackError> {
+) -> Result<NamedTable, TexturePackError> {
   let mut stages = vec![None; DESTROY_STAGES];
   for (name, bytes) in files {
     if let Some(stage) = destroy_stage_index(name) {
-      stages[stage] = Some(decode_tile(name, bytes)?);
+      stages[stage] = Some(named_tile(name, bytes)?);
     }
   }
   Ok(stages)
@@ -2058,8 +2406,9 @@ fn crop_stage_file(kind: CropKind, stage: usize) -> String {
   format!("{}_stage{stage}.png", kind.name())
 }
 
-/// The stage pictures of each crop, by `CropKind::ALL` index, and the
-/// names of the files they read (R468).
+/// The stage pictures of each crop, by `CropKind::ALL` index, each with
+/// the name of its file (R564), and the names of the files they read
+/// (R468).
 ///
 /// A crop's files are `<name>_stage<n>.png` for n from 0 up to the first
 /// missing number. A crop with `files` pictures and `stages` stages (L1689,
@@ -2073,7 +2422,7 @@ fn crop_stage_file(kind: CropKind, stage: usize) -> String {
 /// `Png`, `Colour`, or `Shape` for a stage file the loader cannot read.
 fn crop_stages(
   files: &PackFiles,
-) -> Result<(Vec<TexelTable>, BTreeSet<String>), TexturePackError> {
+) -> Result<(Vec<NamedTable>, BTreeSet<String>), TexturePackError> {
   let bytes_of: BTreeMap<&str, &[u8]> = files
     .iter()
     .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
@@ -2081,17 +2430,17 @@ fn crop_stages(
   let mut tables = Vec::with_capacity(CropKind::ALL.len());
   let mut named = BTreeSet::new();
   for kind in CropKind::ALL {
-    let mut pictures: Vec<Vec<u32>> = Vec::new();
+    let mut pictures: Vec<NamedTile> = Vec::new();
     loop {
       let name = crop_stage_file(kind, pictures.len());
       let Some(bytes) = bytes_of.get(name.as_str()) else {
         break;
       };
-      pictures.push(decode_tile(&name, bytes)?);
+      pictures.push(named_tile(&name, bytes)?);
       named.insert(name);
     }
     let stages = usize::from(kind.max_age()) + 1;
-    let table: TexelTable = (0..stages)
+    let table: NamedTable = (0..stages)
       .map(|stage| {
         (!pictures.is_empty())
           .then(|| pictures[stage * pictures.len() / stages].clone())
@@ -4913,6 +5262,315 @@ mod tests {
           .join(folder)
           .join(file);
         assert!(path.is_file(), "{} is missing", path.display());
+      }
+    }
+  }
+
+  /// Writes `bytes` as the file `name` of the block folder of the pack
+  /// folder `dir` (R564).
+  fn add_block_file(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+    let folder = dir.join(BLOCK_FOLDER);
+    fs::create_dir_all(&folder).expect("make the block folder");
+    fs::write(folder.join(name), bytes).expect("write the block file");
+  }
+
+  /// Loads the one pack in the folder `dir` and removes the folder (R564).
+  fn load_and_clear(
+    dir: &std::path::Path,
+  ) -> Result<TexturePack, TexturePackError> {
+    let stack =
+      ResourcePackStack::new(vec![dir.to_path_buf()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(dir).expect("remove the pack folder");
+    loaded
+  }
+
+  #[test]
+  fn r564_the_flow_strip_of_a_pack_of_64_texels_loads() {
+    let content = Content::get();
+    // 32 flow frames of 128 texels: Faithful's strip at twice its size.
+    let data = rgba(BLUE, 128 * 4096);
+    let strip = encode_png(128, 4096, png::ColorType::Rgba, &data);
+    let files = vec![(WATER_FLOW.to_string(), strip)];
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    let water = content.blocks.id(BlockKind::Water).index();
+    let side = pack.tile(water * ROLES_PER_BLOCK + ROLE_SIDE);
+    assert!(all_texels(side, BLUE));
+  }
+
+  #[test]
+  fn r564_a_strip_that_no_block_uses_cannot_stop_the_load() {
+    // 48 by 96 texels is no strip that the loader reads.
+    let dir = pack_with(
+      "unused_strip",
+      &[("assets/minecraft/textures/block/extra_overlay.png", 48, 96)],
+    );
+    let meta = br#"{"animation": {}}"#;
+    add_block_file(&dir, "extra_overlay.png.mcmeta", meta);
+    let pack = load_and_clear(&dir).expect("the pack loads");
+    assert_eq!(pack.unmatched(), ["extra_overlay.png".to_string()]);
+    assert!(pack.moving().is_empty());
+  }
+
+  #[test]
+  fn r564_a_still_tile_like_a_first_frame_does_not_move() {
+    let content = Content::get();
+    // The strip of Sculk starts with the picture that the bottom of the
+    // Sculk Sensor shows, as it does in the Faithful pack.
+    let mut data = rgba(RED, 256);
+    data.extend(rgba(GREEN, 256));
+    let strip = encode_png(16, 32, png::ColorType::Rgba, &data);
+    let dir = pack_with("still_twin", &[]);
+    add_block_file(&dir, "sculk.png", &strip);
+    add_block_file(&dir, "sculk.png.mcmeta", br#"{"animation": {}}"#);
+    add_block_file(&dir, "sculk_sensor_bottom.png", &solid(RED));
+    let pack = load_and_clear(&dir).expect("the pack loads");
+    let mut atlas =
+      crate::texture_atlas::TextureAtlas::with_pack(content, &pack);
+    let bottom = |kind: BlockKind| {
+      TextureId::for_face(content.blocks.id(kind), Direction::Down, None)
+    };
+    let sculk = bottom(BlockKind::Sculk);
+    let sensor = bottom(BlockKind::SculkSensor);
+    assert_eq!(atlas.texel(sculk, 0, 0), RED);
+    assert_eq!(atlas.texel(sensor, 0, 0), RED);
+    // A frame lasts one tick, so the second frame shows after 1.5 ticks.
+    let changed = atlas.animate(0.075);
+    assert!(changed.contains(&atlas.tile_origin(sculk)));
+    assert!(!changed.contains(&atlas.tile_origin(sensor)));
+    assert_eq!(atlas.texel(sculk, 0, 0), GREEN);
+    assert_eq!(atlas.texel(sensor, 0, 0), RED, "a still picture moves");
+  }
+
+  #[test]
+  fn r564_sheets_of_another_layout_keep_the_built_in_art() {
+    let content = Content::get();
+    let orb = format!("{MOB_FOLDER}/experience/experience_orb.png");
+    let shield = format!("{MOB_FOLDER}/shield/shield_base_nopattern.png");
+    let dir = pack_with(
+      "odd_sheets",
+      &[
+        (BANNER_SHEET, 16, 16),
+        (orb.as_str(), 64, 16),
+        (shield.as_str(), 128, 32),
+      ],
+    );
+    let pack = load_and_clear(&dir).expect("the pack loads");
+    let banner = content.blocks.id(BlockKind::Banner(DyeColor::Red)).index();
+    assert!(pack.tile(banner * ROLES_PER_BLOCK + ROLE_SIDE).is_none());
+    // The orb is the second small entity of `ENTITY_PARTS`.
+    assert!(pack.entity_tile(1).is_none());
+    assert!(pack.sprite(content.items.id(ItemKind::Shield)).is_none());
+  }
+
+  #[test]
+  fn r564_crop_and_destroy_strips_move() {
+    let content = Content::get();
+    let mut data = rgba(RED, 256);
+    data.extend(rgba(GREEN, 256));
+    let strip = encode_png(16, 32, png::ColorType::Rgba, &data);
+    let meta = br#"{"animation": {}}"#;
+    let dir = pack_with("stage_strips", &[]);
+    for name in ["wheat_stage0.png", "destroy_stage_3.png"] {
+      add_block_file(&dir, name, &strip);
+      add_block_file(&dir, &format!("{name}.mcmeta"), meta);
+    }
+    // A still picture that looks like the first frame of the strips.
+    add_block_file(&dir, "carrots_stage0.png", &solid(RED));
+    let pack = load_and_clear(&dir).expect("the pack loads");
+    let mut atlas =
+      crate::texture_atlas::TextureAtlas::with_pack(content, &pack);
+    let wheat = atlas.crop_stage_tile(CropKind::Wheat, 7);
+    let carrots = atlas.crop_stage_tile(CropKind::Carrots, 0);
+    let crack = atlas.destroy_tile(3);
+    for tile in [wheat, carrots, crack] {
+      assert_eq!(atlas.texel(tile, 0, 0), RED);
+    }
+    // A frame lasts one tick, so the second frame shows after 1.5 ticks.
+    atlas.animate(0.075);
+    assert_eq!(atlas.texel(wheat, 0, 0), GREEN);
+    assert_eq!(atlas.texel(crack, 0, 0), GREEN);
+    assert_eq!(atlas.texel(carrots, 0, 0), RED, "a still picture moves");
+  }
+
+  #[test]
+  fn r564_a_wool_sheet_of_no_layout_leaves_the_wool_plain() {
+    // Too low for its width, no whole multiple of 64 wide, and a blank.
+    let odd = [
+      ("low_wool", 128, 32),
+      ("wide_wool", 96, 48),
+      ("no_wool", 1, 1),
+    ];
+    for (name, width, height) in odd {
+      let dir = pack_with(name, &[(WOOL_SHEET, width, height)]);
+      let pack = load_and_clear(&dir).expect("the pack loads");
+      assert!(pack.wool().is_none(), "wool of {width} by {height}");
+    }
+    let dir = pack_with("double_wool", &[(WOOL_SHEET, 128, 64)]);
+    let pack = load_and_clear(&dir).expect("the pack loads");
+    assert_eq!(pack.wool().map(PackImage::width), Some(128));
+  }
+
+  #[test]
+  fn r565_the_leather_icons_are_brown_and_keep_their_light_pictures() {
+    use crate::look_tiles::{leather_look, stitches_look, trim_look};
+    let content = Content::get();
+    let items: PackFiles = vec![
+      ("leather_boots.png".to_string(), solid(WHITE)),
+      ("leather_helmet.png".to_string(), solid(WHITE)),
+      ("leather_helmet_overlay.png".to_string(), solid(GREEN)),
+      ("helmet_trim.png".to_string(), solid(WHITE)),
+    ];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    assert!(pack.item_unmatched().is_empty(), "the files are used");
+    let sprite = |piece: ArmorPiece| {
+      let kind = ItemKind::Armor(piece, ArmorMaterial::Leather);
+      pack.sprite(content.items.id(kind))
+    };
+    let (boots, helmet) = (ArmorPiece::Boots, ArmorPiece::Helmet);
+    assert!(all_texels(sprite(boots), 0xFF_A0_65_40), "undyed is brown");
+    assert!(all_texels(sprite(helmet), GREEN), "under its stitches");
+    assert!(all_texels(pack.look_tile(leather_look(boots)), WHITE));
+    assert!(pack.look_tile(stitches_look(boots)).is_none());
+    assert!(all_texels(pack.look_tile(stitches_look(helmet)), GREEN));
+    assert!(all_texels(pack.look_tile(trim_look(helmet)), WHITE));
+    assert!(pack.look_tile(trim_look(boots)).is_none());
+  }
+
+  /// A pack folder `name` in the temp directory with a picture of one
+  /// colour for each `(path, size, colour)`, the path under the textures
+  /// folder and the size as (width, height).
+  fn colour_pack(
+    name: &str,
+    pictures: &[(&str, (u32, u32), u32)],
+  ) -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_colour_pack_{}_{name}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    for &(path, (width, height), colour) in pictures {
+      let file = dir.join("assets/minecraft/textures").join(path);
+      fs::create_dir_all(file.parent().expect("a folder"))
+        .expect("make the picture folder");
+      let data = rgba(colour, (width * height) as usize);
+      let png = encode_png(width, height, png::ColorType::Rgba, &data);
+      fs::write(&file, png).expect("write the picture");
+    }
+    dir
+  }
+
+  /// The pack of the stack of `dirs`, highest first, which are removed.
+  fn loaded_from(dirs: &[PathBuf]) -> TexturePack {
+    let stack = ResourcePackStack::new(dirs.to_vec()).expect("the packs");
+    let loaded = TexturePack::load(&stack, Content::get());
+    for dir in dirs {
+      fs::remove_dir_all(dir).expect("remove the pack folder");
+    }
+    loaded.expect("the stack loads")
+  }
+
+  #[test]
+  fn r565_the_stitches_of_another_pack_are_not_sewn_on() {
+    use crate::look_tiles::stitches_look;
+    let icon = (16, 16);
+    let sheet = (64, 32);
+    // The first pack has a coat without stitches, and the second one has
+    // stitches for its own coat, which would hide that of the first.
+    let first = colour_pack(
+      "coat_first",
+      &[
+        ("item/leather_chestplate.png", icon, WHITE),
+        ("entity/equipment/humanoid/leather.png", sheet, WHITE),
+      ],
+    );
+    let second = colour_pack(
+      "coat_second",
+      &[
+        ("item/leather_chestplate.png", icon, WHITE),
+        ("item/leather_chestplate_overlay.png", icon, BLUE),
+        ("item/leather_boots.png", icon, WHITE),
+        ("item/leather_boots_overlay.png", icon, BLUE),
+        ("entity/equipment/humanoid/leather.png", sheet, WHITE),
+        ("entity/equipment/humanoid/leather_overlay.png", sheet, BLUE),
+      ],
+    );
+    let pack = loaded_from(&[first, second]);
+    let content = Content::get();
+    let sprite = |piece: ArmorPiece| {
+      let kind = ItemKind::Armor(piece, ArmorMaterial::Leather);
+      pack.sprite(content.items.id(kind))
+    };
+    let (chest, boots) = (ArmorPiece::Chestplate, ArmorPiece::Boots);
+    assert!(all_texels(sprite(chest), 0xFF_A0_65_40), "its own coat");
+    assert!(pack.look_tile(stitches_look(chest)).is_none());
+    assert!(all_texels(sprite(boots), BLUE), "both from the second pack");
+    assert!(pack.look_tile(stitches_look(boots)).is_some());
+    let looks = pack.armour_looks();
+    assert!(looks.picture(SkinKey::Leather(chest)).is_some());
+    assert!(looks.picture(SkinKey::Stitches(chest)).is_none());
+  }
+
+  #[test]
+  fn r566_a_pack_gives_worn_leather_and_the_trims_of_its_folders() {
+    let sheet = (64, 32);
+    let grey = 0xFF80_8080;
+    let dir = colour_pack(
+      "trims",
+      &[
+        ("entity/equipment/humanoid/leather.png", sheet, WHITE),
+        ("trims/entity/humanoid/coast.png", sheet, grey),
+        ("trims/entity/humanoid_leggings/dune.png", sheet, WHITE),
+        ("trims/entity/humanoid/eye.png", (8, 8), WHITE),
+        ("trims/items/boots_trim.png", (16, 16), WHITE),
+      ],
+    );
+    let pack = loaded_from(&[dir]);
+    let helmet = ArmorPiece::Helmet;
+    // The undyed sheet is brown, and the light one is kept for the dyes.
+    let worn = pack.armour().iter().find(|(key, _)| {
+      *key == (helmet, ArmorMaterial::Leather)
+    });
+    let texel = worn.map(|(_, picture)| picture.texel(8, 8));
+    assert_eq!(texel, Some(0xFF_A0_65_40));
+    let looks = pack.armour_looks();
+    let shown = |key: SkinKey| looks.picture(key).map(|p| p.texel(8, 8));
+    assert_eq!(shown(SkinKey::Leather(helmet)), Some(WHITE));
+    // The trim is in the shades of a ramp, in the layout of a skin.
+    let shade = trim_shades(&[grey])[0];
+    let coast = SkinKey::Trim(helmet, TrimPattern::Coast);
+    assert_eq!(shown(coast), Some(shade));
+    let picture = looks.picture(coast).expect("the trim of the helmet");
+    assert_eq!((picture.width(), picture.height()), (64, 64));
+    // Leggings have their own folder, and a sheet of no armour is no trim.
+    let (legs, dune) = (ArmorPiece::Leggings, TrimPattern::Dune);
+    assert!(looks.picture(SkinKey::Trim(legs, dune)).is_some());
+    assert!(looks.picture(SkinKey::Trim(helmet, dune)).is_none());
+    let eye = SkinKey::Trim(helmet, TrimPattern::Eye);
+    assert!(looks.picture(eye).is_none());
+    let boots = crate::look_tiles::trim_look(ArmorPiece::Boots);
+    assert!(all_texels(pack.look_tile(boots), WHITE), "the icon's trim");
+  }
+
+  /// Needs the owner's textures folder, which the build machine does not
+  /// hold: run it with `cargo test -- --ignored`.
+  #[test]
+  #[ignore = "needs the textures folder of the repository"]
+  fn r566_both_default_packs_hold_a_picture_of_every_trim() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("../../textures");
+    for name in ["Faithful 32x - 26.3", "chill-pack"] {
+      let pack = root.join(name);
+      for piece in ArmorPiece::ALL {
+        for pattern in TrimPattern::ALL {
+          let file = pack.join(trim_file(piece, pattern));
+          assert!(file.is_file(), "{} is missing", file.display());
+        }
+        let icon = TRIM_FILES[piece.index()];
+        let file = pack.join(TRIM_ICON_FOLDER).join(icon);
+        assert!(file.is_file(), "{} is missing", file.display());
       }
     }
   }

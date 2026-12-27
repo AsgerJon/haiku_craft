@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use haiku_core::{BinReader, BinWriter, Codec, CodecError};
 
 use crate::record_change::RecordChange;
+use crate::shrine_sinking::ShrineSinking;
 use crate::stronghold_entry::StrongholdEntry;
 
 // --------------------------------------------------------------------------
@@ -28,6 +29,11 @@ const FORM: u8 = 1;
 /// chest mask that its place mask does not say (R535). Without such an
 /// entry no tail is written, so a save of the first form is unchanged.
 const TAIL_CHESTS: u8 = 1;
+
+/// The tag of the tail that says a shrine is sinking (R549). It follows
+/// the entries, and the chest tail when there is one. A record with no
+/// sinking writes no such tail, so its bytes are those of the older form.
+const TAIL_SINKING: u8 = 2;
 
 /// The player key that every entry carries in form 1: the one player of
 /// the world. The game has a single player, so "per player" in the
@@ -51,12 +57,25 @@ const SOLE_PLAYER: u32 = 0;
 /// the in-memory key grows from the site index to (player key, site
 /// index) and the decoder, which today refuses a key other than 0,
 /// accepts the others. No byte of an existing save changes meaning.
+///
+/// A sinking of a shrine that a save was made in the middle of rides in
+/// a tail of its own (R549).
 #[derive(Clone, Debug, Default)]
 pub struct StrongholdRecord {
   /// The entries of the strongholds that were ever touched, by site.
   entries: BTreeMap<u32, StrongholdEntry>,
   /// The changes since the last drain. Not saved and not compared.
   changes: Vec<RecordChange>,
+  /// The sinking of a shrine that was under way when the session last
+  /// wrote it here, if any (R549). The session holds the sinking that
+  /// runs; this is what a save carries of it.
+  ///
+  /// APPROX: one value for the whole record, not one for each entry.
+  /// The session runs one sinking at a time (R538), and a forced one
+  /// may belong to a stronghold that has no entry. The data version is
+  /// not raised for it, so a build from before R549 refuses a level
+  /// that was saved in the middle of a sinking (its tail tag 2).
+  sinking: Option<ShrineSinking>,
 }
 
 // --------------------------------------------------------------------------
@@ -64,10 +83,11 @@ pub struct StrongholdRecord {
 // --------------------------------------------------------------------------
 
 impl PartialEq for StrongholdRecord {
-  /// Two records are equal when they hold the same entries; the list of
-  /// undrained changes is a message queue, not state.
+  /// Two records are equal when they hold the same entries and the same
+  /// sinking (R549); the list of undrained changes is a message queue,
+  /// not state.
   fn eq(&self, other: &StrongholdRecord) -> bool {
-    self.entries == other.entries
+    self.entries == other.entries && self.sinking == other.sinking
   }
 }
 
@@ -229,6 +249,26 @@ impl StrongholdRecord {
     true
   }
 
+  /// The sinking of a shrine that was under way when the record was
+  /// last written, if any (design 13.2; R549).
+  pub fn sinking(&self) -> Option<ShrineSinking> {
+    self.sinking
+  }
+
+  /// Notes the sinking that is under way, or that none is (R549). It is
+  /// no change of the change list: the session that runs the sinking
+  /// calls this when it saves.
+  ///
+  /// # Panics
+  ///
+  /// When the site of `sinking` is not below 128.
+  pub fn set_sinking(&mut self, sinking: Option<ShrineSinking>) {
+    if let Some(kept) = sinking {
+      StrongholdRecord::check(kept.site);
+    }
+    self.sinking = sinking;
+  }
+
   /// The sites that hold something, lowest first.
   pub fn touched_sites(&self) -> Vec<u32> {
     self.entries.keys().copied().collect()
@@ -266,16 +306,23 @@ impl Codec for StrongholdRecord {
       .filter(|(_, entry)| entry.has_partial_chests())
       .map(|(&site, entry)| (site, entry.chest_mask()))
       .collect();
-    if partial.is_empty() {
-      return;
+    if !partial.is_empty() {
+      w.u8(TAIL_CHESTS);
+      let n = u32::try_from(partial.len())
+        .expect("a record holds at most 128 entries");
+      w.u32(n);
+      for (site, mask) in partial {
+        w.u32(site);
+        w.u16(mask);
+      }
     }
-    w.u8(TAIL_CHESTS);
-    let n = u32::try_from(partial.len())
-      .expect("a record holds at most 128 entries");
-    w.u32(n);
-    for (site, mask) in partial {
-      w.u32(site);
-      w.u16(mask);
+    // R549: the sinking under way, after the chest tail. A record with
+    // none writes nothing, so its bytes are those of the older form.
+    if let Some(kept) = self.sinking {
+      w.u8(TAIL_SINKING);
+      w.u32(kept.site);
+      w.u64(kept.start);
+      w.bool(kept.forced);
     }
   }
 
@@ -325,31 +372,85 @@ impl Codec for StrongholdRecord {
       }
     }
     if r.remaining() > 0 {
-      record.decode_chest_tail(r)?;
+      record.decode_tails(r)?;
     }
     Ok(record)
   }
 }
 
 impl StrongholdRecord {
-  /// Reads the tail of the chest masks that some entries carry (R535).
+  /// Reads the tails that follow the entries: the chest masks (R535),
+  /// then the sinking (R549). Each comes at most once, in the order that
+  /// `encode` writes them.
   ///
   /// # Errors
   ///
-  /// Any reader error; `InvalidValue` for an unknown tail tag, a site the
-  /// entries do not hold, a site listed twice, or a mask that is outside
-  /// its domain or disagrees with the entry's drawn places.
-  fn decode_chest_tail(
+  /// Any reader error; `InvalidValue` for an unknown tail tag or a tail
+  /// out of its order, and the errors of the two tails.
+  fn decode_tails(
     &mut self,
     r: &mut BinReader<'_>,
   ) -> Result<(), CodecError> {
-    let tag = r.u8()?;
-    if tag != TAIL_CHESTS {
+    let mut tag = r.u8()?;
+    if tag == TAIL_CHESTS {
+      self.decode_chest_tail(r)?;
+      if r.remaining() == 0 {
+        return Ok(());
+      }
+      tag = r.u8()?;
+    }
+    if tag != TAIL_SINKING {
       return Err(CodecError::InvalidValue {
         what: "stronghold record tail",
         value: u64::from(tag),
       });
     }
+    self.decode_sinking_tail(r)
+  }
+
+  /// Reads the tail of the sinking, after its tag (R549).
+  ///
+  /// A sinking of a site that is revealed or holds no credit is not
+  /// refused. A forced one needs no credit and goes on after the load.
+  /// Any other such pair can be saved for one tick only, and the
+  /// session ends that sinking on its first tick.
+  ///
+  /// # Errors
+  ///
+  /// Any reader error; `InvalidValue` for a site that is not below 128.
+  fn decode_sinking_tail(
+    &mut self,
+    r: &mut BinReader<'_>,
+  ) -> Result<(), CodecError> {
+    let site = r.u32()?;
+    if site >= STRONGHOLD_SITES {
+      return Err(CodecError::InvalidValue {
+        what: "stronghold sinking site",
+        value: u64::from(site),
+      });
+    }
+    let start = r.u64()?;
+    let forced = r.bool()?;
+    self.sinking = Some(ShrineSinking {
+      site,
+      start,
+      forced,
+    });
+    Ok(())
+  }
+
+  /// Reads the tail of the chest masks that some entries carry, after
+  /// its tag (R535).
+  ///
+  /// # Errors
+  ///
+  /// Any reader error; `InvalidValue` for a site the entries do not
+  /// hold, a site listed twice, or a mask that is outside its domain or
+  /// disagrees with the entry's drawn places.
+  fn decode_chest_tail(
+    &mut self,
+    r: &mut BinReader<'_>,
+  ) -> Result<(), CodecError> {
     let n = r.u32()?;
     let mut seen = Vec::new();
     for _ in 0..n {
@@ -573,9 +674,10 @@ mod tests {
     Codec::encode(&record, &mut w);
     let good = w.into_bytes();
     let n = good.len();
-    // The tail is the tag, a count, a site and a mask.
+    // The tail is the tag, a count, a site and a mask. Tag 2 is the
+    // sinking's since R549, so the unknown tag is 3 here.
     let mut unknown_tag = good.clone();
-    unknown_tag[n - 11] = 2;
+    unknown_tag[n - 11] = 3;
     let mut no_site = good.clone();
     no_site[n - 3] = 8;
     let mut disagrees = good.clone();
@@ -587,5 +689,121 @@ mod tests {
     }
     let mut r = BinReader::new(&good);
     assert!(<StrongholdRecord as Codec>::decode(&mut r).is_ok());
+  }
+
+  #[test]
+  fn r549_a_record_without_a_sinking_has_the_bytes_it_had() {
+    let mut record = StrongholdRecord::new();
+    record.grant(3, 5, 2);
+    let mut w = BinWriter::new();
+    Codec::encode(&record, &mut w);
+    assert_eq!(w.len(), 1 + 4 + 13, "the first form, byte for byte");
+    assert_eq!(record.sinking(), None);
+    assert_eq!(round_trip(&record).sinking(), None);
+  }
+
+  #[test]
+  fn r549_a_sinking_round_trips_as_a_tail_of_fourteen_bytes() {
+    let mut record = StrongholdRecord::new();
+    record.grant(3, 5, 2);
+    let kept = ShrineSinking {
+      site: 3,
+      start: 123_456_789_012,
+      forced: false,
+    };
+    record.set_sinking(Some(kept));
+    let mut w = BinWriter::new();
+    Codec::encode(&record, &mut w);
+    let bytes = w.into_bytes();
+    assert_eq!(bytes.len(), 1 + 4 + 13 + 14);
+    assert_eq!(bytes[18], 2, "the tag of the sinking");
+    let back = round_trip(&record);
+    assert_eq!(back.sinking(), Some(kept));
+    assert_eq!(back, record);
+    // A forced sinking of a stronghold with no entry is kept too.
+    let mut bare = StrongholdRecord::new();
+    bare.set_sinking(Some(ShrineSinking {
+      site: 127,
+      start: 0,
+      forced: true,
+    }));
+    let back = round_trip(&bare);
+    assert_eq!(back.sinking(), bare.sinking());
+    assert!(back.touched_sites().is_empty());
+    // The sinking counts in equality.
+    assert_ne!(bare, StrongholdRecord::new());
+    bare.set_sinking(None);
+    assert_eq!(bare, StrongholdRecord::new());
+  }
+
+  #[test]
+  fn r549_the_sinking_follows_the_chest_tail() {
+    let mut record = StrongholdRecord::new();
+    record.take_chest_kit(9, 2, 1);
+    record.set_sinking(Some(ShrineSinking {
+      site: 9,
+      start: 77,
+      forced: true,
+    }));
+    let mut w = BinWriter::new();
+    Codec::encode(&record, &mut w);
+    let bytes = w.into_bytes();
+    // Form and count 5, one entry 13, the chest tail 11, the sinking 14.
+    assert_eq!(bytes.len(), 5 + 13 + 11 + 14);
+    assert_eq!((bytes[18], bytes[29]), (1, 2), "chests, then the sinking");
+    let back = round_trip(&record);
+    assert_eq!(back, record);
+    assert!(!back.chest_kit_due(9, 2, 1));
+    // A save from before R549 ends after the chest tail and still reads.
+    let mut r = BinReader::new(&bytes[..29]);
+    let old = <StrongholdRecord as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    assert_eq!(old.sinking(), None);
+    assert!(!old.chest_kit_due(9, 2, 1));
+  }
+
+  #[test]
+  fn r549_a_damaged_sinking_tail_is_refused() {
+    let mut record = StrongholdRecord::new();
+    record.set_sinking(Some(ShrineSinking {
+      site: 9,
+      start: 77,
+      forced: false,
+    }));
+    let mut w = BinWriter::new();
+    Codec::encode(&record, &mut w);
+    let good = w.into_bytes();
+    let n = good.len();
+    assert_eq!(n, 5 + 14);
+    // The tail is the tag, the site, the start and the flag.
+    let mut unknown_tag = good.clone();
+    unknown_tag[n - 14] = 3;
+    let mut far_site = good.clone();
+    far_site[n - 10] = 128;
+    let mut no_flag = good.clone();
+    no_flag[n - 1] = 2;
+    let cut = good[..n - 1].to_vec();
+    for bad in [unknown_tag, far_site, no_flag, cut] {
+      let mut r = BinReader::new(&bad);
+      assert!(<StrongholdRecord as Codec>::decode(&mut r).is_err());
+    }
+    // Nothing follows the sinking: a chest tail after it is left over.
+    let mut late = good.clone();
+    late.extend_from_slice(&[1, 0, 0, 0, 0]);
+    let mut r = BinReader::new(&late);
+    <StrongholdRecord as Codec>::decode(&mut r).expect("the record reads");
+    assert!(r.finish().is_err(), "five bytes are left");
+    let mut r = BinReader::new(&good);
+    assert!(<StrongholdRecord as Codec>::decode(&mut r).is_ok());
+  }
+
+  #[test]
+  #[should_panic(expected = "site is 0 to 127")]
+  fn r549_a_sinking_of_site_128_is_refused() {
+    StrongholdRecord::new().set_sinking(Some(ShrineSinking {
+      site: 128,
+      start: 0,
+      forced: false,
+    }));
   }
 }

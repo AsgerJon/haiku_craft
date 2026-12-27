@@ -15,6 +15,10 @@ use crate::text_edit::TextEdit;
 // Constants
 // --------------------------------------------------------------------------
 
+/// The characters the search box of Item Selection holds: what its
+/// width of nine slots shows (APPROX: the spec gives no limit; R561).
+const CREATIVE_SEARCH_CHARS: usize = 24;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -127,11 +131,36 @@ pub enum Screen {
     /// The folder of the world.
     folder: String,
   },
+  /// The Item Selection screen of Creative mode, shown in place of the
+  /// inventory (12.4.2; R561). The menu lives on the player, as for
+  /// `Container`, and is a `Menu::creative`.
+  CreativeInventory {
+    /// The search text that filters the items by name (L5548).
+    search: TextEdit,
+    /// The first row of the item area in view.
+    scroll: usize,
+    /// Whether typed text goes to the search box. It does after a click
+    /// on the box and until a click elsewhere or Enter, so that the
+    /// inventory key still closes the screen (L5516; APPROX; R561).
+    typing: bool,
+  },
 }
 
 // --------------------------------------------------------------------------
 // Implementation
 // --------------------------------------------------------------------------
+
+impl Screen {
+  /// The Item Selection screen as it opens: no search text, the first
+  /// row on top, and the keys not given to the search box (R561).
+  pub fn creative_inventory() -> Screen {
+    Screen::CreativeInventory {
+      search: TextEdit::new("", CREATIVE_SEARCH_CHARS),
+      scroll: 0,
+      typing: false,
+    }
+  }
+}
 
 // --------------------------------------------------------------------------
 // Tests
@@ -192,5 +221,28 @@ mod tests {
     assert_ne!(top, lower);
     assert_ne!(top, Screen::Container);
     assert_eq!(top.clone(), top);
+  }
+
+  #[test]
+  fn r561_the_item_selection_screen_opens_blank() {
+    let screen = Screen::creative_inventory();
+    assert_eq!(screen, Screen::creative_inventory());
+    assert_ne!(screen, Screen::Container);
+    let Screen::CreativeInventory {
+      search,
+      scroll,
+      typing,
+    } = screen
+    else {
+      panic!("the Item Selection screen is its own variant");
+    };
+    assert_eq!(search.text(), "");
+    assert_eq!((scroll, typing), (0, false));
+    // The box holds what its width shows and no more.
+    let mut full = search;
+    for _ in 0..CREATIVE_SEARCH_CHARS {
+      assert!(full.type_char('a'), "the box takes its characters");
+    }
+    assert!(!full.type_char('a'), "a full box takes no more");
   }
 }

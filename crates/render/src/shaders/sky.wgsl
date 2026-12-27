@@ -9,6 +9,14 @@
 // Rgb::lerp rounds on the CPU. Depth is reversed-Z: a cloud pixel
 // writes near / view depth and a sky pixel writes 0 (architecture
 // section 8).
+//
+// The pictures of a resource pack (R570) lie in the sky sheet, which
+// sky_art.rs lays out and the CPU sky reads too. The sun and the moon
+// are squares in the sky that cover it by their brightest channel and
+// add their light, as SkyBodies::over does, and the End sky is its
+// picture on a box around the eye. A place row is (column, row, width,
+// height) in texels, and a width of 0 means that no picture is shown,
+// which leaves the built-in art.
 
 struct SkyUniform {
   eye_near: vec4<f32>,
@@ -29,9 +37,16 @@ struct SkyUniform {
   cloud: vec4<f32>,
   params: vec4<f32>,
   flags: vec4<f32>,
+  sun_art: vec4<f32>,
+  moon_art: vec4<f32>,
+  end_art: vec4<f32>,
+  art_right: vec4<f32>,
+  art_up: vec4<f32>,
+  art_params: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> sky: SkyUniform;
+@group(0) @binding(1) var sky_sheet: texture_2d<f32>;
 
 struct SkyOut {
   @location(0) colour: vec4<f32>,
@@ -209,9 +224,109 @@ fn moon_lit(uv: vec3<f32>) -> bool {
   return side * uv.x >= limit;
 }
 
+// The texel at column col and row row of the picture at place in the
+// sky sheet, as bytes from 0 to 255 (SkyArt::texel).
+fn art_texel(place: vec4<f32>, col: f32, row: f32) -> vec3<f32> {
+  let at = vec2<i32>(i32(place.x + col), i32(place.y + row));
+  let texel = textureLoad(sky_sheet, at, 0);
+  return floor(texel.rgb * 255.0 + vec3<f32>(0.5));
+}
+
+// The light of the picture at place along the view direction dir, for
+// a body in the unit direction centre whose picture has its top edge
+// along up and reaches reach from its centre: nothing off the square
+// and nothing behind the viewer (picture_light in sky_bodies.rs).
+fn picture_light(
+  place: vec4<f32>,
+  dir: vec3<f32>,
+  centre: vec3<f32>,
+  up: vec3<f32>,
+  reach: f32,
+) -> vec3<f32> {
+  let dark = vec3<f32>(0.0);
+  let along = dot(dir, centre);
+  if (along <= 0.0) {
+    return dark;
+  }
+  let u = dot(dir, sky.art_right.xyz) / (along * reach);
+  let v = dot(dir, up) / (along * reach);
+  if (abs(u) > 1.0 || abs(v) > 1.0) {
+    return dark;
+  }
+  let col = min(floor((u + 1.0) * 0.5 * place.z), place.z - 1.0);
+  let row = min(floor((1.0 - v) * 0.5 * place.w), place.w - 1.0);
+  return art_texel(place, col, row);
+}
+
+// The light the pictures of the sun and the moon give the sky along a
+// view direction (SkyBodies::light): nothing when none is shown, and
+// nothing below the horizon.
+fn bodies_light(dir: vec3<f32>) -> vec3<f32> {
+  var light = vec3<f32>(0.0);
+  if (dir.y <= 0.0) {
+    return light;
+  }
+  if (sky.sun_art.z > 0.5) {
+    let own = picture_light(
+      sky.sun_art,
+      dir,
+      sky.sun.xyz,
+      sky.art_up.xyz,
+      sky.art_params.x
+    );
+    light = min(light + own, vec3<f32>(255.0));
+  }
+  if (sky.moon_art.z > 0.5) {
+    let own = picture_light(
+      sky.moon_art,
+      dir,
+      sky.moon.xyz,
+      -sky.art_up.xyz,
+      sky.art_params.y
+    );
+    light = min(light + own, vec3<f32>(255.0));
+  }
+  return light;
+}
+
+// The colour of the End sky along a view direction, from its picture
+// on the six faces of a box around the eye (SkyArt::end_colour): the
+// picture lies art_params.z times along each side of a face and is
+// shown at the strength art_params.w.
+fn end_colour(dir: vec3<f32>) -> vec3<f32> {
+  let a = abs(dir);
+  var s = dir.x;
+  var t = dir.y;
+  var major = a.z;
+  if (a.x >= a.y && a.x >= a.z) {
+    s = dir.z;
+    t = dir.y;
+    major = a.x;
+  } else if (a.y >= a.z) {
+    s = dir.x;
+    t = dir.z;
+    major = a.y;
+  }
+  let place = sky.end_art;
+  let turns_s = (s / major + 1.0) * 0.5 * sky.art_params.z;
+  let turns_t = (t / major + 1.0) * 0.5 * sky.art_params.z;
+  let part_s = turns_s - floor(turns_s);
+  let part_t = turns_t - floor(turns_t);
+  let col = min(floor(part_s * place.z), place.z - 1.0);
+  let row = min(floor(part_t * place.w), place.w - 1.0);
+  let texel = art_texel(place, col, row);
+  let shown = floor(texel * sky.art_params.w + vec3<f32>(0.5));
+  return min(shown, vec3<f32>(255.0));
+}
+
 @fragment
 fn fs_sky(@builtin(position) frag: vec4<f32>) -> SkyOut {
   let dir = view_ray(frag.xy);
+  if (sky.end_art.z > 0.5) {
+    // The End sky of a pack is its picture in every direction, with no
+    // gradient, cloud, or body (SkyRenderer::draw_end).
+    return SkyOut(vec4<f32>(end_colour(dir) / 255.0, 1.0), 0.0);
+  }
   let t = sqrt(max(dir.y, 0.0));
   var colour = lerp_rgb(sky.horizon.xyz, sky.zenith.xyz, t);
   if (sky.glow.w > 0.0) {
@@ -241,6 +356,12 @@ fn fs_sky(@builtin(position) frag: vec4<f32>) -> SkyOut {
       return SkyOut(vec4<f32>(sky.moon_disc.xyz / 255.0, 1.0), 0.0);
     }
   }
+  // The pictures of the sun and the moon over the open sky
+  // (SkyBodies::over). Without one this leaves the colour as it is.
+  let light = bodies_light(dir);
+  let cover = max(light.x, max(light.y, light.z)) / 255.0;
+  let under = floor(colour * (1.0 - cover) + vec3<f32>(0.5));
+  colour = min(under + light, vec3<f32>(255.0));
   return SkyOut(vec4<f32>(colour / 255.0, 1.0), 0.0);
 }
 
@@ -268,7 +389,9 @@ fn vs_star(@location(0) dir: vec4<f32>) -> @builtin(position) vec4<f32> {
 }
 
 // A star is white at the star level. The sun and a lit moon are drawn
-// over stars on the CPU, so their pixels drop the star here.
+// over stars on the CPU, so their pixels drop the star here. Under a
+// picture of the sun or the moon the star fades by the brightest
+// channel of the picture's light (SkyBodies::glare).
 @fragment
 fn fs_star(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   if (sky.sun.w > 0.5) {
@@ -283,5 +406,7 @@ fn fs_star(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
       discard;
     }
   }
-  return vec4<f32>(1.0, 1.0, 1.0, sky.params.w);
+  let light = bodies_light(view_ray(frag.xy));
+  let glare = max(light.x, max(light.y, light.z)) / 255.0;
+  return vec4<f32>(1.0, 1.0, 1.0, sky.params.w * (1.0 - glare));
 }

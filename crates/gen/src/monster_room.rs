@@ -4,10 +4,13 @@
 //! The rooms are the first feature of the underground structures step
 //! (Spec 2.12, L899). Each chunk makes 10 attempts at a height from 0 to
 //! 319, and 4 attempts from -58 to -1 [L884]. An attempt writes its room
-//! only when the whole box lies in raw stone, so a room never breaks into
-//! a cave (APPROX). The box lies inside the chunk, so only the chunk that
-//! makes the attempt writes it. Its two chests are pending with the
-//! monster room loot, which the session fills empty (R352).
+//! only when the whole box lies in base rock, so a room never breaks into
+//! a cave (APPROX). Base rock is Stone, its variants, Tuff and Deepslate
+//! (`OreHost`): below Y 0 the ground is Deepslate, and a neighbour chunk
+//! that was decorated first may have put granite or tuff here (R572). The
+//! box lies inside the chunk, so only the chunk that makes the attempt
+//! writes it. Its two chests are pending with the monster room loot, which
+//! the session fills empty (R352).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -16,6 +19,8 @@
 use haiku_content::{BlockKind, RockKind};
 use haiku_core::{BlockPos, Rng, CHUNK_WIDTH};
 use haiku_world::{ChestLoot, ChunkRegion};
+
+use crate::ore_host::OreHost;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -104,9 +109,9 @@ fn attempts(
 }
 
 /// Writes the room whose floor corner is `origin`, if its whole box lies
-/// in raw stone inside the region.
+/// in base rock inside the region.
 ///
-/// Every cell of the box is written, so the room replaces the stone it
+/// Every cell of the box is written, so the room replaces the rock it
 /// sits in. Each chest is recorded as pending with the monster room loot.
 fn place_room(region: &mut ChunkRegion, origin: BlockPos) {
   if !is_solid_rock(region, origin) {
@@ -128,14 +133,13 @@ fn place_room(region: &mut ChunkRegion, origin: BlockPos) {
 }
 
 /// Whether every cell of the room box at `origin` lies inside the region
-/// and is raw stone.
+/// and is base rock (`OreHost`).
 fn is_solid_rock(region: &ChunkRegion, origin: BlockPos) -> bool {
-  let stone = BlockKind::Rock(RockKind::Stone);
   (0..HEIGHT).all(|ly| {
     (0..DEPTH).all(|lz| {
       (0..WIDTH).all(|lx| {
         let pos = origin.add(lx, ly, lz);
-        region.contains(pos) && kind_at(region, pos) == stone
+        region.contains(pos) && OreHost::of(kind_at(region, pos)).is_some()
       })
     })
   })
@@ -181,7 +185,7 @@ fn kind_at(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
 
 #[cfg(test)]
 mod tests {
-  use super::{place, HEIGHT};
+  use super::{place, DEEP_HIGH, DEEP_LOW, HEIGHT};
   use haiku_content::{BlockKind, Content, RockKind};
   use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng, CHUNK_WIDTH};
   use haiku_world::{ChestLoot, Chunk, ChunkRegion, World};
@@ -195,9 +199,13 @@ mod tests {
   /// A region of stone from the bottom of the world up to `top`, around
   /// `centre`. Above `top` the region is air.
   fn rock_region(centre: ChunkPos, top: i32) -> ChunkRegion {
+    region_of(centre, top, RockKind::Stone)
+  }
+
+  /// The region of `rock_region`, built of `rock` in place of stone.
+  fn region_of(centre: ChunkPos, top: i32, rock: RockKind) -> ChunkRegion {
     let content = Content::get();
-    let stone = BlockKind::Rock(RockKind::Stone);
-    let state = content.blocks.default_state(stone);
+    let state = content.blocks.default_state(BlockKind::Rock(rock));
     let mut world = World::new(SEED, Rng::new(SEED as u64), content);
     for dz in -1..=1 {
       for dx in -1..=1 {
@@ -268,6 +276,39 @@ mod tests {
     for (at, loot) in &chests {
       assert_eq!(*loot, ChestLoot::MonsterRoom, "the loot of {at:?}");
       assert_eq!(kind(&region, *at), BlockKind::Chest, "no chest at {at:?}");
+    }
+  }
+
+  #[test]
+  fn r572_a_deep_monster_room_sits_in_the_deepslate() {
+    // The surface rules leave no Stone at Y 0 and below (L427), so the
+    // deep band meets Deepslate only. The rock here ends at Y 0 and the
+    // attempts of the other band start there, so each room is a deep one.
+    let centre = ChunkPos::new(0, 0);
+    let mut region = region_of(centre, 0, RockKind::Deepslate);
+    place(&mut region, SEED);
+    let spawners = positions_of(&region, BlockKind::Spawner);
+    assert!(!spawners.is_empty(), "no monster room in the deepslate");
+    for at in spawners {
+      let floor = at.y - 1;
+      assert!((DEEP_LOW..=DEEP_HIGH).contains(&floor), "a floor at {floor}");
+    }
+  }
+
+  #[test]
+  fn r572_a_room_stands_the_same_in_every_base_rock() {
+    // The blobs of a neighbour decorated first may have reached into this
+    // chunk, and must not take its rooms away.
+    let centre = ChunkPos::new(0, 0);
+    let mut stone = rock_region(centre, TOP);
+    place(&mut stone, SEED);
+    let rooms = positions_of(&stone, BlockKind::Spawner);
+    assert!(!rooms.is_empty(), "no monster room in the chunk");
+    for rock in [RockKind::Granite, RockKind::Tuff, RockKind::Deepslate] {
+      let mut other = region_of(centre, TOP, rock);
+      place(&mut other, SEED);
+      let found = positions_of(&other, BlockKind::Spawner);
+      assert_eq!(found, rooms, "the rooms in {rock:?}");
     }
   }
 

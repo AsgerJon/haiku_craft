@@ -36,7 +36,7 @@ use crate::hud_bridge::hud_state;
 use crate::key_map::{key_of_button, key_of_physical};
 use crate::skin_fetch::load_skin;
 use crate::texture_setup::{
-  apply_armour, apply_mob_skins, load_textures,
+  apply_armour, apply_mob_looks, apply_mob_skins, load_textures,
 };
 use crate::ui_bridge::paint_frame;
 
@@ -294,9 +294,16 @@ impl App {
       textures.sheet,
     );
     apply_mob_skins(&mut renderer, &textures.mob_skins);
+    apply_mob_looks(
+      &mut renderer,
+      &textures.mob_looks,
+      textures.baby_wool.as_ref(),
+    );
     apply_armour(&mut renderer, &textures.armour);
     renderer.set_wool(textures.wool.as_ref());
     renderer.set_wings(textures.wings.clone());
+    renderer.set_sky_art(textures.sky.clone());
+    renderer.set_armour_looks(textures.armour_looks);
     renderer.set_skin(self.player_skin());
     if self.cpu_present {
       renderer

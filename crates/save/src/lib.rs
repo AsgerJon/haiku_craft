@@ -19,6 +19,7 @@ mod region_pos;
 mod save_error;
 mod save_layout;
 mod session_lock;
+mod shrine_sinking;
 mod stronghold_entry;
 mod stronghold_record;
 mod version_check;
@@ -35,6 +36,7 @@ pub use record_change::RecordChange;
 pub use region_pos::RegionPos;
 pub use save_error::SaveError;
 pub use save_layout::SaveLayout;
+pub use shrine_sinking::ShrineSinking;
 pub use stronghold_entry::{
   StrongholdEntry, STRONGHOLD_ARENAS, STRONGHOLD_CHESTS, STRONGHOLD_LEVELS,
   STRONGHOLD_PLACES,

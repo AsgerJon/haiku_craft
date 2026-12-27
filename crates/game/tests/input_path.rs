@@ -229,7 +229,8 @@ fn right_click_places_the_held_block_in_front() {
       repeat: false,
     })
     .expect("button down");
-  for _ in 0..5 {
+  // Four ticks: the fifth would place again (R562).
+  for _ in 0..4 {
     game.tick().expect("tick");
   }
   game
@@ -296,7 +297,8 @@ fn right_click_places_a_block_held_in_the_off_hand() {
       repeat: false,
     })
     .expect("button down");
-  for _ in 0..5 {
+  // Four ticks: the fifth would place again (R562).
+  for _ in 0..4 {
     game.tick().expect("tick");
   }
   game
@@ -314,6 +316,124 @@ fn right_click_places_a_block_held_in_the_off_hand() {
     Some(63),
     "placing one block uses one from the off hand"
   );
+}
+
+/// A game as `open` gives it, whose options file holds `options`
+/// (R562). The file is the game's options.txt, which keeps the default
+/// of every setting and key that it does not name.
+fn open_with_options(tag: &str, options: &str) -> Game {
+  let dir = scratch(tag);
+  fs::write(dir.join("options.txt"), options).expect("options written");
+  let config = GameConfig::in_game_dir(dir, 1);
+  let mut game =
+    Game::new(config, Content::get(), Audio::silent()).expect("game starts");
+  let mut world = CreateWorldOptions::defaults();
+  world.seed_text = "haiku".to_string();
+  game.create_world(world).expect("world created");
+  game
+}
+
+/// The stage of the hold tests (R562): a stone wall at z + 5 and the
+/// player 3.5 blocks before it with 64 stones in the main hand. Three
+/// stones fit between the wall and the player; the fourth cell holds
+/// the player.
+fn stage_before_a_wall(game: &mut Game) {
+  clear_stage(game);
+  let c = Content::get();
+  let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+  let session = game.session_mut().expect("world");
+  let feet = session.player.body.pos;
+  let (cx, fy, cz) = (
+    feet.x.floor() as i32,
+    feet.y.floor() as i32,
+    feet.z.floor() as i32,
+  );
+  for x in cx - 4..=cx + 4 {
+    for y in fy..=fy + 2 {
+      session
+        .world
+        .set_block(BlockPos::new(x, y, cz + 5), stone, SetBlockFlags::RAW)
+        .expect("wall");
+    }
+  }
+  session.player.body.pos =
+    Vec3::new(cx as f64 + 0.5, fy as f64, cz as f64 + 1.5);
+  *session.player.inventory.hand_mut(Hand::Main) = Some(ItemStack::of(
+    ItemKind::Block(BlockKind::Rock(RockKind::Stone)),
+    64,
+    c,
+  ));
+  for _ in 0..20 {
+    game.tick().expect("settle");
+  }
+}
+
+/// The stones left in the main hand (R562).
+fn stones_left(game: &Game) -> u8 {
+  let session = game.session().expect("world");
+  session
+    .player
+    .inventory
+    .hand(Hand::Main)
+    .map_or(0, |s| s.count)
+}
+
+#[test]
+fn r562_a_held_right_button_places_five_blocks_a_second() {
+  // The owner's issue right_click: 5 blocks a second on the mouse, which
+  // is the press and then every fourth tick.
+  let mut game = open("r562_mouse");
+  wait_for_control(&mut game);
+  stage_before_a_wall(&mut game);
+  game
+    .handle_input(InputEvent::KeyDown {
+      key: Key::MouseRight,
+      repeat: false,
+    })
+    .expect("button down");
+  let mut left = Vec::new();
+  for _ in 0..9 {
+    game.tick().expect("tick");
+    left.push(stones_left(&game));
+  }
+  game
+    .handle_input(InputEvent::KeyUp(Key::MouseRight))
+    .expect("button up");
+  assert_eq!(left, vec![63, 63, 63, 63, 62, 62, 62, 62, 61]);
+}
+
+#[test]
+fn r562_a_held_key_places_twenty_blocks_a_second() {
+  // The owner's issue right_click: 20 blocks a second when the use
+  // action is bound to a keyboard key, which is one on every tick.
+  let mut game = open_with_options("r562_key", "key_use_item=R\n");
+  wait_for_control(&mut game);
+  stage_before_a_wall(&mut game);
+  game
+    .handle_input(InputEvent::KeyDown {
+      key: Key::R,
+      repeat: false,
+    })
+    .expect("key down");
+  let mut left = Vec::new();
+  game.tick().expect("tick");
+  left.push(stones_left(&game));
+  // The auto-repeat of the keyboard is no new press.
+  game
+    .handle_input(InputEvent::KeyDown {
+      key: Key::R,
+      repeat: true,
+    })
+    .expect("key repeat");
+  for _ in 0..3 {
+    game.tick().expect("tick");
+    left.push(stones_left(&game));
+  }
+  game
+    .handle_input(InputEvent::KeyUp(Key::R))
+    .expect("key up");
+  // The fourth cell holds the player, so the fourth tick places nothing.
+  assert_eq!(left, vec![63, 62, 61, 61]);
 }
 
 #[test]

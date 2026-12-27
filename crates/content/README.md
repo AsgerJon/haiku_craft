@@ -1,16 +1,13 @@
 # haiku_content
 
-The static catalogs of wave W1: 759 blocks (R206 to R208 add 144 since
-the W1 count of 615; the item total with block items is not recounted
-here), 180 non-block items, 558 crafting, 81 cooking (R400 count: 59
-smelting, 13 blasting, 9 smoking rows), and 282 stonecutting
-recipes, 19 fuel rows, 59 tool conversions, 17 mobs (the Villager of
-R430 is the ninth; the Wolf, Cat, and Horse of R433 are the tenth to
-twelfth; the Rabbit of R440 is the thirteenth; the Fox of R441 is the
-fourteenth; the Armadillo of R442 is the fifteenth; the Llama of R444 is
-the sixteenth; the Camel of R445 is the seventeenth), 14 biomes, 23
-damage types, 7 status effects, 27 block tags, 12 item tags.
-Tests: 128 unit tests and 76 spec checks (`cargo test -p haiku_content`).
+The static catalogs, counted as the tests pin them after R576: 1188
+block rows, 286 items that are no blocks, 284 stonecutting recipes, 26
+fuel rows, 21 mobs (the last three, of R576, are the Iron Golem, the
+Zombie Villager and the Witch), 24 status effects, 39 block tags and 12
+item tags; crafting recipes, five of them for dyes (R565), cooking
+recipes, tool conversions, biomes and damage types are not recounted
+here. The trades of the villagers (R573) are in `catalog/trades/`.
+Tests: `cargo test -p haiku_content`.
 Contract:
 `docs/architecture.md` section 3.2 (decisions R75 to R81).
 

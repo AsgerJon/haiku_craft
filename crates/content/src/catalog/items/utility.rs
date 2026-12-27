@@ -282,13 +282,40 @@ pub(crate) const UTILITY: &[ItemRow] = &[
     display_name: "Wither Skeleton Skull",
     ..ItemRow::BASE
   },
-  // [L3462] Vex Spawn Egg (R540), the last egg. The Faithful pack has
+  // [L3462] Vex Spawn Egg (R540). The Faithful pack has
   // item/vex_spawn_egg.png (checked with ls).
   ItemRow {
     kind: ItemKind::SpawnEgg(MobKind::Vex),
     name: "vex_spawn_egg",
     display_name: "Vex Spawn Egg",
     use_kind: ItemUse::SpawnEgg(MobKind::Vex),
+    ..ItemRow::BASE
+  },
+  // [L3462] Iron Golem Spawn Egg (R576). The Faithful pack has
+  // item/iron_golem_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::IronGolem),
+    name: "iron_golem_spawn_egg",
+    display_name: "Iron Golem Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::IronGolem),
+    ..ItemRow::BASE
+  },
+  // [L3462] Zombie Villager Spawn Egg (R576). The Faithful pack has
+  // item/zombie_villager_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::ZombieVillager),
+    name: "zombie_villager_spawn_egg",
+    display_name: "Zombie Villager Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::ZombieVillager),
+    ..ItemRow::BASE
+  },
+  // [L3462] Witch Spawn Egg (R576), the last egg. The Faithful pack has
+  // item/witch_spawn_egg.png (checked with ls).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Witch),
+    name: "witch_spawn_egg",
+    display_name: "Witch Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Witch),
     ..ItemRow::BASE
   },
 ];

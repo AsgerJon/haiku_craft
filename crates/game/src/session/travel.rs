@@ -17,7 +17,7 @@ use haiku_content::BlockKind;
 use haiku_core::{
   mix64, Axis, BlockPos, ChunkPos, DimensionId, Rng, Vec3, HORIZONTAL_LIMIT,
 };
-use haiku_gen::Generator;
+use haiku_gen::{FortressMap, Generator};
 use haiku_items::BlockEntities;
 use haiku_mobs::{EntityStore, NaturalSpawner};
 use haiku_player::GameMode;
@@ -202,6 +202,9 @@ impl Session {
       }
     };
     self.switch_dimension(to)?;
+    // R564: the player is not ticked while the other side loads, so the
+    // wind of a glide into the portal would play on at its last level.
+    self.hush();
     self.arrival = Some(Arrival {
       target,
       axis,
@@ -258,6 +261,12 @@ impl Session {
   /// # Errors
   ///
   /// `GameError::Save` when a write fails.
+  ///
+  /// # Panics
+  ///
+  /// When a generated chest or dispenser of the old dimension is not
+  /// filled yet: `keep_decorated` fills each one in the step that places
+  /// it (R572).
   pub(super) fn switch_dimension(
     &mut self,
     to: DimensionId,
@@ -265,6 +274,9 @@ impl Session {
     self.close_menu();
     // R424: a sign being edited belongs to the dimension it was in.
     self.player.sign_edit = None;
+    // R572: every chunk of this dimension is saved and dropped here, and
+    // the light queue goes with the world, so its work is finished first.
+    self.world.process_light(usize::MAX);
     self.save_all()?;
     let everything = self.world.chunk_positions();
     let records = self.capture_unloads(everything);
@@ -289,16 +301,21 @@ impl Session {
     let workers = ChunkLoader::new(Arc::clone(&generator), self.threads);
     let old = std::mem::replace(&mut self.loader, workers);
     old.shutdown();
+    // The map answers for the dimension of its own generator, so it is
+    // made anew with it (R526, R572).
+    self.fortresses = FortressMap::new(Arc::clone(&generator));
     self.generator = generator;
     self.entities = EntityStore::new(c);
     self.block_entities = BlockEntities::new();
     self.spawner = NaturalSpawner::new();
     self.pending.clear();
-    let chests = std::mem::take(&mut self.pending_chests);
-    self.stashed_chests.insert(self.dimension, chests);
-    // A dimension visited for the first time has no chests waiting.
-    let waiting = self.stashed_chests.entry(to).or_default();
-    self.pending_chests = std::mem::take(waiting);
+    // R572: the lists are kept by chunk position alone, so an entry left
+    // here would fill a cell of the other dimension.
+    assert!(
+      self.pending_chests.is_empty() && self.pending_arrows.is_empty(),
+      "generated loot of {:?} is not filled at a change of dimension",
+      self.dimension
+    );
     self.save.set_dimension(to);
     self.dimension = to;
     self.target = None;
@@ -307,14 +324,28 @@ impl Session {
   }
 
   /// Closes an open menu, putting its loose items back in the inventory
-  /// and dropping what does not fit.
-  fn close_menu(&mut self) {
+  /// and dropping what does not fit. A villager gets its trades back first
+  /// (R431), with the business reputation of the visit; the levels it earned
+  /// rise in its own ticks, 40 after this (R573, R574).
+  ///
+  /// `Game::close_container` calls this, and so does the session wherever
+  /// a menu ends without the player closing it: a change of dimension, a
+  /// death, a target block that goes or unloads, and the end of the
+  /// session (R572). APPROX: the spec names no rule for a screen that ends
+  /// in one of these ways.
+  pub(crate) fn close_menu(&mut self) {
     let Some(mut menu) = self.player.menu.take() else {
       return;
     };
     let c = self.world.content();
+    if let Some(visit) = menu.take_trade() {
+      let now = self.world.game_time;
+      self
+        .entities
+        .end_trade(visit.trader, visit.list, visit.business, now);
+    }
     let rest = menu.close(&mut self.player.inventory, c);
-    let at = self.player.body.pos;
+    let at = self.player.saved_feet();
     self.entities.drop_stacks(at, rest, &mut self.rng);
   }
 
@@ -402,22 +433,27 @@ impl Session {
 
   /// Turns the player to `yaw` with no turn to animate (R538). The
   /// game owns the look the input carries, so the yaw is also left for
-  /// `take_facing`.
-  fn face(&mut self, yaw: f32) {
+  /// `take_facing`. A landing out of the End turns him the same way
+  /// (R572). The pitch stays the player's own.
+  pub(super) fn face(&mut self, yaw: f32) {
     let body = &mut self.player.body;
     body.yaw = yaw;
     body.prev_yaw = yaw;
-    self.facing = Some(yaw);
+    self.facing = Some((yaw, None));
   }
 
-  /// The yaw the last trip turned the player to, once: the game takes it
-  /// into its look so that the next input keeps it (R538).
-  pub fn take_facing(&mut self) -> Option<f32> {
+  /// The yaw the last trip or respawn turned the player to, once: the
+  /// game takes it into its look so that the next input keeps it (R538).
+  /// With it comes the pitch of a respawn, which levels the look; a trip
+  /// gives none (R572).
+  pub fn take_facing(&mut self) -> Option<(f32, Option<f32>)> {
     self.facing.take()
   }
 
-  /// Moves the player to `feet`, at rest.
+  /// Moves the player to `feet`, at rest: a glide ends and its rockets
+  /// go out, or the first tick there would pull him on (R564).
   pub(super) fn place_player(&mut self, feet: Vec3) {
+    self.player.end_glide();
     let body = &mut self.player.body;
     body.pos = feet;
     body.prev_pos = feet;
@@ -507,7 +543,31 @@ fn scaled_target(
 
 #[cfg(test)]
 mod tests {
+  use haiku_content::{ArmorPiece, Content, ItemKind};
+  use haiku_core::DimensionHeights;
+  use haiku_items::{Hand, ItemStack};
+  use haiku_player::{PlayerInput, PlayerTickContext};
+  use haiku_world::Chunk;
+
   use super::*;
+  use crate::session::stronghold_fixture::{
+    open, reopen, scratch, stand,
+  };
+
+  /// One tick of the player of `s` alone, with `input`, as the session
+  /// runs it. His events are dropped.
+  fn player_tick(s: &mut Session, input: &PlayerInput) {
+    let mut rng = Rng::new(564);
+    let mut ctx = PlayerTickContext {
+      world: &mut s.world,
+      block_entities: &mut s.block_entities,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    s.player.tick(input, &mut ctx);
+  }
 
   #[test]
   fn r392_an_end_portal_leads_from_the_overworld_to_the_end_and_back() {
@@ -545,6 +605,15 @@ mod tests {
   }
 
   #[test]
+  fn r549_the_causeway_starts_beside_the_arrival_platform() {
+    // The platform reaches 2 cells from the arrival column, and its
+    // floor lies one layer under the feet (Spec 1.3.6 (L164), R392).
+    let a = end_arrival();
+    let head = haiku_gen::EndCauseway::head();
+    assert_eq!(head, BlockPos::new(a.x - 3, a.y - 1, a.z));
+  }
+
+  #[test]
   fn spec_1_3_5_entering_the_nether_divides_x_and_z_by_8() {
     let feet = Vec3::new(800.5, 70.0, -163.0);
     let t = scaled_target(feet, DimensionId::Overworld, DimensionId::Nether);
@@ -570,5 +639,111 @@ mod tests {
     let feet = Vec3::new(29_999_990.0, 64.0, 0.0);
     let t = scaled_target(feet, DimensionId::Nether, DimensionId::Overworld);
     assert!(t.x < HORIZONTAL_LIMIT, "{t:?}");
+  }
+
+  #[test]
+  fn r564_a_trip_silences_the_wind_of_a_glide() {
+    // glide-1. The wind is at the level of a dive when the trip starts,
+    // and the player is not ticked again until he lands.
+    let dir = scratch("r564_wind");
+    let mut s = open(&dir);
+    s.wind = 0.9;
+    s.travel(BlockPos::new(0, 64, 0), BlockKind::EndPortal)
+      .expect("the trip starts");
+    assert!(s.arriving(), "the other side loads");
+    assert_eq!(s.dimension(), DimensionId::End);
+    assert_eq!(s.wind, 0.0, "the wind plays on through the wait");
+    drop(s);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  #[test]
+  fn r564_a_player_set_down_glides_no_more_and_no_rocket_pulls_him() {
+    // glide-2. A sky of nine empty chunks, and in it a glider who has
+    // lit a rocket of 40 ticks or more.
+    let c = Content::get();
+    let dir = scratch("r564_set_down");
+    let mut s = open(&dir);
+    for x in -1..=1 {
+      for z in -1..=1 {
+        let pos = ChunkPos::new(x, z);
+        s.world.insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
+      }
+    }
+    *s.player.inventory.worn_mut(ArmorPiece::Chestplate) =
+      Some(ItemStack::of(ItemKind::Elytra, 1, c));
+    *s.player.inventory.hand_mut(Hand::Main) =
+      Some(ItemStack::of(ItemKind::FireworkRocket(3), 1, c));
+    stand(&mut s, Vec3::new(0.5, 200.0, 0.5));
+    let rest = PlayerInput::default();
+    let jump = PlayerInput {
+      jump: true,
+      ..PlayerInput::default()
+    };
+    let fire = PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    player_tick(&mut s, &rest);
+    player_tick(&mut s, &jump);
+    player_tick(&mut s, &fire);
+    assert!(s.player.is_boosted(), "a glider with a rocket lit");
+    // As a trip sets him down on the other side.
+    let feet = Vec3::new(0.5, 150.0, 0.5);
+    s.place_player(feet);
+    assert!(!s.player.is_gliding(), "he glides on");
+    assert!(!s.player.is_boosted(), "the rocket burns on");
+    // His first tick there is a fall from rest, not a launch along the
+    // look at 0.85 blocks a tick.
+    player_tick(&mut s, &rest);
+    assert!(!s.player.is_gliding());
+    let v = s.player.body.velocity;
+    assert!(v.horizontal_length() < 1e-6, "pulled along at {v:?}");
+    let moved = (s.player.body.pos - feet).length();
+    assert!(moved < 0.2, "moved by {moved}");
+    drop(s);
+    std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+  }
+
+  /// How far from the origin, in chunks, the test looks for a fortress.
+  const FORTRESS_SEARCH: i32 = 64;
+
+  /// A cell inside a piece of the first fortress that `map` holds within
+  /// `FORTRESS_SEARCH` chunks of the origin, if it holds one.
+  fn fortress_cell(map: &FortressMap) -> Option<BlockPos> {
+    (-FORTRESS_SEARCH..=FORTRESS_SEARCH)
+      .flat_map(|z| {
+        (-FORTRESS_SEARCH..=FORTRESS_SEARCH)
+          .map(move |x| ChunkPos::new(x, z))
+      })
+      .find_map(|chunk| {
+        let sites = map.sites_near(chunk);
+        let piece = sites.first()?.pieces()[0];
+        Some(BlockPos::new(piece[0], piece[1], piece[2]))
+      })
+  }
+
+  #[test]
+  fn r572_the_fortress_map_follows_a_change_of_dimension() {
+    let dir = scratch("r572_fortress");
+    let mut session = open(&dir);
+    assert_eq!(fortress_cell(&session.fortresses), None, "the Overworld");
+    session
+      .switch_dimension(DimensionId::Nether)
+      .expect("the Nether opens");
+    let cell = fortress_cell(&session.fortresses)
+      .expect("a fortress stands near the origin of the Nether");
+    assert!(session.fortresses.is_place(&session.world, cell));
+    // A session that opens in the Nether forgets its fortresses at home.
+    session.close().expect("the world is saved");
+    let mut session = reopen(&dir);
+    assert_eq!(session.dimension(), DimensionId::Nether);
+    assert!(session.fortresses.is_place(&session.world, cell));
+    session
+      .switch_dimension(DimensionId::Overworld)
+      .expect("the Overworld opens");
+    assert!(!session.fortresses.is_place(&session.world, cell));
+    session.close().expect("the world is saved");
   }
 }

@@ -7,11 +7,13 @@
 use crate::chunk_region::region_order;
 use crate::light_engine::{bump_around, LightEngine};
 use crate::nibble_array::MAX_LIGHT;
+use crate::place_index::PlaceIndex;
 use crate::random_ticks::ticks_randomly;
 use crate::redstone_guard::RedstoneGuard;
 use crate::tick_queue::TickQueue;
 use crate::{
-  block_updates, collision, comparator, consumers, coral, daylight, diode,
+  bell, block_updates, collision, comparator, consumers, coral, daylight,
+  diode,
   end_portal, explosion_outcome, explosion_plan, fire_spread, fluid_flow,
   gravity_blocks, nether_portal, observer, piston, pressure_plate,
   random_ticks, redstone,
@@ -26,7 +28,7 @@ use crate::{
 };
 use haiku_content::{
   Biome, BlockId, BlockKind, BlockStateId, Content, DropContext, FluidState,
-  Precipitation, PropertyKey, StateFlags, StateInfo,
+  PlaceKind, Precipitation, PropertyKey, StateFlags, StateInfo,
 };
 use haiku_core::{
   mix64, Aabb, Axis, BlockPos, ChunkPos, DimensionType, Direction,
@@ -111,6 +113,8 @@ pub struct World {
   /// The per-cascade guard of the redstone wires (R312).
   redstone: RedstoneGuard,
   climate: GradientNoise,
+  /// The beds, bells and job sites in loaded chunks, by cell (R574).
+  places: PlaceIndex,
 }
 
 // --------------------------------------------------------------------------
@@ -160,6 +164,7 @@ impl World {
       torches: HashMap::new(),
       redstone: RedstoneGuard::new(),
       climate: GradientNoise::new(&mut climate_rng),
+      places: PlaceIndex::default(),
     }
   }
 
@@ -218,6 +223,7 @@ impl World {
     );
     self.rods.retain(|r| r.chunk() != pos);
     self.hoppers.retain(|h| h.chunk() != pos);
+    self.places.forget(pos);
     self.chunks.remove(&pos)
   }
 
@@ -272,7 +278,10 @@ impl World {
   }
 
   /// Marks a loaded chunk `Full` and queues its first light (Spec
-  /// 1.7.1; architecture 4.6).
+  /// 1.7.1; architecture 4.6). The chunk counts as changed, since its
+  /// status is saved with it (Spec 11.5.2, L5265; R572). Its places are
+  /// listed here, since decoration writes into a region and passes by
+  /// `set_block` (R574).
   ///
   /// # Panics
   ///
@@ -283,6 +292,9 @@ impl World {
       .get_mut(&pos)
       .unwrap_or_else(|| panic!("chunk {pos:?} to finish is not loaded"));
     chunk.status = ChunkStatus::Full;
+    chunk.dirty = true;
+    let (_, places) = find_in_chunk(chunk, self.content);
+    self.places.replace(pos, places);
     self.light.light_chunk(&mut self.chunks, self.content, pos);
   }
 
@@ -657,6 +669,12 @@ impl World {
   }
 
   /// Runs up to `max_steps` light steps; returns the queue length left.
+  ///
+  /// The queue is held in memory only. Work that is still queued when a
+  /// chunk or the world is dropped is lost: a saved chunk keeps the light
+  /// it had, and a later load reconciles its borders only
+  /// (`insert_chunk`). A caller that saves a world for the last time can
+  /// finish the work first with `usize::MAX` (R572).
   pub fn process_light(&mut self, max_steps: usize) -> usize {
     self
       .light
@@ -761,6 +779,14 @@ impl World {
       && self.chunks.contains_key(&pos.chunk())
   }
 
+  /// Whether `pos` is a loaded cell of the height range that holds air
+  /// (R572). `block` reads air above the top and below the bottom layer
+  /// too, where no block can exist (L70), so a rule that fills an empty
+  /// cell asks this instead.
+  pub(crate) fn is_free_air(&self, pos: BlockPos) -> bool {
+    self.is_loaded(pos) && self.block(pos) == Some(BlockStateId::AIR)
+  }
+
   /// Writes `s` at a loaded `pos` with all follow-up work.
   ///
   /// # Panics
@@ -773,7 +799,7 @@ impl World {
   }
 
   /// Writes `s` at a loaded `pos` without emitting `BlockEntityLost`
-  /// (player breaks, R48).
+  /// (player breaks, R48; the stage change of a copper chest, R572).
   ///
   /// # Panics
   ///
@@ -833,12 +859,16 @@ impl World {
 
   /// Breaks the block at a loaded `pos` without a player: its drops
   /// leave as `DropItems` when the block drops rule is on (Spec 4.1.3).
+  /// Either half of a two-part block drops what the whole block drops, as
+  /// a player's break does (L1469, R572); the other half then goes without
+  /// a drop of its own.
   pub(crate) fn pop_block(&mut self, pos: BlockPos) {
     let s = self.block(pos).expect("pop_block on a loaded cell");
     if s == BlockStateId::AIR {
       return;
     }
-    self.drop_items_of(pos, s);
+    let loot = block_updates::loot_state(self, s, pos);
+    self.drop_items_of(pos, loot);
     let rest = self.remains_of(s);
     self.put(pos, rest);
   }
@@ -929,6 +959,32 @@ impl World {
     out
   }
 
+  /// The beds, bells and job sites whose cell lies within `radius` cells
+  /// of `centre`, nearest first, ties by x, y, z (villager document,
+  /// section 5; R574). It looks at the lists of the loaded chunks and at
+  /// no block, so a place in an unloaded chunk is left out.
+  pub fn places_near(
+    &self,
+    centre: BlockPos,
+    radius: i32,
+  ) -> Vec<(BlockPos, PlaceKind)> {
+    self.places.near(centre, radius)
+  }
+
+  /// What a villager can claim at `pos` (villager document, 5.1; R574).
+  /// `None` also when the chunk is not loaded, where nobody knows; ask
+  /// `block` first to tell the two apart.
+  pub fn place_at(&self, pos: BlockPos) -> Option<PlaceKind> {
+    self.places.at(pos)
+  }
+
+  /// The cells whose bed, bell or job site went away since the last call,
+  /// also when another one stands there by now (villager document, 5.4;
+  /// R574). `EntityStore::tick` ends the claims on them.
+  pub fn take_lost_places(&mut self) -> Vec<BlockPos> {
+    self.places.take_lost()
+  }
+
   /// The light layer value at `pos`, with the out-of-height rules.
   fn light_at(&self, pos: BlockPos, sky: bool) -> Option<u8> {
     let chunk = self.chunks.get(&pos.chunk())?;
@@ -1007,6 +1063,10 @@ impl World {
     if content.blocks.kind_of(s) == BlockKind::Hopper {
       self.hoppers.insert(pos);
     }
+    // R574: so do the places a villager can claim, whatever the flags.
+    let was = PlaceKind::of_state(&content.blocks, old);
+    let now = PlaceKind::of_state(&content.blocks, s);
+    self.places.change(pos, was, now);
     let blocks = &content.blocks;
     let had_entity = blocks
       .info(old)
@@ -1126,12 +1186,23 @@ impl World {
     daylight::use_at(self, pos)
   }
 
+  /// Takes a use on the bell at `pos`: it rings (Spec 5.7.3 (L2173);
+  /// R576). Returns `false` when `pos` holds no bell, or lies in an
+  /// unloaded chunk.
+  pub fn ring_bell(&mut self, pos: BlockPos) -> bool {
+    if !self.is_loaded(pos) {
+      return false;
+    }
+    bell::ring(self, pos)
+  }
+
   /// Takes a projectile's hit on the block `hit` (Spec 5.7.2, 5.8.6; R366).
   /// A target is powered from where the hit lands, for 20 ticks after an
   /// arrow (`pickup_style` true) and 8 ticks after another projectile
   /// (L2211). A wooden button is pressed for its hold, as arrows press it
-  /// (L2136). A lever and a stone button take no hit (L2134, L2135). Returns
-  /// `false` when the block takes no hit, or lies in an unloaded chunk.
+  /// (L2136). A lever and a stone button take no hit (L2134, L2135). A bell
+  /// rings when it is hit (L2173; R576). Returns `false` when the block
+  /// takes no hit, or lies in an unloaded chunk.
   pub fn projectile_hit(
     &mut self,
     hit: BlockHit,
@@ -1146,6 +1217,7 @@ impl World {
     match self.kind_of(s) {
       BlockKind::Target => target::strike(self, &hit, pickup_style),
       BlockKind::WoodButton(_) => switch::use_at(self, hit.pos),
+      BlockKind::Bell => bell::ring(self, hit.pos),
       _ => false,
     }
   }
@@ -1374,26 +1446,55 @@ impl World {
     }
   }
 
-  /// Adds the Hoppers of `chunk` to the hopper index (R308).
+  /// Adds the Hoppers of `chunk` to the hopper index (R308), and its
+  /// beds, bells and job sites to the place index (R574).
   fn index_hoppers(&mut self, chunk: &Chunk) {
-    let min_y = chunk.heights().min_y;
-    for si in 0..chunk.section_count() {
-      let Some(states) = chunk.section(si).states() else {
+    let (hoppers, places) = find_in_chunk(chunk, self.content);
+    self.hoppers.extend(hoppers);
+    self.places.replace(chunk.pos, places);
+  }
+}
+
+/// The Hoppers of `chunk` (R308) and the places a villager can claim in it
+/// (R574), found in one walk over its cells, which runs on the main thread
+/// for every chunk that is loaded.
+fn find_in_chunk(
+  chunk: &Chunk,
+  c: &Content,
+) -> (Vec<BlockPos>, Vec<(BlockPos, PlaceKind)>) {
+  let mut hoppers = Vec::new();
+  let mut places = Vec::new();
+  let min_y = chunk.heights().min_y;
+  // The last state that is neither: most neighbours are equal.
+  let mut plain = BlockStateId::AIR;
+  for si in 0..chunk.section_count() {
+    let Some(states) = chunk.section(si).states() else {
+      continue;
+    };
+    for (i, &s) in states.iter().enumerate() {
+      if s == BlockStateId::AIR || s == plain {
         continue;
-      };
-      for (i, &s) in states.iter().enumerate() {
-        if s != BlockStateId::AIR
-          && self.content.blocks.kind_of(s) == BlockKind::Hopper
-        {
-          self.hoppers.insert(BlockPos::new(
-            chunk.pos.min_block_x() + (i & 15) as i32,
-            min_y + si as i32 * SECTION_SIZE + (i >> 8) as i32,
-            chunk.pos.min_block_z() + ((i >> 4) & 15) as i32,
-          ));
-        }
+      }
+      let hopper = c.blocks.kind_of(s) == BlockKind::Hopper;
+      let place = PlaceKind::of_state(&c.blocks, s);
+      if !hopper && place.is_none() {
+        plain = s;
+        continue;
+      }
+      let at = BlockPos::new(
+        chunk.pos.min_block_x() + (i & 15) as i32,
+        min_y + si as i32 * SECTION_SIZE + (i >> 8) as i32,
+        chunk.pos.min_block_z() + ((i >> 4) & 15) as i32,
+      );
+      if hopper {
+        hoppers.push(at);
+      }
+      if let Some(kind) = place {
+        places.push((at, kind));
       }
     }
   }
+  (hoppers, places)
 }
 
 /// The local column of `pos` in its chunk.
@@ -1412,7 +1513,7 @@ fn local(pos: BlockPos) -> (u8, u8) {
 pub(crate) mod tests {
   use super::*;
   use crate::{GameRuleKey, GameRuleValue, WeatherKind};
-  use haiku_content::RockKind;
+  use haiku_content::{BedPart, DyeColor, Profession, RockKind};
   use haiku_core::DimensionHeights;
 
   /// The grass surface layer of `flat_world`.
@@ -1651,6 +1752,21 @@ pub(crate) mod tests {
   }
 
   #[test]
+  fn r572_finishing_a_chunk_marks_it_changed() {
+    // The save holds the chunk as Decorated. Left clean, it would load as
+    // Decorated again and roll its first animals once more (L3444).
+    let mut w = flat_world();
+    let pos = ChunkPos::new(0, 0);
+    let chunk = w.chunk_mut(pos).expect("loaded");
+    chunk.status = ChunkStatus::Decorated;
+    chunk.dirty = false;
+    w.finish_chunk(pos);
+    let chunk = w.chunk(pos).expect("loaded");
+    assert_eq!(chunk.status, ChunkStatus::Full);
+    assert!(chunk.dirty, "the new status is not saved");
+  }
+
+  #[test]
   fn block_entity_lost_only_for_another_block() {
     let mut w = flat_world();
     let p = BlockPos::new(1, SURFACE + 1, 1);
@@ -1784,5 +1900,140 @@ pub(crate) mod tests {
     w.notify(&[]);
     assert!(w.updates.is_empty(), "the cascade drains the queue");
     assert_eq!(w.redstone_deferred(), 0);
+  }
+
+  #[test]
+  fn r572_free_air_ends_with_the_layers_and_the_loaded_chunks() {
+    let mut w = flat_world();
+    let h = w.dimension.heights;
+    let top = BlockPos::new(0, h.max_y(), 0);
+    let bottom = BlockPos::new(0, h.min_y, 0);
+    put_kind(&mut w, bottom, BlockKind::Air);
+    assert!(w.is_free_air(top), "the top layer");
+    assert!(w.is_free_air(bottom), "the bottom layer");
+    assert!(!w.is_free_air(top.offset(Direction::Up)), "above the top");
+    assert!(!w.is_free_air(bottom.offset(Direction::Down)), "below");
+    assert!(!w.is_free_air(BlockPos::new(0, SURFACE, 0)), "grass");
+    assert!(!w.is_free_air(BlockPos::new(1_000, 64, 0)), "not loaded");
+  }
+
+  #[test]
+  fn r572_light_that_crosses_a_border_marks_the_next_chunk_dirty() {
+    let mut w = flat_world();
+    // Light 14 from x 13 reaches x 26, so the chunk from x 16 on.
+    let torch = BlockPos::new(13, SURFACE + 1, 8);
+    let beside = ChunkPos::new(1, 0);
+    let far = ChunkPos::new(-2, -2);
+    // First the light rises there, then it falls again.
+    for kind in [BlockKind::Torch, BlockKind::Air] {
+      for pos in w.chunk_positions() {
+        w.chunk_mut(pos).expect("loaded").dirty = false;
+      }
+      put_kind(&mut w, torch, kind);
+      assert!(w.chunk(beside).expect("loaded").dirty, "{kind:?}");
+      assert!(!w.chunk(far).expect("loaded").dirty, "{kind:?}: far off");
+    }
+  }
+
+  #[test]
+  fn r572_a_finished_chunk_is_dirty() {
+    let mut w = World::new(1, Rng::new(1), Content::get());
+    let pos = ChunkPos::new(0, 0);
+    w.insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
+    assert!(!w.chunk(pos).expect("loaded").dirty, "all air, untouched");
+    w.finish_chunk(pos);
+    assert!(w.chunk(pos).expect("loaded").dirty, "its first light is new");
+  }
+
+  /// The state of the half `part` of a red bed (R574).
+  fn bed_half(w: &World, part: BedPart) -> BlockStateId {
+    let bed = w.state_of(BlockKind::Bed(DyeColor::Red));
+    w.with(bed, PropertyKey::BedPart, part.index())
+  }
+
+  #[test]
+  fn r574_the_places_within_the_range_are_listed_nearest_first() {
+    let mut w = flat_world();
+    let centre = BlockPos::new(-20, 64, 0);
+    let edge = BlockPos::new(28, 64, 0);
+    let outside = BlockPos::new(29, 64, 0);
+    let east = BlockPos::new(-15, 64, 0);
+    let west = BlockPos::new(-25, 64, 0);
+    for (pos, kind) in [
+      (edge, BlockKind::Lectern),
+      (outside, BlockKind::Lectern),
+      (east, BlockKind::Barrel),
+      (west, BlockKind::Composter),
+      (BlockPos::new(-20, 64, 2), BlockKind::Hopper),
+    ] {
+      put_kind(&mut w, pos, kind);
+    }
+    let want = vec![
+      (west, PlaceKind::JobSite(Profession::Farmer)),
+      (east, PlaceKind::JobSite(Profession::Fisherman)),
+      (edge, PlaceKind::JobSite(Profession::Librarian)),
+    ];
+    assert_eq!(w.places_near(centre, 48), want, "48 cells, 49 are too far");
+    assert_eq!(w.places_near(centre, 5).len(), 2);
+    assert!(w.places_near(centre, 4).is_empty());
+  }
+
+  #[test]
+  fn r574_a_broken_place_is_lost_and_an_occupied_bed_is_not() {
+    let mut w = flat_world();
+    let head = BlockPos::new(3, 64, 3);
+    let foot = BlockPos::new(3, 64, 4);
+    let raw = SetBlockFlags::RAW;
+    let (top, end) =
+      (bed_half(&w, BedPart::Head), bed_half(&w, BedPart::Foot));
+    w.set_block(head, top, raw).expect("loaded");
+    w.set_block(foot, end, raw).expect("loaded");
+    assert_eq!(w.places_near(head, 8), vec![(head, PlaceKind::Bed)]);
+    assert!(w.take_lost_places().is_empty());
+    let taken = w.with(top, PropertyKey::Occupied, 1);
+    w.set_block(head, taken, raw).expect("loaded");
+    assert!(w.take_lost_places().is_empty(), "still the same bed");
+    // Broken and set again before anyone looked: the old one is lost.
+    w.set_block(head, BlockStateId::AIR, raw).expect("loaded");
+    assert_eq!(w.place_at(head), None);
+    w.set_block(head, top, raw).expect("loaded");
+    assert_eq!(w.place_at(head), Some(PlaceKind::Bed));
+    assert_eq!(w.take_lost_places(), vec![head]);
+    assert!(w.take_lost_places().is_empty(), "told once");
+  }
+
+  #[test]
+  fn r574_the_place_index_follows_its_chunk() {
+    let c = Content::get();
+    let mut w = World::new(1, Rng::new(1), c);
+    let home = ChunkPos::new(3, -1);
+    let mut chunk = Chunk::new(home, DimensionHeights::OVERWORLD);
+    let lectern = c.blocks.default_state(BlockKind::Lectern);
+    chunk.set_raw(2, 70, 5, lectern, c);
+    w.insert_chunk(chunk);
+    let at = BlockPos::new(50, 70, -11);
+    let place = PlaceKind::JobSite(Profession::Librarian);
+    assert_eq!(w.places_near(at, 1), vec![(at, place)]);
+    assert!(w.remove_chunk(home).is_some());
+    assert_eq!(w.place_at(at), None);
+    assert!(w.take_lost_places().is_empty(), "the block still stands");
+  }
+
+  #[test]
+  fn r574_a_bell_set_by_decoration_is_found_once_its_chunk_is_done() {
+    let mut w = World::new(1, Rng::new(1), Content::get());
+    for z in -1..=1 {
+      for x in -1..=1 {
+        let pos = ChunkPos::new(x, z);
+        w.insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
+      }
+    }
+    let home = ChunkPos::new(0, 0);
+    let at = BlockPos::new(4, 70, 9);
+    let mut region = w.take_region(home).expect("nine chunks are loaded");
+    region.set_block(at, w.state_of(BlockKind::Bell));
+    w.put_region(region);
+    w.finish_chunk(home);
+    assert_eq!(w.place_at(at), Some(PlaceKind::Bell));
   }
 }

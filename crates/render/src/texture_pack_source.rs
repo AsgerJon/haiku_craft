@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::resource_pack_stack::ResourcePackStack;
 use crate::texture_pack_error::TexturePackError;
@@ -97,6 +97,17 @@ pub(crate) fn layer_file(
   Ok(None)
 }
 
+/// The place in `stack` of the first layer that has the file `relative`,
+/// or None when no layer has it (R565). Two pictures that belong together
+/// come from one layer when their places are equal.
+pub(crate) fn first_layer(
+  stack: &ResourcePackStack,
+  relative: &str,
+) -> Option<usize> {
+  let has = |layer: &PathBuf| layer.join(relative).is_file();
+  stack.layers().iter().position(has)
+}
+
 /// The PNG files directly inside `folder` under the pack folder `path`,
 /// sorted by name. A folder the pack does not have gives no files.
 /// Subfolders and other files are not read.
@@ -153,7 +164,6 @@ fn io_error(path: &Path, source: io::Error) -> TexturePackError {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::path::PathBuf;
 
   /// A clean scratch folder named after `name` in the temp directory.
   fn scratch(name: &str) -> PathBuf {

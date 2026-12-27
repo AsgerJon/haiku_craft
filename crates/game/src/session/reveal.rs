@@ -7,8 +7,8 @@
 // --------------------------------------------------------------------------
 
 use haiku_audio::Sound;
-use haiku_core::{DimensionId, Vec3};
-use haiku_gen::{PlanPart, StrongholdPlan};
+use haiku_core::{BlockPos, DimensionId, Vec3};
+use haiku_gen::CellBox;
 use haiku_save::{RecordChange, StrongholdEntry, STRONGHOLD_LEVELS};
 
 use super::Session;
@@ -41,11 +41,11 @@ impl Session {
   /// the record, for good (design 13.2; R538).
   ///
   /// The credit alone starts it, so the same code runs when the champion
-  /// falls, when a command grants the credit, and when a world is loaded
-  /// whose save was made in the middle of a sinking: the record said
-  /// `unrevealed` then, the blocks stand whole, and the sinking begins
-  /// again. The step asks for a pass of the block sync, which writes the
-  /// layers (`reconcile_stronghold`).
+  /// falls and when a command grants the credit. A world whose save was
+  /// made in the middle of a sinking opens with the sinking in
+  /// `reveal_run`, at the start it had (`Session::create`; R549), so it
+  /// goes on here and is not begun again. The step asks for a pass of
+  /// the block sync, which writes the layers (`reconcile_stronghold`).
   pub(super) fn tick_reveal(&mut self) {
     let now = self.world.game_time;
     if self.dimension == DimensionId::Overworld {
@@ -104,9 +104,28 @@ impl Session {
     if !seen {
       return;
     }
-    let at = shrine_centre(plan);
+    let bounds = plan.bounds();
     self.reveal_run = Some(RevealRun::new(index, now, false));
-    self.play_sound(Sound::Reveal, at);
+    self.play_reveal(bounds);
+  }
+
+  /// Plays the sound of the sinking for a player whose ear is in
+  /// `bounds`, the box of the stronghold: at the ear itself, so at its
+  /// full level wherever in the box he stands. A player outside the box
+  /// hears nothing (design 13.2: "heard throughout the Well"; R549).
+  ///
+  /// APPROX: the design names the Well and no cells. The box of the plan
+  /// holds the Well from the Gatehouse to the deep hall and every room
+  /// with a window onto it. The ear is tested, not the feet, since the
+  /// ear is the listener. It is asked once, when the sinking begins: a
+  /// player who steps out keeps hearing the clip, and one who steps in
+  /// later hears nothing. The full level is that of a sound at its
+  /// source, centred, as the hurt and the bites are played.
+  fn play_reveal(&mut self, bounds: CellBox) {
+    let ear = self.player.eye_pos();
+    if let Some(at) = reveal_source(bounds, ear) {
+      self.play_sound(Sound::Reveal, at);
+    }
   }
 
   /// How many layers of the shrine walls of `site` are gone now: all of
@@ -159,14 +178,14 @@ impl Session {
       self.level.strongholds.reveal(site);
       return format!("Revealed the portal of stronghold {site}");
     }
-    let at = self
+    let bounds = self
       .stronghold
       .near_plan()
-      .map(|(_, plan)| shrine_centre(plan))
+      .map(|(_, plan)| plan.bounds())
       .expect("the stronghold is near");
     let now = self.world.game_time;
     self.reveal_run = Some(RevealRun::new(site, now, true));
-    self.play_sound(Sound::Reveal, at);
+    self.play_reveal(bounds);
     format!("The shrine of stronghold {site} begins to sink")
   }
 
@@ -176,18 +195,14 @@ impl Session {
   }
 }
 
-/// The middle of the shrine of `plan`, where its sinking is heard from.
+/// Where the sinking of a shrine sounds for a listener whose ear is at
+/// `ear`: at the ear itself when it lies in `bounds`, the box of the
+/// stronghold, and nowhere when it lies outside (R549).
 ///
-/// # Panics
-///
-/// When the plan has no shrine, which a stronghold plan always has.
-fn shrine_centre(plan: &StrongholdPlan) -> Vec3 {
-  let b = plan
-    .boxes_of(PlanPart::Shrine)
-    .next()
-    .expect("every stronghold plan has its shrine");
-  let mid = |i: usize| f64::from(b.area.lo[i] + b.area.hi[i]) / 2.0 + 0.5;
-  Vec3::new(mid(0), mid(1), mid(2))
+/// A sound at the ear has no distance to fall off over, so it plays at
+/// the full level of its clip, centred (`Listener::gains_within`).
+fn reveal_source(bounds: CellBox, ear: Vec3) -> Option<Vec3> {
+  bounds.contains(BlockPos::containing(ear)).then_some(ear)
 }
 
 // --------------------------------------------------------------------------
@@ -199,8 +214,10 @@ mod tests {
   use std::collections::{HashSet, VecDeque};
 
   use haiku_content::{BlockKind, Content};
-  use haiku_core::BlockPos;
-  use haiku_gen::{PointKind, StrongholdRole, StrongholdSite};
+  use haiku_gen::{
+    PlanPart, PointKind, StrongholdPlan, StrongholdRole, StrongholdSite,
+  };
+  use haiku_player::GameMode;
 
   use super::super::stronghold_fixture::{
     full_cells, go, is_kind, middle, open, reopen, room, run, run_until,
@@ -295,6 +312,24 @@ mod tests {
     while session.world.game_time < at {
       run(session, 1);
     }
+  }
+
+  /// Ticks `n` times with the player held at `feet`.
+  fn hold(session: &mut Session, feet: Vec3, n: u32) {
+    for _ in 0..n {
+      stand(session, feet);
+      run(session, 1);
+    }
+  }
+
+  /// A point on the axis of `site`, `dy` cells from the top of the box
+  /// `b` of its plan: over the shrine, so that its chunks are loaded.
+  fn over_axis(site: &StrongholdSite, b: &CellBox, dy: f64) -> Vec3 {
+    Vec3::new(
+      f64::from(site.axis.0) + 0.5,
+      f64::from(b.hi[1]) + dy,
+      f64::from(site.axis.1) + 0.5,
+    )
   }
 
   #[test]
@@ -441,8 +476,11 @@ mod tests {
     session.close().expect("closes");
   }
 
+  // R549: this test replaces
+  // `r538_a_save_in_the_middle_of_the_sinking_loads_whole_and_sinks_again`,
+  // which pinned the restart from whole walls that R549 mends.
   #[test]
-  fn r538_a_save_in_the_middle_of_the_sinking_loads_whole_and_sinks_again() {
+  fn r549_a_save_in_the_middle_of_the_sinking_goes_on_where_it_was() {
     let dir = scratch("reveal_save");
     let mut session = open(&dir);
     let (site, plan) = site_of(&session);
@@ -455,35 +493,119 @@ mod tests {
     until(&mut session, start + 100);
     run(&mut session, 1);
     assert_eq!(standing(&session, &cells)[0].0, 0, "half sunk at the save");
+    let saved_at = session.world.game_time;
     session.close().expect("closes");
     let mut session = reopen(&dir);
+    assert_eq!(session.world.game_time, saved_at, "the clock was kept");
     assert!(!session.stronghold_record().revealed(site.index));
-    assert!(session.stronghold_record().has_champion_credit(site.index, 5));
-    // The sinking begins when the shrine's chunks are loaded, and in the
-    // tick it begins the walls stand whole again, though the chunk was
-    // saved with two layers gone.
+    // The sinking is there before the first tick, with the start it had.
+    let kept = *session.reveal_run().expect("the sinking was kept");
+    assert_eq!((kept.site(), kept.start()), (site.index, start));
+    assert!(!kept.forced());
+    // When the chunks of the shrine are loaded the walls are as far
+    // down as the clock says: the roof never stands again.
     stand(&mut session, camp);
-    run_until(&mut session, "the sinking to begin", Some(camp), |s| {
-      s.reveal_run().is_some()
+    run_until(&mut session, "the shrine to load", Some(camp), |s| {
+      cells.shrine_loaded(&s.world)
     });
-    let again = standing(&session, &cells);
-    for (layer, (walls, seen)) in again.iter().enumerate() {
-      assert!(*seen > 0 && walls == seen, "layer {layer}: {again:?}");
+    run(&mut session, 2);
+    let done = session.stronghold_record().revealed(site.index);
+    let last = session.world.game_time - 1;
+    let gone = if done {
+      SHRINE_LAYERS
+    } else {
+      kept.layers_gone(last, SHRINE_LAYERS)
+    };
+    assert!(gone >= 2, "no layer came back: {gone}");
+    let walls_now = standing(&session, &cells);
+    for (layer, (walls, seen)) in walls_now.iter().enumerate() {
+      assert!(*seen > 0, "layer {layer} is loaded");
+      if u32::try_from(layer).expect("small") < gone {
+        assert_eq!(*walls, 0, "layer {layer} stays gone: {walls_now:?}");
+      } else {
+        assert_eq!(walls, seen, "layer {layer} stands: {walls_now:?}");
+      }
     }
-    let restart = session.reveal_run().expect("it sinks again").start();
+    // It ends 200 ticks after its first start, not after the load.
     go(&mut session, camp);
-    until(&mut session, restart + 205);
+    until(&mut session, start + 205);
     run(&mut session, 2);
     assert!(session.stronghold_record().revealed(site.index));
-    let done = standing(&session, &cells);
-    assert!(done.iter().all(|(walls, _)| *walls == 0), "{done:?}");
+    assert!(session.reveal_run().is_none());
+    let end = standing(&session, &cells);
+    assert!(end.iter().all(|(walls, _)| *walls == 0), "{end:?}");
     session.close().expect("closes");
-    // A revealed stronghold loads with no shrine walls.
+    // A revealed stronghold loads with no shrine walls and no sinking.
     let mut session = reopen(&dir);
+    assert!(session.reveal_run().is_none(), "nothing was kept");
     go(&mut session, camp);
     let loaded = standing(&session, &cells);
     assert!(loaded.iter().all(|(walls, seen)| *walls == 0 && *seen > 0));
-    assert!(session.reveal_run().is_none());
+    session.close().expect("closes");
+  }
+
+  #[test]
+  fn r549_the_sinking_sounds_at_the_ear_in_the_box_and_nowhere_outside() {
+    let site = StrongholdSite::new(1, 0, (100, 200), 70);
+    let plan = StrongholdPlan::stronghold(&site);
+    let b = plan.bounds();
+    let mid = |c: [i32; 3]| {
+      Vec3::new(
+        f64::from(c[0]) + 0.5,
+        f64::from(c[1]) + 0.5,
+        f64::from(c[2]) + 0.5,
+      )
+    };
+    let shrine = plan
+      .boxes_of(PlanPart::Shrine)
+      .next()
+      .expect("a shrine")
+      .area;
+    // The top of the box lies far beyond the 16 cells of the clip.
+    assert!(b.hi[1] - shrine.hi[1] > 16, "the box is high");
+    for ear in [mid(b.lo), mid(b.hi), mid(shrine.lo)] {
+      assert_eq!(reveal_source(b, ear), Some(ear), "{ear:?}");
+    }
+    // One cell past any face of the box nothing sounds.
+    for axis in 0..3 {
+      let (mut under, mut over) = (b.lo, b.hi);
+      under[axis] -= 1;
+      over[axis] += 1;
+      assert_eq!(reveal_source(b, mid(under)), None, "axis {axis}");
+      assert_eq!(reveal_source(b, mid(over)), None, "axis {axis}");
+    }
+  }
+
+  #[test]
+  fn r549_the_sinking_is_heard_in_the_box_and_not_outside_it() {
+    let dir = scratch("reveal_sound");
+    let mut session = open(&dir);
+    let (site, plan) = site_of(&session);
+    let b = plan.bounds();
+    // A spectator is hurt by nothing, so no other sound is played.
+    session.player.set_game_mode(GameMode::Spectator);
+    // Over the shrine, three cells above the box: the chunks of the
+    // shrine are loaded and the ear is outside.
+    let out = over_axis(&site, &b, 3.0);
+    go(&mut session, out);
+    stand(&mut session, out);
+    let before = session.sound_count;
+    command(&mut session, "stronghold credit 5 champion");
+    hold(&mut session, out, 2);
+    assert!(session.reveal_run().is_some(), "the sinking began");
+    assert_eq!(session.sound_count, before, "not heard outside the box");
+    // Without the credit that sinking ends.
+    command(&mut session, "stronghold uncredit 5 champion");
+    hold(&mut session, out, 2);
+    assert!(session.reveal_run().is_none(), "the sinking was called off");
+    // In the top of the box, about a hundred cells over the shrine.
+    let top = over_axis(&site, &b, -2.0);
+    hold(&mut session, top, 2);
+    let before = session.sound_count;
+    command(&mut session, "stronghold credit 5 champion");
+    hold(&mut session, top, 2);
+    assert!(session.reveal_run().is_some(), "it began again");
+    assert_eq!(session.sound_count, before + 1, "heard far from it");
     session.close().expect("closes");
   }
 

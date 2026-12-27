@@ -444,13 +444,18 @@ mod tests {
     assert_eq!(tail(&bank.sound_clips(Sound::Pop)[0]), "random/pop.ogg");
     assert_eq!(tail(&bank.sound_clips(Sound::Burp)[0]), "random/burp.ogg");
     assert_eq!(tail(&bank.sound_clips(Sound::Hurt)[0]), "damage/hit1.ogg");
+    // R548: the three clips of breaking glass.
+    let glass = bank.sound_clips(Sound::PotionBreak);
+    assert_eq!(glass.len(), 3);
+    assert_eq!(tail(&glass[0]), "random/glass1.ogg");
   }
 
   #[test]
   fn r524_the_volume_of_each_sound_is_one_the_table_lists() {
     // Eating and drinking have no play site in the table; the sound
-    // volume spec gives 1.0 as the working value for them. The wind of a
-    // glide has a play site whose volume is a formula (R558).
+    // volume spec gives 1.0 as the working value for them, and for a
+    // breaking item (R560). The wind of a glide has a play site whose
+    // volume is a formula (R558).
     let table = real_table();
     for sound in Sound::ALL {
       let plays = table[sound.event()]["plays"].as_array().expect("plays");
@@ -458,7 +463,7 @@ mod tests {
         plays.iter().filter_map(|p| p["volume"].as_f64()).collect();
       let ours = f64::from(sound.volume());
       if listed.is_empty() {
-        let free = [Sound::Eat, Sound::Drink, Sound::Wind];
+        let free = [Sound::Eat, Sound::Drink, Sound::Wind, Sound::ItemBreak];
         assert!(free.contains(&sound), "{sound:?}");
         assert_eq!(ours, 1.0, "{sound:?}");
       } else {
@@ -466,6 +471,14 @@ mod tests {
         assert!(near, "{sound:?}: {ours} is not in {listed:?}");
       }
     }
+  }
+
+  #[test]
+  fn r560_a_breaking_item_has_the_one_break_clip() {
+    let bank = real_bank();
+    let clips = bank.sound_clips(Sound::ItemBreak);
+    assert_eq!(clips.len(), 1);
+    assert_eq!(tail(&clips[0]), "random/break.ogg");
   }
 
   #[test]

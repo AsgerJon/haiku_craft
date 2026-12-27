@@ -64,6 +64,17 @@ mod trade_done;
 mod trade_error;
 mod trade_list;
 mod village_loot_tables;
+mod stack_look;
+
+// The chest of an End ship (R567).
+mod end_city_loot_tables;
+mod book_draw;
+mod restock_clock;
+mod restock_step;
+mod shown_price;
+mod trade_draw;
+mod trade_terms;
+mod trade_visit;
 
 pub use anvil_plan::{AnvilPlan, TOO_EXPENSIVE};
 pub use anvil_state::AnvilState;
@@ -86,9 +97,9 @@ pub use craft_match::CraftMatch;
 pub use crafting_grid::CraftingGrid;
 pub use enchant_state::EnchantState;
 pub use enchant_table::{
-  can_buy, counts_as_shelf, is_clear_middle, middle_cell, modified_level,
-  offer_levels, plan_offer, ring_cells, shelf_power, MAX_SHELF_POWER,
-  OFFER_SLOTS,
+  can_buy, counts_as_shelf, enchant_at, is_clear_middle, middle_cell,
+  modified_level, offer_levels, plan_offer, ring_cells, shelf_power,
+  MAX_SHELF_POWER, OFFER_SLOTS,
 };
 pub use equipment_slot::EquipmentSlot;
 pub use figure_fault::FigureFault;
@@ -152,7 +163,19 @@ pub use spawner_entity::{
 pub use stonecut_state::StonecutState;
 pub use trade_done::TradeDone;
 pub use trade_error::TradeError;
-pub use trade_list::{level_name, TradeList, DAY_TICKS, PICKS};
+pub use trade_list::{
+  career_level, level_name, TradeList, RISE_DELAY_TICKS,
+};
+pub use book_draw::BookDraw;
+pub use restock_clock::RestockClock;
+pub use restock_step::RestockStep;
+pub use shown_price::shown_price;
+pub use trade_draw::{draw_offers, MASTER_LIBRARIAN_PICKS, PICKS};
+pub use trade_terms::TradeTerms;
+pub use trade_visit::{TradeVisit, BUSINESS_PER_TRADE};
+
+// The chest of an End ship (R567).
+pub use end_city_loot_tables::END_SHIP_CHEST;
 
 // --------------------------------------------------------------------------
 // Constants

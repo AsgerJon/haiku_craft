@@ -10,13 +10,16 @@ use haiku_content::{
   Biome, BiomeDef, BlockKind, Content, FluidKind, MobDef, MobKind,
   SpawnCategory, SpawnEntry, SpawnRule, StateFlags,
 };
-use haiku_core::{BlockPos, ChunkPos, Rng, Vec3, CHUNK_WIDTH};
+use haiku_core::{
+  BlockPos, ChunkPos, DimensionType, Rng, Vec3, CHUNK_WIDTH,
+};
 use haiku_player::Player;
 use haiku_world::{
   Difficulty, GameRuleKey, GameRuleValue, HeightmapKind, World,
 };
 
 use crate::entity_store::EntityStore;
+use crate::nether_pass::NetherPass;
 use crate::spawn_reason::SpawnReason;
 use crate::summon_error::SummonError;
 
@@ -25,10 +28,10 @@ use crate::summon_error::SummonError;
 // --------------------------------------------------------------------------
 
 /// Packs tried per category in each chunk attempt (L3327).
-const PACKS_PER_ATTEMPT: u32 = 3;
+pub(crate) const PACKS_PER_ATTEMPT: u32 = 3;
 
 /// Tries per pack run from 1 to this many (L3330).
-const MAX_TRIES_PER_PACK: u32 = 4;
+pub(crate) const MAX_TRIES_PER_PACK: u32 = 4;
 
 /// Each try moves by (0 to 5) minus (0 to 5) on each horizontal axis
 /// (L3330).
@@ -63,55 +66,9 @@ const WITHER_PACK_SIZE: u32 = 5;
 /// appear in a fortress place (four-creatures spec 8.2 and 6.2).
 const FORTRESS_LIGHT: u8 = 7;
 
-/// The total weight of the fortress list (Nether Fortress spec 9.2).
-const FORTRESS_WEIGHT_TOTAL: u32 = 28;
-
-/// The weight of the wither skeleton in the fortress list (Nether
-/// Fortress spec 9.2, four-creatures spec 8.2). The other 20 belong to
-/// creatures that this game does not have: a draw that lands on one of
-/// them spawns nothing (APPROX: the spec gives the list, and no rule for
-/// a missing creature).
-const FORTRESS_WITHER_WEIGHT: u32 = 8;
-
-/// One fortress draw in this many gives a skeleton in place of the wither
-/// skeleton (four-creatures spec 6.2 and 8.2). APPROX: the spec does not
-/// say whether the choice is made per pack or per creature; it is made per
-/// pack here.
-const FORTRESS_SKELETON_ONE_IN: u32 = 5;
-
-/// The group of a fortress pack, for the wither skeleton and the skeleton
-/// that takes its place (Nether Fortress spec 9.2: 5 for both).
-///
-/// APPROX: a pack of 5 needs 5 tries, so a fortress pack runs from 1 to
-/// this many tries where an ordinary pack runs from 1 to
-/// `MAX_TRIES_PER_PACK`. The spec gives the group and no number of tries.
-const FORTRESS_GROUP: u32 = WITHER_PACK_SIZE;
-
 /// The brightest light level at which a skeleton may spawn in a soul sand
 /// valley, 7 or less (Spec 6.2). No other monster gets this exception.
 const SOUL_SAND_SKELETON_LIGHT: u8 = 7;
-
-/// The weight in the soul sand valley's monster list of the creatures
-/// this game does not have: Ghast 50 and Enderman 1 (L3387). A draw
-/// that lands on one of them spawns nothing, so the skeleton keeps its
-/// share of 20 in 71 and the valley is not filled with skeletons alone
-/// (R543), as the fortress list keeps its shares (R526). APPROX: the
-/// Strider of the same line (weight 60) is left out, as a creature that
-/// is no monster; the spec gives no categories on that line.
-const SOUL_SAND_ABSENT_WEIGHT: u32 = 51;
-
-/// The least distance the crowding sum counts, in cells, so that two
-/// creatures in one place give a large but finite energy. Own value,
-/// R543.
-const CROWD_MIN_DISTANCE: f64 = 0.25;
-
-/// The charge of a skeleton in a soul sand valley (L3387: "a charge of
-/// 0.7").
-const SOUL_SAND_CHARGE: f64 = 0.7;
-
-/// The energy budget of a spawn in a soul sand valley (L3387: "a energy
-/// budget of 0.15 (a crowding limit, so the biome is less dense)").
-const SOUL_SAND_ENERGY_BUDGET: f64 = 0.15;
 
 /// The sky roll is uniform from 0 to 31, so 32 sides (L3337).
 const SKY_ROLL_SIDES: u32 = 32;
@@ -175,7 +132,9 @@ impl NaturalSpawner {
   /// game rules allow it (L3466). A category's budget is its full cap
   /// (`category_cap`) less every loaded mob of that category in `s`,
   /// wherever it stands (owner, 2026-12-03). Only the chunks of
-  /// `spawnable` hold spawn spots. Returns the number of mobs spawned.
+  /// `spawnable` hold spawn spots. The monsters of the Nether take their
+  /// own pass and cap (R555, see `tick_with_fortress`). Returns the
+  /// number of mobs spawned.
   ///
   /// # Panics
   ///
@@ -194,11 +153,13 @@ impl NaturalSpawner {
   /// As `tick`, for a world whose Nether fortresses `fortress` knows (R526).
   ///
   /// `fortress` says whether the fortress list applies at a cell of the
-  /// world (Nether Fortress spec 9.1). Where it does, a hostile attempt
-  /// draws from the fortress list in place of the biome's: the wither
-  /// skeleton, or a skeleton in its place, and nothing for the creatures
-  /// that this game does not have (see `FORTRESS_WITHER_WEIGHT`). `tick`
-  /// is this with no fortress anywhere.
+  /// world (Nether Fortress spec 9.1). It is asked in the Nether only,
+  /// where the monsters spawn by `NetherPass` (R555, the owner's Nether
+  /// skeleton spawn spec): one centre and three walks per chunk, the
+  /// fortress list in fortress places and the biome's list elsewhere, the
+  /// spawn cost of the soul sand valley, and the monster cap scaled by
+  /// the spawnable chunks. Every other category and dimension spawns as
+  /// before. `tick` is this with no fortress anywhere.
   ///
   /// # Panics
   ///
@@ -213,10 +174,15 @@ impl NaturalSpawner {
     rng: &mut Rng,
   ) -> u32 {
     let mut spawned = 0;
+    let nether = w.dimension == DimensionType::NETHER;
     // APPROX: all seven categories are attempted, so each cap binds once a
     // mob of that category exists. The five new ones have no biome list.
     for category in SpawnCategory::ALL {
       if !category_active(category, w) {
+        continue;
+      }
+      if nether && category == SpawnCategory::Monster {
+        spawned += NetherPass::run(s, w, p, spawnable, fortress, rng);
         continue;
       }
       let cap = category_cap(category);
@@ -225,16 +191,8 @@ impl NaturalSpawner {
         if budget == 0 {
           break;
         }
-        spawned += attempt_chunk(
-          s,
-          w,
-          p,
-          *chunk,
-          category,
-          &mut budget,
-          fortress,
-          rng,
-        );
+        spawned +=
+          attempt_chunk(s, w, p, *chunk, category, &mut budget, rng);
       }
     }
     spawned
@@ -335,7 +293,11 @@ fn category_cap(category: SpawnCategory) -> u64 {
 ///
 /// A starting block that conducts redstone abandons the rest of the
 /// attempt (L3329). Returns the number of mobs spawned.
-#[allow(clippy::too_many_arguments)]
+///
+/// The height of a pack is uniform from the bottom of the world to one
+/// above the top block of the column (skeleton spawn spec, Spawn cycle,
+/// step 2), which is newer than the "random height inside the chunk" of
+/// L3329 (R572).
 fn attempt_chunk(
   s: &mut EntityStore,
   w: &World,
@@ -343,22 +305,27 @@ fn attempt_chunk(
   chunk: ChunkPos,
   category: SpawnCategory,
   budget: &mut u64,
-  fortress: &dyn Fn(&World, BlockPos) -> bool,
   rng: &mut Rng,
 ) -> u32 {
   let (x, z) = random_column(chunk, rng);
   let heights = w.dimension.heights;
+  // The heightmap holds the top block's y + 1. Over a block on the top
+  // layer that cell lies outside the world, so the layer itself is the
+  // highest start.
+  let top = w
+    .height(HeightmapKind::WorldSurface, x, z)
+    .expect("spawnable chunks are loaded")
+    .min(heights.max_y());
   let mut spawned = 0;
   for _ in 0..PACKS_PER_ATTEMPT {
-    let y = rng.range_i32(heights.min_y, heights.max_y());
+    let y = rng.range_i32(heights.min_y, top);
     let start = BlockPos::new(x, y, z);
     let state = w.block(start).expect("spawnable chunks are loaded");
     let flags = w.content().blocks.info(state).flags;
     if flags.contains(StateFlags::REDSTONE_CONDUCTOR) {
       break;
     }
-    spawned +=
-      spawn_pack(s, w, p, start, category, budget, fortress, rng);
+    spawned += spawn_pack(s, w, p, start, category, budget, rng);
     if *budget == 0 {
       break;
     }
@@ -373,11 +340,9 @@ fn attempt_chunk(
 /// range (L3331: `far_enough` for hostiles, `passive_far_enough` for the
 /// rest) and the placement rule holds (L3333).
 ///
-/// A hostile pack that starts in a fortress place (`fortress`, spec 9.1)
-/// draws from the fortress list in place of the biome's (R526). Each of
-/// its tries must itself lie in a fortress place, so that no wither
-/// skeleton stands outside one, and its light limit is `FORTRESS_LIGHT`.
-#[allow(clippy::too_many_arguments)]
+/// The monsters of the Nether do not come this way: they take the pass of
+/// `NetherPass`, which holds the fortress list, the shares of the soul
+/// sand valley and its spawn cost (R555; R526 and R543 before it).
 fn spawn_pack(
   s: &mut EntityStore,
   w: &World,
@@ -385,37 +350,21 @@ fn spawn_pack(
   start: BlockPos,
   category: SpawnCategory,
   budget: &mut u64,
-  fortress: &dyn Fn(&World, BlockPos) -> bool,
   rng: &mut Rng,
 ) -> u32 {
   let content: &'static Content = w.content();
   let biome = w.biome(start).expect("spawnable chunks are loaded");
-  let listed = category == SpawnCategory::Monster && fortress(w, start);
-  let tries_cap = if listed {
-    FORTRESS_GROUP
-  } else {
-    MAX_TRIES_PER_PACK
+  let tries = 1 + rng.below(MAX_TRIES_PER_PACK);
+  let entries = biome_list(content.biome(biome), category);
+  let Some(entry) = weighted_pick(entries, rng) else {
+    return 0;
   };
-  let tries = 1 + rng.below(tries_cap);
-  let (mob, limit) = if listed {
-    let Some(mob) = fortress_pick(rng) else {
-      return 0;
-    };
-    (mob, FORTRESS_GROUP)
-  } else {
-    let entries = biome_list(content.biome(biome), category);
-    if lands_on_absent(biome, category, entries, rng) {
-      return 0;
-    }
-    let Some(entry) = weighted_pick(entries, rng) else {
-      return 0;
-    };
-    let group = u32::try_from(
-      rng.range_i32(i32::from(entry.min_group), i32::from(entry.max_group)),
-    )
-    .expect("group sizes are not negative");
-    (entry.mob, pack_limit(entry.mob, group))
-  };
+  let group = u32::try_from(
+    rng.range_i32(i32::from(entry.min_group), i32::from(entry.max_group)),
+  )
+  .expect("group sizes are not negative");
+  let mob = entry.mob;
+  let limit = pack_limit(mob, group);
   let def = content.mob(mob);
   if w.difficulty == Difficulty::Peaceful && !def.allowed_in_peaceful {
     return 0;
@@ -438,14 +387,8 @@ fn spawn_pack(
     if !in_range {
       continue;
     }
-    if listed && !fortress(w, pos) {
-      continue;
-    }
-    if !listed && crowded(s, w, mob, pos) {
-      continue;
-    }
     let why = SpawnReason::Natural;
-    if place_and_summon_in(s, w, mob, pos, why, listed, rng) {
+    if place_and_summon(s, w, mob, pos, why, rng) {
       pack += 1;
       *budget -= 1;
     }
@@ -453,83 +396,9 @@ fn spawn_pack(
   pack
 }
 
-/// Whether a draw from the monster list of `biome` lands on a creature
-/// that this game does not have, so that the pack spawns nothing
-/// (R543). Only the soul sand valley has such a weight
-/// (`SOUL_SAND_ABSENT_WEIGHT`); every other list is drawn among the
-/// creatures that exist, as before.
-fn lands_on_absent(
-  biome: Biome,
-  category: SpawnCategory,
-  entries: &[SpawnEntry],
-  rng: &mut Rng,
-) -> bool {
-  let valley = biome == Biome::SoulSandValley;
-  if !valley || category != SpawnCategory::Monster || entries.is_empty() {
-    return false;
-  }
-  let present: u32 = entries.iter().map(|e| e.weight).sum();
-  rng.below(present + SOUL_SAND_ABSENT_WEIGHT) < SOUL_SAND_ABSENT_WEIGHT
-}
-
-/// Whether the crowding limit of the soul sand valley refuses a
-/// skeleton at `pos` (L3387, R543).
-fn crowded(
-  s: &EntityStore,
-  w: &World,
-  kind: MobKind,
-  pos: BlockPos,
-) -> bool {
-  let valley = w.biome(pos) == Some(Biome::SoulSandValley);
-  if kind != MobKind::Skeleton || !valley {
-    return false;
-  }
-  let at = Vec3::new(
-    f64::from(pos.x) + 0.5,
-    f64::from(pos.y),
-    f64::from(pos.z) + 0.5,
-  );
-  crowding_energy(&s.living_feet(kind), at) > SOUL_SAND_ENERGY_BUDGET
-}
-
-/// The energy a new skeleton would have at `at` among the living ones
-/// at `others`: its charge times the sum of each other's charge over
-/// the distance to it.
-///
-/// APPROX: the spec gives the charge 0.7 and the budget 0.15 and says
-/// only that they are "a crowding limit, so the biome is less dense"
-/// (L3387). It gives no formula. This one refuses a place within about
-/// 3.3 cells of one skeleton, 6.5 of two and 13 of four, so skeletons
-/// stand apart and a valley holds fewer of them.
-fn crowding_energy(others: &[Vec3], at: Vec3) -> f64 {
-  let field: f64 = others
-    .iter()
-    .map(|o| SOUL_SAND_CHARGE / (*o - at).length().max(CROWD_MIN_DISTANCE))
-    .sum();
-  SOUL_SAND_CHARGE * field
-}
-
-/// The creature that a draw from the fortress list gives, or `None` when
-/// the draw lands on a creature that this game does not have (Nether
-/// Fortress spec 9.2, four-creatures spec 8.2).
-///
-/// The wither skeleton holds `FORTRESS_WITHER_WEIGHT` of
-/// `FORTRESS_WEIGHT_TOTAL`. One draw in `FORTRESS_SKELETON_ONE_IN` of
-/// those gives a skeleton in its place.
-fn fortress_pick(rng: &mut Rng) -> Option<MobKind> {
-  if rng.below(FORTRESS_WEIGHT_TOTAL) >= FORTRESS_WITHER_WEIGHT {
-    return None;
-  }
-  if rng.below(FORTRESS_SKELETON_ONE_IN) == 0 {
-    Some(MobKind::Skeleton)
-  } else {
-    Some(MobKind::WitherSkeleton)
-  }
-}
-
 /// The largest pack that a group roll of `group` makes for `kind`, in mobs
 /// (Spec 3.1): 5 for the wither skeleton, 4 for the rest.
-fn pack_limit(kind: MobKind, group: u32) -> u32 {
+pub(crate) fn pack_limit(kind: MobKind, group: u32) -> u32 {
   let cap = match kind {
     MobKind::WitherSkeleton => WITHER_PACK_SIZE,
     _ => MAX_PACK_SIZE,
@@ -544,14 +413,14 @@ fn pack_limit(kind: MobKind, group: u32) -> u32 {
 /// The player counts as the centre of its containing block, so the +0.5
 /// offsets of the two cell centres cancel and the squared distance is an
 /// integer (APPROX: the player's exact position is not used).
-fn clear_of_player(player: BlockPos, pos: BlockPos) -> bool {
+pub(crate) fn clear_of_player(player: BlockPos, pos: BlockPos) -> bool {
   player.distance_sq(pos) > HOSTILE_MIN_DISTANCE_SQ
 }
 
 /// Whether a hostile at `pos` may spawn for the player: more than 24 and
 /// at most 128 blocks from the player (Spec 3.1). A hostile past 128
 /// blocks would vanish at once, so it is not placed there.
-fn far_enough(player: BlockPos, pos: BlockPos) -> bool {
+pub(crate) fn far_enough(player: BlockPos, pos: BlockPos) -> bool {
   clear_of_player(player, pos)
     && player.distance_sq(pos) <= HOSTILE_MAX_DISTANCE_SQ
 }
@@ -586,28 +455,9 @@ fn place_and_summon(
   summon_at(s, w, mob, at, why, rng)
 }
 
-/// As `place_and_summon`, with `in_fortress` saying that `at` is a
-/// fortress place (spec 9.1), where the fortress light limit applies
-/// (R526).
-fn place_and_summon_in(
-  s: &mut EntityStore,
-  w: &World,
-  mob: MobKind,
-  at: BlockPos,
-  why: SpawnReason,
-  in_fortress: bool,
-  rng: &mut Rng,
-) -> bool {
-  let def = w.content().mob(mob);
-  if !placement_in(w, def, at, in_fortress, rng) {
-    return false;
-  }
-  summon_at(s, w, mob, at, why, rng)
-}
-
 /// Summons `mob` with its feet in the middle of the cell `at`. Returns
 /// whether a mob was spawned.
-fn summon_at(
+pub(crate) fn summon_at(
   s: &mut EntityStore,
   w: &World,
   mob: MobKind,
@@ -690,7 +540,7 @@ fn placement_ok(
 /// the rule of a monster, and a monster of the fortress list takes the
 /// light limit `FORTRESS_LIGHT`. Nothing else changes. Without a fortress
 /// place the wither skeleton still has no route, so it panics.
-fn placement_in(
+pub(crate) fn placement_in(
   w: &World,
   def: &MobDef,
   at: BlockPos,
@@ -824,6 +674,12 @@ fn monster_light_limit(w: &World, at: BlockPos, kind: MobKind) -> u8 {
 ///
 /// The sky and block light of the cell and the darkening of the current
 /// weather feed `monster_light_passes`.
+///
+/// A dimension without skylight has no sky light to test, so only the
+/// block light counts there (R555; Nether skeleton spawn spec, the Light
+/// check: "only that brightness test counts"). The light engine still
+/// fills the sky layer above the roof of the Nether, and that figure is
+/// not read here.
 fn monster_light(
   w: &World,
   at: BlockPos,
@@ -833,6 +689,7 @@ fn monster_light(
   let (Some(sky), Some(block)) = (w.sky_light(at), w.block_light(at)) else {
     return false;
   };
+  let sky = if w.dimension.has_skylight { sky } else { 0 };
   let darkening = darkening_for(w.weather.thundering, w.sky_darkening());
   monster_light_passes(sky, block, darkening, limit, rng)
 }
@@ -965,7 +822,7 @@ fn sand_floor(kind: BlockKind) -> bool {
 }
 
 /// The spawn list of `category` in a biome (L3370).
-fn biome_list(
+pub(crate) fn biome_list(
   def: &'static BiomeDef,
   category: SpawnCategory,
 ) -> &'static [SpawnEntry] {
@@ -983,7 +840,7 @@ fn biome_list(
 }
 
 /// Picks an entry by weight, or `None` when no entry has weight (L3372).
-fn weighted_pick(
+pub(crate) fn weighted_pick(
   entries: &[SpawnEntry],
   rng: &mut Rng,
 ) -> Option<SpawnEntry> {
@@ -1003,14 +860,14 @@ fn weighted_pick(
 }
 
 /// A random column inside `chunk`, as block x and z.
-fn random_column(chunk: ChunkPos, rng: &mut Rng) -> (i32, i32) {
+pub(crate) fn random_column(chunk: ChunkPos, rng: &mut Rng) -> (i32, i32) {
   let x = chunk.min_block_x() + rng.range_i32(0, CHUNK_WIDTH - 1);
   let z = chunk.min_block_z() + rng.range_i32(0, CHUNK_WIDTH - 1);
   (x, z)
 }
 
 /// `from` moved by (0 to 5) minus (0 to 5) on each horizontal axis (L3330).
-fn offset_try(from: BlockPos, rng: &mut Rng) -> BlockPos {
+pub(crate) fn offset_try(from: BlockPos, rng: &mut Rng) -> BlockPos {
   let dx = offset_axis(rng);
   let dz = offset_axis(rng);
   from.add(dx, 0, dz)
@@ -1445,7 +1302,6 @@ pub(crate) mod tests {
         start,
         category,
         &mut budget,
-        &no_fortress,
         &mut rng,
       );
     }
@@ -1813,7 +1669,6 @@ pub(crate) mod tests {
         start,
         SpawnCategory::Monster,
         &mut budget,
-        &no_fortress,
         &mut rng,
       );
     }
@@ -1997,93 +1852,6 @@ pub(crate) mod tests {
   }
 
   #[test]
-  fn r543_a_valley_draw_keeps_the_skeleton_at_20_in_71() {
-    // L3387: Skeleton 20, Ghast 50, Enderman 1. The two that this game
-    // lacks keep their weight and spawn nothing.
-    let content = Content::get();
-    let valley = content.biome(Biome::SoulSandValley);
-    let entries = biome_list(valley, SpawnCategory::Monster);
-    assert_eq!(entries.len(), 1, "only the skeleton exists");
-    assert_eq!(entries[0].weight, 20);
-    let mut rng = Rng::new(543);
-    let draws = 71_000;
-    let kept = (0..draws)
-      .filter(|_| {
-        !lands_on_absent(
-          Biome::SoulSandValley,
-          SpawnCategory::Monster,
-          entries,
-          &mut rng,
-        )
-      })
-      .count();
-    let share = kept as f64 / f64::from(draws);
-    assert!((share - 20.0 / 71.0).abs() < 0.01, "share {share}");
-    // No other biome and no other category loses a draw.
-    let plains = biome_list(
-      content.biome(Biome::Plains),
-      SpawnCategory::Monster,
-    );
-    for _ in 0..1000 {
-      assert!(!lands_on_absent(
-        Biome::Plains,
-        SpawnCategory::Monster,
-        plains,
-        &mut rng
-      ));
-      assert!(!lands_on_absent(
-        Biome::SoulSandValley,
-        SpawnCategory::Creature,
-        entries,
-        &mut rng
-      ));
-    }
-  }
-
-  #[test]
-  fn r543_the_crowding_energy_keeps_skeletons_apart() {
-    // L3387: charge 0.7, budget 0.15. One skeleton refuses a place
-    // nearer than 0.49 / 0.15, about 3.27 cells.
-    let at = Vec3::new(0.5, 64.0, 0.5);
-    let one = |d: f64| [Vec3::new(0.5 + d, 64.0, 0.5)];
-    assert!(crowding_energy(&[], at) == 0.0, "an empty valley is free");
-    assert!(crowding_energy(&one(3.0), at) > SOUL_SAND_ENERGY_BUDGET);
-    assert!(crowding_energy(&one(3.5), at) < SOUL_SAND_ENERGY_BUDGET);
-    // Four at 12 cells are too many, four at 14 are not.
-    let ring = |d: f64| {
-      [
-        Vec3::new(0.5 + d, 64.0, 0.5),
-        Vec3::new(0.5 - d, 64.0, 0.5),
-        Vec3::new(0.5, 64.0, 0.5 + d),
-        Vec3::new(0.5, 64.0, 0.5 - d),
-      ]
-    };
-    assert!(crowding_energy(&ring(12.0), at) > SOUL_SAND_ENERGY_BUDGET);
-    assert!(crowding_energy(&ring(14.0), at) < SOUL_SAND_ENERGY_BUDGET);
-    // Two in one place give a finite figure.
-    assert!(crowding_energy(&[at], at).is_finite());
-  }
-
-  #[test]
-  fn r543_only_a_valley_skeleton_is_held_by_the_crowding_limit() {
-    let floor = BlockKind::Rock(RockKind::Stone);
-    let valley = sealed_world_in(Biome::SoulSandValley, floor);
-    let plains = sealed_world(floor);
-    let at = BlockPos::new(8, 64, 8);
-    let mut s = EntityStore::new(Content::get());
-    let mut rng = Rng::new(5);
-    let near = Vec3::new(9.5, 64.0, 8.5);
-    let why = SpawnReason::Command;
-    s.summon(MobKind::Skeleton, near, why, &valley, &mut rng)
-      .expect("a skeleton stands beside the cell");
-    assert!(crowded(&s, &valley, MobKind::Skeleton, at));
-    assert!(!crowded(&s, &plains, MobKind::Skeleton, at), "not in plains");
-    assert!(!crowded(&s, &valley, MobKind::Zombie, at), "not a zombie");
-    let far = BlockPos::new(14, 64, 14);
-    assert!(!crowded(&s, &valley, MobKind::Skeleton, far), "far enough");
-  }
-
-  #[test]
   fn spec_6_2_a_soul_sand_skeleton_is_allowed_at_light_7_and_refused_at_8() {
     let floor = BlockKind::GrassBlock;
     let soul_sand = floor_world(Biome::SoulSandValley, floor, false);
@@ -2174,6 +1942,51 @@ pub(crate) mod tests {
     assert!(spawned_near > 0, "no seed of five spawned a monster nearby");
   }
 
+  /// How many of `ticks` ticks of the spawner put a monster into the dark
+  /// room of `world`, each tick on a store without mobs (R572).
+  fn ticks_with_a_spawn(world: &World, ticks: u32) -> u32 {
+    let player = player_at(40.5, 8.5);
+    let spawnable = [ChunkPos::new(0, 0)];
+    let mut spawner = NaturalSpawner::new();
+    let mut store = EntityStore::new(Content::get());
+    let mut rng = Rng::new(572);
+    let mut hits = 0;
+    for _ in 0..ticks {
+      let spawned =
+        spawner.tick(&mut store, world, &player, &spawnable, &mut rng);
+      if spawned > 0 {
+        hits += 1;
+        store = EntityStore::new(Content::get());
+      }
+    }
+    hits
+  }
+
+  #[test]
+  fn r572_a_pack_starts_between_the_bottom_and_the_surface() {
+    // Skeleton spawn spec, Spawn cycle, step 2. The room is dark at y 64
+    // only. Its roof at y 70 is the surface, so a start is 1 of the 136
+    // heights from y -64 to 71. A glass pane over the chunk on the top
+    // layer, y 319, lets the light through and raises the surface: a
+    // start is then 1 of 384 heights, and the room fills more slowly by
+    // about 2.8. With the whole height drawn in both, they would be equal.
+    let stone = BlockKind::Rock(RockKind::Stone);
+    let low = sealed_world(stone);
+    let mut high = sealed_world(stone);
+    let glass = Content::get().blocks.default_state(BlockKind::Glass);
+    for z in 0..CHUNK_WIDTH {
+      for x in 0..CHUNK_WIDTH {
+        high
+          .set_block(BlockPos::new(x, 319, z), glass, SetBlockFlags::RAW)
+          .expect("the top layer takes glass");
+      }
+    }
+    let quick = ticks_with_a_spawn(&low, 20_000);
+    let slow = ticks_with_a_spawn(&high, 20_000);
+    assert!(slow > 0, "nothing spawned under the high surface");
+    assert!(2 * quick > 3 * slow, "{quick} ticks against {slow}");
+  }
+
   #[test]
   fn s9_natural_hostiles_are_not_persistent() {
     let world = sealed_world(BlockKind::GrassBlock);
@@ -2192,7 +2005,6 @@ pub(crate) mod tests {
           start,
           SpawnCategory::Monster,
           &mut budget,
-          &no_fortress,
           &mut rng,
         );
       }
@@ -2211,16 +2023,6 @@ pub(crate) mod tests {
     BlockKind::Rock(RockKind::NetherBricks)
   }
 
-  /// A fortress lookup that holds every cell with x in `0..=to_x`.
-  fn west_of(to_x: i32) -> impl Fn(&World, BlockPos) -> bool {
-    move |_, at| (0..=to_x).contains(&at.x)
-  }
-
-  /// A fortress lookup that holds every cell.
-  fn everywhere(_: &World, _: BlockPos) -> bool {
-    true
-  }
-
   /// The mobs of `store` as (kind, cell).
   fn mobs_of(store: &EntityStore) -> Vec<(MobKind, BlockPos)> {
     store
@@ -2236,13 +2038,12 @@ pub(crate) mod tests {
       .collect()
   }
 
-  /// One Monster pack from `start` in `world`, in a fresh store, with the
-  /// fortress lookup `fortress`. Returns the mobs it leaves.
+  /// One Monster pack from `start` in `world`, in a fresh store. Returns
+  /// the mobs it leaves.
   fn one_pack(
     world: &World,
     player: &Player,
     start: BlockPos,
-    fortress: &dyn Fn(&World, BlockPos) -> bool,
     rng: &mut Rng,
   ) -> Vec<(MobKind, BlockPos)> {
     let mut store = EntityStore::new(Content::get());
@@ -2254,98 +2055,20 @@ pub(crate) mod tests {
       start,
       SpawnCategory::Monster,
       &mut budget,
-      fortress,
       rng,
     );
     mobs_of(&store)
   }
 
-  #[test]
-  fn r526_a_fortress_draw_gives_8_in_28_and_4_wither_to_1_skeleton() {
-    let world = sealed_world_in(Biome::NetherWastes, bricks());
-    let player = player_at(40.5, 8.5);
-    let start = BlockPos::new(8, 64, 8);
-    let mut rng = Rng::new(526);
-    let (mut attempts, mut withers, mut skeletons) = (0, 0, 0);
-    for _ in 0..4000 {
-      attempts += 1;
-      let kinds: Vec<MobKind> =
-        one_pack(&world, &player, start, &everywhere, &mut rng)
-          .into_iter()
-          .map(|(kind, _)| kind)
-          .collect();
-      let Some(first) = kinds.first() else {
-        continue;
-      };
-      assert!(
-        kinds.iter().all(|k| k == first),
-        "a pack holds one kind: {kinds:?}"
-      );
-      match first {
-        MobKind::WitherSkeleton => withers += 1,
-        MobKind::Skeleton => skeletons += 1,
-        other => panic!("the fortress list gave {other:?}"),
-      }
-    }
-    let spawning = f64::from(withers + skeletons) / f64::from(attempts);
-    assert!(
-      (spawning - 8.0 / 28.0).abs() < 0.03,
-      "{} of {attempts} attempts spawned, not near 8 in 28",
-      withers + skeletons
-    );
-    let share = f64::from(skeletons) / f64::from(withers + skeletons);
-    assert!(
-      (share - 0.2).abs() < 0.05,
-      "{skeletons} skeletons to {withers} wither skeletons, not 1 to 4"
-    );
-  }
-
-  #[test]
-  fn r526_a_fortress_pack_never_exceeds_5_and_can_reach_5() {
-    let world = sealed_world_in(Biome::NetherWastes, bricks());
-    let player = player_at(40.5, 8.5);
-    let start = BlockPos::new(8, 64, 8);
-    let mut rng = Rng::new(5261);
-    let mut largest = 0;
-    for _ in 0..3000 {
-      let pack = one_pack(&world, &player, start, &everywhere, &mut rng);
-      assert!(pack.len() <= 5, "a pack of {}", pack.len());
-      largest = largest.max(pack.len());
-    }
-    assert_eq!(largest, 5, "no pack of 5 in 3000 attempts");
-  }
-
-  #[test]
-  fn r526_a_wither_skeleton_stands_only_in_a_fortress_place() {
-    // The fortress holds the cells with x up to 7. Packs start on both
-    // sides of the line, and their tries drift across it.
-    let world = sealed_world_in(Biome::NetherWastes, bricks());
-    let player = player_at(40.5, 8.5);
-    let place = west_of(7);
-    let mut rng = Rng::new(5262);
-    let (mut inside, mut outside) = (0, 0);
-    for start_x in [2, 5, 7, 8, 10, 13] {
-      let start = BlockPos::new(start_x, 64, 8);
-      for _ in 0..1500 {
-        for (kind, at) in one_pack(&world, &player, start, &place, &mut rng)
-        {
-          assert!(
-            place(&world, at),
-            "{kind:?} stands outside the fortress at {at:?}"
-          );
-          inside += 1;
-        }
-      }
-    }
-    assert!(inside > 0, "nothing spawned inside the fortress");
-    // Nether wastes has no spawn list here, so outside it nothing spawns.
-    let start = BlockPos::new(12, 64, 8);
-    for _ in 0..1500 {
-      let pack = one_pack(&world, &player, start, &place, &mut rng);
-      outside += pack.len();
-    }
-    assert_eq!(outside, 0, "creatures spawned outside the fortress");
-  }
+  // R555: the fortress draws, the size of a fortress pack, the place of a
+  // wither skeleton, Peaceful, the 24 cells and the tick of a fortress
+  // were tested here through `spawn_pack` (R526), and the shares and the
+  // spawn cost of the soul sand valley beside them (R543). Those rules
+  // now live in `NetherPass`, so their tests stand in nether_pass.rs, on
+  // a world of the Nether. The draw of 4 wither skeletons to 1 skeleton
+  // and the pack of 5 skeletons are gone with the rules they pinned: the
+  // Nether skeleton spawn spec gives the weights 8 and 2 of 28 and at
+  // most 4 skeletons in a chunk pass.
 
   #[test]
   fn r526_no_wither_skeleton_without_a_fortress_in_any_biome() {
@@ -2357,8 +2080,7 @@ pub(crate) mod tests {
       let mut rng = Rng::new(5263);
       let mut total = 0;
       for _ in 0..1500 {
-        let pack =
-          one_pack(&world, &player, start, &no_fortress, &mut rng);
+        let pack = one_pack(&world, &player, start, &mut rng);
         total += pack.len();
         assert!(
           pack.iter().all(|(k, _)| *k != MobKind::WitherSkeleton),
@@ -2429,80 +2151,36 @@ pub(crate) mod tests {
   }
 
   #[test]
-  fn r526_nothing_spawns_on_peaceful_in_a_fortress() {
-    let mut world = sealed_world_in(Biome::NetherWastes, bricks());
-    world.difficulty = Difficulty::Peaceful;
-    let player = player_at(40.5, 8.5);
-    let start = BlockPos::new(8, 64, 8);
-    let mut rng = Rng::new(5266);
-    for _ in 0..1500 {
-      let pack = one_pack(&world, &player, start, &everywhere, &mut rng);
-      assert!(pack.is_empty(), "{pack:?} on Peaceful");
-    }
-  }
-
-  #[test]
-  fn r526_a_fortress_pack_keeps_24_cells_from_the_player() {
-    let world = sealed_world_in(Biome::NetherWastes, bricks());
-    let player = player_at(31.5, 8.5);
-    let here = BlockPos::containing(player.body.pos);
-    let start = BlockPos::new(8, 64, 8);
-    let mut rng = Rng::new(5267);
-    let mut spawned = 0;
-    for _ in 0..1500 {
-      for (_, at) in one_pack(&world, &player, start, &everywhere, &mut rng)
-      {
-        assert!(far_enough(here, at), "{at:?} is within 24 cells");
-        spawned += 1;
-      }
-    }
-    assert!(spawned > 0, "no creature spawned on the control side");
-  }
-
-  #[test]
-  fn r526_the_tick_spawns_wither_skeletons_only_with_a_fortress() {
+  fn r555_the_fortress_lookup_is_asked_in_the_nether_only() {
+    // This world has a biome of the Nether under the rules of the
+    // Overworld, so its tick takes the general path. That path knows no
+    // fortress list: the wastes list nothing, the lookup is never asked
+    // and nothing spawns.
     let content = Content::get();
     let world = sealed_world_in(Biome::NetherWastes, bricks());
+    assert_ne!(world.dimension, DimensionType::NETHER);
     let player = player_at(40.5, 8.5);
     let spawnable = [ChunkPos::new(0, 0)];
-    let mut withers = 0;
-    for seed in 0..3 {
-      let mut store = EntityStore::new(content);
-      let mut spawner = NaturalSpawner::new();
-      let mut rng = Rng::new(seed);
-      for _ in 0..3000 {
-        spawner.tick_with_fortress(
-          &mut store,
-          &world,
-          &player,
-          &spawnable,
-          &everywhere,
-          &mut rng,
-        );
-      }
-      let kinds: Vec<MobKind> =
-        mobs_of(&store).into_iter().map(|(k, _)| k).collect();
-      withers += kinds
-        .iter()
-        .filter(|k| **k == MobKind::WitherSkeleton)
-        .count();
-      let monsters = store.count(SpawnCategory::Monster);
-      assert!(monsters <= 70, "seed {seed}: {monsters} against the cap");
-      assert!(
-        kinds
-          .iter()
-          .all(|k| matches!(k, MobKind::WitherSkeleton | MobKind::Skeleton)),
-        "seed {seed}: {kinds:?}"
-      );
-    }
-    assert!(withers > 0, "no wither skeleton in three runs");
+    let asked = std::cell::Cell::new(0_u32);
+    let lookup = |_: &World, _: BlockPos| {
+      asked.set(asked.get() + 1);
+      true
+    };
     let mut store = EntityStore::new(content);
     let mut spawner = NaturalSpawner::new();
-    let mut rng = Rng::new(9);
-    for _ in 0..3000 {
-      spawner.tick(&mut store, &world, &player, &spawnable, &mut rng);
+    let mut rng = Rng::new(555);
+    for _ in 0..500 {
+      spawner.tick_with_fortress(
+        &mut store,
+        &world,
+        &player,
+        &spawnable,
+        &lookup,
+        &mut rng,
+      );
     }
-    assert_eq!(store.len(), 0, "the plain tick knows no fortress");
+    assert_eq!(asked.get(), 0, "the lookup was asked outside the Nether");
+    assert_eq!(store.len(), 0, "the wastes list no creature");
   }
 
   /// Zones that hold the cells with x in `0..=to_x`, any y and z.
@@ -2535,7 +2213,6 @@ pub(crate) mod tests {
           start,
           SpawnCategory::Monster,
           &mut budget,
-          &no_fortress,
           &mut rng,
         );
       }

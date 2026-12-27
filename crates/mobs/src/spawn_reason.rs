@@ -39,6 +39,8 @@ pub enum SpawnReason {
   /// spawning: light, biome and the no-spawn zones do not refuse it. The
   /// spawner itself obeys Peaceful. The reason is ours (APPROX).
   Spawner,
+  /// An iron golem that villagers called (villager document, 13.3; R576).
+  VillagerCall,
 }
 
 // --------------------------------------------------------------------------

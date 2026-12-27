@@ -7,7 +7,7 @@
 
 use haiku_content::{
   ArmorMaterial, ArmorPiece, Content, DyeColor, ItemKind, MobKind,
-  ThrownKind,
+  StatusEffect, ThrownKind,
 };
 use haiku_core::{mix64, Aabb, Rgb, Vec3};
 use haiku_items::{EquipmentSlot, ItemStack};
@@ -15,34 +15,41 @@ use haiku_mobs::{Entity, EntityKind, Mob};
 use haiku_player::{MainHand, Player, Pose};
 use haiku_world::World;
 
+use crate::armour_looks::ArmourLooks;
 use crate::armour_texture::armour_skin;
 use crate::camera::Camera;
 use crate::display_pose::{
   DisplayPose, FIRST_PERSON_BLOCK, FIRST_PERSON_FLAT,
 };
+use crate::dye_look::pale;
 use crate::flat_batch::FlatBatch;
 use crate::gui_painter::name_hue;
 use crate::hand_frame::HandFrame;
 use crate::item_model::ItemModel;
 use crate::mob_held::push_mob_held;
 use crate::creature_model::{
-  creature_boxes, model_scale, pose, sheet_units, wool_boxes,
+  creature_boxes, holds_wool, model_scale, pose, sheet_units, wool_boxes,
 };
+use crate::baby_model::{baby_wool_boxes, BABY_WOOL_SHEET};
+use crate::creature_model::ModelBox;
+use crate::mob_look::MobLook;
 use crate::pack_image::PackImage;
 use crate::potion_look::tint_texel;
 use crate::texture_atlas::dye;
 use crate::renderer::{view_basis, Axes};
 use crate::skin::{Skin, SKIN_SIDE};
-use crate::skin_faces::push_faces;
+use crate::skin_faces::{push_faces, push_tinted_faces};
 use crate::skin_key::SkinKey;
 use crate::skin_region::{SkinRegion, PLAYER_SKIN_REGIONS};
+use crate::stranded_sign::{shows_sign, sign_parts};
 use crate::texture_atlas::TextureAtlas;
 use crate::textured_batch::TexturedBatch;
 use crate::textured_triangle::TexturedTriangle;
 use crate::wing_model::{
-  fitted, lie_down, lying_turn, plain_wings, wing_box, wing_point,
-  LYING_MIDDLE, WING_NET, WING_SHEET, WING_SIZE,
+  fitted, lie_down, lie_in_bed, lying_turn, plain_wings, wing_box,
+  wing_point, LYING_MIDDLE, WING_NET, WING_SHEET, WING_SIZE,
 };
+use crate::worn_piece::WornPiece;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -270,6 +277,11 @@ const ORB_RGB: Rgb = Rgb::from_hex(0x7F_FF_2F);
 /// The love heart colour, a pink (APPROX: the spec names the heart
 /// particle at L6199 but no colour; own palette, R448).
 const HEART_RGB: Rgb = Rgb::from_hex(0xFF_5A_8C);
+
+/// The colour of the puffs of an angry villager, a dark red (APPROX: the
+/// villager document names angry particles and no colour; own palette,
+/// R575).
+const ANGRY_RGB: Rgb = Rgb::from_hex(0x8C_1C_14);
 
 /// The side of a love heart in blocks (APPROX, own art, R448).
 const HEART_CUBE: f64 = 0.2;
@@ -549,9 +561,19 @@ pub struct EntityModel {
   wool: Vec<(DyeColor, PackImage)>,
   /// The picture of the wings on the player's back (R558).
   wings: PackImage,
+  /// The pictures of armour and wings that are dyed or trimmed. There
+  /// is always one of each leather piece and of the wings (R565, R566).
+  armour_looks: ArmourLooks,
   /// A count that rises whenever a picture changes, so that the GPU
   /// knows when to rebuild its skin sheet (lag stage 16).
   skin_revision: u64,
+  /// The picture of each look of a mob kind that has one of its own: the
+  /// babies and the cold and warm coats (R571). Only a picture that holds
+  /// the layout of its look is kept.
+  looks: Vec<(MobLook, PackImage)>,
+  /// The wool of a lamb in each colour, or nothing without a picture
+  /// (R571).
+  baby_wool: Vec<(DyeColor, PackImage)>,
 }
 
 // --------------------------------------------------------------------------
@@ -561,12 +583,14 @@ pub struct EntityModel {
 impl EntityModel {
   /// A model set over the catalog `content`.
   pub fn new(content: &'static Content) -> EntityModel {
+    let wings = plain_wings();
     EntityModel {
       content,
       skin: None,
       mob_skins: Vec::new(),
       wool: Vec::new(),
-      wings: plain_wings(),
+      armour_looks: whole_looks(ArmourLooks::default(), &wings),
+      wings,
       skin_revision: 0,
       armour: ArmorPiece::ALL
         .iter()
@@ -576,6 +600,8 @@ impl EntityModel {
             .map(move |m| ((*p, *m), built_in_armour(*p, *m)))
         })
         .collect(),
+      looks: Vec::new(),
+      baby_wool: Vec::new(),
     }
   }
 
@@ -598,7 +624,21 @@ impl EntityModel {
 
   /// Sets the picture of a sheep's white wool, or None to draw it plain
   /// (R557). Each channel is multiplied by that of the sheep's colour.
+  ///
+  /// # Panics
+  ///
+  /// When the picture does not hold the nets of the wool (`holds_wool`),
+  /// which `push_wool` would then read outside it or at the wrong places
+  /// (R564). `TexturePack::load` gives no such sheet, so no pack brings
+  /// one here.
   pub fn set_wool(&mut self, picture: Option<&PackImage>) {
+    if let Some(white) = picture {
+      let (width, height) = (white.width(), white.height());
+      assert!(
+        holds_wool(width, height),
+        "wool of {width} by {height} texels is in no sheep layout"
+      );
+    }
     self.wool = match picture {
       None => Vec::new(),
       Some(white) => DyeColor::ALL
@@ -623,6 +663,16 @@ impl EntityModel {
       "wings of {width} by {height} texels are in no wing layout"
     );
     self.wings = fitted(&picture);
+    self.armour_looks.set(SkinKey::PaleWings, pale(&self.wings));
+    self.skin_revision += 1;
+  }
+
+  /// Sets the pictures that dyed and trimmed armour is drawn with (R565,
+  /// R566). A leather piece without one takes the built-in picture, made
+  /// light. Stitches and trims without one are not drawn. The pale wings
+  /// are made from the picture of `set_wings`, whichever is set first.
+  pub fn set_armour_looks(&mut self, looks: ArmourLooks) {
+    self.armour_looks = whole_looks(looks, &self.wings);
     self.skin_revision += 1;
   }
 
@@ -659,8 +709,9 @@ impl EntityModel {
   }
 
   /// The key of every picture the models hold: the player's skin when
-  /// there is one, every armour texture, and every mob picture (lag stage
-  /// 16).
+  /// there is one, every armour texture, the wings, every picture of dyed
+  /// and trimmed armour, every mob picture, the wool, and last the looks
+  /// and the wool of lambs (lag stage 16; R565, R571).
   pub(crate) fn skin_keys(&self) -> Vec<SkinKey> {
     let player = self.skin.iter().map(|_| SkinKey::Player);
     let armour = self
@@ -671,7 +722,14 @@ impl EntityModel {
     let wool = self.wool.iter().map(|(colour, _)| SkinKey::Wool(*colour));
     let wings = std::iter::once(SkinKey::Wings);
     let worn = player.chain(armour).chain(wings);
-    worn.chain(mobs).chain(wool).collect()
+    let worn = worn.chain(self.armour_looks.keys());
+    // R571: the looks and the wool of lambs come last.
+    let looks = self.looks.iter().map(|(look, _)| SkinKey::Look(*look));
+    let lambs = self
+      .baby_wool
+      .iter()
+      .map(|(colour, _)| SkinKey::BabyWool(*colour));
+    worn.chain(mobs).chain(wool).chain(looks).chain(lambs).collect()
   }
 
   /// The width and the height in texels of the picture of `key` (lag
@@ -702,6 +760,21 @@ impl EntityModel {
         (picture.width(), picture.height())
       }
       SkinKey::Wings => (self.wings.width(), self.wings.height()),
+      SkinKey::Look(look) => {
+        let picture = self.look_picture(look);
+        (picture.width(), picture.height())
+      }
+      SkinKey::BabyWool(colour) => {
+        let picture = self.baby_wool_picture(colour);
+        (picture.width(), picture.height())
+      }
+      SkinKey::Leather(_)
+      | SkinKey::Stitches(_)
+      | SkinKey::PaleWings
+      | SkinKey::Trim(..) => {
+        let picture = self.look(key);
+        (picture.width(), picture.height())
+      }
     }
   }
 
@@ -728,7 +801,25 @@ impl EntityModel {
         .texel(x, y),
       SkinKey::Wool(colour) => self.wool_picture(colour).texel(x, y),
       SkinKey::Wings => self.wings.texel(x, y),
+      SkinKey::Look(look) => self.look_picture(look).texel(x, y),
+      SkinKey::BabyWool(colour) => {
+        self.baby_wool_picture(colour).texel(x, y)
+      }
+      SkinKey::Leather(_)
+      | SkinKey::Stitches(_)
+      | SkinKey::PaleWings
+      | SkinKey::Trim(..) => self.look(key).texel(x, y),
     }
+  }
+
+  /// The picture of dyed or trimmed armour of `key` (R565, R566).
+  ///
+  /// # Panics
+  ///
+  /// When the models hold no picture of `key`.
+  fn look(&self, key: SkinKey) -> &PackImage {
+    let picture = self.armour_looks.picture(key);
+    picture.unwrap_or_else(|| panic!("no picture of the look {key:?}"))
   }
 
   /// The picture of wool in `colour` (R557).
@@ -771,7 +862,18 @@ impl EntityModel {
     let age = f64::from(entity.age) + f64::from(partial);
     match &entity.kind {
       EntityKind::Mob(mob) => {
-        let (width, height, parts) = self.mob_model(entity, mob, partial);
+        // A creature under Invisibility shows no body and no wool. What
+        // it wears and holds and its hearts still show (L6173; R548).
+        let hidden = mob.effects.get(StatusEffect::Invisibility).is_some();
+        let (width, height, mut parts) =
+          self.mob_model(entity, mob, partial);
+        // A villager that sleeps lies in its bed (R574).
+        let asleep = mob.villager().is_some_and(|v| v.is_asleep());
+        let feet = if asleep {
+          lie_in_bed(&mut parts, feet, entity.body.yaw, height)
+        } else {
+          feet
+        };
         let dying = mob.death_ticks > 0;
         let roll = if dying {
           let t = (f64::from(mob.death_ticks) + f64::from(partial))
@@ -788,19 +890,29 @@ impl EntityModel {
         } else {
           None
         };
-        let body = match self.mob_skin(mob.kind) {
-          Some(picture) => draw_skinned_parts(
-            batch,
-            (mob.kind, picture),
-            (feet, yaw, roll),
-            &parts,
-            overlay,
-          ),
-          None => draw_parts(batch, feet, yaw, roll, &parts, overlay),
-        };
         let stance = (feet, yaw, roll);
-        let body = body
-          + self.push_wool(batch, (entity, mob), partial, stance, overlay);
+        let body = if hidden {
+          0
+        } else {
+          let skin = match (self.mob_look(mob), self.mob_skin(mob.kind)) {
+            // R571: a baby or a coat with a sheet of its own.
+            (Some(own), _) => {
+              draw_look_parts(batch, own, stance, &parts, overlay)
+            }
+            (None, Some(picture)) => draw_skinned_parts(
+              batch,
+              (mob.kind, picture),
+              stance,
+              &parts,
+              overlay,
+            ),
+            (None, None) => {
+              draw_parts(batch, feet, yaw, roll, &parts, overlay)
+            }
+          };
+          skin
+            + self.push_wool(batch, (entity, mob), partial, stance, overlay)
+        };
         // Worn armour follows the body, over the boxes it covers (R537).
         let unit = height / BIPED_UNITS;
         let body = body
@@ -814,8 +926,20 @@ impl EntityModel {
         // A dying mob shows no hearts, and only a mob in love shows them
         // (R448).
         let mut count = body;
+        let size = (width, height);
         for born in love_hearts(mob.in_love() && !dying, entity.age) {
-          count += draw_love_heart(batch, feet, width, height, age, born);
+          count += draw_love_heart(batch, feet, size, age, born, HEART_RGB);
+        }
+        // Two villagers that find no bed for a child are angry (R575).
+        let angry = mob.villager().is_some_and(|v| v.is_angry());
+        for born in love_hearts(angry && !dying, entity.age) {
+          count += draw_love_heart(batch, feet, size, age, born, ANGRY_RGB);
+        }
+        // One that can get to none of its places shows a sign (R577).
+        let stranded = mob.villager().is_some_and(|v| v.is_stranded());
+        if shows_sign(stranded && !dying, entity.age) {
+          let sign = sign_parts(height);
+          count += draw_parts(batch, feet, yaw, 0.0, &sign, None);
         }
         count
       }
@@ -870,6 +994,8 @@ impl EntityModel {
           ThrownKind::WindCharge => "wind_charge",
           ThrownKind::ExperienceBottle => "experience_bottle",
           ThrownKind::EyeOfEnder => "ender_eye",
+          ThrownKind::SplashPotion => "splash_potion",
+          ThrownKind::LingeringPotion => "lingering_potion",
         };
         let centre = feet + Vec3::new(0.0, 0.5 * THROWN_CUBE, 0.0);
         cube(batch, centre, THROWN_CUBE, name_hue(name), 0.0)
@@ -881,13 +1007,16 @@ impl EntityModel {
         let seed = u64::from(entity.id.0) ^ (life << 32);
         draw_bolt(batch, feet, seed)
       }
+      // An effect cloud is drawn as a ring (small_entities.rs; R548).
+      EntityKind::EffectCloud(_) => 0,
     }
   }
 
   /// The size and the boxes of the mob `mob` of `entity` at `partial` of
   /// the way to the next tick: its width and height in blocks, with a
-  /// baby's and a swelling creeper's growth, and the boxes `mob_parts`
-  /// poses by its walk (R448, R511, R530).
+  /// baby's and a swelling creeper's growth, and the boxes that
+  /// `mob_parts`, or `look_parts` for a look with a sheet of its own,
+  /// poses by its walk (R448, R511, R530, R571).
   ///
   /// # Panics
   ///
@@ -907,7 +1036,15 @@ impl EntityModel {
     let width = def.width * scale;
     let height = def.height * scale;
     let swing = self.walk_swing(entity, partial);
-    let parts = mob_parts(mob.kind, (height, def.height), swing);
+    let parts = match self.mob_look(mob) {
+      // R571: a look with a sheet of its own has the boxes of that sheet,
+      // and those of a baby sheet are small as they are.
+      Some((look, _)) => {
+        let baby = if look.baby { mob.kind.baby_scale() } else { 1.0 };
+        look_parts(look, model_scale(mob.kind) * scale / baby, swing)
+      }
+      None => mob_parts(mob.kind, (height, def.height), swing),
+    };
     (width, height, parts)
   }
 
@@ -930,10 +1067,21 @@ impl EntityModel {
     let def = self.content.mob(mob.kind);
     let (_, height, _) = self.mob_model(entity, mob, partial);
     let swing = self.walk_swing(entity, partial);
-    let model = wool_boxes();
-    let posed = pose(&model, height / def.height, swing);
+    // R571: a lamb drawn with its own boxes wears the wool of its sheet.
+    let lamb = self.mob_look(mob).is_some_and(|(look, _)| look.baby);
+    let grown = height / def.height;
+    let (model, share, units, key) = if lamb {
+      let share = grown / mob.kind.baby_scale();
+      let key = SkinKey::BabyWool(colour);
+      (baby_wool_boxes(), share, BABY_WOOL_SHEET.0, key)
+    } else {
+      let key = SkinKey::Wool(colour);
+      (wool_boxes(), grown, sheet_units(mob.kind), key)
+    };
+    let pictures = if lamb { &self.baby_wool } else { &self.wool };
+    let posed = pose(&model, share, swing);
     let (feet, yaw, roll) = stance;
-    let picture = self.wool.iter().find(|(c, _)| *c == colour);
+    let picture = pictures.iter().find(|(c, _)| *c == colour);
     let mut count = 0;
     for (b, (aabb, pivot, pitch)) in model.iter().zip(posed) {
       let Some((_, picture)) = picture else {
@@ -941,11 +1089,11 @@ impl EntityModel {
         count += draw_parts(batch, feet, yaw, roll, &[part], overlay);
         continue;
       };
-      let fine = picture.width() / sheet_units(mob.kind);
+      let fine = picture.width() / units;
       let net = (b.net.0 * fine, b.net.1 * fine);
       count += push_faces(
         batch,
-        (SkinKey::Wool(colour), overlay),
+        (key, overlay),
         (aabb.min, aabb.max),
         0.0,
         (net, b.size.map(|s| s * fine)),
@@ -1195,26 +1343,32 @@ impl EntityModel {
       None,
     );
     let chest = player.inventory.equipment(EquipmentSlot::Chest);
-    let winged =
-      chest.is_some_and(|s| s.def(self.content).kind == ItemKind::Elytra);
-    if winged {
-      let body = &parts[PART_BODY];
+    let wings =
+      chest.filter(|s| s.def(self.content).kind == ItemKind::Elytra);
+    if let Some(wings) = wings {
+      let body = (&parts[PART_BODY], scale);
       let stance = (feet, yaw, roll);
-      count += self.push_wings(batch, stance, (body, scale), spread);
+      count += self.push_wings(batch, stance, body, spread, wings.dyed);
     }
     count
   }
 
   /// Records both wings on the back of `body`, the trunk of a player model
   /// of `scale` at the feet, yaw and roll of `stance`, open by `spread`
-  /// (R558). Returns the number of triangles recorded.
+  /// (R558). Dyed wings are the pale picture in the colour `dyed` (R565).
+  /// Returns the number of triangles recorded.
   fn push_wings(
     &self,
     batch: &mut FlatBatch,
     (feet, yaw, roll): (Vec3, f64, f64),
     (body, scale): (&Part, f64),
     spread: f64,
+    dyed: Option<Rgb>,
   ) -> u32 {
+    let key = match dyed {
+      Some(_) => SkinKey::PaleWings,
+      None => SkinKey::Wings,
+    };
     let fine = self.wings.width() / WING_SHEET;
     let net = (WING_NET.0 * fine, WING_NET.1 * fine);
     let size = WING_SIZE.map(|s| s * fine);
@@ -1227,9 +1381,9 @@ impl EntityModel {
         let on_body = wing_point(p, spread, left) * (TEXEL * scale);
         place(feet, yaw, roll, on_body + pivot, pivot, pitch)
       };
-      count += push_faces(
+      count += push_tinted_faces(
         batch,
-        (SkinKey::Wings, None),
+        (key, dyed, None),
         wing_box(),
         0.0,
         (net, size),
@@ -1254,17 +1408,14 @@ impl EntityModel {
       .expect("every armour piece and material has a texture")
   }
 
-  /// The texels of the armour texture of `piece` in `material` for each
-  /// texel of a player skin (R556).
-  fn armour_scale(&self, piece: ArmorPiece, material: ArmorMaterial) -> u32 {
-    self.armour_skin(piece, material).width() / SKIN_SIDE
+  /// The texels of the armour picture of `key` for each texel of a player
+  /// skin (R556).
+  fn armour_scale(&self, key: SkinKey) -> u32 {
+    self.skin_size(key).0 / SKIN_SIDE
   }
 
-  /// The worn armour of `player`, head to feet, as (piece, material).
-  fn worn_armour(
-    &self,
-    player: &Player,
-  ) -> Vec<(ArmorPiece, ArmorMaterial)> {
+  /// The worn armour of `player`, head to feet.
+  fn worn_armour(&self, player: &Player) -> Vec<WornPiece> {
     worn_pieces(self.content, |slot| player.inventory.equipment(slot))
   }
 
@@ -1403,6 +1554,98 @@ impl EntityModel {
   pub fn draw_hitbox(&self, batch: &mut FlatBatch, aabb: Aabb) {
     draw_wire_box(batch, aabb, HITBOX_RGB);
   }
+
+  /// Sets the picture that a creature of the look `look` is drawn with,
+  /// or None to draw it with a nearer picture (R571). Returns whether the
+  /// models took what was given: a picture that does not hold the layout
+  /// of the look is not kept, and false is returned, so that a pack with
+  /// sheets of another shape draws the creature as a pack without them.
+  ///
+  /// # Panics
+  ///
+  /// When `look` is a plain one, whose picture `set_mob_skin` sets.
+  pub fn set_look_skin(
+    &mut self,
+    look: MobLook,
+    skin: Option<PackImage>,
+  ) -> bool {
+    assert!(!look.is_plain(), "{look:?} is the picture of its kind");
+    self.looks.retain(|(held, _)| *held != look);
+    self.skin_revision += 1;
+    let Some(picture) = skin else {
+      return true;
+    };
+    if look_regions(look, &picture).is_none() {
+      return false;
+    }
+    self.looks.push((look, picture));
+    true
+  }
+
+  /// Sets the picture of a lamb's white wool, or None to draw it plain
+  /// (R571). Each channel is multiplied by that of the lamb's colour.
+  /// Returns whether the models took what was given: a picture that does
+  /// not hold the layout of the lamb's wool is not kept.
+  pub fn set_baby_wool(&mut self, picture: Option<&PackImage>) -> bool {
+    self.baby_wool = Vec::new();
+    self.skin_revision += 1;
+    let Some(white) = picture else {
+      return true;
+    };
+    let units = BABY_WOOL_SHEET.0;
+    if sheet_regions(&baby_wool_boxes(), units, white).is_none() {
+      return false;
+    }
+    self.baby_wool = DyeColor::ALL
+      .iter()
+      .map(|&colour| (colour, dyed(white, colour)))
+      .collect();
+    true
+  }
+
+  /// The picture a creature of the look `look` is drawn with, if the
+  /// models hold one of its own (R571).
+  pub(crate) fn look_skin(&self, look: MobLook) -> Option<&PackImage> {
+    self
+      .looks
+      .iter()
+      .find(|(held, _)| *held == look)
+      .map(|(_, picture)| picture)
+  }
+
+  /// The picture of the look `look` (R571).
+  ///
+  /// # Panics
+  ///
+  /// When the models hold no picture of the look.
+  fn look_picture(&self, look: MobLook) -> &PackImage {
+    self
+      .look_skin(look)
+      .unwrap_or_else(|| panic!("no picture of the look {look:?}"))
+  }
+
+  /// The picture of a lamb's wool in `colour` (R571).
+  ///
+  /// # Panics
+  ///
+  /// When the models hold no picture of a lamb's wool.
+  fn baby_wool_picture(&self, colour: DyeColor) -> &PackImage {
+    let found = self.baby_wool.iter().find(|(c, _)| *c == colour);
+    &found
+      .unwrap_or_else(|| panic!("no picture of a lamb's {colour:?} wool"))
+      .1
+  }
+
+  /// The look that `mob` is drawn with and its picture, or None for a
+  /// creature that is drawn as its kind is (R571): the nearest look to
+  /// its own that the models hold a picture of (`MobLook::nearest`). A
+  /// baby whose only picture is a grown one is that model made small.
+  fn mob_look(&self, mob: &Mob) -> Option<(MobLook, &PackImage)> {
+    MobLook::of(mob)
+      .nearest()
+      .into_iter()
+      .find_map(|look| Some((look, self.look_skin(look)?)))
+  }
 }
 
 /// The camera of the inventory preview, which fills the preview batch.
@@ -1449,9 +1692,15 @@ fn swing_amount(speed: f64) -> f64 {
 }
 
 /// The player's size relative to its standing height (9.1.2). A player that
-/// lies flat keeps its size (R558).
+/// lies flat keeps its size (R558), and so does a sleeper, whose box is
+/// only 0.2 high (L3935): by its box it was drawn at a ninth of its size
+/// (R564).
 fn player_scale(player: &Player) -> f64 {
-  if matches!(player.pose, Pose::Gliding | Pose::Swimming) {
+  let low = matches!(
+    player.pose,
+    Pose::Gliding | Pose::Swimming | Pose::Sleeping
+  );
+  if low {
     return 1.0;
   }
   let aabb = player.body.aabb();
@@ -1793,6 +2042,24 @@ fn mob_colours(kind: MobKind) -> (Rgb, Rgb, Rgb) {
       Rgb::from_hex(0xD8_B8_80),
       Rgb::from_hex(0x9C_7A_4C),
     ),
+    // APPROX (R576), read off the pack's pictures: the pale iron of the
+    // golem, the torn clothes and the green skin of the zombie villager,
+    // and the dark robe of the witch.
+    MobKind::IronGolem => (
+      Rgb::from_hex(0xD2_C8_BE),
+      Rgb::from_hex(0xDC_DC_DC),
+      Rgb::from_hex(0xB4_A0_90),
+    ),
+    MobKind::ZombieVillager => (
+      Rgb::from_hex(0x5A_54_50),
+      Rgb::from_hex(0x5C_8C_3C),
+      Rgb::from_hex(0x46_6E_2E),
+    ),
+    MobKind::Witch => (
+      Rgb::from_hex(0x3A_20_54),
+      Rgb::from_hex(0xA0_84_70),
+      Rgb::from_hex(0x4A_3C_30),
+    ),
   }
 }
 
@@ -1802,7 +2069,8 @@ fn mob_colours(kind: MobKind) -> (Rgb, Rgb, Rgb) {
 /// A heart is emitted every `HEART_INTERVAL` ticks of age while the mob
 /// is in Love mode, and it rises for `HEART_LIFE` ticks. The hearts come
 /// from the age and the love state, so they need no saved state. The
-/// list is empty when the mob is not in love.
+/// list is empty when the mob is not in love. The puffs of an angry
+/// villager rise in the same way (R575).
 fn love_hearts(in_love: bool, age: u32) -> Vec<u32> {
   if !in_love {
     return Vec::new();
@@ -1812,25 +2080,26 @@ fn love_hearts(in_love: bool, age: u32) -> Vec<u32> {
     .collect()
 }
 
-/// Records one love heart born at age `born`, of a mob at `feet` that is
-/// `width` by `height` blocks, at its float `age` (R448). The heart is a
-/// small cube that rises over its life, and each birth sends it to one of
-/// three columns beside the mob (APPROX, own art). Returns the number of
-/// triangles recorded.
+/// Records one love heart born at age `born`, of a mob at `feet` whose
+/// width and height are `size`, in blocks, at its float `age` (R448). The
+/// heart is a small cube of the colour `rgb` that rises over its life, and
+/// each birth sends it to one of three columns beside the mob (APPROX, own
+/// art). Returns the number of triangles recorded.
 fn draw_love_heart(
   batch: &mut FlatBatch,
   feet: Vec3,
-  width: f64,
-  height: f64,
+  size: (f64, f64),
   age: f64,
   born: u32,
+  rgb: Rgb,
 ) -> u32 {
+  let (width, height) = size;
   let progress = (age - f64::from(born)) / f64::from(HEART_LIFE);
   let column = f64::from((born / HEART_INTERVAL) % 3) - 1.0;
   let side = column * 0.25 * width;
   let rise = HEART_RISE * progress;
   let centre = feet + Vec3::new(side, height + rise, 0.0);
-  cube(batch, centre, HEART_CUBE, HEART_RGB, 0.0)
+  cube(batch, centre, HEART_CUBE, rgb, 0.0)
 }
 
 /// The boxes of the player: two legs, a body, two arms, and a head, in
@@ -1898,6 +2167,20 @@ fn built_in_armour(
   PackImage::new(SKIN_SIDE, SKIN_SIDE, texels)
 }
 
+/// `looks` with a picture of every leather piece, the built-in one made
+/// light where there is none, and with the pale picture of `wings` (R565).
+fn whole_looks(mut looks: ArmourLooks, wings: &PackImage) -> ArmourLooks {
+  for piece in ArmorPiece::ALL {
+    let key = SkinKey::Leather(piece);
+    if looks.picture(key).is_none() {
+      let leather = built_in_armour(piece, ArmorMaterial::Leather);
+      looks.set(key, pale(&leather));
+    }
+  }
+  looks.set(SkinKey::PaleWings, pale(wings));
+  looks
+}
+
 /// The texels of a leg region that boots cover: the lowest `BOOT_HEIGHT`
 /// texel rows of the leg, in the same layout (R177).
 fn boot_texels(leg: SkinRegion) -> ((u32, u32), [u32; 3]) {
@@ -1926,12 +2209,12 @@ fn armour_boxes(piece: ArmorPiece) -> &'static [(usize, f64)] {
   }
 }
 
-/// The armour in the four armour slots, head to feet, as (piece,
-/// material), where `stack_in` gives the stack of a slot (R164, R537).
+/// The armour in the four armour slots, head to feet, where `stack_in`
+/// gives the stack of a slot (R164, R537).
 fn worn_pieces<'a>(
   content: &Content,
   stack_in: impl Fn(EquipmentSlot) -> Option<&'a ItemStack>,
-) -> Vec<(ArmorPiece, ArmorMaterial)> {
+) -> Vec<WornPiece> {
   [
     EquipmentSlot::Head,
     EquipmentSlot::Chest,
@@ -1939,10 +2222,7 @@ fn worn_pieces<'a>(
     EquipmentSlot::Feet,
   ]
   .into_iter()
-  .filter_map(|slot| match stack_in(slot)?.def(content).kind {
-    ItemKind::Armor(piece, material) => Some((piece, material)),
-    _ => None,
-  })
+  .filter_map(|slot| WornPiece::of(stack_in(slot)?, content))
   .collect()
 }
 
@@ -1951,10 +2231,13 @@ fn worn_pieces<'a>(
 /// each `PART_` index, `stance` the feet, the yaw and the roll, and
 /// `scales` the factor the growth of a piece is multiplied by and the
 /// height of boots in blocks. `overlay` is blended over every texel.
+///
+/// A dyed or a trimmed piece is several pictures over the same boxes,
+/// each a little larger than the one below it (R565, R566).
 /// Returns the number of triangles recorded.
 fn push_armour(
   (batch, models): (&mut FlatBatch, &EntityModel),
-  worn: &[(ArmorPiece, ArmorMaterial)],
+  worn: &[WornPiece],
   parts: &[Part],
   layout: &[usize; 6],
   stance: (Vec3, f64, f64),
@@ -1964,44 +2247,47 @@ fn push_armour(
   let (feet, yaw, roll) = stance;
   let (grow_scale, boot_height) = scales;
   let mut count = 0;
-  for &(piece, material) in worn {
-    let key = SkinKey::Armour(piece, material);
-    let fine = models.armour_scale(piece, material);
-    let boots = matches!(piece, ArmorPiece::Boots);
-    for &(index, grow) in armour_boxes(piece) {
-      let grow = grow * grow_scale;
-      let (aabb, _, pivot, pitch) = parts[layout[index]];
-      let to_world = |p: Vec3| place(feet, yaw, roll, p, pivot, pitch);
-      // Boots stand from the feet to the boot height; their growth goes on
-      // the sides, not below the feet (R177).
-      let (min, max) = if boots {
-        let top = aabb.min.y + boot_height;
-        (
-          Vec3::new(aabb.min.x, aabb.min.y + grow, aabb.min.z),
-          Vec3::new(aabb.max.x, top - grow, aabb.max.z),
-        )
-      } else {
-        (aabb.min, aabb.max)
-      };
-      let region = PLAYER_SKIN_REGIONS[index];
-      // Boots cover the lowest texel rows of the leg, so they take those
-      // rows and no others (R177).
-      let texels = if boots {
-        boot_texels(region)
-      } else {
-        (region.base, region.size)
-      };
-      let ((u, v), size) = texels;
-      let texels = ((u * fine, v * fine), size.map(|s| s * fine));
-      count += push_faces(
-        batch,
-        (key, overlay),
-        (min, max),
-        grow,
-        texels,
-        to_world,
-        light,
-      );
+  for piece in worn {
+    let boots = matches!(piece.piece, ArmorPiece::Boots);
+    for (key, tint, lift) in piece.layers(&models.armour_looks) {
+      let fine = models.armour_scale(key);
+      for &(index, grow) in armour_boxes(piece.piece) {
+        let grow = grow * grow_scale;
+        let (aabb, _, pivot, pitch) = parts[layout[index]];
+        let to_world = |p: Vec3| place(feet, yaw, roll, p, pivot, pitch);
+        // Boots stand from the feet to the boot height; their growth goes
+        // on the sides, not below the feet (R177).
+        let (min, max) = if boots {
+          let top = aabb.min.y + boot_height;
+          (
+            Vec3::new(aabb.min.x, aabb.min.y + grow, aabb.min.z),
+            Vec3::new(aabb.max.x, top - grow, aabb.max.z),
+          )
+        } else {
+          (aabb.min, aabb.max)
+        };
+        let region = PLAYER_SKIN_REGIONS[index];
+        // Boots cover the lowest texel rows of the leg, so they take those
+        // rows and no others (R177).
+        let texels = if boots {
+          boot_texels(region)
+        } else {
+          (region.base, region.size)
+        };
+        let ((u, v), size) = texels;
+        let texels = ((u * fine, v * fine), size.map(|s| s * fine));
+        // A picture over another one stands outside it on every side, the
+        // ends of a boot included, so that no two faces share a plane.
+        count += push_tinted_faces(
+          batch,
+          (key, tint, overlay),
+          (min, max),
+          grow + lift * TEXEL * grow_scale,
+          texels,
+          to_world,
+          light,
+        );
+      }
     }
   }
   count
@@ -2383,6 +2669,97 @@ pub(crate) fn light(normal: Vec3) -> f32 {
   (AMBIENT + DIRECTIONAL * (a + b)).min(1.0) as f32
 }
 
+/// The boxes of a creature of the look `look` at `scale` of their size,
+/// with its legs at `swing` (R571). Their colours are those of the kind.
+///
+/// # Panics
+///
+/// When the look has no model.
+fn look_parts(look: MobLook, scale: f64, swing: f64) -> Vec<Part> {
+  let (_, model) = look
+    .model()
+    .unwrap_or_else(|| panic!("the look {look:?} has no model"));
+  let (body_rgb, _, leg_rgb) = mob_colours(look.kind);
+  model
+    .iter()
+    .zip(pose(&model, scale, swing))
+    .map(|(b, (aabb, pivot, pitch))| {
+      let colour = if b.is_leg() { leg_rgb } else { body_rgb };
+      (aabb, colour, pivot, pitch)
+    })
+    .collect()
+}
+
+/// The nets of the boxes `model`, which are measured for a sheet `units`
+/// wide, in the texels of `picture`, or None when the picture does not
+/// hold them (R571). A picture `units` wide holds the layout as it is,
+/// and one that is a whole number of times as wide holds it that many
+/// times larger, as `picture_regions` reads the sheets of R511.
+fn sheet_regions(
+  model: &[ModelBox],
+  units: u32,
+  picture: &PackImage,
+) -> Option<Vec<Region>> {
+  let (width, height) = (picture.width(), picture.height());
+  if !width.is_multiple_of(units) {
+    return None;
+  }
+  let scale = width / units;
+  let scaled: Vec<Region> = model
+    .iter()
+    .map(|b| ((b.net.0 * scale, b.net.1 * scale), b.size.map(|s| s * scale)))
+    .collect();
+  let fits = scaled.iter().all(|&((u, v), [w, h, d])| {
+    u + 2 * (w + d) <= width && v + h + d <= height
+  });
+  fits.then_some(scaled)
+}
+
+/// The place of each box of the look `look` in the texels of `picture`,
+/// in the order of its boxes, or None when the look has no model or the
+/// picture does not hold its layout (R571).
+fn look_regions(look: MobLook, picture: &PackImage) -> Option<Vec<Region>> {
+  let (units, model) = look.model()?;
+  sheet_regions(&model, units, picture)
+}
+
+/// Records the parts of a creature of the look `skin.0` drawn with its
+/// picture `skin.1`, each box with the texels of its own net (R571).
+/// `stance` is the feet, the yaw, and the roll of the creature, and each
+/// texel takes `overlay` as `draw_parts` blends a colour. Returns the
+/// number of triangles recorded.
+///
+/// # Panics
+///
+/// When the picture does not hold the layout of the look, which
+/// `EntityModel::set_look_skin` rules out.
+fn draw_look_parts(
+  batch: &mut FlatBatch,
+  skin: (MobLook, &PackImage),
+  stance: (Vec3, f64, f64),
+  parts: &[Part],
+  overlay: Overlay,
+) -> u32 {
+  let (look, picture) = skin;
+  let (feet, yaw, roll) = stance;
+  let regions = look_regions(look, picture)
+    .expect("a kept picture of a look holds its layout");
+  let mut count = 0;
+  for (&(aabb, _, pivot, pitch), &texels) in parts.iter().zip(&regions) {
+    let to_world = |p: Vec3| place(feet, yaw, roll, p, pivot, pitch);
+    count += push_faces(
+      batch,
+      (SkinKey::Look(look), overlay),
+      (aabb.min, aabb.max),
+      0.0,
+      texels,
+      to_world,
+      light,
+    );
+  }
+  count
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -2395,6 +2772,7 @@ mod tests {
   use crate::texture_pack_image::encode_png;
   use crate::textured_items::{block_boxes, block_face_tiles};
   use haiku_content::{BlockKind, WoodType};
+  use haiku_content::{ArmorTrim, TrimMaterial, TrimPattern};
   use haiku_core::{EntityId, Rng};
   use haiku_mobs::Mob;
   use haiku_player::{Body, GameMode};
@@ -3419,8 +3797,9 @@ mod tests {
   fn lag16b_the_keys_name_every_picture_the_models_hold() {
     let mut model = EntityModel::new(Content::get());
     let armour = ArmorPiece::ALL.len() * ArmorMaterial::ALL.len();
-    // R558: the wings always have a picture, as the armour does.
-    let first = armour + 1;
+    // R558: the wings always have a picture, as the armour does. So do
+    // the leather of each piece and the wings that a dye colours (R565).
+    let first = armour + 1 + ArmorPiece::ALL.len() + 1;
     assert_eq!(model.skin_keys().len(), first, "worn things only at first");
     model.set_skin(Some(solid_skin([1, 2, 3])));
     model.set_mob_skin(MobKind::Pig, Some(solid_image(64, 32, 0)));
@@ -3908,6 +4287,572 @@ mod tests {
       for p in tri.corners {
         assert!((p - hand).length() < 1.0, "{p:?} is far from the hand");
       }
+    }
+  }
+
+  /// The look of a creature of `kind` at an age, in the temperate coat.
+  fn temperate(kind: MobKind, baby: bool) -> MobLook {
+    MobLook {
+      kind,
+      baby,
+      coat: haiku_content::Coat::Temperate,
+    }
+  }
+
+  /// The look of a grown cow in the cold coat.
+  fn cold_cow() -> MobLook {
+    MobLook {
+      coat: haiku_content::Coat::Cold,
+      ..temperate(MobKind::Cow, false)
+    }
+  }
+
+  /// The width and the height in units of the sheet of the look `look`.
+  fn look_sheet(look: MobLook) -> (u32, u32) {
+    if look.baby {
+      return crate::baby_model::baby_sheet(look.kind)
+        .expect("a baby look has a baby sheet");
+    }
+    // The grown sheets of the kinds with coats are as high as wide, but
+    // the chicken's, which is half as high.
+    if look.kind == MobKind::Chicken {
+      (64, 32)
+    } else {
+      (64, 64)
+    }
+  }
+
+  /// A creature of the look `look` at the origin, standing still.
+  fn look_entity(look: MobLook) -> Entity {
+    let mut entity = mob_entity(look.kind);
+    if let EntityKind::Mob(mob) = &mut entity.kind {
+      mob.growth = if look.baby { -24_000 } else { 0 };
+      mob.set_coat(look.coat);
+    }
+    entity
+  }
+
+  #[test]
+  fn r571_every_look_takes_a_sheet_of_its_layout_at_one_and_two_times() {
+    for look in MobLook::all() {
+      let (wide, high) = look_sheet(look);
+      let mut model = EntityModel::new(Content::get());
+      for times in [1, 2] {
+        let (width, height) = (wide * times, high * times);
+        let sheet = solid_image(width, height, 0x40_80_C0);
+        assert!(model.set_look_skin(look, Some(sheet)), "{look:?}");
+        // Every face of the creature reads inside its own sheet.
+        let key = SkinKey::Look(look);
+        let faces = faces_of(&model, &look_entity(look), key);
+        assert!(!faces.is_empty(), "{look:?} recorded no face");
+        for face in faces {
+          let (u, v, w, h) = face.rect;
+          assert!(
+            u + w <= width && v + h <= height,
+            "{look:?}: the texels {:?} leave the sheet",
+            face.rect
+          );
+        }
+      }
+      // A sheet that is no whole number of times as wide is not kept.
+      let odd = solid_image(wide + 1, high + 1, 0);
+      assert!(!model.set_look_skin(look, Some(odd)), "{look:?}");
+      assert!(model.look_skin(look).is_none(), "{look:?}");
+    }
+  }
+
+  #[test]
+  fn r571_a_baby_cow_records_faces_that_name_the_baby_picture() {
+    let calf = temperate(MobKind::Cow, true);
+    let mut model = EntityModel::new(Content::get());
+    model.set_mob_skin(MobKind::Cow, Some(solid_image(64, 64, 0x30_20_10)));
+    let sheet = solid_image(64, 64, 0x60_40_20);
+    assert!(model.set_look_skin(calf, Some(sheet)));
+    let mut batch = FlatBatch::new();
+    model.draw_entity(&mut batch, &look_entity(calf), 0.0);
+    // The nine boxes of the calf, six faces each, from its own sheet.
+    assert_eq!(batch.faces().len(), 9 * 6);
+    for face in batch.faces() {
+      assert_eq!(face.key, SkinKey::Look(calf));
+    }
+    // The grown cow still reads the picture of its kind.
+    let grown = look_entity(temperate(MobKind::Cow, false));
+    let mut batch = FlatBatch::new();
+    model.draw_entity(&mut batch, &grown, 0.0);
+    assert!(!batch.faces().is_empty(), "the grown cow recorded no face");
+    for face in batch.faces() {
+      assert_eq!(face.key, SkinKey::Mob(MobKind::Cow));
+    }
+  }
+
+  #[test]
+  fn r571_a_baby_with_its_own_sheet_is_as_small_as_its_boxes_are() {
+    let calf = temperate(MobKind::Cow, true);
+    let mut model = EntityModel::new(Content::get());
+    let sheet = solid_image(64, 64, 0x60_40_20);
+    assert!(model.set_look_skin(calf, Some(sheet)));
+    // The calf stands on the ground and its horns end 15 units up.
+    let tall = drawn_height(&model, &look_entity(calf));
+    assert!((tall - 15.0 / 16.0).abs() < 1e-9, "the calf is {tall} tall");
+  }
+
+  #[test]
+  fn r571_a_baby_without_its_sheet_is_the_grown_creature_made_small() {
+    // With the picture of the kind alone, a calf is as before R571.
+    let calf = look_entity(temperate(MobKind::Cow, true));
+    let mut model = EntityModel::new(Content::get());
+    model.set_mob_skin(MobKind::Cow, Some(solid_image(64, 64, 0x30_20_10)));
+    let mut batch = FlatBatch::new();
+    model.draw_entity(&mut batch, &calf, 0.0);
+    assert!(!batch.faces().is_empty(), "the calf recorded no face");
+    for face in batch.faces() {
+      assert_eq!(face.key, SkinKey::Mob(MobKind::Cow));
+    }
+    // With the sheet of the grown cold cow alone, a cold calf is that
+    // cow at the share of a baby.
+    let cold = cold_cow();
+    let cold_calf = look_entity(MobLook { baby: true, ..cold });
+    let sheet = solid_image(64, 64, 0x90_90_90);
+    assert!(model.set_look_skin(cold, Some(sheet)));
+    let grown_h = drawn_height(&model, &look_entity(cold));
+    let baby_h = drawn_height(&model, &cold_calf);
+    let share = MobKind::Cow.baby_scale();
+    assert!(
+      (baby_h - share * grown_h).abs() < 1e-9,
+      "the cold calf is {baby_h} tall, grown {grown_h}"
+    );
+    let faces = faces_of(&model, &cold_calf, SkinKey::Look(cold));
+    assert!(!faces.is_empty(), "the cold calf reads the cold sheet");
+  }
+
+  #[test]
+  fn r571_a_coat_is_drawn_with_its_own_sheet_and_boxes() {
+    let cold = cold_cow();
+    let mut model = EntityModel::new(Content::get());
+    model.set_mob_skin(MobKind::Cow, Some(solid_image(64, 64, 0x30_20_10)));
+    // Without its sheet a cold cow is drawn as the cow of its kind.
+    let kind = SkinKey::Mob(MobKind::Cow);
+    let plain = faces_of(&model, &look_entity(cold), kind);
+    assert_eq!(plain.len(), 10 * 6);
+    let sheet = solid_image(64, 64, 0x90_90_90);
+    assert!(model.set_look_skin(cold, Some(sheet)));
+    let key = SkinKey::Look(cold);
+    // Legs, body, udder and head, then the snout, two horns and the
+    // fleece: eleven boxes.
+    assert_eq!(faces_of(&model, &look_entity(cold), key).len(), 11 * 6);
+    assert!(faces_of(&model, &look_entity(cold), kind).is_empty());
+    // A temperate cow beside it keeps the picture of its kind.
+    let mild = look_entity(temperate(MobKind::Cow, false));
+    assert!(faces_of(&model, &mild, key).is_empty());
+    assert_eq!(faces_of(&model, &mild, kind).len(), 10 * 6);
+  }
+
+  #[test]
+  fn r571_a_lamb_wears_the_wool_of_its_own_sheet() {
+    let lamb = temperate(MobKind::Sheep, true);
+    let entity = look_entity(lamb);
+    let EntityKind::Mob(mob) = &entity.kind else {
+      panic!("a sheep is a mob");
+    };
+    let colour = mob.wool.expect("a sheep has a wool colour");
+    let key = SkinKey::BabyWool(colour);
+    let mut model = EntityModel::new(Content::get());
+    let sheet = solid_image(64, 32, 0x80_80_80);
+    assert!(model.set_look_skin(lamb, Some(sheet)));
+    // Without a picture the wool is plain boxes, and no face names it.
+    assert!(faces_of(&model, &entity, key).is_empty());
+    // A picture of another shape is not kept.
+    assert!(!model.set_baby_wool(Some(&solid_image(48, 24, 0xFF_FF_FF))));
+    assert!(faces_of(&model, &entity, key).is_empty());
+    assert!(model.set_baby_wool(Some(&solid_image(128, 64, 0xFF_FF_FF))));
+    // Four legs, the body and the head, six faces each.
+    let wool = faces_of(&model, &entity, key);
+    assert_eq!(wool.len(), 6 * 6);
+    for face in wool {
+      let (u, v, w, h) = face.rect;
+      let inside = u + w <= 128 && v + h <= 64;
+      assert!(inside, "the texels {:?} leave the wool", face.rect);
+    }
+    assert_eq!(model.skin_size(key), (128, 64));
+    // The white wool is dyed in the colour of the lamb.
+    let white = solid_image(1, 1, 0xFF_FF_FF);
+    let want = dyed(&white, colour).texel(0, 0);
+    assert_eq!(model.skin_texel(key, 5, 5), want);
+    // A sheared lamb wears none.
+    let mut sheared = entity.clone();
+    if let EntityKind::Mob(mob) = &mut sheared.kind {
+      mob.sheared = true;
+    }
+    assert!(faces_of(&model, &sheared, key).is_empty());
+  }
+
+  #[test]
+  fn r571_the_keys_name_the_looks_and_the_wool_of_lambs_last() {
+    let calf = temperate(MobKind::Cow, true);
+    let mut model = EntityModel::new(Content::get());
+    model.set_mob_skin(MobKind::Pig, Some(solid_image(64, 32, 0)));
+    let before = model.skin_revision();
+    assert!(model.set_look_skin(calf, Some(solid_image(128, 128, 0x11))));
+    assert!(model.set_baby_wool(Some(&solid_image(64, 32, 0xFF_FF_FF))));
+    assert_eq!(model.skin_revision(), before + 2);
+    let keys = model.skin_keys();
+    let lambs = DyeColor::ALL.len();
+    let at = keys.len() - lambs - 1;
+    assert_eq!(keys[at], SkinKey::Look(calf));
+    assert_eq!(keys[at - 1], SkinKey::Mob(MobKind::Pig));
+    for (key, colour) in keys[at + 1..].iter().zip(DyeColor::ALL) {
+      assert_eq!(*key, SkinKey::BabyWool(colour));
+    }
+    assert_eq!(model.skin_size(SkinKey::Look(calf)), (128, 128));
+    assert_eq!(model.skin_texel(SkinKey::Look(calf), 3, 4), 0xFF_00_00_11);
+    // Taking the picture away takes its key away.
+    assert!(model.set_look_skin(calf, None));
+    assert!(!model.skin_keys().contains(&SkinKey::Look(calf)));
+  }
+
+  #[test]
+  fn r564_no_mob_leaves_its_box_by_more_than_the_reach() {
+    let content = Content::get();
+    for kind in MobKind::ALL {
+      let def = content.mob(kind);
+      let half = 0.5 * def.width;
+      for swing in [-SWING_MAX, 0.0, SWING_MAX] {
+        let parts = mob_parts(kind, (def.height, def.height), swing);
+        // The roll of a dying mob, from upright to lying on its side.
+        for step in 0..=18_u32 {
+          let turn = DEATH_ANGLE_DEG * f64::from(step) / 18.0;
+          let roll = -turn.to_radians();
+          for &(aabb, _, pivot, pitch) in &parts {
+            for corner in box_corners(aabb) {
+              let p = place(Vec3::ZERO, 0.0, roll, corner, pivot, pitch);
+              // Past a side of the box at the worst yaw, over its top,
+              // or under the feet.
+              let side = p.x.hypot(p.z) - half;
+              let out = side.max(p.y - def.height).max(-p.y);
+              assert!(
+                out <= crate::entity_range::MODEL_REACH,
+                "{kind:?} leaves its box by {out} blocks"
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r564_a_sleeping_player_keeps_its_size() {
+    let content = Content::get();
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    // What `Player::tick` gives a sleeper: the pose and its low box.
+    let (width, height, eye) = Pose::Sleeping.size();
+    player.pose = Pose::Sleeping;
+    player.body.params.width = width;
+    player.body.params.height = height;
+    player.body.params.eye_height = eye;
+    assert!(height < 0.5, "the sleeper's box is {height} high");
+    assert!((player_scale(&player) - 1.0).abs() < 1e-12);
+    let model = EntityModel::new(content);
+    let mut batch = FlatBatch::new();
+    model.draw_player(&mut batch, &player, 0.0, 0.0);
+    let high = batch
+      .expanded(&model)
+      .iter()
+      .flat_map(|t| t.corners)
+      .map(|c| c.y)
+      .fold(f64::MIN, f64::max);
+    assert!(high > 1.0, "a sleeper is drawn only {high} blocks high");
+  }
+
+  #[test]
+  fn r564_a_wool_sheet_of_the_sheeps_layout_is_taken() {
+    let mut model = EntityModel::new(Content::get());
+    let sheet = solid_image(128, 64, 0xFF_FF_FF);
+    model.set_wool(Some(&sheet));
+    assert_eq!(model.skin_size(SkinKey::Wool(DyeColor::White)), (128, 64));
+    model.set_wool(None);
+    assert!(model.wool.is_empty());
+  }
+
+  #[test]
+  #[should_panic(expected = "wool of 128 by 32 texels is in no sheep")]
+  fn r564_a_wool_sheet_of_no_layout_is_refused() {
+    let mut model = EntityModel::new(Content::get());
+    model.set_wool(Some(&solid_image(128, 32, 0xFF_FF_FF)));
+  }
+
+  /// Gives the creature of `entity` Invisibility for 100 ticks (R548).
+  fn hide(entity: &mut Entity) {
+    if let EntityKind::Mob(mob) = &mut entity.kind {
+      mob.effects.add(haiku_player::EffectInstance::timed(
+        StatusEffect::Invisibility,
+        0,
+        100,
+      ));
+    }
+  }
+
+  #[test]
+  fn r548_an_invisible_creature_shows_no_body() {
+    let model = EntityModel::new(Content::get());
+    for kind in [MobKind::Pig, MobKind::Sheep] {
+      let mut entity = mob_entity(kind);
+      assert!(drawn_count(&model, &entity) > 0, "a {kind:?} is drawn");
+      hide(&mut entity);
+      assert_eq!(drawn_count(&model, &entity), 0, "nothing of it shows");
+    }
+  }
+
+  #[test]
+  fn r548_an_invisible_creature_still_shows_its_armour() {
+    let model = EntityModel::new(Content::get());
+    let mut zombie = with_gear(
+      mob_entity(MobKind::Zombie),
+      &[(EquipmentSlot::Head, armour(ArmorPiece::Helmet))],
+    );
+    hide(&mut zombie);
+    let mut batch = FlatBatch::new();
+    let n = model.draw_entity(&mut batch, &zombie, 0.0);
+    assert!(batch.triangles().is_empty(), "no box of the body (L6173)");
+    let key = SkinKey::Armour(ArmorPiece::Helmet, ArmorMaterial::Iron);
+    assert_eq!(batch.faces().len(), 6, "the six faces of the helmet");
+    assert!(batch.faces().iter().all(|f| f.key == key));
+    assert_eq!(n, 12, "two triangles a face");
+  }
+
+  /// The dye colour of the R565 tests.
+  const DYE: Rgb = Rgb::from_hex(0x3C_44_AA);
+
+  /// The trim of the R566 tests.
+  const TRIM: ArmorTrim = ArmorTrim {
+    pattern: TrimPattern::Coast,
+    material: TrimMaterial::Gold,
+  };
+
+  /// The colour of the stitches in `pack_looks`.
+  const SEAM: Rgb = Rgb::from_hex(0x62_3C_20);
+
+  /// Models with the looks of a pack: white leather under stitches of
+  /// `SEAM`, and the pattern of `TRIM` in white, on every piece.
+  fn pack_looks() -> EntityModel {
+    let solid = |rgb: Rgb| solid_image(SKIN_SIDE, SKIN_SIDE, rgb.to_u32());
+    let white = Rgb::from_hex(0xFF_FF_FF);
+    let mut looks = ArmourLooks::default();
+    for piece in ArmorPiece::ALL {
+      looks.set(SkinKey::Leather(piece), solid(white));
+      looks.set(SkinKey::Stitches(piece), solid(SEAM));
+      looks.set(SkinKey::Trim(piece, TRIM.pattern), solid(white));
+    }
+    let mut model = EntityModel::new(Content::get());
+    model.set_armour_looks(looks);
+    model
+  }
+
+  /// One piece of armour of `material`.
+  fn stack_of(piece: ArmorPiece, material: ArmorMaterial) -> ItemStack {
+    ItemStack::of(ItemKind::Armor(piece, material), 1, Content::get())
+  }
+
+  /// The skin faces of a player without a skin who wears `stack` in the
+  /// inventory slot `slot`: 36 to 39 are the head, chest, legs and feet.
+  fn worn_faces(
+    model: &EntityModel,
+    slot: usize,
+    stack: ItemStack,
+  ) -> Vec<crate::skin_face::SkinFace> {
+    let mut player =
+      Player::new(Vec3::ZERO, GameMode::Survival, Content::get());
+    *player.inventory.slot_mut(slot) = Some(stack);
+    let mut batch = FlatBatch::new();
+    model.draw_player(&mut batch, &player, 0.0, 0.0);
+    batch.faces().to_vec()
+  }
+
+  /// The colour that the first texel of `face` shows, before its light.
+  fn first_texel(
+    model: &EntityModel,
+    face: &crate::skin_face::SkinFace,
+  ) -> Option<Rgb> {
+    let (u, v, _, _) = face.rect;
+    let bright = crate::skin_face::SkinFace { light: 1.0, ..*face };
+    bright.texel_colour(model.skin_texel(face.key, u, v))
+  }
+
+  #[test]
+  fn r565_a_dyed_chestplate_is_its_leather_under_its_stitches() {
+    let model = pack_looks();
+    let piece = ArmorPiece::Chestplate;
+    let leather = stack_of(piece, ArmorMaterial::Leather);
+    let dyed = leather.clone().with_dyed(DYE, Content::get());
+    let faces = worn_faces(&model, 37, dyed);
+    // A body and two arms of six faces, once for each picture.
+    assert_eq!(faces.len(), 36);
+    for face in &faces[..18] {
+      let want = (SkinKey::Leather(piece), Some(DYE));
+      assert_eq!((face.key, face.tint), want);
+      assert_eq!(first_texel(&model, face), Some(DYE), "the dye itself");
+    }
+    for face in &faces[18..] {
+      assert_eq!((face.key, face.tint), (SkinKey::Stitches(piece), None));
+      assert_eq!(first_texel(&model, face), Some(SEAM), "not dyed");
+    }
+    // An undyed one is the one picture it was, which has its brown.
+    let faces = worn_faces(&model, 37, leather);
+    let key = SkinKey::Armour(piece, ArmorMaterial::Leather);
+    assert_eq!(faces.len(), 18);
+    assert!(faces.iter().all(|f| f.key == key && f.tint.is_none()));
+  }
+
+  #[test]
+  fn r565_leather_is_dyed_without_a_pack_too() {
+    let content = Content::get();
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    let blue = Rgb::from_hex(0x00_00_FF);
+    let chest = stack_of(ArmorPiece::Chestplate, ArmorMaterial::Leather);
+    *player.inventory.slot_mut(37) = Some(chest.with_dyed(blue, content));
+    let frame = preview_frame(None, &player);
+    // Nothing else of the player is without red and green.
+    let dyed = |c: u32| c & 0xFF_FF_00 == 0 && c & 0xFF > 0;
+    let count = frame.color.iter().filter(|&&c| dyed(c)).count();
+    assert!(count > 200, "only {count} blue pixels");
+  }
+
+  #[test]
+  fn r565_dyed_wings_are_the_pale_picture_in_the_dye() {
+    let content = Content::get();
+    let mut model = EntityModel::new(content);
+    // Slate wings, the lower half of them darker.
+    let texels = (0..64 * 32)
+      .map(|i| if i < 64 * 16 { 0xFF_7F_8F_9F } else { 0xFF_46_51_5D })
+      .collect();
+    model.set_wings(Some(PackImage::new(64, 32, texels)));
+    let white = 0xFF_FF_FF_FF;
+    assert_eq!(model.skin_texel(SkinKey::PaleWings, 30, 10), white);
+    let dark = model.skin_texel(SkinKey::PaleWings, 30, 20);
+    assert!(dark & 0xFF < 0xFF && dark & 0xFF > 0x40, "{dark:08x}");
+    // The looks of a pack do not take the wings away again.
+    model.set_armour_looks(ArmourLooks::default());
+    assert_eq!(model.skin_texel(SkinKey::PaleWings, 30, 10), white);
+    let wings = ItemStack::of(ItemKind::Elytra, 1, content);
+    let faces = worn_faces(&model, 37, wings.clone());
+    assert!(!faces.is_empty());
+    let plain = |f: &crate::skin_face::SkinFace| {
+      f.key == SkinKey::Wings && f.tint.is_none()
+    };
+    assert!(faces.iter().all(plain), "undyed wings are as before");
+    let dyed = worn_faces(&model, 37, wings.with_dyed(DYE, content));
+    assert_eq!(dyed.len(), faces.len());
+    for face in &dyed {
+      assert_eq!((face.key, face.tint), (SkinKey::PaleWings, Some(DYE)));
+    }
+  }
+
+  #[test]
+  fn r566_a_trimmed_helmet_has_its_trim_above_the_armour() {
+    let content = Content::get();
+    let model = pack_looks();
+    let piece = ArmorPiece::Helmet;
+    let iron = stack_of(piece, ArmorMaterial::Iron);
+    let faces = worn_faces(&model, 36, iron.with_trim(TRIM, content));
+    assert_eq!(faces.len(), 12);
+    let (armour, trim) = faces.split_at(6);
+    let iron = SkinKey::Armour(piece, ArmorMaterial::Iron);
+    assert!(armour.iter().all(|f| f.key == iron && f.tint.is_none()));
+    let key = SkinKey::Trim(piece, TRIM.pattern);
+    let gold =
+      crate::trim_look::trim_tint(TRIM.material, ArmorMaterial::Iron);
+    for face in trim {
+      assert_eq!((face.key, face.tint), (key, Some(gold)));
+      assert_eq!(first_texel(&model, face), Some(gold));
+    }
+    // The box of the trim stands outside that of the armour on each side.
+    let span = |faces: &[crate::skin_face::SkinFace]| {
+      let corners = || faces.iter().flat_map(|f| f.corners);
+      let far = |pick: fn(Vec3) -> f64| {
+        let low = corners().map(pick).fold(f64::MAX, f64::min);
+        let high = corners().map(pick).fold(f64::MIN, f64::max);
+        (low, high)
+      };
+      [far(|c| c.x), far(|c| c.y), far(|c| c.z)]
+    };
+    for (inner, outer) in span(armour).into_iter().zip(span(trim)) {
+      assert!(outer.0 < inner.0 && inner.1 < outer.1, "{inner:?}");
+      assert!(outer.1 - inner.1 < 0.01, "a hair, not a gap: {outer:?}");
+    }
+  }
+
+  #[test]
+  fn r566_a_boot_and_its_trim_share_no_plane() {
+    // The ends of the boots of R177 do not move with the growth of the
+    // piece, so the trim must stand outside them by itself.
+    let content = Content::get();
+    let model = pack_looks();
+    let boots = stack_of(ArmorPiece::Boots, ArmorMaterial::Iron);
+    let faces = worn_faces(&model, 39, boots.with_trim(TRIM, content));
+    assert_eq!(faces.len(), 24);
+    let (armour, trim) = faces.split_at(12);
+    let top = |faces: &[crate::skin_face::SkinFace]| {
+      let ys = faces.iter().flat_map(|f| f.corners).map(|c| c.y);
+      ys.fold(f64::MIN, f64::max)
+    };
+    assert!(top(trim) > top(armour) + 1e-4, "the top of the boot");
+  }
+
+  #[test]
+  fn r566_without_pictures_a_trim_shows_nothing() {
+    let content = Content::get();
+    let model = EntityModel::new(content);
+    let iron = stack_of(ArmorPiece::Helmet, ArmorMaterial::Iron);
+    let plain = worn_faces(&model, 36, iron.clone());
+    assert_eq!(plain.len(), 6);
+    let trimmed = iron.with_trim(TRIM, content);
+    assert_eq!(worn_faces(&model, 36, trimmed), plain);
+    // The wings take a trim, but there is no picture of one for them.
+    let model = pack_looks();
+    let wings = ItemStack::of(ItemKind::Elytra, 1, content);
+    let plain = worn_faces(&model, 37, wings.clone());
+    let trimmed = wings.with_trim(TRIM, content);
+    assert_eq!(worn_faces(&model, 37, trimmed), plain);
+  }
+
+  #[test]
+  fn r566_a_creature_wears_dyed_and_trimmed_armour_as_the_player_does() {
+    let content = Content::get();
+    let model = pack_looks();
+    let piece = ArmorPiece::Helmet;
+    let stack = stack_of(piece, ArmorMaterial::Leather)
+      .with_dyed(DYE, content)
+      .with_trim(TRIM, content);
+    let mut zombie = with_gear(mob_entity(MobKind::Zombie), &[]);
+    if let EntityKind::Mob(mob) = &mut zombie.kind {
+      mob.equip(EquipmentSlot::Head, Some(stack), content);
+      mob.damage_window.hurt_flash = 5;
+    }
+    for (key, tinted) in [
+      (SkinKey::Leather(piece), true),
+      (SkinKey::Stitches(piece), false),
+      (SkinKey::Trim(piece, TRIM.pattern), true),
+    ] {
+      let faces = faces_of(&model, &zombie, key);
+      assert_eq!(faces.len(), 6, "{key:?}");
+      assert!(faces.iter().all(|f| f.tint.is_some() == tinted), "{key:?}");
+      let hurt = faces.iter().all(|f| f.overlay.is_some());
+      assert!(hurt, "{key:?} is red with the body");
+    }
+  }
+
+  #[test]
+  fn r566_the_skin_sheet_takes_every_look_picture() {
+    let model = pack_looks();
+    let bare = EntityModel::new(Content::get());
+    assert!(model.skin_revision() > bare.skin_revision());
+    let keys = model.skin_keys();
+    // The stitches and one trim of each piece are new; the leather and the
+    // pale wings are always there.
+    assert_eq!(keys.len(), bare.skin_keys().len() + 8);
+    for key in keys {
+      let (width, height) = model.skin_size(key);
+      model.skin_texel(key, width - 1, height - 1);
     }
   }
 }

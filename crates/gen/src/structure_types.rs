@@ -320,7 +320,9 @@ pub(crate) const STRUCTURE_TYPES: [StructureType; 54] = [
   .with_loot(ChestLoot::DesertPyramid),
   // End City [L944, L1013, L1053, L1065]. End Highlands and End Midlands
   // are not in the v1 biome enum, so the group is empty. Gap: the End.
-  // APPROX: weight 1.
+  // APPROX: weight 1. R567: the ship of the city is placed by
+  // end_ship.rs from this set's placement, with its own island rule, so
+  // this row keeps no shape and the start stage skips it, as the igloo's.
   StructureType::new(
     "End City",
     SetKind::EndCities,

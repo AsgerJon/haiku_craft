@@ -15,6 +15,7 @@ use haiku_content::{
   MobAttack, MobDef, MobKind, StatusEffect, TameRule, ToolKind, ToolMaterial,
   XpReward,
 };
+use haiku_content::Coat;
 use haiku_core::{
   BinReader, BinWriter, BlockPos, Codec, CodecError, EntityId, Rng, Vec3,
 };
@@ -29,6 +30,7 @@ use haiku_world::{
 };
 
 use crate::arrow::{ARROW_RULES, ARROW_SIZE};
+use crate::blow::Blow;
 use crate::defender::Defender;
 use crate::entity::{decode_index, encode_index};
 use crate::entity_event::EntityEvent;
@@ -36,7 +38,15 @@ use crate::equipment::Equipment;
 use crate::kill_context::KillContext;
 use crate::mob_brain::{panics_on, MobBrain, WANDER_ARRIVE};
 use crate::mob_tick_context::MobTickContext;
+use crate::prey::Prey;
 use crate::vex_flight::VexFlight;
+use crate::villager::Villager;
+
+mod doses;
+mod guarding;
+mod striding;
+mod turned;
+mod villager_state;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -50,6 +60,9 @@ use crate::vex_flight::VexFlight;
 /// (0.8 cells where the push alone gives about 1.8), and the owner asked
 /// for a default knockback that is right for a fight.
 const REEL_TICKS: u8 = 10;
+
+/// The knockback resistance that refuses every push (spec 10.4.1, L4736).
+const FULL_RESISTANCE: f64 = 1.0;
 
 /// The share of its hunting speed at which a vex drifts when it has no
 /// target (R540; APPROX: the description gives no figure).
@@ -82,6 +95,14 @@ const ZOMBIE_BABY_WIDTH: f64 = 0.3;
 
 /// Height of a zombie baby, in blocks (Spec 5.1).
 const ZOMBIE_BABY_HEIGHT: f64 = 0.975;
+
+/// Body width of the child of a villager, in blocks (villager document,
+/// 4.2; R574).
+const CHILD_WIDTH: f64 = 0.49;
+
+/// Body height of the child of a villager, in blocks (villager document,
+/// 4.2; R574).
+const CHILD_HEIGHT: f64 = 0.98;
 
 /// Speed factor of a zombie baby over the adult speed. APPROX: the spec
 /// says only "much faster", so 1.5 times is ours (Spec 5.1).
@@ -130,6 +151,11 @@ const FIRE_DAMAGE: f32 = 1.0;
 
 /// Fall distance that does no damage, in blocks (L1939).
 const SAFE_FALL: f64 = 3.0;
+
+/// What is taken off the fall of a villager before it can hurt, in blocks
+/// (own, R574). The moves of a fall over exactly three cells add up to a
+/// hair more than 3, and the damage of that rounds up to a whole point.
+const LANDING_SLACK: f64 = 1e-6;
 
 /// Landing factor when no block lies under the mob (L1939).
 const DEFAULT_FALL_FACTOR: f32 = 1.0;
@@ -366,8 +392,10 @@ pub struct Mob {
   /// ticks have run, as any dead mob is. The spec's sources of the flag
   /// are a name tag, a picked-up item, and a leash (Spec 8.2.9). v1 has
   /// none of them, so no spawn, summon, reinforcement, or chunk load
-  /// sets it. `despawns` checks it first, so Peaceful removal skips it
-  /// too. It is saved as one bool.
+  /// sets it. A defender of a stronghold fight has it (R534), and so has
+  /// the zombie villager or the witch that a villager became, and a zombie
+  /// villager whose cure has begun (R576). `despawns` checks it first, so
+  /// Peaceful removal skips it too. It is saved as one bool.
   pub persistent: bool,
   /// Ticks since a player was last within 32 blocks (L3458).
   pub idle_ticks: u32,
@@ -397,7 +425,9 @@ pub struct Mob {
   pub attack_cooldown: i32,
   /// Ticks until a chicken lays its next egg.
   pub egg_timer: i32,
-  /// Ticks left of the player's credit for the last hit.
+  /// Ticks left of the player's credit for the last hit. While it runs a
+  /// hostile creature also keeps the player as its target (`notices`,
+  /// R572).
   pub last_player_hit: i32,
   /// Ticks spent dead.
   pub death_ticks: u32,
@@ -422,12 +452,9 @@ pub struct Mob {
   /// 6.3). Runtime only: it is not saved, so a loaded skeleton draws from
   /// 0 (`encode` and `decode` do not touch it).
   draw_ticks: i32,
-  /// The trades of a villager, once its trading screen has opened (R431).
-  /// `None` for other mobs, and for a villager that has not traded yet.
-  /// APPROX: not saved, so a reload draws the trades again (a gap).
-  pub trades: Option<TradeList>,
   /// Ticks left of Love mode, `LOVE_TICKS` after a breeding food, and 0
-  /// when the animal is not in love [L3611]. Saved from R447.
+  /// when the animal is not in love [L3611]. A villager counts the ticks
+  /// of its courtship with it (R575). Saved from R447.
   pub love_ticks: i32,
   /// Ticks left before this animal can breed again, 0 when it is ready
   /// [L3611]. Saved from R447.
@@ -455,6 +482,22 @@ pub struct Mob {
   /// Runtime only: a creature that died before a save is removed with its
   /// chunk's fight anyway.
   death_reported: bool,
+  /// The coat of a pig, a cow or a chicken, by the climate of the place
+  /// where it came into being (L3594; R571). Temperate for every other
+  /// kind. Saved from R571 in the tail of the chunk's entity blob
+  /// (`coats.rs`), which an older blob lacks.
+  coat: Coat,
+  /// What only a villager has: its biome type, trades and places, and what
+  /// it remembers (villager document, section 4; R574). A zombie villager
+  /// keeps it (13.4; R576). `None` for every other kind. Saved from R574 in
+  /// `TAG_MOB_VILLAGER` records.
+  pub(crate) villager: Option<Box<Villager>>,
+  /// Whom it goes for besides the player, as the store found it for this
+  /// tick (R576). Runtime only.
+  prey: Option<Prey>,
+  /// The strike it made at another creature this tick, waiting for
+  /// `take_blow` (R576). Runtime only.
+  blow: Option<Blow>,
 }
 
 // --------------------------------------------------------------------------
@@ -510,7 +553,6 @@ impl Mob {
       reinforce_call: false,
       strafe_left: false,
       draw_ticks: 0,
-      trades: None,
       love_ticks: 0,
       breed_cooldown: 0,
       growth,
@@ -520,6 +562,10 @@ impl Mob {
       equipment: Equipment::empty(),
       defender: None,
       death_reported: false,
+      coat: Coat::Temperate,
+      villager: Mob::fresh_villager(kind),
+      prey: None,
+      blow: None,
     };
     // The gear is rolled last, so that every roll above keeps its place
     // in the seeded sequence (R527).
@@ -568,9 +614,9 @@ impl Mob {
   ///
   /// # Panics
   ///
-  /// When the creature is not a zombie, a skeleton or a wither skeleton,
-  /// for the off-hand, for an item that does not fit the slot, and for a
-  /// stack of more than one.
+  /// When the creature carries nothing (`Equipment::can_carry`), for the
+  /// off-hand, for an item that does not fit the slot, and for a stack of
+  /// more than one.
   pub fn equip(
     &mut self,
     slot: EquipmentSlot,
@@ -591,7 +637,7 @@ impl Mob {
   ///
   /// # Panics
   ///
-  /// When the creature is not a zombie, a skeleton or a wither skeleton.
+  /// When the creature carries nothing (`Equipment::can_carry`).
   pub fn clear_equipment(&mut self) {
     assert!(
       Equipment::can_carry(self.kind),
@@ -628,7 +674,12 @@ impl Mob {
 
   /// Makes the creature a defender of the fight `tag` names (R534): an
   /// adult, persistent, and held to the tag's home box.
+  ///
+  /// # Panics
+  ///
+  /// For a villager, since a record holds either mark and not both (R574).
   pub fn make_defender(&mut self, tag: Defender) {
+    assert!(self.villager.is_none(), "a villager defends no arena");
     self.persistent = true;
     self.growth = 0;
     self.defender = Some(Box::new(tag));
@@ -676,17 +727,26 @@ impl Mob {
   /// The body parameters of a mob of kind `def` (L3313), with `baby` set
   /// for a baby.
   ///
-  /// Only a zombie baby has a size of its own, 0.3 by 0.975 (Spec 5.1).
-  /// Other babies keep the adult size, as in v1. APPROX: a zombie baby's
-  /// eye height is scaled with its height, since the spec gives none.
-  /// Only the wither skeleton is fire immune (four-creatures spec 8.4).
+  /// A zombie baby has a size of its own, 0.3 by 0.975 (Spec 5.1), and so
+  /// has the child of a villager, 0.49 by 0.98 (villager document, 4.2;
+  /// R574), also as a zombie villager (APPROX; R576). Other babies keep the
+  /// adult size, as in v1. APPROX: the eye
+  /// height of both is scaled with their height, since neither spec gives
+  /// one. Only the wither skeleton is fire immune (four-creatures spec
+  /// 8.4).
   pub fn body_params(def: &MobDef, baby: bool) -> BodyParams {
-    let zombie_baby = baby && def.kind == MobKind::Zombie;
-    let (width, height, eye_height) = if zombie_baby {
-      let scale = ZOMBIE_BABY_HEIGHT / def.height;
-      (ZOMBIE_BABY_WIDTH, ZOMBIE_BABY_HEIGHT, def.eye_height * scale)
-    } else {
-      (def.width, def.height, def.eye_height)
+    let small = match def.kind {
+      MobKind::Zombie => Some((ZOMBIE_BABY_WIDTH, ZOMBIE_BABY_HEIGHT)),
+      MobKind::Villager | MobKind::ZombieVillager => {
+        Some((CHILD_WIDTH, CHILD_HEIGHT))
+      }
+      _ => None,
+    };
+    let (width, height, eye_height) = match small {
+      Some((width, height)) if baby => {
+        (width, height, def.eye_height * (height / def.height))
+      }
+      _ => (def.width, def.height, def.eye_height),
     };
     BodyParams {
       width,
@@ -841,7 +901,6 @@ impl Mob {
       reinforce_call: false,
       strafe_left,
       draw_ticks: 0,
-      trades: None,
       love_ticks: 0,
       breed_cooldown: 0,
       growth: 0,
@@ -851,6 +910,10 @@ impl Mob {
       equipment: Equipment::empty(),
       defender: None,
       death_reported: false,
+      coat: Coat::Temperate,
+      villager: Mob::fresh_villager(kind),
+      prey: None,
+      blow: None,
     }))
   }
 
@@ -977,22 +1040,51 @@ impl Mob {
     Ok(())
   }
 
-  /// Writes the trades back from the trading screen (R431). Each level the
-  /// villager rose gives it Regeneration for 200 ticks (L3126).
+  /// Gives the villager the trades `list`: those of a new Novice, or its own
+  /// as the trading screen left them (R431).
   ///
-  /// APPROX: the effect is given when the screen closes, not at the trade
-  /// that raised the level, since the list is written back then.
+  /// # Panics
+  ///
+  /// For a creature that is no villager, for a nitwit, and for a list of
+  /// another profession than the villager's (`Villager::set_trades`).
   pub fn set_trades(&mut self, list: TradeList) {
-    let before = self.trades.as_ref().map_or(1, TradeList::level);
-    for _ in before..list.level() {
-      self.effects.add(villager_regeneration());
-    }
-    self.trades = Some(list);
+    self
+      .villager
+      .as_deref_mut()
+      .expect("only a villager has trades")
+      .set_trades(list);
+  }
+
+  /// Gives a villager whose career level has risen by one its Regeneration
+  /// I for 200 ticks (villager document, 6.3; L3126; R574).
+  pub(crate) fn cheer(&mut self) {
+    self.effects.add(villager_regeneration());
   }
 
   /// Whether the mob is a baby, which has not grown up yet [L3611].
   pub fn is_baby(&self) -> bool {
     self.growth < 0
+  }
+
+  /// The coat the creature wears (L3594; R571): temperate for every kind
+  /// but the pig, the cow and the chicken.
+  pub fn coat(&self) -> Coat {
+    self.coat
+  }
+
+  /// Gives the creature the coat `coat` (L3594; R571).
+  ///
+  /// # Panics
+  ///
+  /// When a kind that has no coats is given another coat than the
+  /// temperate one.
+  pub fn set_coat(&mut self, coat: Coat) {
+    assert!(
+      coat == Coat::Temperate || Coat::worn_by(self.kind),
+      "a {:?} has no {coat:?} coat",
+      self.kind
+    );
+    self.coat = coat;
   }
 
   /// Whether the mob is a zombie baby (Spec 5.1).
@@ -1001,9 +1093,12 @@ impl Mob {
   }
 
   /// Whether a baby of this kind grows up (Spec 5.1). A zombie baby never
-  /// does, so its age stays at `-BABY_TICKS`.
+  /// does, so its age stays at `-BABY_TICKS`. Nor does the child of a
+  /// villager while it is a zombie villager: it keeps being a child
+  /// (villager document, 13.4), and goes on growing once it is cured
+  /// (APPROX; R576).
   fn grows_up(&self) -> bool {
-    self.kind != MobKind::Zombie
+    !matches!(self.kind, MobKind::Zombie | MobKind::ZombieVillager)
   }
 
   /// The walking speed of the mob: its roster speed, times the factor of
@@ -1260,11 +1355,18 @@ impl Mob {
       self.vex_step(id, body, ctx, def);
       return events;
     }
-    let (input, speed) = if def.category.is_friendly() {
+    let gait = self.gait(def);
+    let (input, speed) = if let Some(stride) = self.stride() {
+      // R574: the day of a villager decides where it goes.
+      self.take_stride(stride, body, ctx.world, gait)
+    } else if self.kind == MobKind::IronGolem {
+      // R576: it fights the hostile creatures around it.
+      self.guard(body, ctx.rng, def, content)
+    } else if def.category.is_friendly() {
       if self.tamed {
-        self.follow(body, ctx, def.movement_speed)
+        self.follow(body, ctx, gait)
       } else {
-        self.roam(body, ctx.rng, def.movement_speed)
+        self.roam(body, ctx.rng, gait)
       }
     } else {
       self.hostile(id, body, ctx, def, scare, &mut events)
@@ -1281,7 +1383,7 @@ impl Mob {
     } else {
       input
     };
-    let pace = speed * CREATURE_PACE;
+    let pace = self.travel_speed(speed);
     let outcome = body.travel(ctx.world, input, pace, false);
     if let Some(distance) = outcome.landed {
       if !def.fall_immune {
@@ -1296,15 +1398,21 @@ impl Mob {
   }
 
   /// Starts the reeling of a creature that a blow has just thrown back:
-  /// for `REEL_TICKS` ticks it gives its body no walking input (R546).
+  /// for `REEL_TICKS` ticks it gives its body no walking input (R546). No
+  /// blow throws an iron golem back (L3509), so it does not reel (R576).
   pub fn reel(&mut self) {
-    self.reeling = REEL_TICKS;
+    if self.kind != MobKind::IronGolem {
+      self.reeling = REEL_TICKS;
+    }
   }
 
   /// The knockback resistance of the creature, 0 to 1 (spec 10.4.1;
-  /// R546): the sum of its worn pieces. No kind of the roster has a
-  /// resistance of its own in the description.
+  /// R546): the sum of its worn pieces. Only the iron golem has one of its
+  /// own in the description: it is "knockback immune" (L3509; R576).
   pub fn knockback_resistance(&self, content: &Content) -> f64 {
+    if self.kind == MobKind::IronGolem {
+      return FULL_RESISTANCE;
+    }
     self.equipment.knockback_resistance(content)
   }
 
@@ -1312,8 +1420,9 @@ impl Mob {
   ///
   /// The window, natural armor (L2556), and Resistance apply first. A
   /// hit that lands on a passive animal makes it run when the damage
-  /// kind is one of those in L4643, and a hit by the player makes a
-  /// hostile mob hunt that player. A zombie hurt by any cause may then
+  /// kind is one of those in L4643, every hit makes a villager run (R576),
+  /// and a hit by the player makes a hostile mob hunt that player. A zombie
+  /// hurt by any cause may then
   /// call a reinforcement (Spec 5.6; R530), which the store rolls later.
   /// When the outcome says `killed`, the caller builds a `KillContext`
   /// and asks for the loot and experience. A dead mob takes nothing and
@@ -1336,6 +1445,11 @@ impl Mob {
     if is_fire_immune(self.kind) && fire {
       return None;
     }
+    // Fire Resistance refuses the damage of the fire category, as it
+    // does for the player (Spec 10.9.2; R548).
+    if src.kind.is_fire() && self.resists_fire() {
+      return None;
+    }
     let def = content.mob(self.kind);
     let bypass = src.kind.bypasses_invulnerability();
     let admitted = self.damage_window.admit(amount, bypass)?;
@@ -1352,6 +1466,10 @@ impl Mob {
     dealt = dealt.max(0.0);
     self.health -= dealt;
     if dealt > 0.0 {
+      // R574: every harm wakes a villager.
+      if let Some(villager) = &mut self.villager {
+        villager.day.struck = true;
+      }
       self.react(src, def);
       if src.attacker_is_player {
         self.last_player_hit = PLAYER_CREDIT_TICKS;
@@ -1497,11 +1615,17 @@ impl Mob {
   }
 
   /// Ticks the mob's status effects and queues their damage.
+  ///
+  /// Poison never takes a creature below `POISON_FLOOR`, as it never
+  /// takes the player below it (Spec 10.9.2, L4931; R548). Until R548 the
+  /// last point of a poisoned creature was taken too.
   fn tick_effects(&mut self, undead: bool) {
     let pulse = self.effects.tick(undead);
     self.health = (self.health + pulse.heal).min(self.max_health);
-    if pulse.magic_damage > 0.0 {
-      self.harm.push((DamageType::Magic, pulse.magic_damage));
+    let room = (self.health - doses::POISON_FLOOR).max(0.0);
+    let poison = pulse.magic_damage.min(room);
+    if poison > 0.0 {
+      self.harm.push((DamageType::Magic, poison));
     }
   }
 
@@ -1581,7 +1705,16 @@ impl Mob {
       }
       None => DEFAULT_FALL_FACTOR,
     };
-    let points = fall_points(distance, factor);
+    // Jump Boost raises the safe fall distance by 1 a level, as it does
+    // for the player (Spec 10.9.2, L4583; R548).
+    let raised = self.effects.safe_fall_bonus();
+    // R574: a drop of three cells is a step on the way of a villager.
+    let slack = if self.kind == MobKind::Villager {
+      LANDING_SLACK
+    } else {
+      0.0
+    };
+    let points = fall_points(distance - raised - slack, factor);
     if points > 0.0 {
       self.harm.push((DamageType::Fall, points));
     }
@@ -1591,7 +1724,23 @@ impl Mob {
   }
 
   /// Makes a hit change the mob's goal (Spec 4.643, 8.3.3).
+  ///
+  /// An iron golem goes on with what it does: it runs from nothing, and
+  /// nothing but the villagers' opinion makes the player its target
+  /// (villager document, 9.3; APPROX: no document says what it does to a
+  /// player who hits it; R576). A villager panics from every harm, not only
+  /// from those that an animal runs from (villager document, 13.1: "when it
+  /// is hurt"; R576), and its own tick lets it run (`EntityStore::flee`).
   fn react(&mut self, src: &DamageSource, def: &MobDef) {
+    if self.kind == MobKind::IronGolem {
+      return;
+    }
+    if self.kind == MobKind::Villager {
+      let state = self.villager.as_deref_mut();
+      let villager = state.expect("a villager has its state");
+      villager.day.alarm.hurt(src.position);
+      return;
+    }
     if def.category.is_friendly() {
       if panics_on(src.kind) {
         self.brain = MobBrain::Panic { ticks: PANIC_TICKS };
@@ -1671,8 +1820,9 @@ impl Mob {
     walk(body, to.x, to.z, speed)
   }
 
-  /// The goal step of a hostile mob, which may hunt the player. A
-  /// creeper has its own step, for its fuse and its flight (Spec 7.2).
+  /// The goal step of a hostile mob, which may hunt the player, and its
+  /// prey when the store has found one (R576). A creeper has its own step,
+  /// for its fuse and its flight (Spec 7.2).
   fn hostile(
     &mut self,
     id: EntityId,
@@ -1696,7 +1846,21 @@ impl Mob {
       return walk(body, away.x, away.z, def.movement_speed * FLIGHT_SPEED);
     }
     let dist = gap(body, ctx).length();
-    if !self.notices(body, ctx, def, dist) {
+    // A witch has no attack yet, so nobody is its target (R576).
+    let noticed = def.attack != MobAttack::None
+      && self.notices(body, ctx, def, dist);
+    if let Some(prey) = self.prey {
+      // APPROX (R576): of the player and the prey it fights the nearer one,
+      // but a player who has just hit it comes first (four-creatures spec
+      // 3.2; R572).
+      let nearer = (prey.feet - body.pos).length() < dist
+        && self.last_player_hit == 0;
+      if nearer || !noticed {
+        let content = ctx.world.content();
+        return self.chase(prey, body, def, content);
+      }
+    }
+    if !noticed {
       self.draw_ticks = 0;
       if matches!(
         self.brain,
@@ -1734,6 +1898,13 @@ impl Mob {
   /// player, or a dead one, is never a target. A sneaking player is
   /// noticed at a shorter distance (Spec 3.2). APPROX: a mob also needs a
   /// clear line of sight to the player (see `sees_player`).
+  ///
+  /// A creature hurt by the player takes him as target (Spec 3.2, R572):
+  /// while the credit of that hit runs, neither sneaking, invisibility nor
+  /// a worn head cuts its range. APPROX: the spec gives no time, so the
+  /// credit's own 100 ticks are taken. The full range still binds, since
+  /// it is "the distance within which a creature can take a target" (Spec
+  /// 2), and so does the line of sight.
   fn notices(
     &self,
     body: &Body,
@@ -1756,6 +1927,11 @@ impl Mob {
     // compose.
     let range = if self.wears_own_head(player, ctx.world.content()) {
       range * OWN_HEAD_NOTICE_SHARE
+    } else {
+      range
+    };
+    let range = if self.last_player_hit > 0 {
+      def.follow_range
     } else {
       range
     };
@@ -1809,9 +1985,9 @@ impl Mob {
   ) -> (Vec3, f64) {
     let to = gap(body, ctx);
     match self.kind {
-      MobKind::Zombie | MobKind::WitherSkeleton => {
-        self.melee(id, body, ctx, def, to)
-      }
+      MobKind::Zombie
+      | MobKind::WitherSkeleton
+      | MobKind::ZombieVillager => self.melee(id, body, ctx, def, to),
       // A skeleton without a bow walks up and hits by hand (spec 6.3).
       MobKind::Skeleton if !self.equipment.has_bow(ctx.world.content()) => {
         self.melee(id, body, ctx, def, to)
@@ -1824,7 +2000,9 @@ impl Mob {
       // Friendly mobs roam or follow in `tick` and never reach `hunt`, so
       // these arms stand. A Villager (R430), the Wolf, Cat, and Horse
       // (R433), the Rabbit (R440), the Fox (R441), the Armadillo (R442),
-      // the Llama (R444), and the Camel (R445) are friendly Creatures.
+      // the Llama (R444), and the Camel (R445) are friendly Creatures. The
+      // Iron Golem is one too, and the Witch has no attack, so `hostile`
+      // never sends it here (R576).
       MobKind::Pig
       | MobKind::Cow
       | MobKind::Sheep
@@ -1837,7 +2015,9 @@ impl Mob {
       | MobKind::Fox
       | MobKind::Armadillo
       | MobKind::Llama
-      | MobKind::Camel => stand(),
+      | MobKind::Camel
+      | MobKind::IronGolem
+      | MobKind::Witch => stand(),
     }
   }
 
@@ -1858,12 +2038,14 @@ impl Mob {
     ctx: &mut MobTickContext<'_>,
     def: &MobDef,
   ) {
+    // Speed and Slowness change its flight too (Spec 10.9.2; R548).
+    let pace = def.movement_speed * self.effects.movement_factor();
     let dist = gap(body, ctx).length();
     if !self.notices(body, ctx, def, dist) {
       if matches!(self.brain, MobBrain::Hunt { .. }) {
         self.brain = MobBrain::idle(ctx.rng);
       }
-      let drift = def.movement_speed * VEX_DRIFT_SHARE;
+      let drift = pace * VEX_DRIFT_SHARE;
       let (input, _) = self.roam(body, ctx.rng, drift);
       let wish = if input.z > 0.0 {
         let yaw = f64::from(body.yaw).to_radians();
@@ -1887,7 +2069,7 @@ impl Mob {
       VexFlight::toward(
         Vec3::ZERO,
         to * ((reach - VEX_HOVER) / reach),
-        def.movement_speed,
+        pace,
       )
     } else {
       Vec3::ZERO
@@ -1963,7 +2145,10 @@ impl Mob {
       (MobAttack::Bow, MobKind::Skeleton) => BOWLESS_DAMAGE,
       _ => panic!("{:?} has no melee attack in the roster", self.kind),
     };
-    hand + self.equipment.weapon_figure(content)
+    // Strength adds 3 a level and Weakness takes 4 a level, and a blow
+    // never falls below 0 (Spec 10.9.2; R548).
+    let blow = hand + self.equipment.weapon_figure(content);
+    (blow + self.effects.attack_bonus()).max(0.0)
   }
 
   /// Holds range, strafes, and draws the bow (Spec 6.3, 8.3.5).
@@ -2213,7 +2398,7 @@ fn walk(body: &mut Body, dx: f64, dz: f64, speed: f64) -> (Vec3, f64) {
 
 /// Turns the body to face (`dx`, `dz`), keeping the yaw when that
 /// direction is empty. Yaw 0 faces +Z (architecture 4.4).
-fn face(body: &mut Body, dx: f64, dz: f64) {
+pub(crate) fn face(body: &mut Body, dx: f64, dz: f64) {
   if dx * dx + dz * dz > 0.0 {
     body.prev_yaw = body.yaw;
     body.yaw = (-dx).atan2(dz).to_degrees() as f32;
@@ -2519,7 +2704,9 @@ fn decode_effect(
 mod tests {
   use super::*;
   use haiku_content::FoodKind;
-  use haiku_content::{Profession, StatusEffect as Effect};
+  use haiku_content::{
+    Profession, StatusEffect as Effect, TradeSwitches, VillagerType,
+  };
   use haiku_items::{PlayerInventory, TradeList};
   use haiku_player::{BodyParams, GameMode, Player};
   use haiku_content::RockKind;
@@ -3043,43 +3230,43 @@ mod tests {
 
   #[test]
   fn r431_a_new_villager_has_no_trades_yet() {
-    let villager = sample(MobKind::Villager, 4);
-    assert_eq!(villager.trades, None);
+    let mob = sample(MobKind::Villager, 4);
+    let villager = mob.villager().expect("a villager keeps its state");
+    assert_eq!(villager.trades(), None);
+  }
+
+  /// The trades of a new villager of `profession` in the plains (R573).
+  fn plains_trades(profession: Profession) -> TradeList {
+    TradeList::new(
+      profession,
+      VillagerType::Plains,
+      TradeSwitches::default(),
+      Content::get(),
+      &mut Rng::new(2),
+    )
   }
 
   #[test]
   fn r431_writing_trades_back_keeps_them_on_the_villager() {
     let mut villager = sample(MobKind::Villager, 4);
-    let list = TradeList::new(Profession::Armorer, &mut Rng::new(2));
+    let list = plains_trades(Profession::Armorer);
     villager.set_trades(list.clone());
-    assert_eq!(villager.trades, Some(list));
+    assert_eq!(villager.villager().and_then(Villager::trades), Some(&list));
     assert!(villager.effects.get(Effect::Regeneration).is_none());
   }
 
   #[test]
   fn r431_a_level_gained_gives_regeneration_for_200_ticks() {
-    // [L3126] Ten redstone trades (1 experience each) reach level 2, and
-    // the level gives Regeneration for 200 ticks.
-    let c = Content::get();
-    let mut list = TradeList::new(Profession::Cleric, &mut Rng::new(2));
-    let redstone = list
-      .offers()
-      .iter()
-      .position(|o| o.trade().gives.0 == ItemKind::Redstone)
-      .expect("the Cleric's first pool holds redstone");
-    let mut inv = PlayerInventory::new();
-    let emeralds = ItemStack::of(ItemKind::Emerald, 10, c);
-    assert!(inv.insert(emeralds, c).is_none());
-    for _ in 0..10 {
-      list
-        .trade(redstone, &mut inv, c, &mut Rng::new(1))
-        .expect("each trade has its emerald");
-    }
-    assert_eq!(list.level(), 2);
+    // [L3126], villager document 6.3. The level rises in the villager's own
+    // tick since R574, 40 ticks after the screen closes (tests of
+    // `entity_store/villagers.rs`), so writing the trades back gives none.
     let mut villager = sample(MobKind::Villager, 4);
-    villager.set_trades(list);
+    villager.set_trades(plains_trades(Profession::Cleric));
+    assert!(villager.effects.get(Effect::Regeneration).is_none());
+    villager.cheer();
     let regen = villager.effects.get(Effect::Regeneration);
     assert_eq!(regen.and_then(|e| e.duration), Some(200));
+    assert_eq!(regen.map(|e| e.amplifier), Some(0));
   }
 
   #[test]
@@ -3516,7 +3703,7 @@ mod tests {
   #[test]
   fn r441_sweet_berries_put_an_adult_fox_in_love() {
     // [L3627] Sweet Berries take an adult fox into Love mode for 600
-    // ticks. Glow Berries are a gap (R441).
+    // ticks (R441), and Glow Berries do the same (R572).
     let foods = Content::get().mob(MobKind::Fox).breed_foods;
     let berries = ItemKind::Food(FoodKind::SweetBerries);
     let mut fox = sample(MobKind::Fox, 35);
@@ -4171,6 +4358,40 @@ mod tests {
     let adult = Mob::body_params(def, false);
     assert!((adult.width - 0.6).abs() < 1e-9);
     assert!((adult.height - 1.95).abs() < 1e-9);
+  }
+
+  #[test]
+  fn r574_a_drop_of_three_cells_does_not_hurt_a_villager() {
+    // The moves of such a fall add up to a hair more than 3 blocks.
+    let c = Content::get();
+    let hurt = |kind: MobKind, fall: f64| {
+      let mut mob = sample(kind, 4);
+      mob.land(fall, None, c);
+      !mob.take_harm().is_empty()
+    };
+    let three = 3.000_000_000_000_001;
+    assert!(!hurt(MobKind::Villager, three));
+    assert!(hurt(MobKind::Villager, 3.1));
+    assert!(hurt(MobKind::Cow, three), "as before for the others");
+  }
+
+  #[test]
+  fn r574_the_child_of_a_villager_is_0_49_by_0_98_and_has_20_health() {
+    // Villager document 4.2.
+    let def = Content::get().mob(MobKind::Villager);
+    let child = Mob::body_params(def, true);
+    assert_eq!((child.width, child.height), (0.49, 0.98));
+    assert!(child.eye_height < child.height, "the eyes are inside");
+    let adult = Mob::body_params(def, false);
+    assert_eq!((adult.width, adult.height), (0.6, 1.95));
+    assert_eq!(adult.eye_height, def.eye_height);
+    let mut villager = sample(MobKind::Villager, 4);
+    villager.make_baby();
+    assert_eq!((villager.health, villager.max_health()), (20.0, 20.0));
+    // The other animals keep the adult size (R448).
+    let cow = Content::get().mob(MobKind::Cow);
+    let same = Mob::body_params(cow, true) == Mob::body_params(cow, false);
+    assert!(same, "a calf has the body of a cow");
   }
 
   #[test]
@@ -5567,5 +5788,139 @@ mod tests {
   fn r540_a_vex_in_lava_or_fire_is_not_made_fire_immune() {
     // Only the wither skeleton is fire immune (four-creatures spec 8.4).
     assert!(!is_fire_immune(MobKind::Vex));
+  }
+
+  // ------------------------------------------------------------------
+  // R572: retaliation against the player.
+  // ------------------------------------------------------------------
+
+  /// The brain of a skeleton at x 1.5 in `world` after one tick, with a
+  /// sneaking player `dist` blocks east of it who has just hit it when
+  /// `struck` is set (four-creatures spec 3.2).
+  fn brain_against_a_sneaker(
+    world: &mut World,
+    dist: f64,
+    struck: bool,
+  ) -> MobBrain {
+    let content = Content::get();
+    let feet = Vec3::new(1.5, 63.0, 8.5);
+    let at = feet + Vec3::new(dist, 0.0, 0.0);
+    let mut player = Player::new(at, GameMode::Survival, content);
+    player.sneaking = true;
+    let mut rng = Rng::new(572);
+    let mut body = body_of(MobKind::Skeleton, feet, content);
+    let mut skeleton = sample(MobKind::Skeleton, 572);
+    if struck {
+      let src = DamageSource::new(DamageType::PlayerAttack)
+        .by(EntityId::PLAYER, true);
+      skeleton.hurt(&src, 1.0, content).expect("the hit lands");
+    }
+    let mut ctx = MobTickContext {
+      world,
+      player: &mut player,
+      ticking: &[],
+      live: &[],
+      rng: &mut rng,
+    };
+    skeleton.tick(EntityId(1), &mut body, &mut ctx, None);
+    skeleton.brain
+  }
+
+  #[test]
+  fn r572_a_creature_keeps_hunting_the_sneaking_player_who_hit_it() {
+    let hunt = MobBrain::Hunt {
+      target: EntityId::PLAYER,
+    };
+    // Sneaking cuts the notice range from 16 to 14 (Spec 3.2).
+    let mut open = room(false);
+    assert_eq!(brain_against_a_sneaker(&mut open, 14.25, true), hunt);
+    let calm = brain_against_a_sneaker(&mut open, 14.25, false);
+    assert!(!matches!(calm, MobBrain::Hunt { .. }), "{calm:?}");
+    // The detection range and the line of sight still bind (Spec 2).
+    let far = brain_against_a_sneaker(&mut open, 16.5, true);
+    assert!(!matches!(far, MobBrain::Hunt { .. }), "{far:?}");
+    let mut walled = room(true);
+    let hidden = brain_against_a_sneaker(&mut walled, 14.25, true);
+    assert!(!matches!(hidden, MobBrain::Hunt { .. }), "{hidden:?}");
+  }
+
+  #[test]
+  fn r548_slowness_slows_the_flight_of_a_vex() {
+    // The player stands 12 blocks away, inside the notice range of 16, so
+    // the vex flies at him in a straight line for all 10 ticks.
+    let flown = |slow: bool| {
+      let mut world = vex_room(false);
+      let mut vex = sample(MobKind::Vex, 11);
+      if slow {
+        vex.effects.add(EffectInstance::timed(Effect::Slowness, 3, 400));
+      }
+      let feet = Vec3::new(2.5, 64.0, 8.5);
+      let there = Vec3::new(14.5, 64.0, 8.5);
+      let (body, _, _) = vex_run(&mut world, &mut vex, feet, there, 10);
+      (body.pos - feet).length()
+    };
+    let free = flown(false);
+    let speed = Content::get().mob(MobKind::Vex).movement_speed;
+    assert!((free - 10.0 * speed).abs() < 1e-9, "{free} blocks");
+    // Slowness IV takes 60 percent.
+    let slowed = flown(true);
+    assert!((slowed - 0.4 * free).abs() < 1e-9, "{slowed} blocks");
+  }
+
+  #[test]
+  fn r576_no_blow_moves_or_stops_an_iron_golem() {
+    // L3509: "knockback immune".
+    let content = Content::get();
+    let mut golem = sample(MobKind::IronGolem, 3);
+    assert_eq!(golem.knockback_resistance(content), 1.0);
+    golem.reel();
+    assert_eq!(golem.reeling, 0);
+    let mut zombie = adult_zombie(3);
+    assert_eq!(zombie.knockback_resistance(content), 0.0);
+    zombie.reel();
+    assert_eq!(zombie.reeling, REEL_TICKS);
+  }
+
+  #[test]
+  fn r576_an_iron_golem_that_is_hit_goes_on_as_before() {
+    let mut golem = sample(MobKind::IronGolem, 3);
+    let brain = golem.brain;
+    let hit =
+      DamageSource::new(DamageType::PlayerAttack).by(EntityId::PLAYER, true);
+    let outcome = golem.hurt(&hit, 6.0, Content::get());
+    assert_eq!(outcome.map(|o| o.dealt), Some(6.0));
+    assert_eq!(golem.brain, brain, "it neither runs nor hunts him");
+  }
+
+  #[test]
+  fn r576_a_villager_is_frightened_by_every_harm() {
+    // Villager document 13.1: "when it is hurt". An animal does not run
+    // from a fall (L4643).
+    let harms = [DamageType::MobAttack, DamageType::Fall, DamageType::Magic];
+    let frightened =
+      |mob: &Mob| mob.villager().expect("a villager").is_panicking();
+    for kind in harms {
+      let mut villager = sample(MobKind::Villager, 3);
+      assert!(!frightened(&villager));
+      let harm = DamageSource::new(kind);
+      let outcome = villager.hurt(&harm, 1.0, Content::get());
+      assert!(outcome.is_some() && frightened(&villager), "{kind:?}");
+      assert!(matches!(villager.brain, MobBrain::Idle { .. }));
+    }
+  }
+
+  #[test]
+  fn r576_the_child_of_a_zombie_villager_is_small_and_stays_a_child() {
+    // Villager document 13.4 and 4.2.
+    let def = Content::get().mob(MobKind::ZombieVillager);
+    let params = Mob::body_params(def, true);
+    assert_eq!((params.width, params.height), (0.49, 0.98));
+    let mut child = sample(MobKind::ZombieVillager, 3);
+    child.growth = -5;
+    for _ in 0..10 {
+      child.tick_breeding();
+    }
+    assert_eq!(child.growth, -5, "it grows on after its cure");
+    assert!(child.villager().is_some(), "it keeps what a villager has");
   }
 }

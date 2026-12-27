@@ -5,8 +5,9 @@
 //!
 //! R255 left Nether Quartz Ore out; R400 adds its row (L2932), and the
 //! Ancient Debris and Wet Sponge rows (L2932, L2935). Gaps (R400): the
-//! Resin Clump and Chorus Fruit rows (L2936) need the Resin Brick and
-//! Popped Chorus Fruit items, which are not built.
+//! Resin Clump row (L2936), although its Resin Brick is an item since
+//! R566, and the Chorus Fruit row (L2936), whose Popped Chorus Fruit item
+//! is not built.
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -416,7 +417,7 @@ pub(crate) const SMELTING: &[CookingRow] = &[
   // [L2936] Netherrack gives Nether Brick (0.1). The Nether Brick item is
   // not built, so this row is left out.
   // [L2936] Resin Clump gives Resin Brick (0.1). Gap (R400): the Resin
-  // Brick item is not built, so this row is left out.
+  // Brick is an item since R566, but this row is not built yet.
   // [L2936] Chorus Fruit gives Popped Chorus Fruit (0.1). Gap (R400): the
   // Popped Chorus Fruit item is not built, so this row is left out.
   // [L2936] Clay Ball gives Brick (0.3).

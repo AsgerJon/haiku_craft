@@ -85,8 +85,25 @@ pub(crate) fn push_faces(
   to_world: impl Fn(Vec3) -> Vec3,
   light: impl Fn(Vec3) -> f32,
 ) -> u32 {
-  let ((min, max), (origin, size)) = (bounds, texels);
   let (key, overlay) = skin;
+  let skin = (key, None, overlay);
+  push_tinted_faces(batch, skin, bounds, grow, texels, to_world, light)
+}
+
+/// As `push_faces`, with every texel multiplied by the colour `skin.1`
+/// first, or left as it is for None (R565, R566). `skin.2` is the overlay
+/// blended over every texel after that, or None.
+pub(crate) fn push_tinted_faces(
+  batch: &mut FlatBatch,
+  skin: (SkinKey, Option<Rgb>, Option<(Rgb, f32)>),
+  bounds: (Vec3, Vec3),
+  grow: f64,
+  texels: ((u32, u32), [u32; 3]),
+  to_world: impl Fn(Vec3) -> Vec3,
+  light: impl Fn(Vec3) -> f32,
+) -> u32 {
+  let ((min, max), (origin, size)) = (bounds, texels);
+  let (key, tint, overlay) = skin;
   let world = box_corners(min, max, grow).map(&to_world);
   let centre = to_world((min + max) * 0.5);
   let mut count = 0;
@@ -117,6 +134,7 @@ pub(crate) fn push_faces(
       key,
       light: light(normal),
       overlay,
+      tint,
     });
     count += FACE_TRIANGLES;
   }
@@ -287,6 +305,28 @@ mod tests {
     // The top face is the fifth, and it alone looks up.
     let lights: Vec<f32> = batch.faces().iter().map(|f| f.light).collect();
     assert_eq!(lights, vec![0.5, 0.5, 0.5, 0.5, 1.0, 0.5]);
+  }
+
+  #[test]
+  fn r565_tinted_faces_carry_the_tint_and_plain_ones_none() {
+    let mut batch = FlatBatch::new();
+    let dye = Rgb::from_hex(0x3C_44_AA);
+    push_tinted_faces(
+      &mut batch,
+      (SkinKey::Player, Some(dye), None),
+      bounds(),
+      0.0,
+      ((0, 0), [4, 8, 4]),
+      |p| p,
+      |_| 1.0,
+    );
+    assert_eq!(batch.faces().len(), 6);
+    assert!(batch.faces().iter().all(|f| f.tint == Some(dye)));
+    assert!(boxed().faces().iter().all(|f| f.tint.is_none()));
+    // The CPU fills the white picture in the colour of the dye.
+    let mut fb = Framebuffer::new(64, 64);
+    batch.fill(&mut fb, &camera(), &models(0xFF_FF_FF_FF));
+    assert_eq!(fb.color[32 * 64 + 32], dye.to_u32());
   }
 
   #[test]

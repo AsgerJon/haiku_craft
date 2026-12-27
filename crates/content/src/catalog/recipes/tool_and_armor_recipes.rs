@@ -550,13 +550,13 @@ pub(crate) const TOOL_AND_ARMOR_RECIPES: &[RecipeRow] = &[
     result: ItemKind::FlintAndSteel,
     count: 1,
   },
-  // [L2825] Shears: 2 iron ingots.
-  // APPROX: no yield in spec, 1 used.
-  RecipeRow::Shapeless {
-    ingredients: &[
-      IngredientRow::Item(ItemKind::IronIngot),
-      IngredientRow::Item(ItemKind::IronIngot),
-    ],
+  // [L2825] Shears: 2 iron ingots. The spec calls Flint and Steel beside
+  // it shapeless and Shears not, and the same two ingots in a row are the
+  // Heavy Weighted Pressure Plate (L2847), so Shears have a shape of their
+  // own (R572). APPROX: the diagonal, and a yield of 1.
+  RecipeRow::Shaped {
+    pattern: &[" I", "I "],
+    key: &[('I', IngredientRow::Item(ItemKind::IronIngot))],
     result: ItemKind::Shears,
     count: 1,
   },

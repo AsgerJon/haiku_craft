@@ -14,6 +14,7 @@
 
 use haiku_content::ThrownKind;
 use haiku_core::BlockPos;
+use haiku_items::ItemStack;
 use haiku_player::BodyParams;
 
 use crate::eye_flight::EyeFlight;
@@ -39,6 +40,10 @@ const EGG_GRAVITY: f64 = 0.03;
 /// The gravity per tick of an Experience Bottle (L3845).
 const BOTTLE_GRAVITY: f64 = 0.07;
 
+/// The gravity per tick of a thrown Splash or Lingering Potion (L3844,
+/// L5011; R548).
+const POTION_GRAVITY: f64 = 0.05;
+
 /// The gravity per tick of a Wind Charge (L3850). A Fire Charge has no
 /// gravity row in the spec, so it is taken as none too (APPROX).
 const NO_GRAVITY: f64 = 0.0;
@@ -46,8 +51,9 @@ const NO_GRAVITY: f64 = 0.0;
 /// The air drag per tick of a Snowball (L3841).
 const SNOWBALL_DRAG: f64 = 0.99;
 
-/// The air drag per tick of an Egg or an Experience Bottle (APPROX: the
-/// spec gives no drag for either, so the Snowball's value is used, own).
+/// The air drag per tick of an Egg, an Experience Bottle or a thrown
+/// potion (APPROX: the spec gives no drag for any of them, so the
+/// Snowball's value is used, own).
 const SHELL_DRAG: f64 = 0.99;
 
 /// The air drag per tick of a Fire Charge or a Wind Charge (APPROX: the
@@ -59,13 +65,20 @@ const CHARGE_DRAG: f64 = 1.0;
 // --------------------------------------------------------------------------
 
 /// A thrown item in flight, with the kind of item it is (L2610; R367).
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// It is no longer `Copy` since R548, as a thrown potion carries its
+/// stack.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Thrown {
   /// The item the projectile was thrown from.
   pub kind: ThrownKind,
   /// The flight of a thrown eye of ender (design 6.5, R536). `Some`
   /// exactly when `kind` is `ThrownKind::EyeOfEnder`.
   pub eye: Option<EyeFlight>,
+  /// The potion a thrown Splash or Lingering Potion carries, as the stack
+  /// of one that left the hand (potion spec, Forms; R548). `Some` exactly
+  /// when `kind` is a thrown potion (`ThrownKind::potion_form`).
+  pub potion: Option<ItemStack>,
 }
 
 // --------------------------------------------------------------------------
@@ -84,6 +97,9 @@ pub(crate) fn rules_of(kind: ThrownKind) -> Ballistics {
     ThrownKind::ExperienceBottle => (BOTTLE_GRAVITY, SHELL_DRAG),
     // The eye's flight is its own (eye_flight.rs); these are unused.
     ThrownKind::EyeOfEnder => (NO_GRAVITY, CHARGE_DRAG),
+    ThrownKind::SplashPotion | ThrownKind::LingeringPotion => {
+      (POTION_GRAVITY, SHELL_DRAG)
+    }
   };
   Ballistics {
     gravity,
@@ -102,13 +118,22 @@ impl Thrown {
   /// # Panics
   ///
   /// When `kind` is the eye of ender, which needs a door to drift toward:
-  /// use `Thrown::eye_toward`.
+  /// use `Thrown::eye_toward`. When `kind` is a thrown potion, which
+  /// needs its stack: use `Thrown::potion` (R548).
   pub fn new(kind: ThrownKind) -> Thrown {
     assert!(
       kind != ThrownKind::EyeOfEnder,
       "a thrown eye needs a door: use Thrown::eye_toward (R536)"
     );
-    Thrown { kind, eye: None }
+    assert!(
+      kind.potion_form().is_none(),
+      "a thrown potion needs its stack: use Thrown::potion (R548)"
+    );
+    Thrown {
+      kind,
+      eye: None,
+      potion: None,
+    }
   }
 
   /// A thrown eye of ender that has just left the hand, drifting toward
@@ -117,6 +142,7 @@ impl Thrown {
     Thrown {
       kind: ThrownKind::EyeOfEnder,
       eye: Some(EyeFlight::toward(door)),
+      potion: None,
     }
   }
 
@@ -126,6 +152,29 @@ impl Thrown {
     Thrown {
       kind: ThrownKind::EyeOfEnder,
       eye: Some(flight),
+      potion: None,
+    }
+  }
+
+  /// A thrown Splash or Lingering Potion of `kind` that carries `stack`,
+  /// the potion that left the hand (potion spec, Forms; R548).
+  ///
+  /// # Panics
+  ///
+  /// When `kind` is not a thrown potion, or `stack` holds no potion type.
+  pub fn potion(kind: ThrownKind, stack: ItemStack) -> Thrown {
+    assert!(
+      kind.potion_form().is_some(),
+      "{kind:?} is not a thrown potion (R548)"
+    );
+    assert!(
+      stack.potion.is_some(),
+      "a thrown potion carries a stack with a potion type (R548)"
+    );
+    Thrown {
+      kind,
+      eye: None,
+      potion: Some(stack),
     }
   }
 
@@ -155,6 +204,10 @@ impl Thrown {
 
 #[cfg(test)]
 mod tests {
+  use haiku_content::{
+    Content, ItemKind, PotionBase, PotionTier, PotionType,
+  };
+
   use super::*;
 
   #[test]
@@ -182,8 +235,11 @@ mod tests {
 
   #[test]
   fn r536_only_the_eye_carries_a_flight() {
+    // R548: the two thrown potions are left out here, since they are
+    // made with their stack by `Thrown::potion`, which the tests of R548
+    // below cover.
     for kind in ThrownKind::ALL {
-      if kind != ThrownKind::EyeOfEnder {
+      if kind != ThrownKind::EyeOfEnder && kind.potion_form().is_none() {
         assert_eq!(Thrown::new(kind).eye, None, "{kind:?}");
       }
     }
@@ -203,5 +259,38 @@ mod tests {
     let params = Thrown::body_params(ThrownKind::ExperienceBottle);
     assert_eq!(params.gravity, 0.07);
     assert_eq!(params.width, THROWN_SIZE);
+  }
+
+  /// A splash potion of Swiftness, as one bottle.
+  fn swift_splash() -> ItemStack {
+    let c = Content::get();
+    let swift = PotionType::new(PotionBase::Swiftness, PotionTier::Normal);
+    ItemStack::of(ItemKind::SplashPotion, 1, c).with_potion(swift, c)
+  }
+
+  #[test]
+  fn r548_a_thrown_potion_falls_by_0_05_and_carries_its_stack() {
+    for kind in [ThrownKind::SplashPotion, ThrownKind::LingeringPotion] {
+      let rules = rules_of(kind);
+      assert_eq!(rules.gravity, 0.05, "{kind:?}: L3844");
+      assert_eq!(rules.air_drag, 0.99, "{kind:?}: the snowball's drag");
+      assert_eq!(Thrown::body_params(kind).gravity, 0.05);
+      let thrown = Thrown::potion(kind, swift_splash());
+      assert_eq!(thrown.kind, kind);
+      assert_eq!(thrown.eye, None);
+      assert_eq!(thrown.potion, Some(swift_splash()));
+    }
+  }
+
+  #[test]
+  #[should_panic(expected = "needs its stack")]
+  fn r548_a_thrown_potion_without_its_stack_is_refused() {
+    let _thrown = Thrown::new(ThrownKind::SplashPotion);
+  }
+
+  #[test]
+  #[should_panic(expected = "is not a thrown potion")]
+  fn r548_a_snowball_carries_no_potion() {
+    let _thrown = Thrown::potion(ThrownKind::Snowball, swift_splash());
   }
 }

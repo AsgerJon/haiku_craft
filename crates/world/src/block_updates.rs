@@ -161,6 +161,12 @@ pub(crate) fn update(w: &mut World, pos: BlockPos) {
   // L2169). An observer has no neighbour rule: it watches its front cell
   // through `World::write` (`observer.rs`).
   if kind.is_power_consumer() {
+    // R572: a waterlogged trapdoor flows as a source (L1512; water flow 4,
+    // 8.3). Its tick is kept when the power changes the panel, since the
+    // block stays the same.
+    if w.content().blocks.info(s).fluid.is_some() {
+      fluid_flow::schedule(w, pos, s);
+    }
     consumers::update(w, pos, s);
     return;
   }
@@ -218,9 +224,12 @@ pub(crate) fn place(
     if !w.dimension.heights.contains_y(p.y) {
       return Err(PlaceError::OutOfHeight);
     }
-    let same_block =
-      w.content().blocks.block_of(old) == w.content().blocks.block_of(st);
-    if p != ctx.pos && !replaceable(w, old) && !same_block {
+    // R572: only the partner of a new chest is written over a block, the
+    // chest it pairs with (`pair_chest`). The head of a bed and an upper
+    // half need a free cell, also beside a block of their own kind.
+    let partner = w.kind_of(st).is_chest()
+      && w.content().blocks.block_of(old) == w.content().blocks.block_of(st);
+    if p != ctx.pos && !replaceable(w, old) && !partner {
       return Err(PlaceError::NotReplaceable);
     }
     if !support_ok(w, st, p) {
@@ -1429,7 +1438,11 @@ fn check_blockers(
 
 /// The state whose loot a break yields: the lower half of a tall plant
 /// and the head of a bed drop for the whole block (Spec 4.1.3 (L1469)).
-fn loot_state(w: &World, s: BlockStateId, pos: BlockPos) -> BlockStateId {
+pub(crate) fn loot_state(
+  w: &World,
+  s: BlockStateId,
+  pos: BlockPos,
+) -> BlockStateId {
   let blocks = &w.content().blocks;
   if lower_half(w, s) == Some(false) {
     if let Some(o) = w.block(pos.offset(Direction::Down)) {
@@ -2847,5 +2860,26 @@ mod tests {
       }
     }
     assert_eq!(held, 1, "torches stick to {held} sides of the stairs");
+  }
+
+  #[test]
+  fn r572_a_bed_does_not_take_the_cell_of_another_bed() {
+    let mut w = flat_world();
+    let bed = BlockKind::Bed(DyeColor::Red);
+    // The yaw of `ctx` is 0 for both beds, so both point the same way.
+    let look = Direction::from_yaw(0.0);
+    w.place_block(&ctx(bed, ground(), Direction::Up))
+      .expect("placed");
+    let foot = ground().offset(Direction::Up);
+    let head = foot.offset(look);
+    let before = (w.block(foot), w.block(head));
+    assert_eq!(w.kind_at(head), Some(bed), "the first bed has a head");
+    // The head of this one would lie on the foot of the first.
+    let beside = ground().offset(look.opposite());
+    assert_eq!(
+      w.place_block(&ctx(bed, beside, Direction::Up)),
+      Err(PlaceError::NotReplaceable)
+    );
+    assert_eq!((w.block(foot), w.block(head)), before, "it is whole");
   }
 }

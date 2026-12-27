@@ -236,6 +236,16 @@ mod tests {
   }
 
   #[test]
+  fn r549_a_source_at_the_listener_is_centred_at_the_full_level() {
+    // The session plays the sinking of a shrine at the ear of a player
+    // inside the stronghold, and leans on this: no fall-off, no pan.
+    let l = Listener::new(Vec3::new(10.0, -20.0, 30.0), 135.0);
+    let (left, right) = levels(&l, l.position());
+    assert!((left - CENTRE_LEVEL).abs() < EPS, "left {left}");
+    assert!((right - CENTRE_LEVEL).abs() < EPS, "right {right}");
+  }
+
+  #[test]
   fn r381_the_pan_keeps_the_power_of_the_level() {
     let source = Vec3::new(-3.0, 0.0, 4.0);
     let level = (1.0 - 5.0 / AUDIBLE_RANGE_BLOCKS) as f32;

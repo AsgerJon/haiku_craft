@@ -18,12 +18,12 @@ use haiku_content::{
   BlockStateId, Content, DamageSource, DamageType, ItemId, MobKind,
   PotionForm, PotionType, StatusEffect,
 };
-use haiku_core::{BlockPos, Vec3, TICKS_PER_DAY};
+use haiku_core::{BlockPos, Vec3, HORIZONTAL_LIMIT, TICKS_PER_DAY};
 use haiku_items::{ItemStack, PlayerInventory};
 use haiku_mobs::{SpawnReason, SummonError};
 use haiku_player::{EffectInstance, Experience, GameMode};
 use haiku_world::{
-  Difficulty, GameRuleKey, GameRuleValue, SetBlockFlags, TimeMarker,
+  Clock, Difficulty, GameRuleKey, GameRuleValue, SetBlockFlags, TimeMarker,
   WeatherKind, WorldError,
 };
 
@@ -51,6 +51,10 @@ const BLOCK_CHANGE_MAX: i64 = 32_768;
 /// (R119): `Weather::set` panics above the i32 range, so the parser
 /// stops there.
 const DURATION_MAX_TICKS: i64 = i32::MAX as i64;
+
+/// The largest distance above or below y 0 that a command may name, the
+/// vertical limit of an entity (Spec 1.1.1 (L57)) (R572).
+const VERTICAL_LIMIT: f64 = 20_000_000.0;
 
 // --------------------------------------------------------------------------
 // Types
@@ -181,6 +185,9 @@ pub enum Command {
   /// Changes or prints the record of the stronghold the player is in
   /// or nearest to (R532).
   Stronghold(StrongholdOp),
+  /// Prints where the ship of the nearest End City is moored (Spec
+  /// 3.17.2 (L1410), R567).
+  LocateEndCity,
 }
 
 // --------------------------------------------------------------------------
@@ -367,6 +374,7 @@ impl Command {
       Command::EffectClear(effect) => effect_clear(session, effect),
       Command::LocateStronghold => session.locate_stronghold(),
       Command::Stronghold(op) => session.stronghold_command(op),
+      Command::LocateEndCity => session.locate_end_city(),
     }
   }
 }
@@ -405,9 +413,9 @@ fn parse_time(args: &[&str]) -> Result<Command, CommandError> {
     ["pause"] => Ok(Command::TimePause(true)),
     ["resume"] => Ok(Command::TimePause(false)),
     ["rate", value] => {
-      let usage = "time rate <positive number>";
+      let usage = "time rate <positive number, at most 1000000>";
       let rate = parse_finite(value, usage)?;
-      if rate > 0.0 {
+      if rate > 0.0 && rate <= Clock::MAX_RATE {
         Ok(Command::TimeRate(rate))
       } else {
         Err(CommandError::Syntax { usage })
@@ -730,12 +738,14 @@ fn parse_summon(args: &[&str]) -> Result<Command, CommandError> {
   }
 }
 
-/// Parses the arguments of `locate`.
+/// Parses the arguments of `locate`. The End City takes the name of the
+/// spec's structure (L1410), with an underscore for its space (R567).
 fn parse_locate(args: &[&str]) -> Result<Command, CommandError> {
   match args {
     ["stronghold"] => Ok(Command::LocateStronghold),
+    ["end_city"] => Ok(Command::LocateEndCity),
     _ => Err(CommandError::Syntax {
-      usage: "locate stronghold",
+      usage: "locate <stronghold|end_city>",
     }),
   }
 }
@@ -937,7 +947,7 @@ fn time_add(
   ticks: u64,
 ) -> Result<CommandOutput, CommandError> {
   let clock = &mut session.world.clock;
-  let total = clock.total_ticks.checked_add(ticks).ok_or_else(overflow)?;
+  let total = clock.total_after(ticks).ok_or_else(overflow)?;
   clock.set(total);
   Ok(CommandOutput::line(format!(
     "Added {ticks} ticks to the time"
@@ -977,7 +987,7 @@ fn give(
   let def = content.items.def(item);
   let name = def.name;
   let max = u32::from(def.max_stack);
-  let feet = session.player.body.pos;
+  let feet = session.player.saved_feet();
   let mut left = count;
   while left > 0 {
     let n = left.min(max);
@@ -1007,7 +1017,7 @@ fn give_potion(
   let def = content.items.def(item);
   let name = def.name;
   let max = u32::from(def.max_stack);
-  let feet = session.player.body.pos;
+  let feet = session.player.saved_feet();
   let mut left = count;
   while left > 0 {
     let n = left.min(max);
@@ -1071,6 +1081,9 @@ fn kill(
       usize::from(outcome.killed)
     }
     KillTarget::Entities => {
+      // R564: a rider is lifted out of the boat before it goes, or he is
+      // left at its seat, which lies in the ground on land.
+      session.player.leave_boat(&session.world);
       let mut removed = 0_usize;
       for id in session.entities.ids() {
         if session.entities.remove(id).is_some() {
@@ -1132,7 +1145,7 @@ fn teleport(
   session: &mut Session,
   coords: &[CoordArg; 3],
 ) -> Result<CommandOutput, CommandError> {
-  let target = resolve_point(coords, session.player.body.pos);
+  let target = resolve_point(coords, session.player.body.pos)?;
   let y = BlockPos::containing(target).y;
   if !session.world.dimension.heights.contains_y(y) {
     return Err(CommandError::OutOfRange {
@@ -1140,6 +1153,9 @@ fn teleport(
       value: i64::from(y),
     });
   }
+  // A sleeper leaves his bed, and frees it while its chunk is loaded
+  // (R572).
+  session.player.wake_up(&mut session.world);
   let body = &mut session.player.body;
   body.pos = target;
   body.prev_pos = target;
@@ -1160,7 +1176,7 @@ fn summon(
 ) -> Result<CommandOutput, CommandError> {
   let base = session.player.body.pos;
   let feet = match &at {
-    Some(coords) => resolve_point(coords, base),
+    Some(coords) => resolve_point(coords, base)?,
     None => base,
   };
   session
@@ -1194,7 +1210,7 @@ fn set_block(
   state: BlockStateId,
 ) -> Result<CommandOutput, CommandError> {
   let base = session.player.body.pos;
-  let pos = BlockPos::containing(resolve_point(&at, base));
+  let pos = BlockPos::containing(resolve_point(&at, base)?);
   session
     .world
     .set_block(pos, state, SetBlockFlags::DEFAULT)
@@ -1216,8 +1232,8 @@ fn fill(
   state: BlockStateId,
 ) -> Result<CommandOutput, CommandError> {
   let base = session.player.body.pos;
-  let first = BlockPos::containing(resolve_point(&from, base));
-  let second = BlockPos::containing(resolve_point(&to, base));
+  let first = BlockPos::containing(resolve_point(&from, base)?);
+  let second = BlockPos::containing(resolve_point(&to, base)?);
   let lo = BlockPos::new(
     first.x.min(second.x),
     first.y.min(second.y),
@@ -1332,7 +1348,8 @@ fn effect_clear(
   }
 }
 
-/// The error for a clock total that would pass `u64::MAX`.
+/// The error for a clock total that would pass the largest one a command
+/// may set (`Clock::MAX_TOTAL`), or `u64::MAX`.
 fn overflow() -> CommandError {
   CommandError::Failed("The time would pass the largest tick count".into())
 }
@@ -1373,12 +1390,37 @@ fn to_i32(value: i64, what: &'static str) -> Result<i32, CommandError> {
 }
 
 /// Resolves three coordinates against the player's position.
-fn resolve_point(coords: &[CoordArg; 3], base: Vec3) -> Vec3 {
-  Vec3::new(
+///
+/// Every command that takes a position reads it here, so none hands the
+/// block grid a point that `BlockPos::containing` panics on (R572).
+///
+/// # Errors
+///
+/// `OutOfRange` when a coordinate lies beyond the world limits of Spec
+/// 1.1.1 (L57): 30,000,000 blocks along X and Z, 20,000,000 along Y.
+fn resolve_point(
+  coords: &[CoordArg; 3],
+  base: Vec3,
+) -> Result<Vec3, CommandError> {
+  let point = Vec3::new(
     coords[0].resolve(base.x),
     coords[1].resolve(base.y),
     coords[2].resolve(base.z),
-  )
+  );
+  let side = f64::from(HORIZONTAL_LIMIT);
+  let axes = [
+    ("x", point.x, side),
+    ("y", point.y, VERTICAL_LIMIT),
+    ("z", point.z, side),
+  ];
+  for (what, coordinate, limit) in axes {
+    if !(-limit..=limit).contains(&coordinate) {
+      // The cast saturates, so a far coordinate reads as the end of i64.
+      let value = coordinate as i64;
+      return Err(CommandError::OutOfRange { what, value });
+    }
+  }
+  Ok(point)
 }
 
 // --------------------------------------------------------------------------
@@ -1616,5 +1658,32 @@ mod tests {
       parse("effect give nothing 5"),
       Err(CommandError::Failed(_))
     ));
+  }
+
+  #[test]
+  fn r575_only_a_command_gives_the_hero_of_the_village() {
+    // Raids do not exist, so its prices and gifts are tried with this.
+    assert_eq!(
+      parse("effect give hero_of_the_village infinite 4"),
+      Ok(Command::EffectGive {
+        effect: StatusEffect::HeroOfTheVillage,
+        duration: None,
+        amplifier: 4,
+      })
+    );
+  }
+
+  #[test]
+  fn r572_time_rate_refuses_a_rate_that_would_overflow_the_clock() {
+    assert_eq!(
+      parse("time rate 1000000"),
+      Ok(Command::TimeRate(Clock::MAX_RATE))
+    );
+    for bad in ["time rate 1e30", "time rate 1000001", "time rate 0"] {
+      assert!(
+        matches!(parse(bad), Err(CommandError::Syntax { .. })),
+        "{bad}"
+      );
+    }
   }
 }

@@ -7,10 +7,10 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{BlockKind, BlockStateId, Content, PropertyKey};
-use haiku_core::{BlockPos, ChunkPos};
+use haiku_core::{BlockPos, ChunkPos, CHUNK_WIDTH};
 use haiku_gen::{
-  PlanPart, PointKind, StrongholdPlan, StrongholdRole, ARENA_LAMP_SLOTS,
-  CENTRAL_LAMP_SLOTS,
+  CellBox, PlanPart, PointKind, StrongholdPlan, StrongholdRole,
+  ARENA_LAMP_SLOTS, CENTRAL_LAMP_SLOTS,
 };
 use haiku_mobs::NoSpawnZones;
 use haiku_save::StrongholdEntry;
@@ -49,8 +49,12 @@ pub struct StrongholdCells {
   central: Vec<((u8, u8), Vec<BlockPos>)>,
   /// The walls of the shrine by layer, the top layer first (R538).
   shrine: Vec<Vec<BlockPos>>,
-  /// The chunks that hold any of the cells, in order.
+  /// The chunks that the box of the plan reaches into, by x and then
+  /// by z (R549). Every cell above lies in one of them, and a chunk of
+  /// them that loads is read once for stray Wards.
   chunks: Vec<ChunkPos>,
+  /// The box of the plan (R549).
+  bounds: CellBox,
   /// The parts of the plan where nothing hostile may stand.
   safe: NoSpawnZones,
   /// Air.
@@ -102,21 +106,12 @@ impl StrongholdCells {
       add(&mut central, (p.level, arena), &[p.pos]);
     }
     let shrine = shrine_layers(plan);
-    let mut chunks: Vec<ChunkPos> = Vec::new();
-    let all = gates
-      .iter()
-      .flat_map(|(_, c)| c)
-      .chain(wards.iter().flat_map(|(_, c)| c))
-      .chain(lamps.iter().flat_map(|(_, c)| c))
-      .chain(central.iter().flat_map(|(_, c)| c))
-      .chain(shrine.iter().flatten());
-    for cell in all {
-      let chunk = cell.chunk();
-      if !chunks.contains(&chunk) {
-        chunks.push(chunk);
-      }
-    }
-    chunks.sort_by_key(|c| (c.x, c.z));
+    // R549: every chunk of the box is watched, not only those that
+    // hold a cell, so that the pass sees each chunk of the box load.
+    // APPROX: the pass now wakes for any chunk of the box, which costs
+    // less than a second mask of its own would.
+    let bounds = plan.bounds();
+    let chunks = box_chunks(&bounds);
     let boxes = plan
       .safe_boxes()
       .into_iter()
@@ -129,6 +124,7 @@ impl StrongholdCells {
       central,
       shrine,
       chunks,
+      bounds,
       safe: NoSpawnZones::from_boxes(boxes),
       air: BlockStateId::AIR,
       grate: b.default_state(BlockKind::WardedGrate),
@@ -229,7 +225,7 @@ impl StrongholdCells {
     v
   }
 
-  /// The chunks that hold any gate, ward or lamp cell, sorted.
+  /// The chunks that the box of the plan reaches into, sorted (R549).
   pub fn chunks(&self) -> &[ChunkPos] {
     &self.chunks
   }
@@ -247,11 +243,12 @@ impl StrongholdCells {
 
   /// One bit for each chunk of `chunks()` that is loaded and `Full`, so
   /// that a change of the mask says a chunk has come or gone. At most 64
-  /// chunks are read; a plan has fewer than 30.
+  /// chunks are read; the box of a stronghold reaches into 30 at most and
+  /// that of a sanctuary into 49.
   ///
   /// # Panics
   ///
-  /// When the cells lie in more than 64 chunks.
+  /// When the box reaches into more than 64 chunks.
   pub fn loaded_mask(&self, world: &World) -> u64 {
     assert!(self.chunks.len() <= 64, "a plan spans at most 64 chunks");
     let mut mask = 0_u64;
@@ -321,6 +318,84 @@ impl StrongholdCells {
     changed
   }
 
+  /// Removes the Ward blocks that stand in the box of the plan and are
+  /// no ward cell of it, in the chunks of `fresh`, a mask as
+  /// `loaded_mask` gives it (R549). Returns how many cells changed.
+  ///
+  /// A chunk that was written before R544 holds the last ward of the
+  /// Well stair one cell lower than the plan has it now. `reconcile`
+  /// writes the cells of the plan only, so the lowest row of the old
+  /// ward would stand whatever the record says. The session passes the
+  /// chunks that became `Full` since its last pass, so a chunk is read
+  /// once when it loads. The stairs of such a chunk, which lie one cell
+  /// lower than the plan's, are left as they are.
+  ///
+  /// APPROX: the design knows one plan. A stray Ward becomes air, not
+  /// what the plan has in that cell, and the region is the whole box of
+  /// the plan. A Ward that is put into the box later stays until its
+  /// chunk loads again. In an old chunk the cell under the last ward is
+  /// then a hole one cell high while the credit is missing; it opens to
+  /// the flight behind the ward only.
+  ///
+  /// # Panics
+  ///
+  /// When the world refuses a write in a loaded chunk, which it does not.
+  pub fn clear_stray_wards(&self, world: &mut World, fresh: u64) -> u32 {
+    let mut stray: Vec<BlockPos> = Vec::new();
+    for (i, pos) in self.chunks.iter().enumerate() {
+      if fresh & (1 << i) != 0 {
+        stray.extend(self.stray_wards_in(world, *pos));
+      }
+    }
+    write_all(world, &stray, self.air)
+  }
+
+  /// The Ward blocks of the chunk at `pos` that stand in the box of the
+  /// plan and are no ward cell of it (R549). None in a chunk that is not
+  /// `Full`.
+  ///
+  /// # Panics
+  ///
+  /// When `pos` is no chunk of `chunks()`, which the one caller rules
+  /// out.
+  fn stray_wards_in(&self, world: &World, pos: ChunkPos) -> Vec<BlockPos> {
+    let Some(chunk) = world.chunk(pos) else {
+      return Vec::new();
+    };
+    if chunk.status != ChunkStatus::Full {
+      return Vec::new();
+    }
+    // Most chunks of the box hold no Ward at all. One look through the
+    // states of each section says so and saves the walk.
+    let any = (0..chunk.section_count()).any(|i| {
+      let states = chunk.section(i).states();
+      states.is_some_and(|s| s.contains(&self.ward))
+    });
+    if !any {
+      return Vec::new();
+    }
+    let (x0, z0) = (pos.min_block_x(), pos.min_block_z());
+    let (x1, z1) = (x0 + CHUNK_WIDTH - 1, z0 + CHUNK_WIDTH - 1);
+    let column = CellBox::new(
+      [x0, self.bounds.lo[1], z0],
+      [x1, self.bounds.hi[1], z1],
+    );
+    let part = self
+      .bounds
+      .clip(&column)
+      .expect("a chunk of the box holds cells of the box");
+    part
+      .cells()
+      .filter(|p| world.block(*p) == Some(self.ward))
+      .filter(|p| !self.is_ward_cell(*p))
+      .collect()
+  }
+
+  /// Whether `p` is a cell of a ward of the plan.
+  fn is_ward_cell(&self, p: BlockPos) -> bool {
+    self.wards.iter().any(|(_, cells)| cells.contains(&p))
+  }
+
   /// Writes the gates of one arena closed or open, whatever the record
   /// says, in the chunks that are loaded. Returns how many cells changed.
   pub fn set_gates(
@@ -353,6 +428,19 @@ fn shrine_layers(plan: &StrongholdPlan) -> Vec<Vec<BlockPos>> {
   }
   layers.sort_by_key(|(y, _)| std::cmp::Reverse(*y));
   layers.into_iter().map(|(_, cells)| cells).collect()
+}
+
+/// The chunks that the box `b` reaches into, by x and then by z (R549).
+fn box_chunks(b: &CellBox) -> Vec<ChunkPos> {
+  let lo = BlockPos::new(b.lo[0], b.lo[1], b.lo[2]).chunk();
+  let hi = BlockPos::new(b.hi[0], b.lo[1], b.hi[2]).chunk();
+  let mut chunks = Vec::new();
+  for x in lo.x..=hi.x {
+    for z in lo.z..=hi.z {
+      chunks.push(ChunkPos::new(x, z));
+    }
+  }
+  chunks
 }
 
 /// Adds `cells` to the entry of `key`, making it when there is none.
@@ -400,3 +488,90 @@ fn write_all(
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use haiku_core::{DimensionHeights, Rng};
+  use haiku_gen::StrongholdSite;
+  use haiku_world::Chunk;
+
+  use super::*;
+
+  /// The cells of the stronghold of the site that the plan tests use,
+  /// and its plan.
+  fn cells_and_plan() -> (StrongholdCells, StrongholdPlan) {
+    let site = StrongholdSite::new(1, 0, (100, 200), 70);
+    let plan = StrongholdPlan::stronghold(&site);
+    (StrongholdCells::of(&plan, Content::get()), plan)
+  }
+
+  #[test]
+  fn r549_the_chunks_are_every_chunk_of_the_box_in_order() {
+    let (cells, plan) = cells_and_plan();
+    let b = plan.bounds();
+    let lo = BlockPos::new(b.lo[0], b.lo[1], b.lo[2]).chunk();
+    let hi = BlockPos::new(b.hi[0], b.hi[1], b.hi[2]).chunk();
+    let chunks = cells.chunks();
+    let across = (hi.x - lo.x + 1) * (hi.z - lo.z + 1);
+    assert_eq!(chunks.len(), usize::try_from(across).expect("a few"));
+    assert!(chunks.len() <= 64, "the mask holds them");
+    assert_eq!((chunks.first(), chunks.last()), (Some(&lo), Some(&hi)));
+    let ordered = chunks
+      .windows(2)
+      .all(|w| (w[0].x, w[0].z) < (w[1].x, w[1].z));
+    assert!(ordered, "by x and then by z");
+    // Every cell that a pass writes lies in one of them.
+    let keyed = cells
+      .gates
+      .iter()
+      .chain(cells.lamps.iter())
+      .chain(cells.central.iter())
+      .flat_map(|(_, list)| list.iter());
+    let written: Vec<BlockPos> = keyed
+      .chain(cells.wards.iter().flat_map(|(_, list)| list.iter()))
+      .chain(cells.shrine.iter().flatten())
+      .copied()
+      .collect();
+    assert!(!written.is_empty(), "the plan has cells");
+    assert!(!cells.ward_credits().is_empty(), "and wards among them");
+    for c in written {
+      assert!(chunks.contains(&c.chunk()), "{c:?}");
+    }
+  }
+
+  #[test]
+  fn r549_a_ward_the_plan_does_not_name_goes_and_a_ward_cell_stays() {
+    let (cells, plan) = cells_and_plan();
+    let mut world = World::new(1, Rng::new(1), Content::get());
+    for pos in cells.chunks() {
+      let mut chunk = Chunk::new(*pos, DimensionHeights::OVERWORLD);
+      chunk.status = ChunkStatus::Full;
+      world.insert_chunk(chunk);
+    }
+    let (_, ward) = cells.barrier_states();
+    let last = *cells.ward_credits().last().expect("a ward");
+    let low = cells
+      .ward_cells(last)
+      .iter()
+      .min_by_key(|p| p.y)
+      .copied()
+      .expect("the last ward has cells");
+    // Where a chunk made before R544 holds the last ward's lowest row.
+    let stray = BlockPos::new(low.x, low.y - 1, low.z);
+    // Over the top of the box, in the same chunk: not ours to touch.
+    let above = BlockPos::new(low.x, plan.bounds().hi[1] + 1, low.z);
+    for p in [low, stray, above] {
+      world
+        .set_block(p, ward, SetBlockFlags::RAW)
+        .expect("the chunk is loaded");
+    }
+    let all = cells.loaded_mask(&world);
+    assert_eq!(cells.clear_stray_wards(&mut world, 0), 0, "no new chunk");
+    assert_eq!(world.block(stray), Some(ward));
+    assert_eq!(cells.clear_stray_wards(&mut world, all), 1);
+    assert_eq!(world.block(stray), Some(BlockStateId::AIR));
+    assert_eq!(world.block(low), Some(ward), "a ward cell of the plan");
+    assert_eq!(world.block(above), Some(ward), "outside the box");
+    assert_eq!(cells.clear_stray_wards(&mut world, all), 0, "none left");
+  }
+}

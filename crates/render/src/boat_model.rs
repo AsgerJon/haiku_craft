@@ -4,17 +4,32 @@
 //! swing while they row. A raft is a flat deck with the same paddles. The
 //! boxes take the planks of the boat's wood. APPROX: the spec gives the
 //! size and the paddles' swing, and no model, so the shape is our own.
+//!
+//! A boat with a chest carries a chest behind the rider (R568): a body
+//! and a lid that take the tiles of the Chest block, which the pack's
+//! chest sheet gives, in the way the hull takes the planks. APPROX: the
+//! spec gives the chest and no place for it. The `chest_boat` sheets of
+//! the packs are not read: the hull is not drawn from a sheet either, the
+//! two packs lay that sheet out differently, and the chest on it is the
+//! chest of the chest sheet at 12 texels.
+//!
+//! A creature in the back seat is drawn seated by `seated_creature`
+//! (R568): with the lower part of its legs under the floor of the hull.
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockKind, WoodType};
-use haiku_core::{Aabb, BlockPos, Vec3};
-use haiku_mobs::{Boat, Entity, PADDLE_STEP};
+use std::borrow::Cow;
+
+use haiku_content::{BlockKind, Content, WoodType};
+use haiku_core::{Aabb, BlockPos, Direction, Vec3};
+use haiku_mobs::{Boat, Entity, EntityKind, EntityStore, PADDLE_STEP};
+use haiku_player::RIDER_DROP;
 use haiku_world::World;
 
 use crate::camera::lerp_angle;
+use crate::texture_id::TextureId;
 use crate::textured_batch::{box_corners, TexturedBatch};
 use crate::textured_items::{block_face_tiles, light_at};
 
@@ -71,6 +86,44 @@ const SWEEP: f64 = 0.5;
 /// No tint.
 const PLAIN: [f32; 3] = [1.0; 3];
 
+/// The body of the chest of a boat with a chest, on the floor of the
+/// hull behind the rider (R568): 12 by 8 by 12 sixteenths, the size of
+/// the chest on the pack's chest boat sheet. APPROX: its place.
+const CHEST_BODY: Corners = [[-0.375, 0.19, -0.8], [0.375, 0.69, -0.05]];
+
+/// The lid of that chest, 4 sixteenths thick, shut on its body (R568).
+const CHEST_LID: Corners = [[-0.375, 0.69, -0.8], [0.375, 0.94, -0.05]];
+
+/// The top of the floor of a hull over the boat's bottom (R568).
+const HULL_FLOOR: f64 = 0.19;
+
+/// How far higher the chest and the creature of a raft are, on its flat
+/// deck, whose top is that much over the floor of a hull (R568).
+const RAFT_LIFT: f64 = 0.11;
+
+/// The share of its height by which a creature in the back seat is drawn
+/// below the floor, at most `RIDER_DROP` under the boat's bottom as the
+/// player is, so that it looks seated. APPROX: the spec gives no seat and
+/// no picture of a rider (R568).
+const LEG_SHARE: f64 = 0.25;
+
+/// The faces of a box in the order `push_box` takes their tiles (R156).
+const FACE_ORDER: [Direction; 6] = [
+  Direction::Up,
+  Direction::Down,
+  Direction::North,
+  Direction::South,
+  Direction::West,
+  Direction::East,
+];
+
+/// The place of the north face in `FACE_ORDER`, where a block's tiles
+/// have its front.
+const NORTH_FACE: usize = 2;
+
+/// The place of the south face in `FACE_ORDER`, which looks to the bow.
+const SOUTH_FACE: usize = 3;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -120,6 +173,74 @@ pub(crate) fn push_boat(
     };
     PADDLE.iter().for_each(|shape| push(shape, &pose));
   }
+  // R568: the chest comes last, after the hull and the paddles.
+  if boat.chest.is_some() {
+    let lift = if raft { RAFT_LIFT } else { 0.0 };
+    push_chest(batch, (feet, turn), lift, light, world);
+  }
+}
+
+/// Adds the chest of a boat with a chest to `batch` (R568): its body and
+/// its shut lid, with the latch toward the bow. `place` is the middle of
+/// the boat's bottom and the sine and cosine of its yaw, and `lift` is
+/// how far over the floor of a hull the chest stands.
+fn push_chest(
+  batch: &mut TexturedBatch,
+  place: (Vec3, (f64, f64)),
+  lift: f64,
+  light: (f32, f32),
+  world: &World,
+) {
+  let (feet, turn) = place;
+  let chest = world.content().blocks.id(BlockKind::Chest);
+  // A block's tiles have its front on the north face; here the bow is
+  // south, so the two change places.
+  let mut body = block_face_tiles(chest);
+  body.swap(NORTH_FACE, SOUTH_FACE);
+  let lid = FACE_ORDER.map(|face| {
+    TextureId::for_chest_lid(chest, face, Direction::South).index() as u32
+  });
+  for (shape, tiles) in [(CHEST_BODY, body), (CHEST_LID, lid)] {
+    let [low, high] = shape.map(|[x, y, z]| Vec3::new(x, y + lift, z));
+    let corners = box_corners(low, high).map(|p| feet + about_y(p, turn));
+    batch.push_box(corners, tiles, light, PLAIN);
+  }
+}
+
+/// The creature `entity` as it is drawn while it sits in the back seat of
+/// a boat of `store` (R568): a copy whose feet are `LEG_SHARE` of its
+/// drawn height below the floor of the hull. An entity in no boat is
+/// drawn as it is. The body itself stays on the bottom of the boat, so
+/// that on land it is not in the ground.
+///
+/// # Panics
+///
+/// When what is linked is no creature or no boat, a broken invariant of
+/// the store.
+pub(crate) fn seated_creature<'a>(
+  store: &EntityStore,
+  entity: &'a Entity,
+  c: &Content,
+) -> Cow<'a, Entity> {
+  let hull = store.boat_of(entity.id).and_then(|boat| store.get(boat));
+  let Some(hull) = hull else {
+    return Cow::Borrowed(entity);
+  };
+  let (EntityKind::Mob(mob), EntityKind::Boat(boat)) =
+    (&entity.kind, &hull.kind)
+  else {
+    panic!("only a creature sits in a boat, not {:?}", entity.kind);
+  };
+  // A baby is drawn at its share of the grown size (R448).
+  let scale = if mob.is_baby() { mob.kind.baby_scale() } else { 1.0 };
+  let legs = c.mob(mob.kind).height * scale * LEG_SHARE;
+  let raft = boat.wood == WoodType::Bamboo;
+  let floor = HULL_FLOOR + if raft { RAFT_LIFT } else { 0.0 };
+  let rise = Vec3::new(0.0, (floor - legs).max(-RIDER_DROP), 0.0);
+  let mut shown = entity.clone();
+  shown.body.pos = shown.body.pos + rise;
+  shown.body.prev_pos = shown.body.prev_pos + rise;
+  Cow::Owned(shown)
 }
 
 /// `p` turned about the vertical axis by the yaw of sine `s` and cosine
@@ -150,9 +271,11 @@ fn paddle_point(p: Vec3, right: bool, swing: f64) -> Vec3 {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::Content;
-  use haiku_core::Rng;
-  use haiku_mobs::{EntityKind, EntityStore};
+  use haiku_content::MobKind;
+  use haiku_core::{ChunkPos, DimensionHeights, Rng};
+  use haiku_mobs::{MobTickContext, SpawnReason};
+  use haiku_player::{GameMode, Player};
+  use haiku_world::Chunk;
 
   /// The triangles of a boat of `wood` at (4, 70, 4) with the bow at
   /// `yaw`, as its corners.
@@ -189,6 +312,112 @@ mod tests {
     assert!(left > 1.2 && (left + right).abs() < 1e-9, "{left} {right}");
     let (back, bow) = span(&boat, |p| p.z);
     assert!((bow - 0.92).abs() < 1e-9 && (back + 0.92).abs() < 1e-9);
+  }
+
+  /// The corners of the chest of a boat of `wood` with a chest, drawn at
+  /// (4, 70, 4) with the bow along +z, from the middle of its bottom.
+  fn drawn_chest(wood: WoodType) -> Vec<Vec3> {
+    let c = Content::get();
+    let world = World::new(1, Rng::new(1), c);
+    let mut store = EntityStore::new(c);
+    let at = Vec3::new(4.0, 70.0, 4.0);
+    let id = store.set_chest_boat(wood, at, 0.0);
+    let entity = store.get(id).expect("the boat");
+    let EntityKind::Boat(boat) = &entity.kind else {
+      panic!("no boat");
+    };
+    let mut batch = TexturedBatch::new();
+    push_boat(&mut batch, entity, boat, 0.5, &world);
+    let corners: Vec<Vec3> = batch
+      .triangles()
+      .iter()
+      .flat_map(|t| t.corners)
+      .map(|p| p - at)
+      .collect();
+    // The hull or the deck and the paddles come first, then the chest.
+    let before = corners.len() - 2 * 12 * 3;
+    corners[before..].to_vec()
+  }
+
+  #[test]
+  fn r568_a_boat_with_a_chest_shows_a_chest_behind_the_rider() {
+    let plain = drawn(WoodType::Oak, 0.0).len();
+    let chest = drawn_chest(WoodType::Oak);
+    assert_eq!(plain, (8 + 4) * 12 * 3, "a plain boat has no chest");
+    // A body and a lid, 12 triangles a box.
+    assert_eq!(chest.len(), 2 * 12 * 3);
+    let (stern, bow) = span(&chest, |p| p.z);
+    assert!((stern + 0.8).abs() < 1e-9 && (bow + 0.05).abs() < 1e-9);
+    let (low, top) = span(&chest, |p| p.y);
+    assert!((low - 0.19).abs() < 1e-9, "on the floor of the hull: {low}");
+    assert!((top - 0.94).abs() < 1e-9, "the lid is shut: {top}");
+    let (right, left) = span(&chest, |p| p.x);
+    assert!((left - 0.375).abs() < 1e-9 && (right + 0.375).abs() < 1e-9);
+    // On a raft it stands on the deck.
+    let raft = drawn_chest(WoodType::Bamboo);
+    let (low, _) = span(&raft, |p| p.y);
+    assert!((low - 0.3).abs() < 1e-9, "on the deck: {low}");
+  }
+
+  /// How far over its feet a creature of `kind` in the back seat of a
+  /// boat of `wood` is drawn, now and at the tick before.
+  fn seated_rise(wood: WoodType, kind: MobKind) -> (f64, f64) {
+    let c = Content::get();
+    let mut world = World::new(1, Rng::new(1), c);
+    let home = ChunkPos::new(0, 0);
+    world.insert_chunk(Chunk::new(home, DimensionHeights::OVERWORLD));
+    let mut rng = Rng::new(568);
+    let mut store = EntityStore::new(c);
+    let at = Vec3::new(8.0, 70.0, 8.0);
+    let hull = store.set_boat(wood, at, 0.0);
+    let id = store
+      .summon(kind, at, SpawnReason::Command, &world, &mut rng)
+      .expect("the spot is free");
+    let free = store.get(id).expect("the creature");
+    assert!(
+      matches!(seated_creature(&store, free, c), Cow::Borrowed(_)),
+      "in no boat yet"
+    );
+    // One tick of the entities: it touches the boat and is seated.
+    let feet = Vec3::new(2.0, 70.0, 2.0);
+    let mut player = Player::new(feet, GameMode::Survival, c);
+    let ticking = [home];
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking,
+      live: &ticking,
+      rng: &mut rng,
+    };
+    store.tick(&mut ctx);
+    assert_eq!(store.boat_of(id), Some(hull));
+    let boat = store.get(hull).expect("the boat");
+    assert!(
+      matches!(seated_creature(&store, boat, c), Cow::Borrowed(_)),
+      "not the boat"
+    );
+    let sits = store.get(id).expect("the creature");
+    let shown = seated_creature(&store, sits, c);
+    assert!(matches!(shown, Cow::Owned(_)), "it is seated");
+    assert_eq!(shown.id, id);
+    let (now, before) = (
+      shown.body.pos - sits.body.pos,
+      shown.body.prev_pos - sits.body.prev_pos,
+    );
+    assert_eq!((now.x, now.z), (0.0, 0.0), "it moves up or down alone");
+    (now.y, before.y)
+  }
+
+  #[test]
+  fn r568_a_creature_in_a_boat_is_drawn_with_its_legs_in_the_floor() {
+    // A quarter of a pig of 0.9 is under the floor at 0.19, which is
+    // 0.035 under the bottom of the boat.
+    let (now, before) = seated_rise(WoodType::Oak, MobKind::Pig);
+    assert!((now + 0.035).abs() < 1e-9, "{now}");
+    assert!((before + 0.035).abs() < 1e-9, "{before}");
+    // On the deck of a raft at 0.3 a chicken of 0.7 is over the bottom.
+    let (now, _) = seated_rise(WoodType::Bamboo, MobKind::Chicken);
+    assert!((now - 0.125).abs() < 1e-9, "{now}");
   }
 
   #[test]

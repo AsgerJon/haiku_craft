@@ -91,6 +91,7 @@ mod village_building;
 mod village_layout;
 mod village_style;
 mod woodland_mansion;
+mod end_causeway;
 
 // Stronghold sites and plans (R529).
 mod arena_layout;
@@ -127,11 +128,16 @@ mod stronghold_role;
 mod stronghold_site;
 mod stronghold_writer;
 
+// End ships (R567).
+mod end_ship;
+mod end_ship_shape;
+
 pub use climate_sample::ClimateSample;
 pub use fortress_map::FortressMap;
 pub use fortress_site::FortressSite;
 pub use end_exit::EndExit;
 pub use generator::Generator;
+pub use end_causeway::EndCauseway;
 
 // Stronghold sites and plans (R529).
 pub use cell_box::CellBox;
@@ -145,6 +151,9 @@ pub use point_kind::{
 pub use stronghold_plan::StrongholdPlan;
 pub use stronghold_role::StrongholdRole;
 pub use stronghold_site::StrongholdSite;
+
+// End ships (R567).
+pub use end_ship::EndShip;
 
 // --------------------------------------------------------------------------
 // Constants

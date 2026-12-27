@@ -104,6 +104,13 @@ pub enum WorldEvent {
     /// The wood of the sapling.
     wood: WoodType,
   },
+  /// A bell rang: a player used it, an arrow hit it, or it took power
+  /// (Spec 5.7.3, L2173; R576). The receiver plays the sound and tells
+  /// the villagers, which hide (the villager document, 13.2).
+  BellRung {
+    /// The cell of the bell.
+    pos: BlockPos,
+  },
 }
 
 // --------------------------------------------------------------------------

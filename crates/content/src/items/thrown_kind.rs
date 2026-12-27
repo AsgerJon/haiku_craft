@@ -5,6 +5,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use crate::PotionForm;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -28,8 +30,15 @@ pub enum ThrownKind {
   ExperienceBottle,
   /// An Eye of Ender thrown in the air: it rises, drifts toward the
   /// nearest Gatehouse door, then falls and lies as an item (design 6.5;
-  /// R536). It is last in the list so that saved indexes keep meaning.
+  /// R536). Appended, so that saved indexes keep meaning.
   EyeOfEnder,
+  /// A Splash Potion, which bursts over the living things near its
+  /// impact (potion spec, Forms; L2610, L3844; R548). Appended, so that
+  /// saved indexes keep meaning.
+  SplashPotion,
+  /// A Lingering Potion, which leaves a cloud at its impact (potion
+  /// spec, Forms; L2610, L3844; R548). Appended, as the splash potion.
+  LingeringPotion,
 }
 
 // --------------------------------------------------------------------------
@@ -38,14 +47,31 @@ pub enum ThrownKind {
 
 impl ThrownKind {
   /// Every member in declaration order.
-  pub const ALL: [ThrownKind; 6] = [
+  pub const ALL: [ThrownKind; 8] = [
     ThrownKind::Snowball,
     ThrownKind::Egg,
     ThrownKind::FireCharge,
     ThrownKind::WindCharge,
     ThrownKind::ExperienceBottle,
     ThrownKind::EyeOfEnder,
+    ThrownKind::SplashPotion,
+    ThrownKind::LingeringPotion,
   ];
+
+  /// The potion form of a thrown potion, or None for every other thrown
+  /// item (R548). A thrown item of such a kind carries its potion stack.
+  pub fn potion_form(self) -> Option<PotionForm> {
+    match self {
+      ThrownKind::SplashPotion => Some(PotionForm::Splash),
+      ThrownKind::LingeringPotion => Some(PotionForm::Lingering),
+      ThrownKind::Snowball
+      | ThrownKind::Egg
+      | ThrownKind::FireCharge
+      | ThrownKind::WindCharge
+      | ThrownKind::ExperienceBottle
+      | ThrownKind::EyeOfEnder => None,
+    }
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -58,8 +84,24 @@ mod tests {
 
   #[test]
   fn r367_there_are_six_thrown_kinds() {
-    // Five from R367, and the thrown eye of R536 at the end.
-    assert_eq!(ThrownKind::ALL.len(), 6, "the six throwables (R536)");
+    // Five from R367, and the thrown eye of R536 after them. R548 added
+    // the two thrown potions at the end, so the list holds 8 now and the
+    // first six keep their places.
+    assert_eq!(ThrownKind::ALL.len(), 8, "six and the two potions (R548)");
     assert_eq!(ThrownKind::ALL[5], ThrownKind::EyeOfEnder);
+  }
+
+  #[test]
+  fn r548_the_thrown_potions_are_appended_and_name_their_form() {
+    assert_eq!(ThrownKind::ALL[6], ThrownKind::SplashPotion);
+    assert_eq!(ThrownKind::ALL[7], ThrownKind::LingeringPotion);
+    let forms: Vec<Option<PotionForm>> = ThrownKind::ALL
+      .into_iter()
+      .map(ThrownKind::potion_form)
+      .collect();
+    let older = forms[..6].iter().all(Option::is_none);
+    assert!(older, "the older kinds are no potions: {forms:?}");
+    assert_eq!(forms[6], Some(PotionForm::Splash));
+    assert_eq!(forms[7], Some(PotionForm::Lingering));
   }
 }

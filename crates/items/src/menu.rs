@@ -18,8 +18,10 @@ use crate::{
   ClickAction, ClickResult, Container, CraftMatch, CraftingGrid,
   EnchantState, Furnace, ItemStack, MenuKind, OfferPlan, PairState,
   PlayerInventory, SlotRef, SmithState, StonecutState, TradeList,
+  TradeTerms, TradeVisit,
 };
 use haiku_content::PotionForm;
+use haiku_content::TrimMaterial;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -75,7 +77,11 @@ pub struct Menu {
   smith: Option<SmithState>,
   /// The two inputs of a Grindstone or a Cartography Table (R403).
   pair: Option<PairState>,
-  trade: Option<(EntityId, TradeList)>,
+  trade: Option<TradeVisit>,
+  /// The boat whose chest the screen shows, with a working copy of its
+  /// slots (R568). The game writes the copy back to the boat after each
+  /// click. `None` on every other menu.
+  boat: Option<(EntityId, Container)>,
 }
 
 // --------------------------------------------------------------------------
@@ -91,6 +97,7 @@ impl Menu {
       kind: MenuKind::Anvil,
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -109,6 +116,7 @@ impl Menu {
       kind: MenuKind::SmithingTable,
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -127,6 +135,7 @@ impl Menu {
       kind: MenuKind::Grindstone,
       targets: Vec::new(),
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -145,6 +154,7 @@ impl Menu {
       kind: MenuKind::CartographyTable,
       targets: Vec::new(),
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -161,6 +171,26 @@ impl Menu {
     Menu::with_grid(MenuKind::Inventory, INVENTORY_GRID)
   }
 
+  /// The Item Selection screen of Creative mode: the hotbar row under
+  /// the catalogue, with nothing on the cursor (Spec 12.4.2, L5546;
+  /// R561).
+  pub fn creative() -> Menu {
+    Menu {
+      kind: MenuKind::Creative,
+      targets: Vec::new(),
+      cursor: None,
+      boat: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
   /// The Crafting Table screen with its 3 by 3 grid (L5519).
   pub fn crafting_table() -> Menu {
     Menu::with_grid(MenuKind::Crafting, TABLE_GRID)
@@ -173,6 +203,7 @@ impl Menu {
       kind: MenuKind::Stonecutter,
       targets: Vec::new(),
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: Some(StonecutState::default()),
@@ -191,6 +222,7 @@ impl Menu {
       kind: MenuKind::BrewingStand,
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -214,6 +246,7 @@ impl Menu {
       kind: MenuKind::EnchantingTable,
       targets: Vec::new(),
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -226,13 +259,20 @@ impl Menu {
   }
 
   /// The trading screen of the villager `trader`, with its trades
-  /// (Spec 7.11.5, 12.4.1). The game writes the list back to the villager
-  /// when the screen closes (`take_trade`).
-  pub fn trading(trader: EntityId, list: TradeList) -> Menu {
+  /// (Spec 7.11.5, 12.4.1), at the prices of `terms`, which hold as long
+  /// as the screen is open (villager document, section 10; R573). The game
+  /// writes the list back to the villager when the screen closes
+  /// (`take_trade`).
+  pub fn trading(
+    trader: EntityId,
+    list: TradeList,
+    terms: TradeTerms,
+  ) -> Menu {
     Menu {
       kind: MenuKind::Trading,
       targets: Vec::new(),
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -240,7 +280,7 @@ impl Menu {
       anvil: None,
       smith: None,
       pair: None,
-      trade: Some((trader, list)),
+      trade: Some(TradeVisit::new(trader, list, terms)),
     }
   }
 
@@ -250,6 +290,7 @@ impl Menu {
       kind: MenuKind::Furnace(station),
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -279,6 +320,7 @@ impl Menu {
       },
       targets: positions,
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -296,6 +338,7 @@ impl Menu {
       kind: MenuKind::Barrel,
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -315,6 +358,7 @@ impl Menu {
       kind: MenuKind::Provisions,
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -333,6 +377,7 @@ impl Menu {
       kind: MenuKind::ShulkerBox,
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -361,6 +406,7 @@ impl Menu {
       kind: menu_kind,
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -379,6 +425,7 @@ impl Menu {
       kind: MenuKind::Hopper,
       targets: vec![pos],
       cursor: None,
+      boat: None,
       grid: None,
       result: None,
       stonecut: None,
@@ -390,11 +437,63 @@ impl Menu {
     }
   }
 
+  /// The screen of the chest of the boat `boat`: the 27 slots of `chest`,
+  /// a working copy that the game writes back to the boat after each
+  /// click (Spec 8.10.4 (L3828); R568). It is a chest's screen of three
+  /// rows with no block behind it. APPROX: the spec gives the boat's 27
+  /// slots and no screen for them, so it is laid out and titled as a
+  /// chest's.
+  ///
+  /// # Panics
+  ///
+  /// When `chest` does not hold 27 slots.
+  pub fn boat_chest(boat: EntityId, chest: Container) -> Menu {
+    assert!(
+      chest.len() == CHEST_SLOTS,
+      "the chest of a boat has {CHEST_SLOTS} slots, not {}",
+      chest.len()
+    );
+    let rows = CHEST_SLOTS / ROW_SLOTS;
+    Menu {
+      kind: MenuKind::Chest {
+        rows: u8::try_from(rows).expect("3 rows"),
+      },
+      targets: Vec::new(),
+      cursor: None,
+      boat: Some((boat, chest)),
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+    }
+  }
+
+  /// The boat whose chest the screen shows, and the slots as the screen
+  /// has them now, or `None` on another menu (R568).
+  pub fn boat_chest_view(&self) -> Option<(EntityId, &Container)> {
+    self.boat.as_ref().map(|(boat, chest)| (*boat, chest))
+  }
+
+  /// How many containers the screen shows: its block targets, or the one
+  /// chest of a boat (R568).
+  fn container_count(&self) -> usize {
+    if self.boat.is_some() {
+      1
+    } else {
+      self.targets.len()
+    }
+  }
+
   /// Every slot in screen order: the block's slots (crafting output
   /// first; then armor in the inventory; the stonecutter's input and
   /// output; the enchanting table's item and Lapis), the 27 main
   /// slots, the 9 hotbar slots, and last the
-  /// inventory's off-hand (L5516).
+  /// inventory's off-hand (L5516). The Item Selection screen has the 9
+  /// hotbar slots only (R561).
   pub fn slots(&self) -> Vec<SlotRef> {
     let mut out = Vec::new();
     match self.kind {
@@ -450,7 +549,7 @@ impl Menu {
       | MenuKind::Barrel
       | MenuKind::Provisions
       | MenuKind::ShulkerBox => {
-        for target in 0..self.targets.len() {
+        for target in 0..self.container_count() {
           out.extend(
             (0..CHEST_SLOTS)
               .map(|index| SlotRef::Container { target, index }),
@@ -471,9 +570,12 @@ impl Menu {
           }),
         );
       }
-      MenuKind::Trading => {}
+      MenuKind::Trading | MenuKind::Creative => {}
     }
-    out.extend(PlayerInventory::MAIN.map(SlotRef::Player));
+    // R561: the Item Selection screen shows the hotbar row only (L5546).
+    if self.kind != MenuKind::Creative {
+      out.extend(PlayerInventory::MAIN.map(SlotRef::Player));
+    }
     out.extend(PlayerInventory::HOTBAR.map(SlotRef::Player));
     if self.kind == MenuKind::Inventory {
       out.push(SlotRef::Player(PlayerInventory::OFFHAND));
@@ -506,6 +608,11 @@ impl Menu {
   /// release uses the same plan (`ClickAction::SpreadOne` and
   /// `ClickAction::SpreadEven`).
   ///
+  /// A drag over one slot is released as a click (`ClickAction::Primary`
+  /// or `ClickAction::Secondary`, R174), so its plan is the click's: what
+  /// the click puts down, or its swap with a stack that does not merge.
+  /// What the click takes from an output slot is not in the plan (R564).
+  ///
   /// # Panics
   ///
   /// When a named slot is not a slot of this menu, or a target lacks its
@@ -518,6 +625,9 @@ impl Menu {
     e: &BlockEntities,
     c: &Content,
   ) -> (Vec<(SlotRef, ItemStack)>, Option<ItemStack>) {
+    if let [s] = slots {
+      return menu_click::press_plan(self, *s, one, inv, e, c);
+    }
     menu_click::spread_plan(self, slots, one, inv, e, c)
   }
 
@@ -645,6 +755,7 @@ impl Menu {
       kind,
       targets: Vec::new(),
       cursor: None,
+      boat: None,
       grid: Some(CraftingGrid::new(width)),
       result: None,
       stonecut: None,
@@ -685,6 +796,8 @@ impl Menu {
   pub(crate) fn check(&self, s: SlotRef) {
     let player_slots = match self.kind {
       MenuKind::Inventory => PlayerInventory::OFFHAND + 1,
+      // R561: a main slot is no slot of the Item Selection screen.
+      MenuKind::Creative => PlayerInventory::HOTBAR.end,
       _ => PlayerInventory::MAIN.end,
     };
     let ok = match s {
@@ -692,7 +805,7 @@ impl Menu {
       SlotRef::Grid(i) => i < self.grid_cells(),
       SlotRef::GridResult => self.grid.is_some(),
       SlotRef::Container { target, index } => {
-        target < self.targets.len() && index < self.container_slots()
+        target < self.container_count() && index < self.container_slots()
       }
       SlotRef::StonecutterInput | SlotRef::StonecutterOutput => {
         self.kind == MenuKind::Stonecutter
@@ -749,9 +862,11 @@ impl Menu {
       SlotRef::CartMap => self.pair().first().cloned(),
       SlotRef::CartOther => self.pair().second().cloned(),
       SlotRef::CartResult => self.cart_result(c),
-      SlotRef::Container { target, index } => {
-        self.container_ref(e, target).slot(index).cloned()
-      }
+      // The chest of a boat is the menu's own copy (R568).
+      SlotRef::Container { target, index } => match &self.boat {
+        Some((_, chest)) => chest.slot(index).cloned(),
+        None => self.container_ref(e, target).slot(index).cloned(),
+      },
       SlotRef::FurnaceInput => self.furnace_ref(e).input.clone(),
       SlotRef::FurnaceFuel => self.furnace_ref(e).fuel.clone(),
       SlotRef::FurnaceOutput => self.furnace_ref(e).output.clone(),
@@ -806,7 +921,12 @@ impl Menu {
         panic!("the result is changed only by taking it")
       }
       SlotRef::Container { target, index } => {
-        *self.container_mut(e, target).slot_mut(index) = v;
+        // The chest of a boat is the menu's own copy (R568).
+        if let Some((_, chest)) = &mut self.boat {
+          *chest.slot_mut(index) = v;
+        } else {
+          *self.container_mut(e, target).slot_mut(index) = v;
+        }
       }
       SlotRef::FurnaceInput => self.furnace_mut(e).input = v,
       SlotRef::FurnaceFuel => self.furnace_mut(e).fuel = v,
@@ -862,11 +982,15 @@ impl Menu {
       }
       SlotRef::BrewIngredient => c.brewing.is_reagent(stack.def(c).kind),
       SlotRef::BrewFuel => stack.def(c).kind == ItemKind::BlazePowder,
-      SlotRef::SmithTemplate => {
-        stack.def(c).kind == ItemKind::NetheriteUpgradeSmithingTemplate
-      }
+      // The trim templates and the trim materials go in too (R566). The
+      // Netherite Ingot is itself a trim material.
+      SlotRef::SmithTemplate => matches!(
+        stack.def(c).kind,
+        ItemKind::NetheriteUpgradeSmithingTemplate
+          | ItemKind::TrimTemplate(_)
+      ),
       SlotRef::SmithAddition => {
-        stack.def(c).kind == ItemKind::NetheriteIngot
+        TrimMaterial::of_item(stack.def(c).kind).is_some()
       }
       _ => true,
     }
@@ -971,17 +1095,24 @@ impl Menu {
   /// The villager's trades shown by the trading screen, or `None` on
   /// another menu (Spec 7.11.5).
   pub fn trade_list(&self) -> Option<&TradeList> {
-    self.trade.as_ref().map(|(_, list)| list)
+    self.trade.as_ref().map(|visit| &visit.list)
   }
 
-  /// The trades of the trading screen, for writing.
-  pub(crate) fn trade_mut(&mut self) -> Option<&mut TradeList> {
-    self.trade.as_mut().map(|(_, list)| list)
+  /// The visit to the villager of the trading screen, with the terms its
+  /// prices come from, or `None` on another menu (R573).
+  pub fn trade_visit(&self) -> Option<&TradeVisit> {
+    self.trade.as_ref()
   }
 
-  /// Takes the villager and its trades out of the menu, so the game can
-  /// write them back when the screen closes. `None` on another menu.
-  pub fn take_trade(&mut self) -> Option<(EntityId, TradeList)> {
+  /// The visit of the trading screen, for writing.
+  pub(crate) fn trade_mut(&mut self) -> Option<&mut TradeVisit> {
+    self.trade.as_mut()
+  }
+
+  /// Takes the visit to the villager out of the menu, so the game can end
+  /// it and write the trades back when the screen closes. `None` on another
+  /// menu.
+  pub fn take_trade(&mut self) -> Option<TradeVisit> {
     self.trade.take()
   }
 
@@ -1304,6 +1435,7 @@ impl Menu {
 mod tests {
   use super::*;
   use haiku_content::Profession;
+  use haiku_content::{TradeSwitches, VillagerType};
   use haiku_core::EntityId;
   use haiku_content::{
     ArmorMaterial, ArmorPiece, Enchantment, ItemKind, ToolKind, ToolMaterial,
@@ -1669,22 +1801,38 @@ mod tests {
     assert_eq!(m.stack(slot, &inv, &e, c), Some(stick));
   }
 
+  /// The terms of a stranger in the plains, and a new Armorer there.
+  fn armorer() -> (TradeList, TradeTerms) {
+    let terms =
+      TradeTerms::new(VillagerType::Plains, TradeSwitches::default());
+    let list = TradeList::new(
+      Profession::Armorer,
+      terms.home,
+      terms.switches,
+      content(),
+      &mut Rng::new(1),
+    );
+    (list, terms)
+  }
+
   #[test]
   fn r431_the_trading_menu_shows_only_the_player_slots() {
     // [L5539] The offers are not slots, so only the player's slots show.
-    let list = TradeList::new(Profession::Armorer, &mut Rng::new(1));
-    let menu = Menu::trading(EntityId(3), list);
+    let (list, terms) = armorer();
+    let menu = Menu::trading(EntityId(3), list, terms);
     assert_eq!(menu.kind, MenuKind::Trading);
     assert!(menu.slots().iter().all(|s| matches!(s, SlotRef::Player(_))));
     assert_eq!(menu.trade_list().map(TradeList::level), Some(1));
+    assert_eq!(menu.trade_visit().map(|visit| visit.terms), Some(terms));
   }
 
   #[test]
   fn r431_taking_the_trades_gives_back_the_villager() {
     // The game writes the trades back when the screen closes (R431).
-    let list = TradeList::new(Profession::Armorer, &mut Rng::new(1));
-    let mut menu = Menu::trading(EntityId(3), list.clone());
-    assert_eq!(menu.take_trade(), Some((EntityId(3), list)));
+    let (list, terms) = armorer();
+    let mut menu = Menu::trading(EntityId(3), list.clone(), terms);
+    let visit = TradeVisit::new(EntityId(3), list, terms);
+    assert_eq!(menu.take_trade(), Some(visit));
     assert!(menu.trade_list().is_none());
     assert_eq!(menu.take_trade(), None);
   }
@@ -1736,5 +1884,94 @@ mod tests {
       menu.slots()[26],
       SlotRef::Container { target: 0, index: 26 }
     );
+  }
+
+  #[test]
+  fn r561_the_creative_menu_shows_the_nine_hotbar_slots_only() {
+    let menu = Menu::creative();
+    assert_eq!(menu.kind, MenuKind::Creative);
+    assert_eq!(menu.cursor, None);
+    assert!(menu.targets.is_empty(), "it shows no block");
+    let hotbar: Vec<SlotRef> =
+      PlayerInventory::HOTBAR.map(SlotRef::Player).collect();
+    assert_eq!(hotbar.len(), 9);
+    assert_eq!(menu.slots(), hotbar);
+  }
+
+  #[test]
+  fn r561_the_hotbar_slots_of_the_creative_menu_read_the_inventory() {
+    let c = content();
+    let menu = Menu::creative();
+    let mut inv = PlayerInventory::new();
+    let e = BlockEntities::new();
+    *inv.slot_mut(8) = Some(ItemStack::of(ItemKind::Stick, 5, c));
+    let last = menu.stack(SlotRef::Player(8), &inv, &e, c);
+    assert_eq!(last.map(|s| s.count), Some(5));
+    assert_eq!(menu.stack(SlotRef::Player(0), &inv, &e, c), None);
+  }
+
+  #[test]
+  #[should_panic(expected = "is not a slot of the Creative menu")]
+  fn r561_a_main_slot_is_no_slot_of_the_creative_menu() {
+    let menu = Menu::creative();
+    let inv = PlayerInventory::new();
+    let e = BlockEntities::new();
+    menu.stack(SlotRef::Player(9), &inv, &e, content());
+  }
+
+  #[test]
+  fn r561_closing_the_creative_menu_returns_the_carried_stack() {
+    let c = content();
+    let mut menu = Menu::creative();
+    let mut inv = PlayerInventory::new();
+    menu.cursor = Some(ItemStack::of(ItemKind::Stick, 5, c));
+    let rest = menu.close(&mut inv, c);
+    assert!(rest.is_empty(), "the stack fits the empty inventory");
+    assert_eq!(menu.cursor, None);
+    assert_eq!(inv.slot(0).map(|s| s.count), Some(5));
+  }
+
+  #[test]
+  fn r568_the_chest_of_a_boat_is_a_chest_screen_the_menu_holds() {
+    let c = content();
+    let boat = EntityId(7);
+    let mut chest = Container::new(27);
+    *chest.slot_mut(3) = Some(ItemStack::of(ItemKind::Diamond, 5, c));
+    let mut menu = Menu::boat_chest(boat, chest);
+    assert_eq!(menu.kind, MenuKind::Chest { rows: 3 });
+    assert!(menu.targets.is_empty(), "no block is behind it");
+    let slots = menu.slots();
+    assert_eq!(slots.len(), 27 + 36);
+    assert_eq!(slots[26], SlotRef::Container { target: 0, index: 26 });
+    // The store of block entities stays empty: nothing is read from it.
+    let mut inv = PlayerInventory::new();
+    let mut e = BlockEntities::new();
+    let mut rng = Rng::new(1);
+    let from = SlotRef::Container {
+      target: 0,
+      index: 3,
+    };
+    let held = menu.stack(from, &inv, &e, c).expect("the diamonds");
+    assert_eq!(held.count, 5);
+    menu.click(ClickAction::QuickMove(from), &mut inv, &mut e, c, &mut rng);
+    let moved: u32 = (0..PlayerInventory::MAIN.end)
+      .filter_map(|i| inv.slot(i))
+      .map(|stack| u32::from(stack.count))
+      .sum();
+    assert_eq!(moved, 5, "a shift-click moves them to the player");
+    // A stack put down from the cursor lands in the menu's copy.
+    menu.cursor = Some(ItemStack::of(ItemKind::Stick, 2, c));
+    let to = SlotRef::Container {
+      target: 0,
+      index: 0,
+    };
+    menu.click(ClickAction::Primary(to), &mut inv, &mut e, c, &mut rng);
+    assert!(menu.cursor.is_none());
+    let (id, copy) = menu.boat_chest_view().expect("a boat's chest");
+    assert_eq!(id, boat);
+    assert!(copy.slot(3).is_none(), "the diamonds left the chest");
+    assert_eq!(copy.slot(0).map(|stack| stack.count), Some(2));
+    let block = Menu::chest(vec![BlockPos::new(0, 64, 0)]);
+    assert!(block.boat_chest_view().is_none(), "a chest block has none");
   }
 }

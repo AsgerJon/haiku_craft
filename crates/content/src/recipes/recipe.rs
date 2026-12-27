@@ -1,10 +1,11 @@
-//! Recipe: a shaped or shapeless crafting recipe.
+//! Recipe: a shaped, shapeless or dye crafting recipe.
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
 use crate::{ItemId, RecipeId, ShapedRecipe, ShapelessRecipe};
+use crate::DyeRecipe;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -21,6 +22,8 @@ pub enum Recipe {
   Shaped(ShapedRecipe),
   /// Any layout.
   Shapeless(ShapelessRecipe),
+  /// One dyeable item plus one or more dyes, in any layout (R565).
+  Dye(DyeRecipe),
 }
 
 // --------------------------------------------------------------------------
@@ -33,6 +36,7 @@ impl Recipe {
     match self {
       Recipe::Shaped(r) => r.id,
       Recipe::Shapeless(r) => r.id,
+      Recipe::Dye(r) => r.id,
     }
   }
 
@@ -41,6 +45,8 @@ impl Recipe {
     match self {
       Recipe::Shaped(r) => (r.result, r.count),
       Recipe::Shapeless(r) => (r.result, r.count),
+      // A dye recipe gives back the one item put in (R565).
+      Recipe::Dye(r) => (r.target, 1),
     }
   }
 }

@@ -22,7 +22,7 @@ use haiku_world::ChunkStatus;
 use crate::app_error::AppError;
 use crate::hud_bridge::hud_state;
 use crate::texture_setup::{
-  apply_armour, apply_mob_skins, load_textures,
+  apply_armour, apply_mob_looks, apply_mob_skins, load_textures,
 };
 
 // --------------------------------------------------------------------------
@@ -322,9 +322,16 @@ fn shoot(
     textures.sheet,
   );
   apply_mob_skins(&mut renderer, &textures.mob_skins);
+  apply_mob_looks(
+    &mut renderer,
+    &textures.mob_looks,
+    textures.baby_wool.as_ref(),
+  );
   apply_armour(&mut renderer, &textures.armour);
   renderer.set_wool(textures.wool.as_ref());
   renderer.set_wings(textures.wings.clone());
+  renderer.set_sky_art(textures.sky.clone());
+  renderer.set_armour_looks(textures.armour_looks);
   if gpu {
     renderer.use_gpu().map_err(|err| AppError::Window {
       reason: format!("starting the GPU renderer failed: {err}"),

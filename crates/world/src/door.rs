@@ -20,7 +20,7 @@
 use crate::random_ticks::convert;
 use crate::redstone;
 use crate::World;
-use haiku_content::{BlockStateId, DoubleBlockHalf, PropertyKey};
+use haiku_content::{BlockStateId, DoubleBlockHalf, PropertyKey, StateFlags};
 use haiku_core::{BlockPos, Direction};
 
 // --------------------------------------------------------------------------
@@ -140,7 +140,9 @@ pub(crate) fn copper_other_half(
 /// at the same stage (R420). Both halves are written quietly and then
 /// notified, so no half is seen alone, which `partner_ok` would break. A
 /// cell that is not a copper door, or whose other half is not a loaded
-/// copper door, is written alone.
+/// copper door, is written alone. A copper chest keeps its contents: its
+/// stages are blocks of their own, and yet the chest is the same (L1718,
+/// R572).
 pub(crate) fn put_stage(
   w: &mut World,
   pos: BlockPos,
@@ -151,7 +153,15 @@ pub(crate) fn put_stage(
     .and_then(|p| w.block(p).map(|o| (p, o)))
     .filter(|&(_, o)| w.kind_of(o).is_copper_door());
   let Some((other, o)) = half else {
-    w.put(pos, new);
+    let blocks = &w.content().blocks;
+    let entity = StateFlags::HAS_BLOCK_ENTITY;
+    if blocks.info(s).flags.contains(entity)
+      && blocks.info(new).flags.contains(entity)
+    {
+      w.put_keeping_entity(pos, new);
+    } else {
+      w.put(pos, new);
+    }
     return;
   };
   let theirs = convert(w, o, w.kind_of(new));
@@ -379,5 +389,23 @@ mod tests {
     crate::switch::use_at(&mut w, lever);
     assert_eq!(value(&w, lower, PropertyKey::Open), 0, "power lost: shut");
     assert_eq!(w.kind_at(upper), Some(kind), "the waxed stage is kept");
+  }
+
+  #[test]
+  fn r572_a_copper_chest_keeps_its_contents_through_a_stage_change() {
+    let mut w = flat_world();
+    let p = BlockPos::new(0, 64, 0);
+    let first = BlockKind::CopperChest(CopperStage::Unaffected);
+    let exposed = BlockKind::CopperChest(CopperStage::Exposed);
+    put_kind(&mut w, p, first);
+    w.drain_events();
+    let s = w.block(p).expect("loaded");
+    let next = convert(&w, s, exposed);
+    put_stage(&mut w, p, s, next);
+    assert_eq!(w.kind_at(p), Some(exposed), "weathered");
+    assert!(w.drain_events().is_empty(), "no block entity is lost");
+    assert!(w.scrape_copper(p), "an axe takes the stage off");
+    assert_eq!(w.kind_at(p), Some(first), "scraped");
+    assert!(w.drain_events().is_empty(), "none is lost here either");
   }
 }

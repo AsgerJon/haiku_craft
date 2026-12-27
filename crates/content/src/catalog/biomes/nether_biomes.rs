@@ -63,8 +63,10 @@ pub(crate) const NETHER_BIOMES: &[BiomeDef] = &[
     flowers: &[],
   },
   // [L910][L3387][L6035] Soul Sand Valley: a dark teal fog. Skeleton
-  // weight 20, packs of 4 (Four-creatures spec 6.2). Ghast, Enderman, and
-  // Strider are not `MobKind`s.
+  // weight 20, group 5 (Nether skeleton spawn spec, Biome spawn tables,
+  // which is newer than the packs of 4 of Four-creatures spec 6.2; R555).
+  // One chunk pass still makes at most 4 of them (crates/mobs,
+  // nether_pass.rs). Ghast, Enderman, and Strider are not `MobKind`s.
   BiomeDef {
     biome: Biome::SoulSandValley,
     name: "soul_sand_valley",
@@ -83,8 +85,8 @@ pub(crate) const NETHER_BIOMES: &[BiomeDef] = &[
     monsters: &[SpawnEntry {
       mob: MobKind::Skeleton,
       weight: 20,
-      min_group: 4,
-      max_group: 4,
+      min_group: 5,
+      max_group: 5,
     }],
     creatures: &[],
     creature_probability: 0.0,
@@ -188,5 +190,30 @@ mod tests {
   fn spec_13_1_5_nether_wastes_fog_is_a_dark_red() {
     let wastes = &NETHER_BIOMES[0];
     assert!(wastes.fog_color.r > wastes.fog_color.g);
+  }
+
+  #[test]
+  fn r555_only_the_valley_lists_the_skeleton_at_20_in_groups_of_5() {
+    // Nether skeleton spawn spec, Biome spawn tables: of the five Nether
+    // biomes only the soul sand valley lists the skeleton, with weight 20
+    // and group 5, and no creature list names it.
+    for row in NETHER_BIOMES {
+      let skeletons: Vec<&SpawnEntry> = row
+        .monsters
+        .iter()
+        .filter(|entry| entry.mob == MobKind::Skeleton)
+        .collect();
+      if row.biome == Biome::SoulSandValley {
+        assert_eq!(skeletons.len(), 1, "one skeleton entry");
+        let entry = skeletons[0];
+        assert_eq!(entry.weight, 20);
+        assert_eq!((entry.min_group, entry.max_group), (5, 5));
+      } else {
+        assert!(skeletons.is_empty(), "{:?} lists one", row.biome);
+      }
+      let creature =
+        row.creatures.iter().any(|e| e.mob == MobKind::Skeleton);
+      assert!(!creature, "{:?} lists one as a creature", row.biome);
+    }
   }
 }

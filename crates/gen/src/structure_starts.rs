@@ -23,6 +23,7 @@ use haiku_world::ChunkRegion;
 use crate::adaptation::Adaptation;
 use crate::feature_step::FeatureStep;
 use crate::layout_fill::LayoutFill;
+use crate::nether_terrain::ROOF_LAYER;
 use crate::placement::Placement;
 use crate::plan_grid::PlanGrid;
 use crate::planned_cell::PlannedCell;
@@ -368,7 +369,8 @@ fn span_in(lo: i32, len: i32, chunk_lo: i32) -> Range<i32> {
 ///
 /// Only the columns of the centre chunk are written: a footprint's other
 /// columns belong to the chunk that generates them (R351). Each cell is
-/// written only inside the region's height range.
+/// written only inside the region's height range. The pending contents of
+/// containers that no longer stand are dropped at the end (R572).
 ///
 /// # Panics
 ///
@@ -409,6 +411,39 @@ pub(crate) fn write_step(
       write_layout(region, start, size, &rule(start.plan));
     }
     adapt(region, start, size, ground);
+  }
+  drop_overwritten(region);
+}
+
+/// Drops the pending chests and arrow fills whose container is gone
+/// (R572).
+///
+/// A monster room stands in the rock before any structure is written, so
+/// a mineshaft, a trial chamber or an underground portal may be written
+/// over one of its chests. The cell then holds another block, or a
+/// container with a record of its own. The last record of a cell belongs
+/// to the block that stands there, and the session refuses two contents
+/// for one cell.
+fn drop_overwritten(region: &mut ChunkRegion) {
+  let blocks = &region.content().blocks;
+  let arrows: Vec<_> = region
+    .take_pending_arrows()
+    .into_iter()
+    .filter(|&(at, _)| {
+      PlannedCell::holds_arrows(blocks.kind_of(region.block(at)))
+    })
+    .collect();
+  let chests = region.take_pending_chests();
+  for (i, &(at, loot)) in chests.iter().enumerate() {
+    let stands = PlannedCell::holds_loot(blocks.kind_of(region.block(at)));
+    let replaced = chests[i + 1..].iter().any(|&(p, _)| p == at)
+      || arrows.iter().any(|&(p, _)| p == at);
+    if stands && !replaced {
+      region.push_pending_chest(at, loot);
+    }
+  }
+  for (at, fill) in arrows {
+    region.push_pending_arrows(at, fill);
   }
 }
 
@@ -594,6 +629,7 @@ fn write_grid(
 
 /// Writes one planned cell at `pos`: its block with the states it sets,
 /// and its loot or its fixed arrows when it holds them (R355, R358, R359).
+/// A cell in bedrock or above the Nether's roof is left out (R572).
 ///
 /// `name` is the spec's name of the structure, for messages.
 ///
@@ -607,6 +643,9 @@ fn write_cell(
   cell: PlannedCell,
   name: &str,
 ) {
+  if behind_bedrock(region, pos) {
+    return;
+  }
   let content = region.content();
   let state = cell.props.iter().flatten().fold(
     content.blocks.default_state(cell.kind),
@@ -632,6 +671,18 @@ fn write_cell(
     );
     region.push_pending_arrows(pos, fill);
   }
+}
+
+/// Whether `pos` is closed to a planned cell: it holds bedrock, which
+/// nothing breaks or overwrites (L95, L1110), or it lies above the bedrock
+/// of the Nether's roof (R572).
+fn behind_bedrock(region: &ChunkRegion, pos: BlockPos) -> bool {
+  let blocks = &region.content().blocks;
+  let bedrock = |y: i32| {
+    let at = BlockPos::new(pos.x, y, pos.z);
+    blocks.kind_of(region.block(at)) == BlockKind::Bedrock
+  };
+  bedrock(pos.y) || (pos.y > ROOF_LAYER && bedrock(ROOF_LAYER))
 }
 
 /// Writes the cells of a footprint that lie in the centre chunk.
@@ -829,7 +880,7 @@ fn fill(
 mod tests {
   use super::{
     collect_from, collect_with, fill, origin_of, passable, pick, places_at,
-    span_in, write_layout, write_step,
+    span_in, write_layout, write_step, ROOF_LAYER,
   };
   use crate::adaptation::Adaptation;
   use crate::biome_group::BiomeGroup;
@@ -842,7 +893,9 @@ mod tests {
   use crate::structure_start::StructureStart;
   use crate::structure_type::{CellRule, StructureType};
   use crate::structure_types::STRUCTURE_TYPES;
-  use crate::vertical::{Vertical, UNDERGROUND_HIGH, UNDERGROUND_LOW};
+  use crate::vertical::{
+    Vertical, FOSSIL_HIGH, UNDERGROUND_HIGH, UNDERGROUND_LOW,
+  };
   use haiku_content::{Biome, BlockKind, Content, RockKind};
   use haiku_core::{
     BlockPos, ChunkPos, DimensionHeights, DimensionType, Rng, CHUNK_WIDTH,
@@ -1459,6 +1512,90 @@ mod tests {
         assert!((z0..z0 + CHUNK_WIDTH).contains(&o.z), "seed {seed}");
       }
     }
+  }
+
+  #[test]
+  fn r572_a_fossil_at_the_ceiling_leaves_the_roof_whole() {
+    // The highest floor of the band is 126 (L1414), and a fossil is up to
+    // 7 blocks tall, so its box reaches into the roof and out of its top.
+    let k = ChunkPos::new(0, 0);
+    let types = only("Nether Fossil");
+    let mut region = nether_region(k, Biome::SoulSandValley);
+    let bedrock = region.content().blocks.default_state(BlockKind::Bedrock);
+    // Layer 125 stands for the ragged bedrock under the top layer.
+    for y in [125, ROOF_LAYER] {
+      for z in 0..CHUNK_WIDTH {
+        for x in 0..CHUNK_WIDTH {
+          region.set_block(BlockPos::new(x, y, z), bedrock);
+        }
+      }
+    }
+    let step = FeatureStep::UndergroundDecoration;
+    for floor in [121, 124, FOSSIL_HIGH - 1] {
+      for plan in 0..32_u64 {
+        let start = StructureStart {
+          ty: &types[0],
+          candidate: k,
+          origin: BlockPos::new(4, floor, 4),
+          plan,
+        };
+        write_step(&mut region, &[start], step, &no_ground);
+      }
+    }
+    let mut bones = 0;
+    for z in 0..CHUNK_WIDTH {
+      for x in 0..CHUNK_WIDTH {
+        for y in 121..=ROOF_LAYER + 6 {
+          let at = BlockPos::new(x, y, z);
+          let here = kind(&region, at);
+          if y == 125 || y == ROOF_LAYER {
+            assert_eq!(here, BlockKind::Bedrock, "the roof at {at:?}");
+          } else if y > ROOF_LAYER {
+            assert_eq!(here, BlockKind::Air, "over the roof at {at:?}");
+          } else if here == BlockKind::BoneBlock {
+            bones += 1;
+          }
+        }
+      }
+    }
+    assert!(bones > 0, "no fossil was written under the roof");
+  }
+
+  #[test]
+  fn r572_a_structure_over_a_chest_drops_its_pending_loot() {
+    let k = ChunkPos::new(0, 0);
+    let step = FeatureStep::UndergroundStructures;
+    let types = [solid_type(
+      "Test Slab",
+      SetKind::TrailRuins,
+      BiomeGroup::new(&[&[Biome::Plains]]),
+      step,
+    )];
+    let mut region = biome_region(k, Biome::Plains);
+    let chest = region.content().blocks.default_state(BlockKind::Chest);
+    let room = ChestLoot::MonsterRoom;
+    // The slab covers the first chest and lies under the second.
+    let covered = BlockPos::new(2, GROUND, 2);
+    let clear = BlockPos::new(2, GROUND + 20, 2);
+    for at in [covered, clear] {
+      region.set_block(at, chest);
+      region.push_pending_chest(at, room);
+    }
+    let start = StructureStart {
+      ty: &types[0],
+      candidate: k,
+      origin: BlockPos::new(0, GROUND, 0),
+      plan: 0,
+    };
+    write_step(&mut region, &[start], step, &plains_ground);
+    assert_eq!(kind(&region, covered), BlockKind::SnowBlock);
+    assert_eq!(region.take_pending_chests(), vec![(clear, room)]);
+    // A chest written over a chest: the later record is the one kept.
+    region.push_pending_chest(clear, room);
+    region.push_pending_chest(clear, ChestLoot::Mineshaft);
+    write_step(&mut region, &[], step, &plains_ground);
+    let left = region.take_pending_chests();
+    assert_eq!(left, vec![(clear, ChestLoot::Mineshaft)]);
   }
 
   #[test]

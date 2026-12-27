@@ -130,7 +130,9 @@ impl Chat {
   /// computed by the caller (L5658). Up and Down move the highlight
   /// through them, or recall sent lines when there are none. Up on a bare
   /// slash recalls too, so "/" and then Up gives the last command as T
-  /// and then Up does (R552; APPROX, the spec says only both). Tab moves
+  /// and then Up does (R552; APPROX, the spec says only both). While no
+  /// line has been sent there is nothing to recall, and Up on the bare
+  /// slash moves the highlight as L5658 has it (R564). Tab moves
   /// the highlight forward and accepts that suggestion. The editing keys
   /// of `TextEdit` (the arrows, Home and End with Shift and Control,
   /// Backspace and Delete, Ctrl+A, Ctrl+Z, and redo) act on the input.
@@ -143,7 +145,9 @@ impl Chat {
   ) {
     match key {
       Key::Up => {
-        let bare = self.edit.text() == "/" && self.highlight.is_none();
+        let bare = self.edit.text() == "/"
+          && self.highlight.is_none()
+          && !self.history.is_empty();
         if suggestions.is_empty() || bare {
           self.recall_older();
         } else {
@@ -271,6 +275,14 @@ impl Chat {
     let end = self.lines.len().saturating_sub(self.scroll);
     let start = end.saturating_sub(count);
     self.lines.range(start..end).collect()
+  }
+
+  /// The newest `count` lines, oldest first, whatever the scroll offset:
+  /// the lines of the chat that is not open, which shows only the last
+  /// few (L5663; R564).
+  pub fn newest(&self, count: usize) -> Vec<&ChatLine> {
+    let start = self.lines.len().saturating_sub(count);
+    self.lines.range(start..).collect()
   }
 
   /// The input line as text.
@@ -638,6 +650,21 @@ mod tests {
   }
 
   #[test]
+  fn r564_up_on_a_bare_slash_moves_the_highlight_with_no_history() {
+    // No line has been sent, so there is nothing to recall: Up enters
+    // the popup from its end (L5658). It did nothing at all.
+    let names = vec!["/time ".to_string(), "/tp ".to_string()];
+    let mut chat = Chat::new();
+    chat.open("/");
+    chat.key(Key::Up, &names);
+    assert_eq!(chat.highlight(), Some(1), "the last suggestion");
+    assert_eq!(chat.input(), "/");
+    assert!(!chat.browsing());
+    chat.key(Key::Up, &names);
+    assert_eq!(chat.highlight(), Some(0));
+  }
+
+  #[test]
   fn spec_12_7_1_up_and_down_move_the_highlight() {
     let mut chat = Chat::new();
     chat.open("/t");
@@ -716,6 +743,27 @@ mod tests {
     chat.scroll_by(-SCROLL_STEP);
     assert_eq!(chat.scroll, 0);
     assert_eq!(chat.window(2)[1].wrap(320), vec!["line2".to_string()]);
+  }
+
+  #[test]
+  fn r564_the_newest_lines_do_not_follow_the_scroll() {
+    let mut chat = Chat::new();
+    for i in 0..10 {
+      chat.push_line(format!("line{i}"), false);
+    }
+    chat.open("");
+    chat.scroll_by(SCROLL_STEP);
+    // The offset outlives the open chat, and a line arrives after it.
+    chat.close();
+    chat.push_line("new".to_string(), true);
+    let scrolled = chat.window(7);
+    assert_eq!(scrolled.len(), 4, "the window ends 7 lines back");
+    assert_eq!(scrolled[3].wrap(320), vec!["line3".to_string()]);
+    let latest = chat.newest(7);
+    assert_eq!(latest.len(), 7);
+    assert_eq!(latest[0].wrap(320), vec!["line4".to_string()]);
+    assert_eq!(latest[6].wrap(320), vec!["new".to_string()]);
+    assert_eq!(chat.newest(200).len(), 11, "no more than there are");
   }
 
   #[test]

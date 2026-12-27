@@ -13,8 +13,9 @@
 //! (R546), and its Flame, which is the `burning` flag (R553). Power and
 //! Punch are not saved, so a reloaded arrow has neither (APPROX).
 //! Piercing does not change the arrow (R335 gap).
-//! Tipped arrows (potions) and the Breeze deflection are absent too,
-//! since neither is in v1 (R98).
+//! A tipped arrow carries its item as `tip`, and the store gives the
+//! potion's effects to the living thing it hurts (potion spec, Forms;
+//! R548). The Breeze deflection is absent, since it is not in v1 (R98).
 //! Spec 6.6.2 says arrows vanish 1200 ticks after spawning, while 8.10.6
 //! says 1200 ticks after landing; we follow 8.10.6 (R99).
 
@@ -28,7 +29,7 @@ use haiku_items::ItemStack;
 use haiku_player::{Body, BodyParams, GameMode, Player};
 use haiku_world::World;
 
-use crate::item_entity::kind_at;
+use crate::item_entity::{is_tangible, kind_at};
 use crate::projectile::{fly, Ballistics, FlightStep};
 
 // --------------------------------------------------------------------------
@@ -46,6 +47,11 @@ const WATER_DRAG: f64 = 0.6;
 
 /// Ticks a stuck arrow stays after it lands (L3838).
 pub const STUCK_LIFE: u32 = 1_200;
+
+/// Ticks a stuck tipped arrow keeps its potion (L3838; R548). APPROX: the
+/// line says only "lifetime 600 ticks of exposed potion decay", which is
+/// read as the time the potion lasts on an arrow that lies stuck.
+const TIP_LIFE: u32 = 600;
 
 /// The flight rules of an arrow (L3838, L2211; R366). An arrow is
 /// pickup-style, so a target it hits stays powered for 20 ticks (L2211).
@@ -77,7 +83,9 @@ const ARROW_EYE: f64 = 0.25;
 ///
 /// `pickup` is true when a player may collect the arrow after it lands.
 /// `burning` is set by a flaming shot or by passing through fire.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// It is no longer `Copy` since R548, as a tipped arrow carries its item.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Arrow {
   /// The entity that shot the arrow, if it still counts.
   pub owner: Option<EntityId>,
@@ -103,6 +111,12 @@ pub struct Arrow {
   /// points (Spec 6.3), or None for the speed rule. Runtime only: the
   /// save does not hold it, so a reloaded arrow takes the speed rule.
   pub rolled_damage: Option<u8>,
+  /// The Tipped Arrow this arrow was shot as, a stack of one that holds
+  /// its potion, or None for a plain arrow (potion spec, Forms; R548).
+  /// It is what the arrow gives to what it hurts and what a player picks
+  /// up again. It is gone once the arrow has been stuck for `TIP_LIFE`
+  /// ticks. Saved from R548, in a record of its own tag.
+  pub tip: Option<ItemStack>,
 }
 
 // --------------------------------------------------------------------------
@@ -129,7 +143,34 @@ impl Arrow {
       power: 0,
       punch: 0,
       rolled_damage: None,
+      tip: None,
     }
+  }
+
+  /// The arrow as the Tipped Arrow `stack`, of which it carries one
+  /// (potion spec, Forms; R548). What it hurts takes the effects of the
+  /// stack's potion at one eighth of their time (`Dose::arrow`).
+  ///
+  /// # Panics
+  ///
+  /// When `stack` holds no potion type, which no tipped arrow lacks.
+  pub fn with_tip(mut self, stack: ItemStack) -> Arrow {
+    self.set_tip(stack);
+    self
+  }
+
+  /// Makes this arrow the Tipped Arrow `stack`, as `with_tip` does, in
+  /// place (R548).
+  ///
+  /// # Panics
+  ///
+  /// When `stack` holds no potion type, which no tipped arrow lacks.
+  pub fn set_tip(&mut self, stack: ItemStack) {
+    assert!(
+      stack.potion.is_some(),
+      "a tipped arrow carries a stack with a potion type (R548)"
+    );
+    self.tip = Some(ItemStack { count: 1, ..stack });
   }
 
   /// The arrow with the Punch level `level` (L4742, L4855; R546). Each
@@ -213,7 +254,8 @@ impl Arrow {
   /// the arrow must then be removed by the store after the hit. A block
   /// hit sticks the arrow at the hit point and returns `Blocked`, and the
   /// store then reports the block to the world. A stuck arrow only counts
-  /// its time and returns `Flying`. Otherwise the arrow moves, drags
+  /// its time, loses its potion after `TIP_LIFE` ticks (R548), and
+  /// returns `Flying`. Otherwise the arrow moves, drags
   /// (L3838, L4757), and falls (L3838).
   pub(crate) fn tick(
     &mut self,
@@ -223,6 +265,10 @@ impl Arrow {
   ) -> FlightStep {
     if self.stuck.is_some() {
       self.stuck_ticks += 1;
+      if self.stuck_ticks >= TIP_LIFE {
+        // The potion has decayed, and a plain arrow is left (L3838).
+        self.tip = None;
+      }
       // A stuck arrow rests where it hit. Without this the place it was
       // drawn at kept sliding from its last place in the air to the hit
       // point on every tick, so stuck arrows seemed to float (R510).
@@ -245,16 +291,19 @@ impl Arrow {
   /// Gives the arrow to a player who touches it, and returns true when
   /// the arrow is then removed.
   ///
-  /// Only a stuck arrow with `pickup` set can be taken. A creative
+  /// Only a stuck arrow with `pickup` set can be taken, and not by a
+  /// spectator (L4177; R572). A creative
   /// player takes it without gaining an arrow. Otherwise the arrow item
-  /// goes to the inventory, and the arrow stays when none fits.
+  /// goes to the inventory, and the arrow stays when none fits. A tipped
+  /// arrow comes back as the Tipped Arrow it was shot as, as long as its
+  /// potion has not decayed (R548).
   pub(crate) fn try_pickup(
     &self,
     body: &Body,
     player: &mut Player,
     c: &Content,
   ) -> bool {
-    if !self.pickup || self.stuck.is_none() || player.dead {
+    if !self.pickup || self.stuck.is_none() || !is_tangible(player) {
       return false;
     }
     if !body.aabb().intersects(&player.body.aabb()) {
@@ -263,7 +312,10 @@ impl Arrow {
     if matches!(player.game_mode, GameMode::Creative) {
       return true;
     }
-    let stack = ItemStack::of(ItemKind::Arrow, 1, c);
+    let stack = match &self.tip {
+      Some(tip) => tip.clone(),
+      None => ItemStack::of(ItemKind::Arrow, 1, c),
+    };
     player.inventory.insert(stack, c).is_none()
   }
 }
@@ -274,10 +326,16 @@ impl Arrow {
 
 #[cfg(test)]
 mod tests {
-  use haiku_core::{Rng, Vec3};
-  use haiku_player::Body;
+  use haiku_content::{
+    Content, CustomPotion, ItemKind, PotionBase, PotionEffect, PotionTier,
+    PotionType, StatusEffect,
+  };
+  use haiku_core::{BlockPos, EntityId, Rng, Vec3};
+  use haiku_items::ItemStack;
+  use haiku_player::{Body, GameMode, Player};
+  use haiku_world::World;
 
-  use super::{Arrow, ARROW_RULES};
+  use super::{Arrow, ARROW_RULES, TIP_LIFE};
 
   #[test]
   fn r366_an_arrow_flies_on_the_spec_rules() {
@@ -344,6 +402,23 @@ mod tests {
   }
 
   #[test]
+  fn r572_a_spectator_takes_no_stuck_arrow() {
+    // L4177: a spectator "cannot interact with blocks or items".
+    let c = haiku_content::Content::get();
+    let feet = Vec3::new(0.5, 64.0, 0.5);
+    let mut arrow = Arrow::new(None, true, false, true, false);
+    arrow.stuck = Some(haiku_core::BlockPos::new(0, 63, 0));
+    let body = Body::new(feet, Arrow::body_params());
+    let taken_in = |mode: haiku_player::GameMode| {
+      let mut player = haiku_player::Player::new(feet, mode, c);
+      arrow.try_pickup(&body, &mut player, c)
+    };
+    assert!(!taken_in(haiku_player::GameMode::Spectator));
+    assert!(taken_in(haiku_player::GameMode::Survival));
+    assert!(taken_in(haiku_player::GameMode::Creative));
+  }
+
+  #[test]
   fn stuck_arrow_expires_after_its_life() {
     let mut arrow = Arrow::new(None, false, false, false, false);
     arrow.stuck = Some(haiku_core::BlockPos::new(0, 0, 0));
@@ -351,5 +426,89 @@ mod tests {
     assert!(arrow.expired());
     arrow.stuck_ticks = 1_200;
     assert!(!arrow.expired());
+  }
+
+  /// `count` Tipped Arrows of Poison.
+  fn poison_arrows(count: u8) -> ItemStack {
+    let c = Content::get();
+    let poison = PotionType::new(PotionBase::Poison, PotionTier::Normal);
+    ItemStack::of(ItemKind::TippedArrow, count, c).with_potion(poison, c)
+  }
+
+  /// An arrow of the player's that sticks in the floor at the origin
+  /// column, with its body, and a survival player who stands on it.
+  fn stuck_under_a_player(arrow: Arrow) -> (Arrow, Body, Player) {
+    let feet = Vec3::new(0.5, 64.0, 0.5);
+    let mut arrow = arrow;
+    arrow.stuck = Some(BlockPos::new(0, 63, 0));
+    let body = Body::new(feet, Arrow::body_params());
+    let player = Player::new(feet, GameMode::Survival, Content::get());
+    (arrow, body, player)
+  }
+
+  #[test]
+  fn r548_a_tipped_arrow_carries_one_arrow_of_its_stack() {
+    let plain = Arrow::new(None, false, false, true, false);
+    assert_eq!(plain.tip, None);
+    let tipped = plain.with_tip(poison_arrows(5));
+    assert_eq!(tipped.tip, Some(poison_arrows(1)));
+  }
+
+  #[test]
+  fn r548_a_stuck_tipped_arrow_is_picked_up_as_the_same_tipped_arrow() {
+    let c = Content::get();
+    // A named arrow with an extra effect: all of it comes back.
+    let extra = CustomPotion {
+      color: None,
+      effects: vec![PotionEffect {
+        effect: StatusEffect::Slowness,
+        amplifier: 0,
+        ticks: 200,
+      }],
+    };
+    let mut item = poison_arrows(1).with_custom_potion(extra, c);
+    item.name = Some("Sting".to_string());
+    let owner = Some(EntityId::PLAYER);
+    let shot =
+      Arrow::new(owner, true, false, true, false).with_tip(item.clone());
+    let (arrow, body, mut player) = stuck_under_a_player(shot);
+    assert!(arrow.try_pickup(&body, &mut player, c), "it is taken");
+    assert_eq!(player.inventory.slot(0), Some(&item));
+    let plain = c.items.id(ItemKind::Arrow);
+    assert_eq!(player.inventory.count(plain), 0, "no plain arrow");
+  }
+
+  #[test]
+  fn r548_a_stuck_tipped_arrow_loses_its_potion_after_600_ticks() {
+    let c = Content::get();
+    let world = World::new(0, Rng::new(0), c);
+    assert_eq!(TIP_LIFE, 600, "L3838");
+    let owner = Some(EntityId::PLAYER);
+    let shot =
+      Arrow::new(owner, true, false, true, false).with_tip(poison_arrows(1));
+    let (mut arrow, mut body, mut player) = stuck_under_a_player(shot);
+    for _ in 0..599 {
+      arrow.tick(&mut body, &world, &[]);
+    }
+    assert_eq!(arrow.tip, Some(poison_arrows(1)), "kept for 599 ticks");
+    arrow.tick(&mut body, &world, &[]);
+    assert_eq!(arrow.tip, None, "the potion has decayed");
+    // A plain arrow is left, which the player picks up as one.
+    assert!(arrow.try_pickup(&body, &mut player, c));
+    assert_eq!(player.inventory.count(c.items.id(ItemKind::Arrow)), 1);
+  }
+
+  #[test]
+  fn r548_a_plain_arrow_is_still_picked_up_as_an_arrow() {
+    let c = Content::get();
+    let owner = Some(EntityId::PLAYER);
+    let shot = Arrow::new(owner, true, false, true, false);
+    let (arrow, body, mut player) = stuck_under_a_player(shot);
+    assert!(arrow.try_pickup(&body, &mut player, c));
+    assert_eq!(player.inventory.count(c.items.id(ItemKind::Arrow)), 1);
+    // A flying tipped arrow is not taken.
+    let flying =
+      Arrow::new(owner, true, false, true, false).with_tip(poison_arrows(1));
+    assert!(!flying.try_pickup(&body, &mut player, c));
   }
 }

@@ -108,10 +108,10 @@ pub(crate) const ITEM_TAGS: &[ItemTagRow] = &[
     tag: ItemTag::Coals,
     members: &[ItemKind::Coal, ItemKind::Charcoal],
   },
-  // [L2604] Arrow only; Tipped and Spectral are not v1.
+  // [L2604] Arrow and Tipped Arrow (R548); Spectral is not in the catalog.
   ItemTagRow {
     tag: ItemTag::Arrows,
-    members: &[ItemKind::Arrow],
+    members: &[ItemKind::Arrow, ItemKind::TippedArrow],
   },
   // [L2406] Cobblestone and Cobbled Deepslate (no v1 Blackstone).
   ItemTagRow {

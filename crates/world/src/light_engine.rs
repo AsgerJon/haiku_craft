@@ -59,6 +59,11 @@ const Y_STRIDE: usize = Z_STRIDE * Z_STRIDE;
 /// one call makes a section stale once, however many of its cells
 /// changed, and the renderer rebuilds its mesh once. Nothing stays
 /// recorded between calls.
+///
+/// The light layers are part of a saved chunk, so each light write marks
+/// its chunk dirty (R572). A block change marks its own chunk only, and
+/// its light may reach the chunks beside it. The queue itself is not saved
+/// (`World::process_light`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LightEngine {
   /// The cells whose light fell, per layer, each with the level it had.
@@ -398,12 +403,13 @@ impl LightEngine {
     let chunk = chunks.get_mut(&p.chunk()).expect("light write in a chunk");
     let (si, i) = locate(chunk, p).expect("light write in height");
     layer_mut(chunk, si, layer).set(i, v);
+    chunk.dirty = true;
     self.touch_around(p);
   }
 
-  /// Records the section of `p` and each section `p` borders: the
-  /// sections whose revision `bump_around` raises for a block write at
-  /// `p` (architecture 4.3). A recorded section that turns out not to
+  /// Records the section of `p` and each section whose border holds `p`:
+  /// the sections whose revision `bump_around` raises for a block write
+  /// at `p` (architecture 4.3). A recorded section that turns out not to
   /// be loaded is dropped when the revisions are raised.
   fn touch_around(&mut self, p: BlockPos) {
     let own = p.section();
@@ -411,11 +417,9 @@ impl LightEngine {
       self.touched.insert(own);
       self.last_touched = Some(own);
     }
-    for d in Direction::ALL {
-      if at_section_edge(p, d) {
-        self.touched.insert(own.offset(d));
-      }
-    }
+    each_beside(p, |q| {
+      self.touched.insert(q.section());
+    });
   }
 
   /// Records every section of chunk `pos` and of its loaded neighbours:
@@ -612,6 +616,7 @@ fn raise(
     return None;
   }
   layer_mut(chunk, si, layer).set(i, reached);
+  chunk.dirty = true;
   Some(reached)
 }
 
@@ -640,6 +645,7 @@ fn darken(
   if ln < l || column {
     let src = source_in(chunk, c, layer, n);
     layer_mut(chunk, si, layer).set(i, src);
+    chunk.dirty = true;
     Some((ln, Some(src)))
   } else {
     Some((ln, None))
@@ -672,33 +678,44 @@ fn inside_neighbour(
   }
 }
 
-/// Whether `p` lies in the outermost layer of its section on the side
-/// that faces `d`, so that its neighbour in direction `d` belongs to
-/// the next section.
-fn at_section_edge(p: BlockPos, d: Direction) -> bool {
-  let edge = SECTION_SIZE - 1;
-  match d {
-    Direction::West => p.x.rem_euclid(SECTION_SIZE) == 0,
-    Direction::East => p.x.rem_euclid(SECTION_SIZE) == edge,
-    Direction::Down => p.y.rem_euclid(SECTION_SIZE) == 0,
-    Direction::Up => p.y.rem_euclid(SECTION_SIZE) == edge,
-    Direction::North => p.z.rem_euclid(SECTION_SIZE) == 0,
-    Direction::South => p.z.rem_euclid(SECTION_SIZE) == edge,
+/// The steps along one axis from the cell coordinate `v` to the sections
+/// within one cell of it: 0 to its own, and -1 or 1 to the next one when
+/// `v` is in the outermost layer of its section on that side.
+fn edge_steps(v: i32) -> &'static [i32] {
+  match v.rem_euclid(SECTION_SIZE) {
+    0 => &[0, -1],
+    at if at == SECTION_SIZE - 1 => &[0, 1],
+    _ => &[0],
   }
 }
 
-/// Raises the revision of `p`'s section and of each section it
-/// borders (architecture 4.3).
+/// Calls `visit` with one cell of each other section whose mesh reads the
+/// cell `p`: those that share a face, an edge, or a corner with the
+/// section of `p` there, up to 7 (R572).
+///
+/// A mesh is built from its section and a border one cell wide, corners
+/// included. The smooth light and the shade of a face corner read the cell
+/// diagonal to it, and so does the height of a corner of a fluid.
+fn each_beside(p: BlockPos, mut visit: impl FnMut(BlockPos)) {
+  for &dx in edge_steps(p.x) {
+    for &dy in edge_steps(p.y) {
+      for &dz in edge_steps(p.z) {
+        if (dx, dy, dz) != (0, 0, 0) {
+          visit(p.add(dx, dy, dz));
+        }
+      }
+    }
+  }
+}
+
+/// Raises the revision of `p`'s section and of each section whose border
+/// holds `p` (architecture 4.3).
 pub(crate) fn bump_around(
   chunks: &mut HashMap<ChunkPos, Chunk>,
   p: BlockPos,
 ) {
   bump_section(chunks, p);
-  for d in Direction::ALL {
-    if at_section_edge(p, d) {
-      bump_section(chunks, p.offset(d));
-    }
-  }
+  each_beside(p, |q| bump_section(chunks, q));
 }
 
 /// Raises the revision of the section holding `p`, if loaded.
@@ -713,6 +730,7 @@ fn bump_section(chunks: &mut HashMap<ChunkPos, Chunk>, p: BlockPos) {
 /// Writes the sky columns and finds the emitters of `chunk`; returns
 /// each emitter with its level, already written.
 fn light_columns(chunk: &mut Chunk, c: &Content) -> Vec<(BlockPos, u8)> {
+  chunk.dirty = true;
   let heights = chunk.heights();
   let mut top = heights.min_y;
   for lz in 0..16 {
@@ -1242,15 +1260,18 @@ mod tests {
   }
 
   /// The sections `bump_around` names for a write at `p`, worked out
-  /// apart from it: the section of `p`, and the section of each
-  /// neighbour cell that lies in another section. Some of them may not
-  /// exist.
+  /// apart from it: the sections of the 27 cells around `p`, `p`
+  /// included, each once (R572). Some of them may not exist.
   fn sections_around(p: BlockPos) -> Vec<SectionPos> {
-    let mut out = vec![p.section()];
-    for d in Direction::ALL {
-      let beside = p.offset(d).section();
-      if beside != p.section() {
-        out.push(beside);
+    let mut out = Vec::new();
+    for dx in -1..=1 {
+      for dy in -1..=1 {
+        for dz in -1..=1 {
+          let near = p.add(dx, dy, dz).section();
+          if !out.contains(&near) {
+            out.push(near);
+          }
+        }
       }
     }
     out
@@ -1456,13 +1477,15 @@ mod tests {
     let mut engine = LightEngine::new();
     finish_all(&mut engine, &mut chunks, c, &positions);
     engine.process(&mut chunks, c, usize::MAX);
-    // An inner cell; a corner of four sections; a corner on the lowest
-    // layer, with no section below; a cell on the world's west side,
-    // with no chunk beyond.
+    // An inner cell; a corner, where eight sections meet; a corner on
+    // the lowest layer, with no section below; a cell on the world's
+    // west side, with no chunk beyond. The two corners counted 4 and 3
+    // before R572, without the sections that touch them only by an edge
+    // or a corner, whose meshes read them too.
     for (p, want) in [
       (BlockPos::new(5, 5, 5), 1),
-      (BlockPos::new(0, 0, 0), 4),
-      (BlockPos::new(0, -16, 0), 3),
+      (BlockPos::new(0, 0, 0), 8),
+      (BlockPos::new(0, -16, 0), 4),
       (BlockPos::new(-16, 0, 8), 2),
     ] {
       let before = revisions(&chunks);
@@ -1479,6 +1502,39 @@ mod tests {
       }
       assert_eq!(raised, want, "sections raised by a write at {p:?}");
     }
+  }
+
+  #[test]
+  fn r572_a_block_write_raises_every_section_whose_border_holds_it() {
+    let positions = world_chunks();
+    // The north-west corner column of chunk (0, 0), in the middle of the
+    // height of a section: the chunk to the north-west meets it only by
+    // an edge, and its mesh reads it.
+    let p = BlockPos::new(0, 8, 0);
+    let mut chunks = air_chunks(&positions);
+    let before = revisions(&chunks);
+    bump_around(&mut chunks, p);
+    let mut raised: Vec<(i32, i32)> = Vec::new();
+    for (at, after) in revisions(&chunks) {
+      if after != before[&at] {
+        assert_eq!((after - before[&at], at.y), (1, 0), "{at:?}");
+        raised.push((at.x, at.z));
+      }
+    }
+    raised.sort_unstable();
+    assert_eq!(raised, vec![(-1, -1), (-1, 0), (0, -1), (0, 0)]);
+    // Over a whole section the cells name 5832 sections, 1.42 each. The
+    // sections across a face alone would be 5632, 1.38 each.
+    let mut named = 0;
+    for x in 0..SECTION_SIZE {
+      for y in 0..SECTION_SIZE {
+        for z in 0..SECTION_SIZE {
+          named += 1;
+          each_beside(BlockPos::new(x, y, z), |_| named += 1);
+        }
+      }
+    }
+    assert_eq!(named, 5_832);
   }
 
   #[test]

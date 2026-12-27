@@ -137,14 +137,15 @@ pub(crate) fn place_fire(w: &mut World, pos: BlockPos, age: u8) {
 
 /// Lights the cell in front of the hit face when the hit block is
 /// flammable, as a Fire Charge does (L2011; R367). The cell must be air
-/// and must let fire stand (`can_survive`). The fire then follows the
-/// ordinary spread. Returns `false` when no fire is placed.
+/// inside the height range (L70, R572) and must let fire stand
+/// (`can_survive`). The fire then follows the ordinary spread. Returns
+/// `false` when no fire is placed.
 pub(crate) fn ignite_front(w: &mut World, hit: BlockHit) -> bool {
   if !flammable(w, hit.pos) {
     return false;
   }
   let front = hit.pos.offset(hit.face);
-  if w.block(front) != Some(BlockStateId::AIR) {
+  if !w.is_free_air(front) {
     return false;
   }
   let fire = w.content().blocks.default_state(BlockKind::Fire);
@@ -186,10 +187,13 @@ pub(crate) fn fire_tick(w: &mut World, pos: BlockPos, players: &[Vec3]) {
     w.put(pos, aged);
   }
   if !infinite {
-    if !any_flammable_around(w, pos) {
-      if !solid_face(w, below, Direction::Up) || age > BARE_AGE_LIMIT {
-        w.put(pos, BlockStateId::AIR);
-      }
+    // A fire that survives here goes on to steps 7 and 8 (L2019, L2027):
+    // step 8 may light a cell beside fuel that this fire does not touch
+    // (R572).
+    if !any_flammable_around(w, pos)
+      && (!solid_face(w, below, Direction::Up) || age > BARE_AGE_LIMIT)
+    {
+      w.put(pos, BlockStateId::AIR);
       return;
     }
     let below_burns = flammable(w, below);
@@ -516,5 +520,40 @@ mod tests {
       w.kind_at(front),
       Some(BlockKind::Rock(haiku_content::RockKind::Stone))
     );
+  }
+
+  #[test]
+  fn r572_a_fire_charge_lights_nothing_outside_the_layers() {
+    let mut w = flat_world();
+    let h = w.dimension.heights;
+    let sides = [(h.max_y(), Direction::Up), (h.min_y, Direction::Down)];
+    for (y, face) in sides {
+      let planks = BlockPos::new(0, y, 0);
+      put_kind(&mut w, planks, BlockKind::Planks(WoodType::Oak));
+      let hit = BlockHit {
+        pos: planks,
+        face,
+        point: planks.center(),
+      };
+      assert!(!ignite_front(&mut w, hit), "{face:?} of layer {y}");
+    }
+  }
+
+  #[test]
+  fn r572_a_bare_fire_lights_a_cell_beside_planks_it_does_not_touch() {
+    let mut w = flat_world();
+    let (fire, between) = (at(0, 0), at(1, 0));
+    put_kind(&mut w, at(2, 0), BlockKind::Planks(WoodType::Oak));
+    assert!(!any_flammable_around(&w, fire), "no fuel beside the fire");
+    let young = w.state_of(BlockKind::Fire);
+    // The value of the cell is 1, so 2 rolls of 100 light it (L2030).
+    let mut tries = 0;
+    while w.kind_at(between) != Some(BlockKind::Fire) {
+      tries += 1;
+      assert!(tries <= 5_000, "the fire never jumped");
+      w.set_block(fire, young, SetBlockFlags::NEIGHBORS)
+        .expect("loaded");
+      fire_tick(&mut w, fire, &[fire.center()]);
+    }
   }
 }

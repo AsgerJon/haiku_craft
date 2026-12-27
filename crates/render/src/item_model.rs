@@ -227,6 +227,26 @@ impl ItemModel {
     }
   }
 
+  /// The same model with its front and its back a step further out, so
+  /// that it lies over another one: the stitches of a piece of leather
+  /// over the leather, and a trim over the stitches (R565, R566). Side
+  /// faces are drawn out with them.
+  pub(crate) fn raised(&self) -> ItemModel {
+    let step = |p: Vec3| {
+      Vec3::new(p.x, p.y, p.z + LAYER_LIFT.copysign(p.z))
+    };
+    ItemModel {
+      triangles: self
+        .triangles
+        .iter()
+        .map(|tri| TexturedTriangle {
+          corners: tri.corners.map(step),
+          ..*tri
+        })
+        .collect(),
+    }
+  }
+
   /// The triangles of the model, in model blocks, with no light yet.
   pub(crate) fn triangles(&self) -> &[TexturedTriangle] {
     &self.triangles

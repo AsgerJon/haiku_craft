@@ -128,6 +128,7 @@ fn paint_prim(
       }
       None => panic!("a player preview needs an open world"),
     },
+    UiPrim::Window { rect, kind } => gui.window(tuple(*rect), *kind),
   }
 }
 

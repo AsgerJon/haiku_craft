@@ -86,16 +86,23 @@ fn is_powered(w: &World, pos: BlockPos, facing: Direction) -> bool {
 /// Whether the block in state `s` is popped by a push: it breaks and drops
 /// its items instead of moving (L2266, L1471). These are the washed-away
 /// blocks of L1862, which the spec calls flimsy, and fire, fluids, and
-/// redstone dust (APPROX, R309).
+/// redstone dust (APPROX, R309). A block of two parts pops too, since one
+/// half cannot move alone (R572): the documents name the doors (L1475,
+/// L2266), and a bed is taken as one of the "most non-full blocks" of
+/// L1475 (APPROX).
 fn pops(w: &World, s: BlockStateId) -> bool {
   let kind = w.kind_of(s);
+  let blocks = &w.content().blocks;
+  let two_part = blocks.value(s, PropertyKey::DoubleBlockHalf).is_some()
+    || blocks.value(s, PropertyKey::BedPart).is_some();
   matches!(
     kind,
     BlockKind::Fire
       | BlockKind::Water
       | BlockKind::Lava
       | BlockKind::RedstoneWire
-  ) || w.content().blocks.info(s).flags.contains(StateFlags::WASHABLE)
+  ) || two_part
+    || blocks.info(s).flags.contains(StateFlags::WASHABLE)
 }
 
 /// What the cell `pos` is to a push or pull by the piston at `base` (Spec
@@ -168,8 +175,9 @@ fn along(pos: BlockPos, d: Direction) -> i32 {
 /// The cells that a push or pull along `mv` moves and pops, for the line
 /// that starts at `start` (Spec 5.9.1, 5.9.2; R309). Each moved block must
 /// have an empty, popped, or moved cell beyond it. Returns `None` when the
-/// piston cannot move: an immovable block is in the way, or more than
-/// `PUSH_LIMIT` blocks would move.
+/// piston cannot move: an immovable block is in the way, more than
+/// `PUSH_LIMIT` blocks would move, or the head or a block would leave the
+/// layers of the world, where no block can exist (L70, R572).
 fn gather(
   w: &World,
   base: BlockPos,
@@ -179,6 +187,12 @@ fn gather(
 ) -> Option<(Vec<BlockPos>, Vec<BlockPos>)> {
   let mut moved = Vec::new();
   let mut popped = Vec::new();
+  // A cell above the top or below the bottom layer reads as air, so it is
+  // tested here. `classify` does not test it: a sticky block beside such a
+  // cell can still move sideways.
+  if !w.is_loaded(start) {
+    return None;
+  }
   match classify(w, start, base, pulling) {
     Cell::Empty | Cell::Own => return Some((moved, popped)),
     Cell::Pop => {
@@ -195,6 +209,9 @@ fn gather(
     let c = moved[next];
     next += 1;
     let beyond = c.offset(mv);
+    if !w.is_loaded(beyond) {
+      return None;
+    }
     match classify(w, beyond, base, pulling) {
       Cell::Empty => {}
       Cell::Pop => add(&mut popped, beyond),
@@ -380,8 +397,11 @@ pub(crate) fn queue_near(w: &mut World, pos: BlockPos) {
 mod tests {
   use super::*;
   use crate::world::tests::{all_chunks, flat_world, put_kind};
-  use crate::SetBlockFlags;
-  use haiku_content::{MineralKind, RockKind};
+  use crate::{SetBlockFlags, WorldEvent};
+  use haiku_content::{
+    BedPart, DoubleBlockHalf, DyeColor, ItemDrop, ItemKind, MineralKind,
+    RockKind, WoodType,
+  };
 
   /// The Redstone Block, a strong source of 15 on every side.
   fn source() -> BlockKind {
@@ -656,5 +676,122 @@ mod tests {
     run_ticks(&mut w, MOVE_TICKS);
     assert_eq!(extended(&w, 0, 65, 0), 1, "the power returns, so it pushes");
     run_ticks(&mut w, 12);
+  }
+
+  /// The items dropped in `w` since its events were last drained (R572).
+  fn dropped(w: &mut World) -> Vec<ItemDrop> {
+    let mut out = Vec::new();
+    for e in w.drain_events() {
+      if let WorldEvent::DropItems { drops, .. } = e {
+        out.extend(drops);
+      }
+    }
+    out
+  }
+
+  /// Writes the two halves of a block, then settles both (R572).
+  fn put_halves(w: &mut World, halves: [(BlockPos, BlockStateId); 2]) {
+    for (p, s) in halves {
+      w.put_quiet(p, s);
+    }
+    w.notify(&halves.map(|(p, _)| p));
+    w.process_light(usize::MAX);
+  }
+
+  /// Pushes the cell `target` with a new piston on its side `from`, and
+  /// returns what the push drops (R572).
+  fn push_from(
+    w: &mut World,
+    target: BlockPos,
+    from: Direction,
+  ) -> Vec<ItemDrop> {
+    let base = target.offset(from);
+    piston_at(w, base, from.opposite(), false);
+    w.drain_events();
+    put_kind(w, base.offset(from), source());
+    run_ticks(w, MOVE_TICKS);
+    dropped(w)
+  }
+
+  #[test]
+  fn r572_a_piston_does_not_extend_out_of_the_world() {
+    let mut w = flat_world();
+    let h = w.dimension.heights;
+    let ends = [(h.max_y(), Direction::Up), (h.min_y, Direction::Down)];
+    for (y, d) in ends {
+      piston_at(&mut w, BlockPos::new(0, y, 0), d, false);
+      put_kind(&mut w, BlockPos::new(1, y, 0), source());
+      run_ticks(&mut w, MOVE_TICKS);
+      assert_eq!(kind(&w, 0, y, 0), Some(BlockKind::Piston));
+      assert_eq!(extended(&w, 0, y, 0), 0, "layer {y}: no room");
+    }
+  }
+
+  #[test]
+  fn r572_a_piston_does_not_push_a_block_out_of_the_world() {
+    let mut w = flat_world();
+    let top = w.dimension.heights.max_y();
+    put_kind(&mut w, BlockPos::new(0, top, 0), stone());
+    let base = BlockPos::new(0, top - 1, 0);
+    piston_at(&mut w, base, Direction::Up, false);
+    put_kind(&mut w, base.offset(Direction::East), source());
+    run_ticks(&mut w, MOVE_TICKS);
+    assert_eq!(kind(&w, 0, top, 0), Some(stone()), "it stays");
+    assert_eq!(extended(&w, 0, top - 1, 0), 0, "no extension");
+  }
+
+  #[test]
+  fn r572_a_slime_block_on_the_top_layer_moves_sideways() {
+    let mut w = flat_world();
+    let top = w.dimension.heights.max_y();
+    put_kind(&mut w, BlockPos::new(0, top, -1), BlockKind::SlimeBlock);
+    let base = BlockPos::new(0, top, 0);
+    piston_at(&mut w, base, Direction::North, false);
+    put_kind(&mut w, BlockPos::new(0, top, 1), source());
+    run_ticks(&mut w, MOVE_TICKS);
+    let slime = Some(BlockKind::SlimeBlock);
+    assert_eq!(kind(&w, 0, top, -2), slime, "the slime moved");
+    assert_eq!(extended(&w, 0, top, 0), 1, "the piston extended");
+  }
+
+  #[test]
+  fn r572_a_push_on_either_half_of_a_door_drops_one_door() {
+    let door = BlockKind::WoodDoor(WoodType::Oak);
+    let low = BlockPos::new(0, 64, -1);
+    let high = low.offset(Direction::Up);
+    for (hit, other) in [(low, high), (high, low)] {
+      let mut w = flat_world();
+      let lower = w.state_of(door);
+      let upper = w.with(
+        lower,
+        PropertyKey::DoubleBlockHalf,
+        DoubleBlockHalf::Upper.index(),
+      );
+      put_halves(&mut w, [(low, lower), (high, upper)]);
+      let item = w.content().items.id(ItemKind::Block(door));
+      let drops = push_from(&mut w, hit, Direction::South);
+      assert_eq!(drops, vec![ItemDrop { item, count: 1 }], "{hit:?}");
+      assert_eq!(w.kind_at(hit), Some(BlockKind::PistonHead), "{hit:?}");
+      assert_eq!(w.kind_at(other), Some(BlockKind::Air), "{hit:?}");
+    }
+  }
+
+  #[test]
+  fn r572_a_push_on_either_half_of_a_bed_drops_one_bed() {
+    let bed = BlockKind::Bed(DyeColor::Red);
+    // The default bed points north, so its head lies at the lower z.
+    let near = BlockPos::new(0, 64, 0);
+    let far = near.offset(Direction::North);
+    for (hit, other) in [(near, far), (far, near)] {
+      let mut w = flat_world();
+      let foot = w.state_of(bed);
+      let head = w.with(foot, PropertyKey::BedPart, BedPart::Head.index());
+      put_halves(&mut w, [(near, foot), (far, head)]);
+      let item = w.content().items.id(ItemKind::Block(bed));
+      let drops = push_from(&mut w, hit, Direction::West);
+      assert_eq!(drops, vec![ItemDrop { item, count: 1 }], "{hit:?}");
+      assert_eq!(w.kind_at(hit), Some(BlockKind::PistonHead), "{hit:?}");
+      assert_eq!(w.kind_at(other), Some(BlockKind::Air), "{hit:?}");
+    }
   }
 }

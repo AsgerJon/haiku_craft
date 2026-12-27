@@ -164,6 +164,11 @@ const CHAT_RISE: i32 = 30;
 /// (own layout, R21).
 const NAME_RISE: i32 = 40;
 
+/// The least gap from the topmost row over the hotbar up to the top of the
+/// selected item name, 13 (own layout, R572): what `NAME_RISE` leaves over
+/// one row above the hearts.
+const NAME_GAP: i32 = 13;
+
 /// The margin of the debug overlay from the screen edges, 2 (own
 /// layout, R21).
 const DEBUG_MARGIN: i32 = 2;
@@ -343,13 +348,15 @@ pub(crate) fn draw(
   if mode != GameMode::Spectator {
     hotbar(gui, hb_x, hb_y, player, main_hand);
   }
+  let mut name_y = hb_y - NAME_RISE;
   if survival_like {
     experience(gui, hb_x, hb_y, player);
-    vitals(gui, hb_x, hb_y, scene, content);
+    let top = vitals(gui, hb_x, hb_y, scene, content);
+    name_y = name_y.min(top - NAME_GAP);
   }
   if let Some((name, alpha)) = &hud.held_name {
     if mode != GameMode::Spectator {
-      held_name(gui, cw, hb_y, name, *alpha);
+      held_name(gui, cw, name_y, name, *alpha);
     }
   }
   if player.perspective == Perspective::FirstPerson {
@@ -468,21 +475,24 @@ fn experience(
 }
 
 /// The heart, armour, food, and air rows above the hotbar (12.5.3).
+/// Returns the top of the topmost row on the left.
 fn vitals(
   gui: &mut GuiPainter<'_>,
   hb_x: i32,
   hb_y: i32,
   scene: &Scene<'_>,
   content: &'static Content,
-) {
+) -> i32 {
   let player = scene.player;
   let hearts_y = hb_y - BAR_TOP_GAP - XP_BAR_HEIGHT - ROW_GAP - ICON_SIDE;
   let left_x = hb_x;
   let right_x = hb_x + HOTBAR_WIDTH - ROW_WIDTH;
-  hearts(gui, left_x, hearts_y, player, scene.world.game_time);
+  let mut top = hearts(gui, left_x, hearts_y, player, scene.world.game_time);
   let armour = armour_points(player, content);
   if armour > 0 {
-    let armour_y = hearts_y - ROW_PITCH;
+    // Over every row of hearts, the gold one too (L5573, L5574, R572).
+    let armour_y = top - ROW_PITCH;
+    top = armour_y;
     for i in 0..ROW_ICONS {
       let x = left_x + i * ICON_PITCH;
       let points = armour - i * ARMOR_PER_ICON;
@@ -515,6 +525,7 @@ fn vitals(
       sprite(gui, x, air_y, &BUBBLE_MASK, BUBBLE_RGB, BUBBLE_RGB, lit);
     }
   }
+  top
 }
 
 /// The armour points of the worn pieces, summed (each piece's defense).
@@ -532,14 +543,15 @@ fn armour_points(player: &Player, content: &'static Content) -> i32 {
   total
 }
 
-/// The hearts of the health and absorption, stacked upward by row.
+/// The hearts of the health and absorption, stacked upward by row. Returns
+/// the top of the topmost row, that of the absorption hearts included.
 fn hearts(
   gui: &mut GuiPainter<'_>,
   x: i32,
   y: i32,
   player: &Player,
   game_time: u64,
-) {
+) -> i32 {
   let max_points = player.max_health();
   let heart_count = (max_points / HEALTH_PER_HEART).ceil() as i32;
   let rows = ((heart_count + ROW_ICONS - 1) / ROW_ICONS).max(1);
@@ -576,28 +588,21 @@ fn hearts(
       } else {
         (0, CONTAINER_RGB)
       };
-      match icon_picture(gui, HEART_PICTURES, on) {
-        Some(image) => {
-          gui.blit_fit(heart_x, row_y, image, ICON_SIDE, ICON_SIDE);
-        }
-        None => {
-          sprite(
-            gui,
-            heart_x,
-            row_y,
-            &HEART_MASK,
-            colour,
-            CONTAINER_RGB,
-            on,
-          );
-        }
-      }
+      layered_icon(
+        gui,
+        (heart_x, row_y),
+        (HEART_PICTURES, &HEART_MASK),
+        (colour, CONTAINER_RGB),
+        on,
+        poisoned || frozen,
+      );
     }
   }
+  let mut top = y - (rows - 1) * pitch;
   let absorb = player.absorption;
   if absorb > 0.0 {
     let absorb_hearts = (absorb / HEALTH_PER_HEART).ceil() as i32;
-    let top = y - (rows - 1) * pitch - ROW_PITCH;
+    top -= ROW_PITCH;
     for i in 0..absorb_hearts.min(ROW_ICONS) {
       let points = absorb - i as f32 * HEALTH_PER_HEART;
       let on = if points >= HEALTH_PER_HEART {
@@ -610,6 +615,7 @@ fn hearts(
       sprite(gui, heart_x, top, &HEART_MASK, fill, empty, on);
     }
   }
+  top
 }
 
 /// The food icons on the right, shaking when food is low (12.5.3).
@@ -639,20 +645,48 @@ fn food(
     } else {
       (0, EMPTY_ICON_RGB)
     };
-    match icon_picture(gui, FOOD_PICTURES, on) {
-      Some(image) => {
-        gui.blit_fit(icon_x, y + jitter, image, ICON_SIDE, ICON_SIDE);
-      }
-      None => sprite(
-        gui,
-        icon_x,
-        y + jitter,
-        &FOOD_MASK,
-        fill,
-        EMPTY_ICON_RGB,
-        on,
-      ),
+    layered_icon(
+      gui,
+      (icon_x, y + jitter),
+      (FOOD_PICTURES, &FOOD_MASK),
+      (fill, EMPTY_ICON_RGB),
+      on,
+      hunger,
+    );
+  }
+}
+
+/// Draws a heart or a food icon at `at` with `lit` columns of its 9 lit
+/// (12.5.3, R572).
+///
+/// The full and half pictures of a pack hold the lit part alone, so its
+/// empty picture is drawn under them. They show the normal style only, so
+/// a lit icon that is `styled` (poisoned, frozen, or under the Hunger
+/// effect) is the mask of `look` in the first of `colours`. So is any icon
+/// without a pack picture, with its unlit columns in the second.
+fn layered_icon(
+  gui: &mut GuiPainter<'_>,
+  at: (i32, i32),
+  look: ([UiSprite; 3], &[&str; 9]),
+  colours: (u32, u32),
+  lit: usize,
+  styled: bool,
+) {
+  let (x, y) = at;
+  let (pictures, mask) = look;
+  if lit > 0 {
+    if let Some(under) = icon_picture(gui, pictures, 0) {
+      gui.blit_fit(x, y, under, ICON_SIDE, ICON_SIDE);
     }
+  }
+  let picture = if styled && lit > 0 {
+    None
+  } else {
+    icon_picture(gui, pictures, lit)
+  };
+  match picture {
+    Some(image) => gui.blit_fit(x, y, image, ICON_SIDE, ICON_SIDE),
+    None => sprite(gui, x, y, mask, colours.0, colours.1, lit),
   }
 }
 
@@ -699,11 +733,12 @@ fn sprite(
   }
 }
 
-/// The selected item's name above the hotbar, faded by `alpha` (12.5.2).
+/// The selected item's name above the hotbar, with its top at `y`, faded by
+/// `alpha` (12.5.2).
 fn held_name(
   gui: &mut GuiPainter<'_>,
   cw: i32,
-  hb_y: i32,
+  y: i32,
   name: &str,
   alpha: f32,
 ) {
@@ -712,7 +747,7 @@ fn held_name(
   }
   let colour = BLACK.lerp(WHITE, alpha.clamp(0.0, 1.0));
   let x = (cw - text_span(name, 1)) / 2;
-  gui.text(x, hb_y - NAME_RISE, name, colour, true, 1);
+  gui.text(x, y, name, colour, true, 1);
 }
 
 /// The crosshair at the screen centre (12.5.5), the pack's picture when it
@@ -933,8 +968,17 @@ mod tests {
   use crate::entity_model::EntityModel;
   use crate::framebuffer::Framebuffer;
   use crate::overlay::Overlay;
+  use crate::resource_pack_stack::ResourcePackStack;
   use crate::sky_renderer::SkyRenderer;
   use crate::texture_atlas::TextureAtlas;
+  use crate::texture_pack::TexturePack;
+  use crate::texture_pack_image::encode_png;
+  use haiku_content::{ArmorPiece, ItemKind};
+  use haiku_core::{Rng, Vec3};
+  use haiku_items::{BlockEntities, ItemStack};
+  use haiku_mobs::EntityStore;
+  use haiku_world::World;
+  use std::fs;
 
   #[test]
   fn ten_icons_fill_the_row_width() {
@@ -1002,5 +1046,149 @@ mod tests {
     assert_eq!(boxed(&gone), 0, "nothing is left");
     let mixed = chat_cover(&[line(0.0), line(1.0)]);
     assert_eq!(mixed, full, "an old line takes no room");
+  }
+
+  /// The top of the hotbar that `vitals_of` draws over (R572).
+  const HOTBAR_TOP: i32 = 78;
+
+  /// The top of the heart row that `vitals_of` draws (R572).
+  const HEARTS_Y: i32 =
+    HOTBAR_TOP - BAR_TOP_GAP - XP_BAR_HEIGHT - ROW_GAP - ICON_SIDE;
+
+  /// The overlay that the vitals of `player` leave with the pictures of
+  /// `atlas`, as wide as the hotbar, and the top of the topmost row on the
+  /// left (R572).
+  fn vitals_of(player: &Player, atlas: &TextureAtlas) -> (Overlay, i32) {
+    let content = Content::get();
+    let (sky, models) = (SkyRenderer::new(false), EntityModel::new(content));
+    let world = World::new(1, Rng::new(1), content);
+    let entities = EntityStore::new(content);
+    let block_entities = BlockEntities::new();
+    let scene = Scene {
+      world: &world,
+      player,
+      entities: &entities,
+      block_entities: &block_entities,
+      partial_tick: 0.0,
+      target: None,
+      show_hitboxes: false,
+      show_chunk_borders: false,
+      hide_hand: false,
+      seconds: 0.0,
+      portal: 0.0,
+    };
+    let mut overlay = Overlay::new(HOTBAR_WIDTH as u32, 100);
+    let mut sky_frame = Framebuffer::new(0, 0);
+    let mut gui = GuiPainter::new(
+      &mut overlay,
+      &mut sky_frame,
+      1,
+      content,
+      &sky,
+      &models,
+      atlas,
+    );
+    let top = vitals(&mut gui, 0, HOTBAR_TOP, &scene, content);
+    (overlay, top)
+  }
+
+  /// The colour of the texel at (`x`, `y`) of an overlay of `vitals_of`, or
+  /// None when nothing is painted there (R572).
+  fn painted(overlay: &Overlay, x: i32, y: i32) -> Option<u32> {
+    let texel = overlay.texel((y * HOTBAR_WIDTH + x) as usize);
+    (texel >> 24 != 0).then_some(texel & 0xFF_FF_FF)
+  }
+
+  #[test]
+  fn r572_the_armour_row_stands_over_the_absorption_hearts() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    let helmet = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron);
+    *player.inventory.slot_mut(PlayerInventory::ARMOR.start) =
+      Some(ItemStack::of(helmet, 1, content));
+    // The middle of the first icon of a row is solid in every mask.
+    let first = |overlay: &Overlay, row: i32| {
+      painted(overlay, 4, HEARTS_Y - row * ROW_PITCH + 4)
+    };
+    let (overlay, top) = vitals_of(&player, &atlas);
+    assert_eq!(first(&overlay, 0), Some(HEART_RGB));
+    assert_eq!(first(&overlay, 1), Some(ARMOUR_RGB));
+    assert_eq!(top, HEARTS_Y - ROW_PITCH);
+    // The gold hearts of a Golden Apple take the row over the hearts.
+    player.absorption = 4.0;
+    let (overlay, top) = vitals_of(&player, &atlas);
+    assert_eq!(first(&overlay, 0), Some(HEART_RGB));
+    assert_eq!(first(&overlay, 1), Some(HEART_ABSORB_RGB));
+    assert_eq!(first(&overlay, 2), Some(ARMOUR_RGB));
+    assert_eq!(top, HEARTS_Y - 2 * ROW_PITCH);
+  }
+
+  /// The colour of the empty pictures of `icon_atlas` (R572).
+  const EMPTY: u32 = 0x40_40_40;
+
+  /// The colour of the lit parts of the pictures of `icon_atlas` (R572).
+  const LIT: u32 = 0xFF_00_00;
+
+  /// The sheet of a pack with heart and food pictures of 9 by 9 texels. The
+  /// half ones hold the left five columns alone, as the half pictures of
+  /// Faithful hold one half alone (R572).
+  fn icon_atlas(content: &Content) -> TextureAtlas {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_hud_icons_{}", std::process::id()));
+    fs::create_dir_all(dir.join("assets/minecraft/textures"))
+      .expect("make the textures folder");
+    for (sprite, rgb, columns) in [
+      (UiSprite::HeartContainer, EMPTY, 9),
+      (UiSprite::HeartHalf, LIT, 5),
+      (UiSprite::HeartFull, LIT, 9),
+      (UiSprite::FoodEmpty, EMPTY, 9),
+      (UiSprite::FoodHalf, LIT, 5),
+      (UiSprite::FoodFull, LIT, 9),
+    ] {
+      let [_, r, g, b] = u32::to_be_bytes(rgb);
+      let mut data = Vec::new();
+      for texel in 0..81 {
+        let alpha = if texel % 9 < columns { 0xFF } else { 0 };
+        data.extend_from_slice(&[r, g, b, alpha]);
+      }
+      let file = dir.join(sprite.path());
+      fs::create_dir_all(file.parent().expect("a folder"))
+        .expect("make the picture folder");
+      let png = encode_png(9, 9, png::ColorType::Rgba, &data);
+      fs::write(&file, png).expect("write the picture");
+    }
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, content);
+    fs::remove_dir_all(&dir).expect("remove the pack");
+    TextureAtlas::with_pack(content, &loaded.expect("the pack loads"))
+  }
+
+  #[test]
+  fn r572_pack_icons_keep_their_container_and_their_style() {
+    let content = Content::get();
+    let atlas = icon_atlas(content);
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    player.health = 19.0;
+    player.food.level = 19;
+    // The last heart and the last food icon are half lit. A column of the
+    // lit half and one of the other half are read from each.
+    let last = |overlay: &Overlay| {
+      let heart = (ROW_ICONS - 1) * ICON_PITCH;
+      let food = HOTBAR_WIDTH - ROW_WIDTH;
+      [heart + 1, heart + 7, food + 1, food + 7]
+        .map(|x| painted(overlay, x, HEARTS_Y + 4))
+    };
+    let (overlay, _) = vitals_of(&player, &atlas);
+    let halves = [Some(LIT), Some(EMPTY), Some(LIT), Some(EMPTY)];
+    assert_eq!(last(&overlay), halves, "the empty picture lies under");
+    // The styles show, though the pack pictures have the normal one only.
+    for effect in [StatusEffect::Poison, StatusEffect::Hunger] {
+      player.effects.add(EffectInstance::timed(effect, 0, 200));
+    }
+    let (overlay, _) = vitals_of(&player, &atlas);
+    let [heart, _, food, _] = last(&overlay);
+    assert_eq!(heart, Some(HEART_POISON_RGB));
+    assert_eq!(food, Some(FOOD_HUNGER_RGB));
   }
 }

@@ -40,107 +40,124 @@ const WOODEN_SLABS: &[ItemKind] = &[
 
 /// Building, redstone, and food recipes (Spec 7.2.3).
 pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
+  // [L2831] Planks from 1 log or stem. "Stripped variants likewise" closes
+  // the bullet that holds the planks and the wood recipes, so each row takes
+  // the stripped log of its wood too (R572). APPROX: the sentence is read
+  // as covering both recipes.
   // [L2831] Oak Planks: 1 Oak Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Oak,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Oak)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Oak)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Oak)),
     count: 4,
   },
   // [L2831] Spruce Planks: 1 Spruce Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Spruce,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Spruce)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Spruce)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Spruce)),
     count: 4,
   },
   // [L2831] Birch Planks: 1 Birch Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Birch,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Birch)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Birch)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Birch)),
     count: 4,
   },
   // [L2831] Jungle Planks: 1 Jungle Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Jungle,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Jungle)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Jungle)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Jungle)),
     count: 4,
   },
   // [L2831] Acacia Planks: 1 Acacia Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Acacia,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Acacia)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Acacia)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Acacia)),
     count: 4,
   },
   // [L2831] Cherry Planks: 1 Cherry Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Cherry,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Cherry)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Cherry)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Cherry)),
     count: 4,
   },
   // [L2831] Dark Oak Planks: 1 Dark Oak Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::DarkOak,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::DarkOak)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::DarkOak)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::DarkOak)),
     count: 4,
   },
   // [L2831] Pale Oak Planks: 1 Pale Oak Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::PaleOak,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::PaleOak)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::PaleOak)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::PaleOak)),
     count: 4,
   },
   // [L2831] Mangrove Planks: 1 Mangrove Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Mangrove,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Mangrove)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Mangrove)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Mangrove)),
     count: 4,
   },
   // [L2831] Poplar Planks: 1 Poplar Log gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Poplar,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Poplar)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Poplar)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Poplar)),
     count: 4,
   },
   // [L2831] Bamboo Planks: 1 Block of Bamboo gives 2.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Bamboo,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Bamboo)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Bamboo)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Bamboo)),
     count: 2,
   },
   // [L2831] Crimson Planks: 1 Crimson Stem gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Crimson,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Crimson)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Crimson)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Crimson)),
     count: 4,
   },
   // [L2831] Warped Planks: 1 Warped Stem gives 4.
   RecipeRow::Shapeless {
-    ingredients: &[IngredientRow::Item(ItemKind::Block(BlockKind::Log(
-      WoodType::Warped,
-    )))],
+    ingredients: &[IngredientRow::AnyOf(&[
+      ItemKind::Block(BlockKind::Log(WoodType::Warped)),
+      ItemKind::Block(BlockKind::StrippedLog(WoodType::Warped)),
+    ])],
     result: ItemKind::Block(BlockKind::Planks(WoodType::Warped)),
     count: 4,
   },
@@ -5513,15 +5530,13 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::Clay),
     count: 1,
   },
-  // [L2841] Bricks: 4 brick items.
-  // APPROX: no yield in spec, 1 used.
-  RecipeRow::Shapeless {
-    ingredients: &[
-      IngredientRow::Item(ItemKind::Brick),
-      IngredientRow::Item(ItemKind::Brick),
-      IngredientRow::Item(ItemKind::Brick),
-      IngredientRow::Item(ItemKind::Brick),
-    ],
+  // [L2841] Bricks: 4 brick items. The diamond of four bricks is the
+  // Decorated Pot (L2853), so Bricks take the square that L2841 gives the
+  // other blocks made from four (R572). APPROX: the square, and a yield
+  // of 1.
+  RecipeRow::Shaped {
+    pattern: &["BB", "BB"],
+    key: &[('B', IngredientRow::Item(ItemKind::Brick))],
     result: ItemKind::Block(BlockKind::Rock(RockKind::Bricks)),
     count: 1,
   },
@@ -7526,8 +7541,8 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Block(BlockKind::CopperTorch),
     count: 4,
   },
-  // [L2847] Soul Torch: coal or charcoal over stick over soul sand,
-  // yields 4. Soul Soil has no variant (R75).
+  // [L2847] Soul Torch: coal or charcoal over stick over soul sand or
+  // soul soil (R572), yields 4.
   RecipeRow::Shaped {
     pattern: &["C", "S", "X"],
     key: &[
@@ -7535,7 +7550,10 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
       ('S', IngredientRow::Item(ItemKind::Stick)),
       (
         'X',
-        IngredientRow::Item(ItemKind::Block(BlockKind::SoulSand)),
+        IngredientRow::AnyOf(&[
+          ItemKind::Block(BlockKind::SoulSand),
+          ItemKind::Block(BlockKind::SoulSoil),
+        ]),
       ),
     ],
     result: ItemKind::Block(BlockKind::SoulTorch),
@@ -7628,26 +7646,32 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Food(FoodKind::Cookie),
     count: 8,
   },
-  // [L2842] Mossy Cobblestone: Cobblestone plus Vine. Moss Block has
-  // no variant (R80). APPROX: no yield in spec, 1 used.
+  // [L2842] Mossy Cobblestone: Cobblestone plus Vine or Moss Block
+  // (R572). APPROX: no yield in spec, 1 used.
   RecipeRow::Shapeless {
     ingredients: &[
       IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
         RockKind::Cobblestone,
       ))),
-      IngredientRow::Item(ItemKind::Block(BlockKind::Vine)),
+      IngredientRow::AnyOf(&[
+        ItemKind::Block(BlockKind::Vine),
+        ItemKind::Block(BlockKind::MossBlock),
+      ]),
     ],
     result: ItemKind::Block(BlockKind::Rock(RockKind::MossyCobblestone)),
     count: 1,
   },
-  // [L2842] Mossy Stone Bricks: Stone Bricks plus Vine. Moss Block
-  // has no variant (R80). APPROX: no yield in spec, 1 used.
+  // [L2842] Mossy Stone Bricks: Stone Bricks plus Vine or Moss Block
+  // (R572). APPROX: no yield in spec, 1 used.
   RecipeRow::Shapeless {
     ingredients: &[
       IngredientRow::Item(ItemKind::Block(BlockKind::Rock(
         RockKind::StoneBricks,
       ))),
-      IngredientRow::Item(ItemKind::Block(BlockKind::Vine)),
+      IngredientRow::AnyOf(&[
+        ItemKind::Block(BlockKind::Vine),
+        ItemKind::Block(BlockKind::MossBlock),
+      ]),
     ],
     result: ItemKind::Block(BlockKind::Rock(RockKind::MossyStoneBricks)),
     count: 1,

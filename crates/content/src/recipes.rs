@@ -23,6 +23,7 @@ pub(crate) mod shapeless_recipe;
 pub(crate) mod stonecutting;
 pub(crate) mod stonecutting_book;
 pub(crate) mod stonecutting_row;
+pub(crate) mod dye_recipe;
 
 // --------------------------------------------------------------------------
 // Constants

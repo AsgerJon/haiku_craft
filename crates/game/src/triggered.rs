@@ -57,7 +57,8 @@ const GRID_CELLS: usize = 9;
 /// Runs the action of the Dispenser or Dropper at `pos` (Spec 5.10, L2275
 /// to L2277; R307): a random non-empty slot gives one item, which is
 /// ejected in front. When every slot is empty the block clicks and nothing
-/// moves; the click is a sound, a gap.
+/// moves; the click is a sound, a gap. A cell that holds no Dispenser or
+/// Dropper any more does nothing (`triggered_cell`).
 ///
 /// # Panics
 ///
@@ -70,7 +71,12 @@ pub(crate) fn dispense(
   entities: &mut EntityStore,
   rng: &mut Rng,
 ) {
-  let (kind, front) = triggered_cell(pos, world);
+  let Some((kind, front)) = triggered_cell(pos, world) else {
+    return;
+  };
+  if kind == BlockKind::Crafter {
+    return;
+  }
   let item = {
     let grid = store_at(pos, kind, blocks);
     let filled: Vec<usize> =
@@ -88,7 +94,8 @@ pub(crate) fn dispense(
 /// Runs the check of the Crafter at `pos` (Spec 5.8.11, L2241; R307): its
 /// 3 by 3 grid is matched to a recipe, one of each ingredient is taken, and
 /// the result leaves from the front. A grid that matches no recipe does
-/// nothing.
+/// nothing, and neither does a cell that holds no Crafter any more
+/// (`triggered_cell`).
 ///
 /// # Panics
 ///
@@ -102,7 +109,12 @@ pub(crate) fn craft(
   rng: &mut Rng,
 ) {
   let content = world.content();
-  let (_, front) = triggered_cell(pos, world);
+  let Some((kind, front)) = triggered_cell(pos, world) else {
+    return;
+  };
+  if kind != BlockKind::Crafter {
+    return;
+  }
   let (result, leftovers) = {
     let store = store_at(pos, BlockKind::Crafter, blocks);
     let mut grid = CraftingGrid::new(GRID_WIDTH);
@@ -125,20 +137,31 @@ pub(crate) fn craft(
 }
 
 /// The kind of the triggered block at `pos`, and the cell in front of it:
-/// the cell its six-way facing points to (L2276).
+/// the cell its six-way facing points to (L2276). `None` when the cell
+/// holds no triggered block any more: the trigger fires in the block ticks,
+/// and the player or a blast can take the block away before the session
+/// routes the event in the same tick (R572).
 ///
 /// # Panics
 ///
-/// When the cell lies outside a loaded chunk, or its state has no facing.
-fn triggered_cell(pos: BlockPos, world: &World) -> (BlockKind, BlockPos) {
+/// When the cell lies outside a loaded chunk, or a triggered block has no
+/// facing.
+fn triggered_cell(
+  pos: BlockPos,
+  world: &World,
+) -> Option<(BlockKind, BlockPos)> {
   let content = world.content();
   let state = world.block(pos).expect("a triggered block is loaded");
+  let kind = content.blocks.kind_of(state);
+  if !kind.is_triggered_block() {
+    return None;
+  }
   let facing = content
     .blocks
     .value(state, PropertyKey::Facing)
     .expect("a triggered block has a six-way facing");
   let front = pos.offset(Direction::from_index(usize::from(facing)));
-  (content.blocks.kind_of(state), front)
+  Some((kind, front))
 }
 
 /// Whether a block of `kind` keeps the container an ejected stack goes

@@ -21,7 +21,9 @@ use crate::texture_atlas::{TILES_PER_ROW, TILE_SIDE};
 ///
 /// Most blocks show one picture on many faces, and at 32 by 32 texels a
 /// sheet with one slot per tile would be too tall for a GPU, so tiles with
-/// equal texels share a slot.
+/// equal texels share a slot. The tiles of a moving strip have a slot of
+/// their own, which no other tile shares, as the slot is painted over
+/// when the strip changes its frame (R564).
 #[derive(Debug, Default)]
 pub(crate) struct SheetBuilder {
   /// The slot of each picture seen so far.
@@ -30,6 +32,9 @@ pub(crate) struct SheetBuilder {
   pictures: Vec<Vec<u32>>,
   /// The slot of each tile, by tile index.
   slots: Vec<usize>,
+  /// The slot of each moving strip that has a tile, by the number the
+  /// caller gives the strip (R564).
+  moving: HashMap<usize, usize>,
 }
 
 // --------------------------------------------------------------------------
@@ -56,9 +61,52 @@ impl SheetBuilder {
     self.slots.push(slot);
   }
 
-  /// The slot that shows `texels`, or None when no tile does.
+  /// Adds the next tile, which shows `texels` until the moving strip
+  /// `strip` changes its frame (R564). All the tiles of one strip share a
+  /// slot, and no other tile takes it, whatever its texels are: a still
+  /// tile that looks like the first frame of the strip keeps its own.
+  ///
+  /// # Panics
+  ///
+  /// When `texels` is not the texels of one tile.
+  pub(crate) fn push_moving(&mut self, strip: usize, texels: Vec<u32>) {
+    assert_eq!(
+      texels.len(),
+      (TILE_SIDE * TILE_SIDE) as usize,
+      "a tile has its own number of texels"
+    );
+    let next = self.pictures.len();
+    let slot = *self.moving.entry(strip).or_insert(next);
+    if slot == next {
+      self.pictures.push(texels);
+    }
+    self.slots.push(slot);
+  }
+
+  /// Adds the next tile, which shows `texels`: a tile of the moving strip
+  /// `strip` (`push_moving`), or a still one without a strip (`push`)
+  /// (R564).
+  ///
+  /// # Panics
+  ///
+  /// When `texels` is not the texels of one tile.
+  pub(crate) fn push_on(&mut self, strip: Option<usize>, texels: Vec<u32>) {
+    match strip {
+      Some(strip) => self.push_moving(strip, texels),
+      None => self.push(texels),
+    }
+  }
+
+  /// The slot that shows `texels`, or None when no tile does. The slots
+  /// of moving strips are not among them.
   pub(crate) fn slot_showing(&self, texels: &[u32]) -> Option<usize> {
     self.slot_of.get(texels).copied()
+  }
+
+  /// The slot of the moving strip `strip`, or None when no tile shows it
+  /// (R564).
+  pub(crate) fn slot_moving(&self, strip: usize) -> Option<usize> {
+    self.moving.get(&strip).copied()
   }
 
   /// The number of tiles added so far.
@@ -141,5 +189,24 @@ mod tests {
     assert_eq!(height, TILE_SIDE, "three pictures fit in one row");
     let (x, y) = slot_origin(2);
     assert_eq!(pixels[(y * width + x) as usize], 3);
+  }
+
+  #[test]
+  fn r564_a_moving_strip_has_a_slot_no_still_tile_shares() {
+    let mut sheet = SheetBuilder::default();
+    // A still tile, two tiles of strip 7 that start with the same
+    // picture, a tile of strip 8 that does too, and the still one again.
+    sheet.push(plain(1));
+    sheet.push_moving(7, plain(1));
+    sheet.push_moving(7, plain(1));
+    sheet.push_moving(8, plain(1));
+    sheet.push(plain(1));
+    assert_eq!(sheet.len(), 5);
+    assert_eq!(sheet.slot_showing(&plain(1)), Some(0));
+    assert_eq!(sheet.slot_moving(7), Some(1));
+    assert_eq!(sheet.slot_moving(8), Some(2));
+    assert_eq!(sheet.slot_moving(9), None);
+    let (_, _, _, slots) = sheet.finish();
+    assert_eq!(slots, vec![0, 1, 1, 2, 0]);
   }
 }

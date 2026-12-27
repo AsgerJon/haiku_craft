@@ -67,7 +67,9 @@ pub(crate) const FOSSIL_LOW: i32 = 32;
 /// The first floor above the Nether Fossil band, in blocks (R356).
 ///
 /// Exclusive: the highest floor drawn is 126, which is 2 below the ceiling
-/// of height 128 (L910, L1414).
+/// of height 128 (L910, L1414). A fossil reaches up to 6 blocks over its
+/// floor; the writer leaves out what would lie in the bedrock of the roof
+/// or above it (R572).
 pub(crate) const FOSSIL_HIGH: i32 = 127;
 
 /// The floor of every Bastion Remnant, in absolute blocks (R356).

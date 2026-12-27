@@ -47,8 +47,9 @@ pub(crate) const WANDER_ARRIVE: f64 = 1.0;
 /// The goal a mob pursues (Spec 8.3.5).
 ///
 /// Passive animals use `Idle`, `Wander`, and `Panic`. Hostile mobs add
-/// `Hunt` and `Retreat`. Targets are the player only (`EntityId::PLAYER`),
-/// the one creature a v1 mob can attack.
+/// `Hunt` and `Retreat`. A target is the player (`EntityId::PLAYER`) or,
+/// for a zombie, a zombie villager and an iron golem, another creature
+/// (R576).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MobBrain {
   /// Standing still until `cooldown` ticks have passed.

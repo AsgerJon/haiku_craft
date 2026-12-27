@@ -14,7 +14,7 @@
 // --------------------------------------------------------------------------
 
 /// The cloud a lingering potion leaves, as constants and pure rules. The
-/// cloud entity itself is built by a later unit; it reads these.
+/// cloud entity is `EffectCloud` of haiku_mobs (R548), which reads these.
 #[derive(Clone, Copy, Debug)]
 pub struct PotionCloud;
 

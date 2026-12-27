@@ -272,7 +272,7 @@ impl PropertySpec {
   ];
 
   /// Composter: the level 0 to 8, default 0 (L1520, L1741). The level is
-  /// the fill; composting is not built (R231).
+  /// the fill (R231), which only a farmer raises (R575).
   pub const COMPOSTER: &'static [PropertySpec] =
     &[PropertySpec::new(PropertyKey::Level, 0, 8, 0)];
 
@@ -589,6 +589,12 @@ impl PropertySpec {
     PropertySpec::flag(PropertyKey::Powered, false),
   ];
 
+  /// Bell: whether it takes power now, off by default (L2173; R576). It
+  /// rings when the flag rises. APPROX: the default is ours, as the spec
+  /// gives none, and the attachment (L1536) is not a property here (gap).
+  pub const BELL: &'static [PropertySpec] =
+    &[PropertySpec::flag(PropertyKey::Powered, false)];
+
   /// Piston and Sticky Piston: six facings, north by default (APPROX, R234),
   /// and not extended (L2256; R309). The spec gives no default facing.
   pub const PISTON: &'static [PropertySpec] = &[
@@ -715,7 +721,8 @@ mod tests {
     // the trapdoor schema: 64. R374 adds the standing sign, wall sign, and
     // ceiling hanging sign schemas: 67. R375 adds the standing banner and
     // wall banner schemas: 69. R376 adds the coral wall fan schema: 70.
-    let schemas: [&[PropertySpec]; 70] = [
+    // R576 adds the bell schema: 71.
+    let schemas: [&[PropertySpec]; 71] = [
       PropertySpec::AXIS,
       PropertySpec::HORIZONTAL_FACING,
       PropertySpec::FURNACE,
@@ -786,6 +793,7 @@ mod tests {
       PropertySpec::BANNER,
       PropertySpec::WALL_BANNER,
       PropertySpec::CORAL_WALL_FAN,
+      PropertySpec::BELL,
     ];
     for schema in schemas {
       for spec in schema {

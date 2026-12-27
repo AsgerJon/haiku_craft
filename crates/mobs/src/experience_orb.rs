@@ -15,7 +15,7 @@ use haiku_player::{Body, BodyParams, Player};
 use haiku_world::World;
 
 use crate::item_entity::{
-  ground_scale, hazard_at, step_fall, AIR_DRAG, HAZARD_DAMAGE,
+  ground_scale, hazard_at, is_tangible, step_fall, AIR_DRAG, HAZARD_DAMAGE,
 };
 
 // --------------------------------------------------------------------------
@@ -162,7 +162,8 @@ impl ExperienceOrb {
   ///
   /// Order: lifetime, hazards, drift toward and collection by the
   /// player, then motion. A collection adds the orb's points to the
-  /// player's experience and removes the orb.
+  /// player's experience and removes the orb. A spectator neither draws
+  /// nor collects it (L4177; R572).
   pub(crate) fn tick(
     &mut self,
     body: &mut Body,
@@ -180,7 +181,7 @@ impl ExperienceOrb {
         return true;
       }
     }
-    if !player.dead {
+    if is_tangible(player) {
       let here = body.aabb().center();
       let target = player.body.aabb().center();
       let to = target - here;
@@ -225,6 +226,24 @@ mod tests {
     let removed = orb.tick(&mut body, 0, &world, &mut player);
     assert!(removed, "an orb on the player is collected");
     assert_eq!(player.experience.total, 7, "the points went to the player");
+  }
+
+  #[test]
+  fn r572_a_spectator_neither_draws_nor_collects_an_orb() {
+    // L4177: a spectator "cannot interact with blocks or items".
+    let content = Content::get();
+    let world = World::new(1, Rng::new(1), content);
+    let mut player =
+      Player::new(Vec3::new(0.0, 0.0, 0.0), GameMode::Spectator, content);
+    let mut body = Body::new(player.body.pos, ExperienceOrb::body_params());
+    let mut orb = ExperienceOrb::new(7);
+    assert!(!orb.tick(&mut body, 0, &world, &mut player), "it stays");
+    assert_eq!(player.experience.total, 0);
+    // One 4 blocks off is not drawn to the side.
+    let off = Vec3::new(4.0, 0.0, 0.0);
+    let mut far = Body::new(off, ExperienceOrb::body_params());
+    assert!(!orb.tick(&mut far, 0, &world, &mut player));
+    assert_eq!(far.velocity.x, 0.0, "no pull");
   }
 
   #[test]

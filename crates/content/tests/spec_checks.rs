@@ -1524,10 +1524,10 @@ fn spec_6_8_4_food_effects() {
 
 // Section 7.4.2, fuel burn values (L2901-L2926). v1 items are checked
 // for their ticks; items v1 leaves out are checked as absent: the
-// Bamboo stalk (L2046, L2924), the chest boats (R75), and the rest named
-// in R79. The wooden buttons are v1 now (R301), the wooden pressure
-// plates (R302), the wooden trapdoors (R373), and the signs and hanging
-// signs (R374), so they are checked as present.
+// Bamboo stalk (L2046, L2924) and the rest named in R79. The chest boats
+// are built now (R568). The wooden buttons are v1 now (R301), the wooden
+// pressure plates (R302), the wooden trapdoors (R373), and the signs and
+// hanging signs (R374), so they are checked as present.
 
 #[test]
 fn spec_7_4_2_fuel_lava_coal_blaze() {
@@ -1584,14 +1584,14 @@ fn spec_6_1_r257_plain_items_rarity_and_stacks() {
 
 #[test]
 fn spec_7_4_2_fuel_boats_and_hanging_signs() {
-  // R554: the boats and the raft are built, and burn 1200 ticks. Their
-  // chest variants are not built.
+  // R554: the boats and the raft are built, and burn 1200 ticks. R568:
+  // so are their chest variants, which were checked as absent until then.
   let mut built = fuel(&TREE_WOODS, |w| format!("{w} Boat"), 1200);
   built.push((by_name("Bamboo Raft"), 1200));
   check_fuel("L2912 (R554)", &built);
-  let mut absent = fuel(&TREE_WOODS, |w| format!("{w} Chest Boat"), 1200);
-  absent.push((by_name("Bamboo Chest Raft"), 1200));
-  check_absent_fuel("L2912 (R75, R79)", &absent);
+  let mut chests = fuel(&TREE_WOODS, |w| format!("{w} Chest Boat"), 1200);
+  chests.push((by_name("Bamboo Chest Raft"), 1200));
+  check_fuel("L2912 (R568)", &chests);
   // R374: the hanging signs are v1 now (L2913), so they are checked as
   // present at 800 ticks, for every wood (APPROX: as the doors are).
   check_fuel(
@@ -1716,8 +1716,8 @@ fn spec_7_4_2_fuel_300_blocks_and_tools() {
   // R306: the Daylight Detector burns 300 ticks (L2915), as the plates do.
   check_fuel("L2915 (R306)", &[(by_name("Daylight Detector"), 300)]);
   // R233: the Jukebox, Loom, Note Block, Cartography, Fletching, and
-  // Smithing Tables are v1 blocks now (L1747, L2833). L2915 names no fuel
-  // for them, so each is present with 0 fuel ticks.
+  // Smithing Tables are v1 blocks now (L1747, L2833). L2915 names all six
+  // at 300 ticks; they were pinned at 0 until R572 added their fuel row.
   let utility: Vec<(Target, u32)> = [
     "Jukebox",
     "Loom",
@@ -1727,9 +1727,9 @@ fn spec_7_4_2_fuel_300_blocks_and_tools() {
     "Smithing Table",
   ]
   .into_iter()
-  .map(|name| (by_name(name), 0))
+  .map(|name| (by_name(name), 300))
   .collect();
-  check_fuel("L2915-L2916 (R233)", &utility);
+  check_fuel("L2915 (R233, R572)", &utility);
 }
 
 #[test]
@@ -2118,7 +2118,6 @@ fn spec_8_3_1_passive_land_health() {
       ("Zombie Nautilus", 15.0),
       ("Wandering Trader", 20.0),
       ("Copper Golem", 12.0),
-      ("Iron Golem", 100.0),
       ("Snow Golem", 4.0),
     ],
   );
@@ -2156,7 +2155,6 @@ fn spec_8_3_3_hostile_overworld_health() {
     &[
       ("Husk", 20.0),
       ("Drowned", 20.0),
-      ("Zombie Villager", 20.0),
       ("Stray", 20.0),
       ("Bogged", 16.0),
       ("Parched", 16.0),
@@ -2164,7 +2162,6 @@ fn spec_8_3_3_hostile_overworld_health() {
       ("Enderman", 40.0),
       ("Endermite", 8.0),
       ("Silverfish", 8.0),
-      ("Witch", 26.0),
       ("Creaking", 1.0),
       ("Phantom", 20.0),
       ("Guardian", 30.0),
@@ -2209,6 +2206,20 @@ fn r540_vex_health() {
   // L3550: 14 points. The vex is built since R540, so it is no longer in
   // the list of absent creatures of `spec_8_3_3_hostile_health`.
   check_mobs("L3550 (R540)", &[("Vex", 14.0)]);
+}
+
+#[test]
+fn r576_health_of_the_golem_the_zombie_villager_and_the_witch() {
+  // They are built since R576, so they are no longer in the lists of
+  // absent creatures above.
+  check_mobs(
+    "L3509, L3530, L3541 (R576)",
+    &[
+      ("Iron Golem", 100.0),
+      ("Zombie Villager", 20.0),
+      ("Witch", 26.0),
+    ],
+  );
 }
 
 // Section 10.1, damage types (L4562-L4649).

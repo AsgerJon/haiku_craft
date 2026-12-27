@@ -1,5 +1,6 @@
-//! The models of the friendly creatures: the boxes that their pictures in
-//! the resource pack are drawn for (R557).
+//! The models of the friendly creatures, and of the iron golem, the zombie
+//! villager and the witch (R576): the boxes that their pictures in the
+//! resource pack are drawn for (R557).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -68,7 +69,13 @@ pub(crate) type PosedBox = (Aabb, Vec3, f64);
 impl ModelBox {
   /// An upright box of the net at `net`, with its low middle at (`x`, `y`,
   /// `z`).
-  fn on(net: (u32, u32), size: [u32; 3], x: f64, y: f64, z: f64) -> Self {
+  pub(crate) fn on(
+    net: (u32, u32),
+    size: [u32; 3],
+    x: f64,
+    y: f64,
+    z: f64,
+  ) -> Self {
     let middle = [x, y + 0.5 * f64::from(size[1]), z];
     ModelBox {
       net,
@@ -83,7 +90,12 @@ impl ModelBox {
 
   /// A box that lies on its front: its height runs from back to front and
   /// its depth from the ground up. Its low middle is at (0, `y`, `z`).
-  fn lying(net: (u32, u32), size: [u32; 3], y: f64, z: f64) -> Self {
+  pub(crate) fn lying(
+    net: (u32, u32),
+    size: [u32; 3],
+    y: f64,
+    z: f64,
+  ) -> Self {
     let middle = [0.0, y + 0.5 * f64::from(size[2]), z];
     ModelBox {
       middle,
@@ -94,7 +106,7 @@ impl ModelBox {
   }
 
   /// A leg standing on the ground that swings with `phase`.
-  fn leg(
+  pub(crate) fn leg(
     net: (u32, u32),
     size: [u32; 3],
     x: f64,
@@ -109,7 +121,7 @@ impl ModelBox {
   }
 
   /// The box turned by `pitch` about the axis at (`y`, `z`).
-  fn turned(self, pitch: f64, y: f64, z: f64) -> Self {
+  pub(crate) fn turned(self, pitch: f64, y: f64, z: f64) -> Self {
     ModelBox {
       pitch,
       axis: (y, z),
@@ -118,8 +130,31 @@ impl ModelBox {
   }
 
   /// The box grown by `grow` on every side.
-  fn grown(self, grow: f64) -> Self {
+  pub(crate) fn grown(self, grow: f64) -> Self {
     ModelBox { grow, ..self }
+  }
+
+  /// The upper `height` units of the box as a box of its own with the
+  /// same net, turn and joint, as the wool on the upper part of a leg
+  /// (R571).
+  pub(crate) fn upper(self, height: u32) -> Self {
+    let top = self.middle[1] + 0.5 * f64::from(self.size[1]);
+    let middle = top - 0.5 * f64::from(height);
+    ModelBox {
+      size: [self.size[0], height, self.size[2]],
+      middle: [self.middle[0], middle, self.middle[2]],
+      ..self
+    }
+  }
+
+  /// The box swinging with `phase` about the axis at (`y`, `z`), as a
+  /// foot does with the leg it hangs on (R571).
+  pub(crate) fn swinging(self, phase: f64, y: f64, z: f64) -> Self {
+    ModelBox {
+      joint: Joint::Leg(phase),
+      axis: (y, z),
+      ..self
+    }
   }
 
   /// Whether the box is a leg.
@@ -159,7 +194,7 @@ pub(crate) fn pose(
 /// The width in units of the sheet of `kind`.
 pub(crate) fn sheet_units(kind: MobKind) -> u32 {
   match kind {
-    MobKind::Llama | MobKind::Camel => 128,
+    MobKind::Llama | MobKind::Camel | MobKind::IronGolem => 128,
     MobKind::Fox => 48,
     _ => 64,
   }
@@ -170,7 +205,7 @@ pub(crate) fn sheet_units(kind: MobKind) -> u32 {
 /// roster).
 pub(crate) fn model_scale(kind: MobKind) -> f64 {
   match kind {
-    MobKind::Villager => 0.92,
+    MobKind::Villager | MobKind::ZombieVillager | MobKind::Witch => 0.92,
     MobKind::Cat => 0.8,
     MobKind::Rabbit => 0.75,
     _ => 1.0,
@@ -195,8 +230,8 @@ fn legs(
   ]
 }
 
-/// The boxes of a friendly creature of `kind`, legs first, or None for a
-/// creature that has a model elsewhere.
+/// The boxes of a creature of `kind`, legs first, or None for a creature
+/// that has a model elsewhere.
 pub(crate) fn creature_boxes(kind: MobKind) -> Option<Vec<ModelBox>> {
   let mut model: Vec<ModelBox> = Vec::new();
   let pair = |net: (u32, u32), other: (u32, u32), size, x: f64, y, z| {
@@ -234,7 +269,9 @@ pub(crate) fn creature_boxes(kind: MobKind) -> Option<Vec<ModelBox>> {
       model.push(ModelBox::on((14, 4), [2, 2, 2], 0.0, 9.0, 6.0));
       model.extend(pair((24, 13), (24, 13), [1, 4, 6], 3.5, 7.0, 0.0));
     }
-    MobKind::Villager => {
+    // The witch has the body and the clothes of the villager that it was,
+    // and a hat on top (R576).
+    MobKind::Villager | MobKind::Witch => {
       model.push(ModelBox::leg((0, 22), [4, 12, 4], -2.0, 0.0, 1.0));
       model.push(ModelBox::leg((0, 22), [4, 12, 4], 2.0, 0.0, -1.0));
       model.push(ModelBox::on((16, 20), [8, 12, 6], 0.0, 12.0, 0.0));
@@ -249,6 +286,37 @@ pub(crate) fn creature_boxes(kind: MobKind) -> Option<Vec<ModelBox>> {
       }
       let hands = ModelBox::on((40, 38), [8, 4, 4], 0.0, 15.0, 0.0);
       model.push(hands.turned(-0.75, 22.0, 0.0));
+      if kind == MobKind::Witch {
+        // The brim of the hat, and its three pieces, each narrower.
+        model.push(ModelBox::on((0, 64), [10, 2, 10], 0.0, 33.0, 0.0));
+        model.push(ModelBox::on((0, 76), [7, 4, 7], 0.0, 35.0, 0.0));
+        model.push(ModelBox::on((0, 87), [4, 4, 4], 0.0, 39.0, 0.0));
+        model.push(ModelBox::on((0, 95), [1, 2, 1], 0.0, 43.0, 0.0));
+      }
+    }
+    // The first six boxes are those of a zombie in their order, so that
+    // what it wears and holds finds its place (`BIPED_LAYOUT` of
+    // `entity_model.rs`). It has no robe, and its arms point straight ahead
+    // (R576).
+    MobKind::ZombieVillager => {
+      model.push(ModelBox::leg((0, 22), [4, 12, 4], -2.0, 0.0, 1.0));
+      model.push(ModelBox::leg((0, 22), [4, 12, 4], 2.0, 0.0, -1.0));
+      model.push(ModelBox::on((16, 20), [8, 12, 6], 0.0, 12.0, 0.0));
+      model.push(ModelBox::on((0, 0), [8, 10, 8], 0.0, 24.0, 0.0));
+      for arm in pair((44, 22), (44, 22), [4, 12, 4], 6.0, 12.0, 0.0) {
+        model.push(arm.turned(-1.5, 22.0, 0.0));
+      }
+      model.push(ModelBox::on((24, 0), [2, 4, 2], 0.0, 23.0, 5.0));
+    }
+    // R576: legs, waist, body, head with its nose, and two long arms.
+    MobKind::IronGolem => {
+      model.push(ModelBox::leg((37, 0), [6, 16, 5], -4.5, 0.0, 1.0));
+      model.push(ModelBox::leg((60, 0), [6, 16, 5], 4.5, 0.0, -1.0));
+      model.push(ModelBox::on((0, 70), [9, 5, 6], 0.0, 16.0, 0.0));
+      model.push(ModelBox::on((0, 40), [18, 12, 11], 0.0, 21.0, 0.0));
+      model.push(ModelBox::on((0, 0), [8, 10, 8], 0.0, 33.0, 2.0));
+      model.push(ModelBox::on((24, 0), [2, 4, 2], 0.0, 34.0, 7.0));
+      model.extend(pair((60, 21), (60, 58), [4, 30, 6], 11.0, 3.0, 0.0));
     }
     MobKind::Wolf => {
       model.extend(legs((0, 18), [2, 8, 2], 1.5, 4.5, -5.5));
@@ -377,6 +445,27 @@ pub(crate) fn wool_boxes() -> Vec<ModelBox> {
   wool
 }
 
+/// Whether a picture of `width` by `height` texels holds the nets of
+/// `wool_boxes`: it is a whole number of times as wide as the sheet of a
+/// sheep, and at that size every net lies inside it (R564). This is the
+/// rule that `picture_regions` of `entity_model.rs` has for the picture of
+/// a creature; a picture that fails it would be read outside its texels,
+/// or at the wrong places.
+pub(crate) fn holds_wool(width: u32, height: u32) -> bool {
+  let units = sheet_units(MobKind::Sheep);
+  if width == 0 || !width.is_multiple_of(units) {
+    return false;
+  }
+  let fine = width / units;
+  // The net of a box is 2 * (width + depth) wide and height + depth tall
+  // (`skin_faces`).
+  wool_boxes().iter().all(|b| {
+    let [w, h, d] = b.size;
+    (b.net.0 + 2 * (w + d)) * fine <= width
+      && (b.net.1 + h + d) * fine <= height
+  })
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -421,7 +510,15 @@ mod tests {
       let def = content.mob(kind);
       let share = high / def.height;
       assert!((0.9..1.95).contains(&share), "{kind:?}: {share} of its box");
-      if kind != MobKind::Villager {
+      // Those that walk upright are not longer than wide (R576).
+      let upright = matches!(
+        kind,
+        MobKind::Villager
+          | MobKind::ZombieVillager
+          | MobKind::Witch
+          | MobKind::IronGolem
+      );
+      if !upright {
         assert!(long > def.width, "{kind:?} is only {long} long");
       }
     }
@@ -436,6 +533,14 @@ mod tests {
         assert!(right <= sheet_units(kind), "{kind:?} {b:?}");
       }
     }
+  }
+
+  #[test]
+  fn r576_the_witch_is_a_villager_with_a_hat() {
+    let villager = creature_boxes(MobKind::Villager).expect("a model");
+    let witch = creature_boxes(MobKind::Witch).expect("a model");
+    assert_eq!(witch[..villager.len()], villager[..]);
+    assert_eq!(witch.len(), villager.len() + 4, "the pieces of the hat");
   }
 
   #[test]
@@ -454,5 +559,21 @@ mod tests {
     };
     assert!(near(span(|p| p.y), (6.0, 14.0)));
     assert!(near(span(|p| p.z), (-8.0, 8.0)));
+  }
+
+  #[test]
+  fn r564_only_a_sheet_of_the_sheeps_layout_holds_the_wool() {
+    // The sheets of the two default packs, and a square one.
+    assert!(holds_wool(64, 32));
+    assert!(holds_wool(128, 64));
+    assert!(holds_wool(64, 64));
+    // The nets end at column 56 and row 30 of a sheet 64 wide.
+    assert!(holds_wool(64, 30));
+    assert!(!holds_wool(64, 29));
+    // Too low for its width, no whole multiple, too narrow, empty.
+    assert!(!holds_wool(128, 32));
+    assert!(!holds_wool(96, 48));
+    assert!(!holds_wool(32, 16));
+    assert!(!holds_wool(0, 0));
   }
 }

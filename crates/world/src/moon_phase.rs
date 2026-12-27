@@ -9,7 +9,7 @@
 // --------------------------------------------------------------------------
 
 /// Days in one moon cycle, 192,000 ticks (Spec 1.8.2 (L321)).
-const CYCLE_DAYS: u64 = 8;
+pub(crate) const CYCLE_DAYS: u64 = 8;
 
 /// Lit fraction of the gibbous phases: twice the slime chance 0.375 that
 /// Spec 1.8.2 (L320-L322) gives for them.

@@ -19,7 +19,14 @@ pub(crate) mod spawn_entry;
 pub(crate) mod spawn_rule;
 pub(crate) mod tame_rule;
 pub(crate) mod trade;
+pub(crate) mod trade_goods;
+pub(crate) mod trade_switches;
+pub(crate) mod villager_type;
 pub(crate) mod xp_reward;
+pub(crate) mod coat;
+pub(crate) mod activity;
+pub(crate) mod place_kind;
+pub(crate) mod villager_food;
 
 // --------------------------------------------------------------------------
 // Constants

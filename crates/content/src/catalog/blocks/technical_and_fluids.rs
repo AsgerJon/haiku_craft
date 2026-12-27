@@ -152,14 +152,15 @@ pub(crate) const TECHNICAL_AND_FLUIDS: &[BlockRow] = &[
   // surface a lit Obsidian frame fills, along x or z, light 11, in the
   // portals tag, immovable, passable (End Portal blocks are not solid;
   // the Nether Portal is read the same way, APPROX). It breaks when its
-  // frame does (R249). APPROX: hardness -1 and resistance 0 (the spec
-  // gives neither), no drop, no item, opacity 0, translucent layer.
+  // frame does (R249). Hardness -1 and resistance -1 (L1763; R572); a blast
+  // reads the -1 as 0 (haiku_world's explosion_plan.rs). APPROX: no drop, no
+  // item, opacity 0, translucent layer.
   BlockRow {
     kind: BlockKind::NetherPortal,
     name: "nether_portal",
     display_name: "Nether Portal",
     hardness: -1.0,
-    resistance: 0.0,
+    resistance: -1.0,
     model: BlockModel::NetherPortal,
     properties: PropertySpec::NETHER_PORTAL,
     loot: BlockLoot::Nothing,

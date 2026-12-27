@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_content::ItemId;
+
 use crate::SlotRef;
 
 // --------------------------------------------------------------------------
@@ -76,6 +78,25 @@ pub enum ClickAction {
   Trade {
     /// Index of the offer, in the order the screen lists them.
     index: usize,
+  },
+  /// Item Selection screen: take `item` from the catalogue onto the
+  /// cursor (Spec 12.4.2, L5550; R561). The cursor then holds a full
+  /// stack of it, or one item, in place of what it held. Takes nothing
+  /// from a slot. A click on another menu does nothing.
+  CreativeTake {
+    /// The item taken.
+    item: ItemId,
+    /// A full stack (a click or a middle click) instead of one item.
+    whole: bool,
+  },
+  /// Item Selection screen: put a full stack of `item` straight into
+  /// the hotbar (a shift-click; L5550; R561). It merges into matching
+  /// hotbar stacks first and then fills the first empty hotbar slot, as
+  /// a quick move does; what finds no room is not kept. The cursor is
+  /// untouched. A click on another menu does nothing.
+  CreativeStow {
+    /// The item stowed.
+    item: ItemId,
   },
 }
 

@@ -16,6 +16,8 @@ use haiku_audio::Audio;
 use haiku_content::{BlockKind, Content};
 use haiku_core::{BlockPos, DimensionId, DimensionType, Vec3};
 use haiku_game::{CreateWorldOptions, Game, GameConfig, Session};
+use haiku_player::PlayerInput;
+use haiku_player::world_spawn_spot;
 use haiku_world::SetBlockFlags;
 
 // --------------------------------------------------------------------------
@@ -221,14 +223,49 @@ fn r392_an_end_portal_in_the_end_returns_the_player_to_the_overworld() {
   });
   let session = game.session().expect("world");
   assert_eq!(session.world.dimension, DimensionType::OVERWORLD);
-  let spawn = session.world.spawn;
-  let feet = Vec3::new(
-    f64::from(spawn.x) + 0.5,
-    f64::from(spawn.y),
-    f64::from(spawn.z) + 0.5,
-  );
+  // R572: he lands on the safe spot nearest the world spawn point, as
+  // after a death, since something may stand in the spawn cell itself.
+  let feet = world_spawn_spot(&session.world).expect("a spot is near");
   assert!(
     near_column(session.player.body.pos, feet),
     "the player lands at the world spawn point"
   );
+}
+
+#[test]
+fn r549_after_a_real_trip_the_player_walks_to_the_exit_and_leaves() {
+  let mut game = open("causeway");
+  travel_into_the_end(&mut game);
+  // The session is ticked with its own input, the forward key alone at
+  // a yaw that faces west, so that the walk does not depend on the keys
+  // of the game. No creature may stand in the way.
+  game.session_mut().expect("world").world.rules.spawn_mobs = false;
+  let west = PlayerInput {
+    forward: 1.0,
+    yaw: 90.0,
+    ..PlayerInput::default()
+  };
+  let started = Instant::now();
+  let mut ticks = 0_u32;
+  loop {
+    let session = game.session_mut().expect("world");
+    session.tick(&west).expect("the session ticks");
+    ticks += 1;
+    if session.dimension() != DimensionId::End {
+      break;
+    }
+    let at = session.player.body.pos;
+    assert!(at.y > 49.5, "he fell at {at:?} after {ticks} ticks");
+    assert!(
+      started.elapsed() < Duration::from_secs(WAIT_SECS),
+      "the walk stalled at {at:?}"
+    );
+    thread::sleep(Duration::from_millis(2));
+  }
+  assert!(ticks > 300, "100 cells are not walked in {ticks} ticks");
+  wait_until(&mut game, "the landing in the Overworld", |s| {
+    s.dimension() == DimensionId::Overworld
+      && !s.arriving()
+      && s.spawn_ready()
+  });
 }

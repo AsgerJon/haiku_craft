@@ -1,16 +1,21 @@
 //! The small entities drawn with the pictures of the resource pack: lit
 //! TNT, falling blocks, thrown items, arrows and experience orbs (R556).
+//! A thrown potion shows its liquid and a tipped arrow its head in the
+//! colour of the potion, and an effect cloud is a ring of that colour
+//! (R548).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockKind, Content, ItemKind, ThrownKind};
+use haiku_content::{BlockKind, Content, DyeColor, ItemKind, ThrownKind};
 use haiku_core::{Aabb, BlockPos, Vec3};
+use haiku_items::ItemStack;
 use haiku_mobs::{Entity, EntityKind};
 use haiku_world::World;
 
 use crate::entity_model::{arrow_pose, tnt_flashes, ARROW_HALF_LENGTH};
+use crate::potion_look::{potion_look, tint_of};
 use crate::texture_atlas::TextureAtlas;
 use crate::textured_batch::{box_corners, TexturedBatch};
 use crate::textured_items::{
@@ -46,6 +51,18 @@ const ORB_PULSE: f64 = 0.3;
 
 /// Half the light levels an experience orb glows with.
 const ORB_LIGHT: (f32, f32) = (12.0, 15.0);
+
+/// Where the head of an arrow begins in its picture, as a share of its
+/// length from the feathers: the last 3 of the 16 units are the head, as
+/// measured in the arrow picture of the pack (R548).
+const HEAD_START: f32 = 13.0 / 16.0;
+
+/// The sides of the ring an effect cloud is drawn as (own value, R548).
+const CLOUD_STEPS: u32 = 24;
+
+/// The width of the ring of an effect cloud, in blocks, measured inward
+/// from the cloud's radius (own value, R548).
+const CLOUD_BAND: f64 = 0.35;
 
 // --------------------------------------------------------------------------
 // Types
@@ -93,15 +110,31 @@ pub(crate) fn push_small_entity(
         ThrownKind::WindCharge => ItemKind::WindCharge,
         ThrownKind::ExperienceBottle => ItemKind::ExperienceBottle,
         ThrownKind::EyeOfEnder => ItemKind::EyeOfEnder,
+        ThrownKind::SplashPotion => ItemKind::SplashPotion,
+        ThrownKind::LingeringPotion => ItemKind::LingeringPotion,
       };
-      push_thrown(batch, (atlas, content), item, (middle, eye), light)
+      let place = (middle, eye);
+      let drawn = push_thrown(batch, (atlas, content), item, place, light);
+      // A thrown potion shows its liquid in the potion's colour (R548).
+      if let (true, Some(stack)) = (drawn, &thrown.potion) {
+        push_liquid(batch, (atlas, content), stack, place, light);
+      }
+      drawn
     }
-    EntityKind::Arrow(_) => {
+    EntityKind::Arrow(arrow) => {
       let Some(tile) = atlas.arrow_tile() else {
         return false;
       };
       let (centre, along) = arrow_pose(entity, partial);
-      push_arrow(batch, centre, along, tile.index() as u32, light);
+      let tile = tile.index() as u32;
+      // The head of a tipped arrow shows the potion's colour (R548).
+      match arrow.tip.as_ref().and_then(ItemStack::potion_color) {
+        Some(color) => {
+          let head = tint_of(color);
+          push_tipped_arrow(batch, (centre, along), tile, light, head);
+        }
+        None => push_arrow(batch, centre, along, tile, light),
+      }
       true
     }
     EntityKind::ExperienceOrb(_) => {
@@ -111,6 +144,15 @@ pub(crate) fn push_small_entity(
       let age = f64::from(entity.age) + f64::from(partial);
       let centre = feet + Vec3::new(0.0, ORB_HALF, 0.0);
       push_orb(batch, centre, eye, age, tile.index() as u32);
+      true
+    }
+    // An effect cloud is a ring of white wool in the potion's colour at
+    // the cloud's radius, level with the middle of its height (R548).
+    EntityKind::EffectCloud(cloud) => {
+      let wool = content.blocks.id(BlockKind::Wool(DyeColor::White));
+      let tile = block_face_tiles(wool)[0];
+      let radius = 0.5 * (aabb.max.x - aabb.min.x);
+      push_cloud(batch, middle, radius, tile, light, tint_of(cloud.color));
       true
     }
     _ => false,
@@ -156,6 +198,99 @@ fn push_thrown(
   let spin = (eye.x - centre.x).atan2(eye.z - centre.z);
   push_sprite(batch, model, (centre, spin, THROWN_SIZE), light);
   true
+}
+
+/// Adds the liquid of the thrown potion `stack` over its bottle at
+/// `place.0`, turned toward the eye at `place.1` as `push_thrown` turns
+/// the bottle, in the potion's colour (R548). Nothing is added when the
+/// pack has no picture of the liquid.
+fn push_liquid(
+  batch: &mut TexturedBatch,
+  (atlas, content): (&TextureAtlas, &Content),
+  stack: &ItemStack,
+  place: (Vec3, Vec3),
+  light: (f32, f32),
+) {
+  let Some((layer, color)) = potion_look(stack, content) else {
+    return;
+  };
+  let Some((_, model)) = atlas.liquid(layer) else {
+    return;
+  };
+  let (centre, eye) = place;
+  let spin = (eye.x - centre.x).atan2(eye.z - centre.z);
+  let liquid = model.tinted(tint_of(color));
+  push_sprite(batch, &liquid, (centre, spin, THROWN_SIZE), light);
+}
+
+/// Adds a tipped arrow at `pose.0` that points along the unit vector
+/// `pose.1`, as `push_arrow` adds a plain one, with its head in the
+/// colour `head` (R548). Each plane is drawn in two parts: the shaft with
+/// the feathers as it is, and the head, the picture from `HEAD_START` on,
+/// tinted.
+fn push_tipped_arrow(
+  batch: &mut TexturedBatch,
+  pose: (Vec3, Vec3),
+  tile: u32,
+  light: (f32, f32),
+  head: [f32; 3],
+) {
+  let (centre, along) = pose;
+  // Any way across the shaft serves, as for the plain arrow.
+  let upward = if along.y.abs() > 0.99 {
+    Vec3::new(1.0, 0.0, 0.0)
+  } else {
+    Vec3::new(0.0, 1.0, 0.0)
+  };
+  let side = along.cross(upward).normalized();
+  let up = side.cross(along);
+  let (tail, tip) = (along * -ARROW_HALF_LENGTH, along * ARROW_HALF_LENGTH);
+  let neck = tail + (tip - tail) * f64::from(HEAD_START);
+  for across in [up + side, up - side] {
+    let high = across * (ARROW_HALF_HEIGHT * 0.5_f64.sqrt());
+    let shaft = [
+      centre + tail + high,
+      centre + neck + high,
+      centre + neck - high,
+      centre + tail - high,
+    ];
+    let point = [
+      centre + neck + high,
+      centre + tip + high,
+      centre + tip - high,
+      centre + neck - high,
+    ];
+    push_span(batch, shaft, (0.0, HEAD_START), tile, light, PLAIN);
+    push_span(batch, point, (HEAD_START, 1.0), tile, light, head);
+  }
+}
+
+/// Adds the ring of an effect cloud of `radius` around `middle`, flat and
+/// `CLOUD_BAND` wide, with `tile` in the colour `tint` on both sides
+/// (R548).
+fn push_cloud(
+  batch: &mut TexturedBatch,
+  middle: Vec3,
+  radius: f64,
+  tile: u32,
+  light: (f32, f32),
+  tint: [f32; 3],
+) {
+  let inner = (radius - CLOUD_BAND).max(0.0);
+  let point = |step: u32, reach: f64| {
+    let turn = f64::from(step) / f64::from(CLOUD_STEPS);
+    let angle = std::f64::consts::TAU * turn;
+    middle + Vec3::new(reach * angle.cos(), 0.0, reach * angle.sin())
+  };
+  for step in 0..CLOUD_STEPS {
+    let quad = [
+      point(step, radius),
+      point(step + 1, radius),
+      point(step + 1, inner),
+      point(step, inner),
+    ];
+    push_two_sided(batch, quad, tile, light, tint);
+  }
 }
 
 /// Adds an arrow at `centre` that points along the unit vector `along`: two
@@ -239,6 +374,27 @@ fn push_two_sided(
   batch.push_quad_uv(back, uv, tile, light, FLAT_SHADE, tint);
 }
 
+/// Adds `quad`, whose corners run around it from the top left of its
+/// picture, with the part of `tile` from `span.0` to `span.1` of its
+/// width on both sides, as `push_two_sided` adds a whole picture (R548).
+fn push_span(
+  batch: &mut TexturedBatch,
+  quad: [Vec3; 4],
+  span: (f32, f32),
+  tile: u32,
+  light: (f32, f32),
+  tint: [f32; 3],
+) {
+  let (from, to) = span;
+  let uv = [[from, 0.0], [to, 0.0], [to, 1.0], [from, 1.0]];
+  batch.push_quad_uv(quad, uv, tile, light, FLAT_SHADE, tint);
+  let mut back = quad;
+  back.reverse();
+  let mut back_uv = uv;
+  back_uv.reverse();
+  batch.push_quad_uv(back, back_uv, tile, light, FLAT_SHADE, tint);
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
@@ -265,6 +421,67 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn r548_a_tipped_arrow_is_a_plain_shaft_and_a_tinted_head() {
+    let mut batch = TexturedBatch::new();
+    let head = [0.25, 0.5, 1.0];
+    for along in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.0, -0.8)] {
+      batch.clear();
+      let pose = (Vec3::ZERO, along);
+      push_tipped_arrow(&mut batch, pose, 3, (15.0, 15.0), head);
+      // Two planes, each a shaft and a head, each on two sides.
+      assert_eq!(batch.triangles().len(), 16);
+      let start = f64::from(HEAD_START);
+      for tri in batch.triangles() {
+        let us: Vec<f64> =
+          tri.uv.iter().map(|uv| f64::from(uv[0])).collect();
+        let on_head = us.iter().all(|u| *u >= start - 1e-6);
+        let on_shaft = us.iter().all(|u| *u <= start + 1e-6);
+        assert!(on_head != on_shaft, "a part lies on one side: {us:?}");
+        let want = if on_head { head } else { PLAIN };
+        assert_eq!(tri.tint, want);
+        // Each corner lies along the shaft where its picture says.
+        for (p, u) in tri.corners.iter().zip(&us) {
+          let wanted = (u - 0.5) * 2.0 * ARROW_HALF_LENGTH;
+          assert!((p.dot(along) - wanted).abs() < 1e-6, "{p:?} {u}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r548_a_cloud_is_a_flat_ring_at_its_radius() {
+    let mut batch = TexturedBatch::new();
+    let middle = Vec3::new(4.0, 64.25, -2.0);
+    let tint = [1.0, 0.5, 0.25];
+    push_cloud(&mut batch, middle, 3.0, 7, (15.0, 15.0), tint);
+    let sides = CLOUD_STEPS as usize;
+    assert_eq!(batch.triangles().len(), sides * 4, "two sides a quad");
+    let mut widest: f64 = 0.0;
+    for tri in batch.triangles() {
+      assert_eq!(tri.tint, tint);
+      assert_eq!(tri.tile, 7);
+      for p in tri.corners {
+        assert!((p.y - middle.y).abs() < 1e-9, "the ring is flat");
+        let reach = (p - middle).horizontal_length();
+        let band = (3.0 - CLOUD_BAND - 1e-9)..=(3.0 + 1e-9);
+        assert!(band.contains(&reach), "{reach} is off the ring");
+        widest = widest.max(reach);
+      }
+    }
+    assert!((widest - 3.0).abs() < 1e-9, "its rim is the radius");
+    // A cloud narrower than the band is a disc.
+    batch.clear();
+    push_cloud(&mut batch, middle, 0.2, 7, (15.0, 15.0), tint);
+    let inner = batch
+      .triangles()
+      .iter()
+      .flat_map(|tri| tri.corners)
+      .map(|p| (p - middle).horizontal_length())
+      .fold(f64::MAX, f64::min);
+    assert!(inner < 1e-9, "the ring closes at the middle");
   }
 
   #[test]

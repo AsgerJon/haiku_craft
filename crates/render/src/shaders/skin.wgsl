@@ -28,6 +28,7 @@ struct VertexIn {
   @location(2) rect: vec4<u32>,
   @location(3) light: f32,
   @location(4) overlay: vec4<f32>,
+  @location(5) tint: vec3<f32>,
 };
 
 struct VertexOut {
@@ -37,6 +38,7 @@ struct VertexOut {
   @location(2) @interpolate(flat) rect: vec4<u32>,
   @location(3) @interpolate(flat) light: f32,
   @location(4) @interpolate(flat) overlay: vec4<f32>,
+  @location(5) @interpolate(flat) tint: vec3<f32>,
 };
 
 // The lowest alpha byte of a texel that is drawn (skin.rs SOLID_ALPHA).
@@ -52,6 +54,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
   out.rect = v.rect;
   out.light = v.light;
   out.overlay = v.overlay;
+  out.tint = v.tint;
   return out;
 }
 
@@ -95,7 +98,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
   // The CPU path rounds each channel to a byte after the overlay and
   // again after the light (skin_face.rs), so the same is done here. The
   // colour that goes into the fog is then the CPU's, byte for byte.
-  let blended = mix(texel.rgb, in.overlay.rgb, in.overlay.a);
+  // The tint multiplies the texel before that and is rounded too, as
+  // tint_texel does (potion_look.rs). A white tint changes nothing.
+  let shown = floor(texel.rgb * in.tint * 255.0 + 0.5) / 255.0;
+  let blended = mix(shown, in.overlay.rgb, in.overlay.a);
   let tinted = floor(blended * 255.0 + 0.5);
   let lit = min(floor(tinted * in.light + 0.5), vec3<f32>(255.0)) / 255.0;
   return vec4<f32>(fog_mix(lit, in.rel), 1.0);

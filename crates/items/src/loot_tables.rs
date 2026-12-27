@@ -949,9 +949,9 @@ const NETHER_BRIDGE_PICKS: [LootEntry; 13] = [
 ];
 
 /// Pool B of spec 8.2: one draw, nothing (14) or the template (1), so the
-/// template comes up 1 time in 15. The Rib Armor Trim smithing template
-/// has no game item, so the Netherite Upgrade Smithing Template takes its
-/// row (APPROX).
+/// template comes up 1 time in 15. APPROX: the Netherite Upgrade Smithing
+/// Template stands in the row of the Rib Armor Trim smithing template,
+/// which is an item since R566 but is in no loot table yet.
 const NETHER_BRIDGE_TEMPLATE_ROLL: [LootEntry; 2] = [
   LootEntry::nothing(14),
   pick(ItemKind::NetheriteUpgradeSmithingTemplate, 1),

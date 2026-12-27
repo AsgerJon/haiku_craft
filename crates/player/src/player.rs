@@ -23,7 +23,7 @@ use haiku_world::{
 };
 
 use crate::abilities::Abilities;
-use crate::active_effects::ActiveEffects;
+use crate::active_effects::{ActiveEffects, ABSORPTION_PER_LEVEL};
 use crate::body::{Body, LAVA_FIRE_TICKS};
 use crate::body_params::BodyParams;
 use crate::bow_shot::BowShot;
@@ -34,7 +34,7 @@ use crate::experience::Experience;
 use crate::food_data::FoodData;
 use crate::game_mode::GameMode;
 use crate::hurt_outcome::HurtOutcome;
-use crate::interaction::use_on_block;
+use crate::interaction::{place_on_block, use_on_block};
 use crate::item_use_state::ItemUseState;
 use crate::melee_hit::MeleeHit;
 use crate::mining_state::MiningState;
@@ -98,6 +98,13 @@ const SPRINT_FACTOR: f64 = 1.3;
 
 /// Speed factor while sneaking (L3913, L4050).
 const SNEAK_FACTOR: f64 = 0.3;
+
+/// Factor on the forward and strafe input while an item is held in use:
+/// a meal, a drink, a drawn bow or a raised shield. APPROX (R563): the
+/// spec names the slow-down of an item in use (L4049, L2506) and gives
+/// no size. The owner asked for a walk "significantly slowed"; 0.2 is
+/// below the sneak factor of 0.3 (L4050), the slowest gait of the spec.
+const USE_SLOW_FACTOR: f64 = 0.2;
 
 /// Flying speed, blocks per tick (L4056).
 const FLY_SPEED: f64 = 0.05;
@@ -369,6 +376,13 @@ pub struct Player {
   /// that no meal, drink or shield use begins until the button is
   /// released (R503). It is not saved.
   pub use_spent: bool,
+  /// The ticks since the press of the current hold of the use button,
+  /// or since the hold last tried to place a block (R562). `None` when
+  /// the hold places no more blocks: between holds, in a hold whose
+  /// press never reached the player, after a press that did anything
+  /// other than place a block, and once a meal, drink, shield use or
+  /// draw began in the hold. It is not saved.
+  use_placing: Option<u32>,
   /// The boat the player sits in, if any (R554). It is not saved, since
   /// ids are not: a loaded player stands where the boat was.
   pub vehicle: Option<EntityId>,
@@ -408,6 +422,9 @@ pub struct Player {
   death_reported: bool,
   /// The damage type of the last hit, for the death message.
   last_hurt: Option<DamageType>,
+  /// The worn armour pieces that broke since `take_broken` (R560). It
+  /// is not saved.
+  pub(crate) broken: u32,
 }
 
 // --------------------------------------------------------------------------
@@ -465,6 +482,7 @@ impl Player {
       mining_tool: MiningTool::default(),
       using: None,
       use_spent: false,
+      use_placing: None,
       vehicle: None,
       steer: (0.0, 0.0),
       turned: 0.0,
@@ -482,6 +500,7 @@ impl Player {
       content,
       death_reported: false,
       last_hurt: None,
+      broken: 0,
     }
   }
 
@@ -494,7 +513,8 @@ impl Player {
   ///
   /// # Panics
   ///
-  /// When `input.hotbar` names a slot above 8.
+  /// When `input.hotbar` names a slot above 8, or `input.use_repeat` is
+  /// `Some(0)` on a tick that keeps the use button held after its press.
   pub fn tick(
     &mut self,
     input: &PlayerInput,
@@ -506,6 +526,9 @@ impl Player {
     if self.dead {
       self.death_ticks = self.death_ticks.saturating_add(1);
       self.pose = Pose::Dying;
+      // APPROX (R562): a death ends the placing of a held use button, so
+      // a button still down at the respawn places nothing.
+      self.use_placing = None;
       self.report_death(ctx.world, &mut events);
       return events;
     }
@@ -525,9 +548,28 @@ impl Player {
       self.apply_food(ctx.world, ctx.rng);
     }
     if self.dead {
+      // An immediate respawn can follow in this same session tick, and
+      // then the dead branch above never runs (R562).
+      self.use_placing = None;
       self.report_death(ctx.world, &mut events);
       return events;
     }
+    // A sleeper, and a player rising from bed, lies still and only looks
+    // around (R572): no step, no swing, and no use, of his bed or of
+    // anything else. A new press of sneak gets a sleeper up. APPROX: the
+    // document's way out of a bed is the Leave Bed button of the chat
+    // screen (L5654), which is not built (a gap). Without either, a sleep
+    // percentage above 100 (L4123) would hold him until a blow.
+    if input.sneak && !self.sneaking {
+      self.wake_up(ctx.world);
+    }
+    let still = PlayerInput {
+      yaw: input.yaw,
+      pitch: input.pitch,
+      sneak: input.sneak,
+      ..PlayerInput::default()
+    };
+    let input = if self.is_sleeping() { &still } else { input };
     self.apply_hands(input, &mut events);
     self.apply_look(input);
     self.update_glide(input, ctx.world);
@@ -548,6 +590,8 @@ impl Player {
     self.apply_air(ctx.world, ctx.rng);
     self.apply_heat(ctx.world, ctx.rng);
     if self.dead {
+      // As at the death by an effect or hunger above (R562).
+      self.use_placing = None;
       self.report_death(ctx.world, &mut events);
       return events;
     }
@@ -574,6 +618,9 @@ impl Player {
   /// when the shield wears (R335). A dead player takes nothing. A hit
   /// that a raised shield stops does not move the player, and it wears
   /// the shield when it is 3 points or more (L4747).
+  /// A hit of a type that armour reduces first wears each worn armour
+  /// piece by a quarter of its points, at least 1 (L4672; R560); the
+  /// same `rng` serves their Unbreaking.
   ///
   /// APPROX: the knockback direction comes from `src.position`. With no
   /// position the push goes along the facing, since this path carries
@@ -596,10 +643,13 @@ impl Player {
       blocked: false,
       killed: false,
     };
-    if self.dead || self.is_immune(src) {
+    if self.dead || self.is_immune(src) || ruled_out(kind, world) {
       return nothing;
     }
     let mut scaled = difficulty_scaled(src, amount, world.difficulty);
+    // APPROX (R560): the spec says the helmet "is damaged" by such a
+    // hit (L4659) and gives no amount. It wears with the other pieces
+    // in step A, and no more.
     if kind.hurts_helmet()
       && self.inventory.equipment(EquipmentSlot::Head).is_some()
     {
@@ -625,6 +675,11 @@ impl Player {
     };
     let mut dealt = window.max(0.0);
     if !kind.ignores_armor() {
+      // R560 (L4672): each worn piece wears first, then the armour
+      // reduces the hit. APPROX: the spec does not say whether a piece
+      // that this hit breaks still counts; it has left its slot by
+      // then, so it does not, nor do its enchantments in step C.
+      self.wear_armor(dealt, rng);
       let armor = ArmorStats::of(&self.inventory, self.content);
       dealt = armor.reduce(dealt);
     }
@@ -915,9 +970,9 @@ impl Player {
   ///
   /// # Panics
   ///
-  /// When the player is dead or already asleep, which the caller
-  /// checks before the bed rules, or when `bed` is not a bed head, or
-  /// when its chunk is not loaded.
+  /// When the player is dead or already asleep, which cannot be: such a
+  /// player's tick uses no bed (L4109; R572). Also when `bed` is not a
+  /// bed head, or when its chunk is not loaded.
   pub fn start_sleeping(
     &mut self,
     bed: BlockPos,
@@ -977,12 +1032,17 @@ impl Player {
   /// `WAKE_UP_TICKS` (Spec 9.8.3). A player that is not asleep is
   /// left as it is.
   ///
-  /// # Panics
-  ///
-  /// When the bed's chunk is not loaded while the player sleeps.
+  /// A bed that is gone, broken or blown up under the sleeper, or that
+  /// lies in a chunk that is not loaded, is not touched (R572).
   pub fn wake_up(&mut self, w: &mut World) {
     if let SleepState::Asleep { bed, .. } = self.sleep {
-      set_occupied(w, bed, false);
+      let blocks = &self.content.blocks;
+      let stands = w.block(bed).is_some_and(|state| {
+        blocks.value(state, PropertyKey::Occupied).is_some()
+      });
+      if stands {
+        set_occupied(w, bed, false);
+      }
       self.sleep = SleepState::Waking { ticks: 0 };
     }
   }
@@ -1249,7 +1309,9 @@ impl Player {
       *self.inventory.hand_mut(Hand::Off) = main;
       self.cancel_item_change();
     }
-    if let Some(all) = input.drop {
+    // A spectator cannot touch items (L4177; R572).
+    let may_drop = self.game_mode != GameMode::Spectator;
+    if let Some(all) = input.drop.filter(|_| may_drop) {
       self.drop_held(all, events);
     }
     if input.toggle_flight && self.abilities.may_fly {
@@ -1375,10 +1437,44 @@ impl Player {
     base * self.effects.movement_factor()
   }
 
+  /// The factor on the forward and strafe input of this tick: the use
+  /// slow-down while an item is held in use, and 1 otherwise (L4049).
+  ///
+  /// It scales the input and not the speed. The body reads the speed
+  /// only on the ground and in flight; in the air, in water and in lava
+  /// its push is a constant times the input, so a slower speed alone
+  /// would be undone by a jump. APPROX (R563): every held use slows
+  /// alike, in every game mode but spectator, and in the air, in fluids
+  /// and in flight as on the ground; the spec says only that using an
+  /// item slows. A spectator cannot use an item (L4177), so the use
+  /// state that a press still gives one does not slow it.
+  ///
+  /// APPROX (R563), since the spec gives no rule for any of these: the
+  /// factor multiplies with the sneak factor and with Speed and
+  /// Slowness, which stay in `move_speed`. The vertical input is not
+  /// slowed: the jump, the swim-up and the rise and fall of flight. A
+  /// boat and a glide are not slowed. The slow-down follows `using`,
+  /// which `apply_item_use` sets and clears at the end of a tick, so it
+  /// starts on the tick after the press and ends on the tick after the
+  /// release, and a shield slows during its raise delay as well.
+  fn use_slow_factor(&self) -> f64 {
+    // A spectator cannot use an item (L4177): the use state that a
+    // press still gives one does not slow its flight.
+    let spectator = self.game_mode == GameMode::Spectator;
+    if self.using.is_some() && !spectator {
+      USE_SLOW_FACTOR
+    } else {
+      1.0
+    }
+  }
+
   /// Moves the body by the input, with a jump from the ground.
   ///
   /// APPROX: a diagonal input longer than 1 is scaled back to 1, so
-  /// diagonal walking is no faster than straight walking.
+  /// diagonal walking is no faster than straight walking. While an item
+  /// is held in use, the forward and strafe input is then scaled by
+  /// `use_slow_factor`; the jump, the swim-up and the rise and fall of
+  /// flight are not (R563).
   fn apply_movement(
     &mut self,
     input: &PlayerInput,
@@ -1399,6 +1495,10 @@ impl Player {
       forward /= len;
       strafe /= len;
     }
+    // An item held in use slows the walk in every medium (R563).
+    let slow = self.use_slow_factor();
+    forward *= slow;
+    strafe *= slow;
     // The input stays in the body's own frame: x is strafe (left is
     // positive), z is forward. The body turns it by the yaw once, in
     // `intent`, so the walk, the fly, and the look all agree.
@@ -1410,7 +1510,12 @@ impl Player {
       // A held jump is the swim-up in lava and in deep water (R469,
       // R525). On ground it starts a jump, which the body refuses in
       // lava and in water deeper than the fluid jump threshold.
-      local.y = f64::from(u8::from(input.jump));
+      // At a ladder or vine it climbs, and so does walking into the wall
+      // (L4052; R572). APPROX: the spec gives the speed and no trigger;
+      // the push is the one it gives in water (L1950).
+      let pushes =
+        self.body.horizontal_collision && self.body.on_climbable(w);
+      local.y = f64::from(u8::from(input.jump || pushes));
       if input.jump && self.body.jump(w) {
         // APPROX: Jump Boost adds its power after the block's jump
         // factor, since the spec gives no order for the two.
@@ -1761,6 +1866,12 @@ impl Player {
   /// hand did none of these. So food in the main hand is eaten before a
   /// block in the off hand is placed, and a block in the main hand is
   /// placed before food in the off hand is eaten.
+  ///
+  /// While the button stays down after its press, the hands place their
+  /// block again every `PlayerInput::use_repeat` ticks (R562; the owner's
+  /// issue right_click: 5 blocks a second on a mouse button, 20 on a
+  /// key). Only the placing of a block repeats (`repeat_places`), and
+  /// only while `use_placing` allows it.
   fn apply_item_use(
     &mut self,
     input: &PlayerInput,
@@ -1768,19 +1879,40 @@ impl Player {
     ctx: &mut PlayerTickContext<'_>,
     events: &mut Vec<PlayerEvent>,
   ) {
+    // A spectator cannot use blocks or items (L4177; R572). A press that
+    // he makes opens no hold for placing either (R562).
+    if self.game_mode == GameMode::Spectator {
+      self.using = None;
+      self.use_spent = false;
+      self.use_placing = None;
+      return;
+    }
     if !input.use_held {
       self.release_bow(ctx.rng, events);
       self.end_item_use();
       self.use_spent = false;
+      // APPROX (R562): a hold whose press the player never saw places
+      // nothing, since only a press opens a hold for placing.
+      self.use_placing = None;
       return;
     }
     self.drop_stale_use();
     if input.use_item {
       self.use_spent = false;
+      // APPROX (R562): a press that finds nothing to do leaves the hold
+      // open, so it places once a block comes into view.
+      self.use_placing = Some(0);
       for hand in [Hand::Main, Hand::Off] {
+        let before = events.len();
         if self.press_takes_effect(hand, hit, ctx, events) {
           self.end_item_use();
           self.use_spent = true;
+          if !placed_block(&events[before..]) {
+            // APPROX (R562): a press that did anything other than place
+            // a block ends the placing of this hold, so a door that was
+            // opened gets no block set against it.
+            self.use_placing = None;
+          }
           return;
         }
         if self.startable_use(hand).is_some() {
@@ -1789,11 +1921,23 @@ impl Player {
           break;
         }
       }
+    } else if self.repeat_is_due(input.use_repeat)
+      && self.repeat_places(hit, ctx, events)
+    {
+      // As after a press that placed, no meal begins on this hold
+      // (R503).
+      self.use_spent = true;
     }
     self.finish_meal(ctx, events);
     self.finish_drink(ctx);
     if self.using.is_none() && !self.use_spent {
       self.begin_item_use();
+    }
+    if self.using.is_some() {
+      // APPROX (R562): a hold that eats, drinks, blocks or draws places
+      // no block, also after that use has ended, as a hold that placed
+      // begins no meal (R503).
+      self.use_placing = None;
     }
   }
 
@@ -1816,6 +1960,7 @@ impl Player {
         ctx,
         &self.body,
         infinite,
+        self.abilities.may_build,
       );
       events.extend(inter.events);
       if let Some(menu) = inter.menu {
@@ -1843,18 +1988,95 @@ impl Player {
     {
       return true;
     }
+    // A spectator uses no items (L4177), so it throws nothing (R548).
     hand == Hand::Main
+      && self.game_mode != GameMode::Spectator
       && (self.try_throw_pearl(events)
+        || self.try_throw_potion(events)
         || self.try_throw_item(
           ctx.world.dimension == DimensionType::OVERWORLD,
           events,
         ))
   }
 
+  /// Whether the hold of the use button places again on this tick
+  /// (R562): `every` ticks have passed since its press or its last try.
+  /// Counts the tick. `every` is `PlayerInput::use_repeat`. A hold that
+  /// places no more (`use_placing` is `None`) is never due, and nor is
+  /// one with an item in use.
+  ///
+  /// APPROX: the tries fall at a fixed pace from the press, whether or
+  /// not a try placed a block. The owner gives the rates only.
+  ///
+  /// # Panics
+  ///
+  /// When `every` is `Some(0)`.
+  fn repeat_is_due(&mut self, every: Option<u32>) -> bool {
+    assert!(every != Some(0), "the use repeat is at least one tick");
+    if self.using.is_some() {
+      return false;
+    }
+    let (Some(ticks), Some(period)) = (self.use_placing.as_mut(), every)
+    else {
+      return false;
+    };
+    *ticks = ticks.saturating_add(1);
+    if *ticks < period {
+      return false;
+    }
+    *ticks = 0;
+    true
+  }
+
+  /// Places the block item of a hand against the block in view, the
+  /// main hand first (R562). Nothing else is used: the block in view
+  /// takes no use, and an item that is not a block is passed over.
+  /// A player who may not build places nothing (Spec 9.16, L4535).
+  /// Returns whether a block was placed.
+  ///
+  /// APPROX: only the placing of a block repeats, and the main hand is
+  /// tried before the off hand, as on a press (R168, R503). The owner
+  /// asks for placed blocks only, and every other use on a press would
+  /// flap a block or spend a stack.
+  ///
+  /// APPROX: the hand swings again only when its last swing is over, as
+  /// mining loops its swing (R140), so that 20 placings a second do not
+  /// hold the arm at the start of its swing.
+  fn repeat_places(
+    &mut self,
+    hit: Option<BlockHit>,
+    ctx: &mut PlayerTickContext<'_>,
+    events: &mut Vec<PlayerEvent>,
+  ) -> bool {
+    let Some(hit) = hit.filter(|_| self.abilities.may_build) else {
+      return false;
+    };
+    let infinite = self.abilities.infinite_materials;
+    for hand in [Hand::Main, Hand::Off] {
+      let inter = place_on_block(
+        hit,
+        hand,
+        &mut self.inventory,
+        ctx,
+        &self.body,
+        infinite,
+      );
+      events.extend(inter.events);
+      if inter.applied {
+        if self.ticks_since_hand_swing >= MINING_SWING_TICKS {
+          self.start_swing(hand);
+        }
+        return true;
+      }
+    }
+    false
+  }
+
   /// Sets the boat in `hand` where the look meets water or a block (Spec
   /// 8.10.4; R554), facing the way the player looks. It needs free room
   /// there, and is used up unless the player is in creative. Returns
-  /// whether a boat was set.
+  /// whether a boat was set. A boat with a chest is set the same way, and
+  /// reports itself as one (R568).
   fn try_place_boat(
     &mut self,
     hand: Hand,
@@ -1864,8 +2086,11 @@ impl Player {
     let Some(held) = self.inventory.hand(hand) else {
       return false;
     };
-    let ItemUse::PlaceBoat(wood) = held.def(self.content).use_kind else {
-      return false;
+    // R568: a boat with a chest is set as a boat is.
+    let (wood, chest) = match held.def(self.content).use_kind {
+      ItemUse::PlaceBoat(wood) => (wood, false),
+      ItemUse::PlaceChestBoat(wood) => (wood, true),
+      _ => return false,
     };
     if self.game_mode == GameMode::Spectator {
       return false;
@@ -1883,10 +2108,11 @@ impl Player {
     if !self.abilities.infinite_materials {
       *self.inventory.hand_mut(hand) = None;
     }
-    events.push(PlayerEvent::BoatPlaced {
-      wood,
-      feet: hit.point,
-      yaw: self.body.yaw,
+    let (feet, yaw) = (hit.point, self.body.yaw);
+    events.push(if chest {
+      PlayerEvent::ChestBoatPlaced { wood, feet, yaw }
+    } else {
+      PlayerEvent::BoatPlaced { wood, feet, yaw }
     });
     self.start_swing(hand);
     true
@@ -2040,18 +2266,24 @@ impl Player {
     }
   }
 
-  /// How many plain arrows the inventory holds. APPROX: a bow shoots
-  /// plain arrows only, until tipped arrows act on what they hit.
+  /// How many arrows a bow can take from the inventory: plain and tipped
+  /// ones, since all arrows share the arrow tag (L2604; R548). Until R548
+  /// a bow took plain arrows only.
   fn arrows(&self) -> u32 {
-    self
-      .inventory
-      .count(self.content.items.id(ItemKind::Arrow))
+    let items = &self.content.items;
+    self.inventory.count(items.id(ItemKind::Arrow))
+      + self.inventory.count(items.id(ItemKind::TippedArrow))
   }
 
   /// Looses the arrow of a drawn bow when the button is let go (Spec
   /// 6.6.1; R553). A draw too short to fire only ends. The shot costs the
   /// bow one durability and takes one arrow, which Infinity and Creative
   /// save (L4857). A bow that has left the hand fires nothing.
+  ///
+  /// The arrow is the first one in slot order, plain or tipped
+  /// (`arrow_slot`; R548). A tipped arrow leaves as `TippedArrowShot` with
+  /// its potion, and Infinity does not save it, since Infinity saves
+  /// ordinary arrows only (L4857, L4765).
   fn release_bow(&mut self, rng: &mut Rng, events: &mut Vec<PlayerEvent>) {
     let Some(using) = self.using else {
       return;
@@ -2060,6 +2292,11 @@ impl Player {
       return;
     }
     self.using = None;
+    // One who turned spectator during the draw shoots nothing (L4177;
+    // R548).
+    if self.game_mode == GameMode::Spectator {
+      return;
+    }
     let Some(power) = BowShot::power_of(using.ticks) else {
       return;
     };
@@ -2071,7 +2308,9 @@ impl Player {
       return;
     }
     let level = |e: Enchantment| bow.level_of(e);
-    let spends = !creative && level(Enchantment::Infinity) == 0;
+    let tip = self.nocked_tip();
+    let spends =
+      !creative && (tip.is_some() || level(Enchantment::Infinity) == 0);
     let shot = BowShot {
       pos: self.eye_pos(),
       velocity: self.look() * BowShot::speed_of(power),
@@ -2090,9 +2329,12 @@ impl Player {
       }
     }
     if spends {
-      self.inventory.remove(Some(c.items.id(ItemKind::Arrow)), 1);
+      self.spend_arrow();
     }
-    events.push(PlayerEvent::ArrowShot { shot });
+    events.push(match tip {
+      Some(arrow) => PlayerEvent::TippedArrowShot { shot, arrow },
+      None => PlayerEvent::ArrowShot { shot },
+    });
   }
 
   /// The eating, drinking, blocking or bow use that the item in `hand` can
@@ -2109,9 +2351,10 @@ impl Player {
       ItemUse::Block => true,
       ItemUse::DrinkPotion => stack.potion.is_some(),
       // A bow needs an arrow somewhere in the inventory, or Creative
-      // (L2601; R553).
+      // (L2601; R553). A spectator uses no items (L4177; R548).
       ItemUse::DrawBow => {
-        self.abilities.infinite_materials || self.arrows() > 0
+        self.game_mode != GameMode::Spectator
+          && (self.abilities.infinite_materials || self.arrows() > 0)
       }
       _ => false,
     };
@@ -2138,6 +2381,11 @@ impl Player {
   /// Finishes the meal in hand once its eating time has run: hunger and
   /// saturation rise, the food's effects roll (Spec 9.3.5), and one item
   /// is used up from the hand that holds the meal (R503).
+  ///
+  /// A Suspicious Stew also gives the effect its flower set (L2853), at
+  /// level I (APPROX: the spec gives the durations only). A Honey Bottle
+  /// removes Poison (L2693). A stew or soup leaves a Bowl, and a Honey
+  /// Bottle a Glass Bottle (L2390; R572).
   fn finish_meal(
     &mut self,
     ctx: &mut PlayerTickContext<'_>,
@@ -2162,10 +2410,17 @@ impl Player {
     self.food.eat(food.nutrition, food.saturation_modifier);
     for fx in food.effects {
       if let Some(e) = EffectInstance::from_food(fx, ctx.rng) {
-        self.effects.add(e);
+        self.take_meal_effect(e);
       }
     }
-    self.absorption = self.absorption.max(self.effects.absorption_limit());
+    let eaten = self.inventory.hand(using.hand);
+    let stew = eaten.expect("the eaten item is in its hand").stew_effect;
+    if let Some((effect, ticks)) = stew {
+      self.take_meal_effect(EffectInstance::timed(effect, 0, ticks));
+    }
+    if food.clears_poison {
+      self.effects.remove(StatusEffect::Poison);
+    }
     let slot = self.inventory.hand_mut(using.hand);
     let stack = slot.as_mut().expect("the eaten item is in its hand");
     if stack.count > 1 {
@@ -2173,8 +2428,49 @@ impl Player {
     } else {
       *slot = None;
     }
+    if let Some(kind) = food.remainder {
+      self.leave_remainder(using.hand, kind, events);
+    }
     self.using = None;
     events.push(PlayerEvent::Ate);
+  }
+
+  /// Adds an effect that a meal gives, a stew's flower included.
+  ///
+  /// Absorption gives its points when it starts (L4934), so no other food
+  /// gives lost ones back (R572). APPROX: an apple eaten while the effect
+  /// still runs starts it again.
+  fn take_meal_effect(&mut self, e: EffectInstance) {
+    if e.effect == StatusEffect::Absorption {
+      let level = f32::from(e.amplifier) + 1.0;
+      self.absorption = self.absorption.max(ABSORPTION_PER_LEVEL * level);
+    }
+    self.effects.add(e);
+  }
+
+  /// Puts what an eaten item leaves, one item of `kind`, into `hand` when
+  /// the meal emptied it (L2390; R572). When more of the food is left
+  /// there, it goes into the inventory, and what does not fit falls at the
+  /// feet (APPROX: the spec says only that the item turns into it).
+  fn leave_remainder(
+    &mut self,
+    hand: Hand,
+    kind: ItemKind,
+    events: &mut Vec<PlayerEvent>,
+  ) {
+    let c = self.content;
+    let left = ItemStack::of(kind, 1, c);
+    let slot = self.inventory.hand_mut(hand);
+    if slot.is_none() {
+      *slot = Some(left);
+      return;
+    }
+    if let Some(rest) = self.inventory.insert(left, c) {
+      events.push(PlayerEvent::ItemsSpilled {
+        pos: self.body.pos,
+        stacks: vec![rest],
+      });
+    }
   }
 
   /// Finishes the potion in hand once its drinking time has run (Spec
@@ -2225,9 +2521,9 @@ impl Player {
   /// acts once at its strength. A timed dose of an instant effect, which
   /// is how a tipped arrow delivers one, also acts once, at strength 1.
   ///
-  /// The splash potion, the lingering cloud and the tipped arrow of a
-  /// later unit call this with `Dose::splash`, `Dose::cloud` and
-  /// `Dose::arrow`.
+  /// The splash potion, the lingering cloud and the tipped arrow call this
+  /// through the entity store with `Dose::splash`, `Dose::cloud` and
+  /// `Dose::arrow` (R548).
   pub fn apply_dose(&mut self, dose: Dose, w: &mut World, rng: &mut Rng) {
     match dose {
       Dose::Timed {
@@ -2286,11 +2582,8 @@ impl Player {
   /// distance, times the landing block's factor and the player's
   /// multiplier, rounded down. Flying players, fall-immune bodies, and
   /// a landing in lava take none (APPROX: spec 5.2.6 and 9.5 name only
-  /// water).
-  ///
-  /// # Panics
-  ///
-  /// When the landing names no block below, which the body rules out.
+  /// water). Nor does a landing on ground that is not loaded, which is
+  /// solid to a body (R27) but has no block to read (APPROX, R572).
   fn apply_fall(
     &mut self,
     travel: &TravelOutcome,
@@ -2306,9 +2599,7 @@ impl Player {
     if self.body.in_lava {
       return None;
     }
-    let state = travel
-      .landed_on
-      .expect("a landing has a block below the feet");
+    let state = travel.landed_on?;
     let c = self.content;
     let factor = c.blocks.def(c.blocks.block_of(state)).fall_damage_factor;
     // Jump Boost raises the safe fall distance by 1 per level (Spec 9.5).
@@ -2518,12 +2809,17 @@ impl Player {
 
   /// Emits the death event once, with the drops and experience (Spec
   /// 9.9.1). Spectators drop nothing, and a kept inventory drops
-  /// nothing (L4137).
+  /// nothing (L4137), except what the open screen held and the inventory
+  /// has no room for (R572).
   fn report_death(&mut self, w: &World, events: &mut Vec<PlayerEvent>) {
     if self.death_reported {
       return;
     }
     self.death_reported = true;
+    // The use and the break under way end with the death, or their sounds
+    // would repeat for as long as the death screen is up (R572).
+    self.using = None;
+    self.mining = None;
     self.last_death = Some(BlockPos::containing(self.body.pos));
     let keep = w.rules.keep_inventory;
     let spectator = self.game_mode == GameMode::Spectator;
@@ -2532,18 +2828,28 @@ impl Player {
     // screen holds, whatever the keep-inventory rule says. APPROX: the
     // design does not speak of the rule.
     let mut vanished = self.inventory.destroy_issued();
-    if let Some(menu) = self.menu.as_mut() {
-      vanished += menu.destroy_issued(w.content());
-    }
+    // R572: the open screen ends with the death. What it holds (the
+    // cursor stack, the grid and the station inputs) goes back into the
+    // inventory and shares its fate below; `loose` is what does not fit.
+    // The session then closes the emptied menu. APPROX: Spec 9.9.1 names
+    // the inventory contents only, not what a screen holds.
+    let loose = match self.menu.as_mut() {
+      Some(menu) => {
+        vanished += menu.destroy_issued(w.content());
+        menu.close(&mut self.inventory, w.content())
+      }
+      None => Vec::new(),
+    };
     if vanished > 0 {
       events.push(PlayerEvent::Message(ISSUED_VANISHED_MESSAGE.to_owned()));
     }
     let (drops, xp) = if spectator || keep {
-      (Vec::new(), 0)
+      (loose, 0)
     } else {
       // Spec 9.9.1: a stack with the Curse of Vanishing is destroyed
       // instead of dropped when the keep-inventory rule is off.
       let mut all = self.inventory.take_all();
+      all.extend(loose);
       all.retain(|stack| !stack.vanishes_on_death());
       (all, self.experience.death_drop())
     };
@@ -2569,6 +2875,15 @@ impl Player {
   }
 }
 
+/// Whether `events` tell of a block placed from a hand (R562). Only the
+/// placing of a block item emits `BlockPlaced` (`held_rule` in
+/// interaction.rs), so no other use on a block or with an item counts.
+fn placed_block(events: &[PlayerEvent]) -> bool {
+  events
+    .iter()
+    .any(|event| matches!(event, PlayerEvent::BlockPlaced { .. }))
+}
+
 /// The damage after the difficulty rule of Spec 10.2.1 step 2.
 fn difficulty_scaled(src: &DamageSource, amount: f32, d: Difficulty) -> f32 {
   let amount = amount.max(0.0);
@@ -2580,6 +2895,19 @@ fn difficulty_scaled(src: &DamageSource, amount: f32, d: Difficulty) -> f32 {
     Difficulty::Easy => amount.min(amount / 2.0 + 1.0),
     Difficulty::Normal => amount,
     Difficulty::Hard => amount * HARD_DAMAGE_FACTOR,
+  }
+}
+
+/// Whether a game rule switches the damage of `kind` off for the player:
+/// drowning, falling, fire or freezing (L3972, L4655; R572). A crash on
+/// wings follows no rule, since the spec names falling only.
+fn ruled_out(kind: DamageType, w: &World) -> bool {
+  let rules = &w.rules;
+  match kind {
+    DamageType::Drown => !rules.drowning_damage,
+    DamageType::Fall => !rules.fall_damage,
+    DamageType::Freeze => !rules.freeze_damage,
+    _ => kind.is_fire() && !rules.fire_damage,
   }
 }
 
@@ -2719,6 +3047,18 @@ fn column_spot(w: &World, x: i32, z: i32) -> Option<Vec3> {
 ///
 /// When no safe spot lies in the radius, or the area is not loaded.
 fn world_spawn_feet(w: &World) -> Vec3 {
+  world_spawn_spot(w).expect("a safe spot lies within the respawn radius")
+}
+
+/// The feet position of the nearest safe spot to the world spawn within
+/// the respawn radius, nearest first, then by x and z, or `None` when no
+/// safe spot lies in it (Spec 9.9.3 step 3 (L4155)). A return from the
+/// End with no respawn point asks it too (R572).
+///
+/// # Panics
+///
+/// When the area within the radius is not loaded.
+pub fn world_spawn_spot(w: &World) -> Option<Vec3> {
   let spawn = w.spawn;
   let r = RESPAWN_RADIUS;
   let mut offsets: Vec<(i32, i32)> = (-r..=r)
@@ -2729,7 +3069,6 @@ fn world_spawn_feet(w: &World) -> Vec3 {
   offsets
     .into_iter()
     .find_map(|(dx, dz)| column_spot(w, spawn.x + dx, spawn.z + dz))
-    .expect("a safe spot lies within the respawn radius")
 }
 
 // --------------------------------------------------------------------------
@@ -2744,8 +3083,8 @@ mod tests {
   };
 
   use super::{
-    instant_amount, timed_effect, Player, DRINK_TICKS,
-    INSTANT_DAMAGE_BASE, INSTANT_HEALTH_BASE, WIND_CHARGE_COOLDOWN_TICKS,
+    instant_amount, timed_effect, Player, DRINK_TICKS, INSTANT_DAMAGE_BASE,
+    INSTANT_HEALTH_BASE, USE_SLOW_FACTOR, WIND_CHARGE_COOLDOWN_TICKS,
   };
   use crate::game_mode::GameMode;
   use crate::travel_outcome::TravelOutcome;
@@ -5250,6 +5589,327 @@ mod tests {
     assert_eq!(p.inventory.count(arrow), 5, "no arrow left");
   }
 
+  /// The input of a tick that presses and holds the use button, with
+  /// the repeat `every` (R562).
+  fn r562_press(every: Option<u32>) -> PlayerInput {
+    PlayerInput {
+      use_repeat: every,
+      ..r503_press()
+    }
+  }
+
+  /// The input of a tick that keeps the use button held, with the
+  /// repeat `every` (R562).
+  fn r562_hold(every: Option<u32>) -> PlayerInput {
+    PlayerInput {
+      use_repeat: every,
+      ..r503_hold()
+    }
+  }
+
+  /// The hunger floor with a stone at (8, 2, 12), which is in view of
+  /// `issue_hunger_player` 3.5 blocks ahead (R562). Three stones fit
+  /// between it and the player, at z 11, 10 and 9.
+  fn r562_wall() -> World {
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let stone = c.blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    issue_lava_set(&mut w, BlockPos::new(8, 2, 12), stone);
+    w
+  }
+
+  /// `count` stones as one stack (R562).
+  fn r562_stones(count: u8) -> ItemStack {
+    let stone = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
+    ItemStack::of(stone, count, Content::get())
+  }
+
+  /// The number of items in `hand` of `p` (R562).
+  fn r562_count(p: &Player, hand: Hand) -> u8 {
+    p.inventory.hand(hand).map_or(0, |s| s.count)
+  }
+
+  /// The ticks, counted from the press at 0, on which a stone left the
+  /// main hand of a player who holds the use button before `r562_wall`
+  /// for `ticks` ticks with the repeat `every` (R562).
+  fn r562_placing_ticks(every: Option<u32>, ticks: u32) -> Vec<u32> {
+    let mut w = r562_wall();
+    let mut p = issue_hunger_player();
+    *p.inventory.hand_mut(Hand::Main) = Some(r562_stones(64));
+    let mut placed = Vec::new();
+    for tick in 0..ticks {
+      let input = if tick == 0 {
+        r562_press(every)
+      } else {
+        r562_hold(every)
+      };
+      let before = r562_count(&p, Hand::Main);
+      issue_lava_tick(&mut p, &mut w, &input);
+      if r562_count(&p, Hand::Main) < before {
+        placed.push(tick);
+      }
+    }
+    placed
+  }
+
+  /// Runs the item use of one tick of `input` for `p` in `w`, with the
+  /// block `hit` in view (R562).
+  fn r562_use(
+    p: &mut Player,
+    w: &mut World,
+    input: &PlayerInput,
+    hit: Option<BlockHit>,
+  ) {
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(0);
+    let mut ctx = PlayerTickContext {
+      world: w,
+      block_entities: &mut blocks,
+      target: None,
+      entity_boxes: &[],
+      rng: &mut rng,
+      enchant_seed: 0,
+    };
+    let mut events = Vec::new();
+    p.apply_item_use(input, hit, &mut ctx, &mut events);
+  }
+
+  /// The top face of the cell `pos`, as a block in view (R562).
+  fn r562_top(pos: BlockPos) -> Option<BlockHit> {
+    let point = Vec3::new(
+      f64::from(pos.x) + 0.5,
+      f64::from(pos.y) + 1.0,
+      f64::from(pos.z) + 0.5,
+    );
+    Some(BlockHit {
+      pos,
+      face: Direction::Up,
+      point,
+    })
+  }
+
+  #[test]
+  fn r562_a_mouse_hold_places_on_the_press_and_every_fourth_tick() {
+    // The owner's issue right_click: 5 blocks a second on a mouse button,
+    // which is one every fourth tick.
+    assert_eq!(r562_placing_ticks(Some(4), 12), vec![0, 4, 8]);
+  }
+
+  #[test]
+  fn r562_a_key_hold_places_on_every_tick() {
+    // The owner's issue right_click: 20 blocks a second on a keyboard key.
+    assert_eq!(r562_placing_ticks(Some(1), 3), vec![0, 1, 2]);
+  }
+
+  #[test]
+  fn r562_a_hold_without_a_repeat_places_on_the_press_only() {
+    assert_eq!(r562_placing_ticks(None, 12), vec![0]);
+  }
+
+  #[test]
+  #[should_panic(expected = "at least one tick")]
+  fn r562_a_repeat_of_zero_ticks_is_refused() {
+    // The tick after the press is the first that reads the period.
+    r562_placing_ticks(Some(0), 2);
+  }
+
+  #[test]
+  fn r562_a_held_button_does_not_flap_a_trapdoor_or_build_on_it() {
+    let c = Content::get();
+    let mut w = r456_world();
+    // Mid chunk, so the neighbours of the toggled cell are loaded.
+    let pos = BlockPos::new(8, 11, 8);
+    let oak = haiku_content::WoodType::Oak;
+    let trapdoor = c.blocks.default_state(BlockKind::WoodTrapdoor(oak));
+    issue_lava_set(&mut w, pos, trapdoor);
+    let mut p = player(GameMode::Survival);
+    *p.inventory.hand_mut(Hand::Main) = Some(r562_stones(64));
+    let hit = r562_top(pos);
+    let open = |w: &World| {
+      let state = w.block(pos).expect("the cell lies in a loaded chunk");
+      c.blocks.value(state, PropertyKey::Open)
+    };
+    assert_eq!(open(&w), Some(0), "a new trapdoor is shut");
+    r562_use(&mut p, &mut w, &r562_press(Some(1)), hit);
+    assert_eq!(open(&w), Some(1), "the press opens it");
+    // Every tick is looked at: two flaps would leave it open again.
+    for _ in 0..12 {
+      r562_use(&mut p, &mut w, &r562_hold(Some(1)), hit);
+      assert_eq!(open(&w), Some(1), "the hold flapped the trapdoor");
+    }
+    assert_eq!(r562_count(&p, Hand::Main), 64, "the hold built on it");
+  }
+
+  #[test]
+  fn r562_a_held_button_opens_a_table_once() {
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let pos = BlockPos::new(8, 1, 8);
+    let table = c.blocks.default_state(BlockKind::CraftingTable);
+    issue_lava_set(&mut w, pos, table);
+    let mut p = player(GameMode::Survival);
+    *p.inventory.hand_mut(Hand::Main) = Some(r562_stones(64));
+    let hit = r562_top(pos);
+    r562_use(&mut p, &mut w, &r562_press(Some(1)), hit);
+    assert!(p.menu.is_some(), "the press opens the table");
+    // The screen is closed with the button still down.
+    p.menu = None;
+    for _ in 0..12 {
+      r562_use(&mut p, &mut w, &r562_hold(Some(1)), hit);
+    }
+    assert!(p.menu.is_none(), "the hold opened the table again");
+    assert_eq!(r562_count(&p, Hand::Main), 64, "the hold built on it");
+  }
+
+  #[test]
+  fn r562_a_hold_that_began_in_the_air_places_when_a_block_comes_in_view() {
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let mut p = player(GameMode::Survival);
+    *p.inventory.hand_mut(Hand::Main) = Some(r562_stones(64));
+    let floor = r562_top(BlockPos::new(8, 0, 8));
+    r562_use(&mut p, &mut w, &r562_press(Some(4)), None);
+    for _ in 0..3 {
+      r562_use(&mut p, &mut w, &r562_hold(Some(4)), floor);
+    }
+    assert_eq!(r562_count(&p, Hand::Main), 64, "placed before its time");
+    r562_use(&mut p, &mut w, &r562_hold(Some(4)), floor);
+    assert_eq!(r562_count(&p, Hand::Main), 63, "the fourth tick places");
+    let state = w
+      .block(BlockPos::new(8, 1, 8))
+      .expect("the cell lies in a loaded chunk");
+    let stone = BlockKind::Rock(RockKind::Stone);
+    assert_eq!(c.blocks.kind_of(state), stone, "the stone is on the floor");
+  }
+
+  #[test]
+  fn r562_a_hold_whose_press_the_player_never_saw_places_nothing() {
+    // The hold after an entity took the press, and the hold that comes
+    // back when a screen closes under a button still down.
+    let mut w = issue_hunger_floor(1);
+    let mut p = player(GameMode::Survival);
+    *p.inventory.hand_mut(Hand::Main) = Some(r562_stones(64));
+    let floor = r562_top(BlockPos::new(8, 0, 8));
+    for _ in 0..8 {
+      r562_use(&mut p, &mut w, &r562_hold(Some(1)), floor);
+    }
+    assert_eq!(r562_count(&p, Hand::Main), 64, "a hold without a press");
+  }
+
+  #[test]
+  fn r562_a_hold_that_eats_places_no_off_hand_block_even_when_full() {
+    // One apple takes 32 ticks and fills the last point of hunger, so no
+    // second meal begins. The hold that ate still places nothing.
+    let mut w = r562_wall();
+    let mut p = issue_hunger_player();
+    p.food.level = 19;
+    *p.inventory.hand_mut(Hand::Main) = Some(r503_apples(1));
+    *p.inventory.hand_mut(Hand::Off) = Some(r562_stones(64));
+    issue_lava_tick(&mut p, &mut w, &r562_press(Some(1)));
+    for _ in 0..59 {
+      issue_lava_tick(&mut p, &mut w, &r562_hold(Some(1)));
+    }
+    assert_eq!(r562_count(&p, Hand::Main), 0, "the apple is eaten");
+    assert_eq!(r562_count(&p, Hand::Off), 64, "a stone after the meal");
+  }
+
+  #[test]
+  fn r562_a_drawn_bow_places_no_off_hand_block() {
+    let mut w = r562_wall();
+    let mut p = r553_archer(5);
+    *p.inventory.hand_mut(Hand::Off) = Some(r562_stones(64));
+    issue_lava_tick(&mut p, &mut w, &r562_press(Some(1)));
+    for _ in 0..20 {
+      issue_lava_tick(&mut p, &mut w, &r562_hold(Some(1)));
+    }
+    assert!(p.using.is_some(), "the bow is drawn");
+    assert_eq!(r562_count(&p, Hand::Off), 64, "the draw placed a stone");
+  }
+
+  #[test]
+  fn r562_a_death_ends_the_placing_of_the_hold() {
+    // The inventory is kept and the button stays down through the death
+    // and the respawn, which is made by hand here. The press placed, so
+    // the hold would go on placing.
+    let mut w = r562_wall();
+    w.rules.keep_inventory = true;
+    let mut p = issue_hunger_player();
+    *p.inventory.hand_mut(Hand::Main) = Some(r562_stones(64));
+    issue_lava_tick(&mut p, &mut w, &r562_press(Some(1)));
+    assert_eq!(r562_count(&p, Hand::Main), 63, "the press places");
+    p.dead = true;
+    p.last_hurt = Some(DamageType::PlayerAttack);
+    issue_lava_tick(&mut p, &mut w, &r562_hold(Some(1)));
+    assert_eq!(r562_count(&p, Hand::Main), 63, "the stones are kept");
+    p.dead = false;
+    for _ in 0..4 {
+      issue_lava_tick(&mut p, &mut w, &r562_hold(Some(1)));
+    }
+    assert_eq!(r562_count(&p, Hand::Main), 63, "placed after the death");
+  }
+
+  /// Keeps the use button held, without a repeat, until `p` dies inside
+  /// its own tick (R562).
+  fn r562_hold_until_dead(p: &mut Player, w: &mut World) {
+    for _ in 0..60 {
+      issue_lava_tick(p, w, &r562_hold(None));
+      if p.dead {
+        return;
+      }
+    }
+    panic!("the player outlived the 60 ticks");
+  }
+
+  #[test]
+  fn r562_a_death_inside_the_tick_ends_the_placing_of_the_hold() {
+    // With the rule for an immediate respawn on, the session respawns
+    // the player in the tick that killed him, so no tick runs while he
+    // is dead. A withering kills at the first check of the tick, a burn
+    // at the second. The respawn is made by hand here.
+    for burns in [false, true] {
+      let mut w = r562_wall();
+      w.rules.keep_inventory = true;
+      w.rules.natural_regeneration = false;
+      let mut p = issue_hunger_player();
+      *p.inventory.hand_mut(Hand::Main) = Some(r562_stones(64));
+      issue_lava_tick(&mut p, &mut w, &r562_press(Some(1)));
+      assert_eq!(r562_count(&p, Hand::Main), 63, "the press places");
+      p.health = 1.0;
+      if burns {
+        p.body.fire_ticks = 60;
+      } else {
+        p.wither();
+      }
+      r562_hold_until_dead(&mut p, &mut w);
+      assert_eq!(r562_count(&p, Hand::Main), 63, "the stones are kept");
+      p.dead = false;
+      p.health = 20.0;
+      for _ in 0..4 {
+        issue_lava_tick(&mut p, &mut w, &r562_hold(Some(1)));
+      }
+      let left = r562_count(&p, Hand::Main);
+      assert_eq!(left, 63, "placed after the death, burns: {burns}");
+    }
+  }
+
+  #[test]
+  fn r562_a_hold_places_nothing_in_a_mode_that_may_not_build() {
+    // Spec 9.16 (L4535): Adventure and Spectator cannot build. The press
+    // finds only air, so it leaves the hold open for placing.
+    for mode in [GameMode::Adventure, GameMode::Spectator] {
+      let mut w = issue_hunger_floor(1);
+      let mut p = player(mode);
+      *p.inventory.hand_mut(Hand::Main) = Some(r562_stones(64));
+      let floor = r562_top(BlockPos::new(8, 0, 8));
+      r562_use(&mut p, &mut w, &r562_press(Some(1)), None);
+      for _ in 0..8 {
+        r562_use(&mut p, &mut w, &r562_hold(Some(1)), floor);
+      }
+      let left = r562_count(&p, Hand::Main);
+      assert_eq!(left, 64, "a hold in {mode:?} placed a stone");
+    }
+  }
+
   /// The input of a tick that presses and holds the use button.
   fn r503_press() -> PlayerInput {
     PlayerInput {
@@ -5387,6 +6047,252 @@ mod tests {
     assert!(p.using.is_none(), "the release lowers the shield");
   }
 
+  // Walking while an item is held in use (R563). The owner: "Walking
+  // should be significantly slowed whilst eating." The spec names the
+  // slow-down (L4049, L2506) and gives no size, so the factor is ours
+  // (APPROX). The floor and the player are those of the hunger tests.
+
+  /// The use state of a shield raised in the off hand this tick (R563).
+  fn r563_shield_use() -> crate::ItemUseState {
+    crate::ItemUseState {
+      hand: Hand::Off,
+      item: Content::get().items.id(ItemKind::Shield),
+      ticks: 0,
+      kind: haiku_content::ItemUse::Block,
+    }
+  }
+
+  /// The distance along +z of the last of `ticks` ticks in which `p`
+  /// pushes forward at yaw 0 with the use button held (R563).
+  fn r563_walk(p: &mut Player, w: &mut World, ticks: usize) -> f64 {
+    let input = PlayerInput {
+      forward: 1.0,
+      use_held: true,
+      ..PlayerInput::default()
+    };
+    let mut step = 0.0;
+    for _ in 0..ticks {
+      let from = p.body.pos.z;
+      issue_lava_tick(p, w, &input);
+      step = p.body.pos.z - from;
+    }
+    step
+  }
+
+  /// The last step of a walker with empty hands on the hunger floor: one
+  /// idle tick, as the tick of a press is, and then `r563_walk` (R563).
+  fn r563_plain_step(w: &mut World, ticks: usize) -> f64 {
+    let mut p = issue_hunger_player();
+    issue_lava_tick(&mut p, w, &PlayerInput::default());
+    r563_walk(&mut p, w, ticks)
+  }
+
+  #[test]
+  fn r563_a_meal_slows_the_walk_by_the_use_factor() {
+    let mut w = issue_hunger_floor(1);
+    let plain = r563_plain_step(&mut w, 20);
+    let mut p = issue_hunger_player();
+    p.food.level = 10;
+    *p.inventory.hand_mut(Hand::Main) = Some(r503_apples(2));
+    issue_lava_tick(&mut p, &mut w, &r503_press());
+    assert!(p.using.is_some(), "the press began no meal");
+    let slow = r563_walk(&mut p, &mut w, 20);
+    assert!(p.using.is_some(), "the meal ended during the walk");
+    // The walker reaches the 0.22 blocks a tick of Spec 9.6.1.
+    assert!((plain - 0.2203).abs() < 0.002, "plain step {plain}");
+    assert!(
+      (slow - USE_SLOW_FACTOR * plain).abs() < 1e-9,
+      "the eater moved {slow} a tick and the walker {plain}"
+    );
+  }
+
+  #[test]
+  fn r563_a_drink_a_drawn_bow_and_a_raised_shield_slow_alike() {
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let plain = r563_plain_step(&mut w, 10);
+    let night = PotionType::new(PotionBase::NightVision, PotionTier::Normal);
+    let potion = ItemStack::of(ItemKind::Potion, 1, c).with_potion(night, c);
+    let mut drinker = issue_hunger_player();
+    *drinker.inventory.hand_mut(Hand::Main) = Some(potion);
+    let mut guard = issue_hunger_player();
+    *guard.inventory.hand_mut(Hand::Off) =
+      Some(ItemStack::of(ItemKind::Shield, 1, c));
+    let users = [
+      (haiku_content::ItemUse::DrinkPotion, drinker),
+      (haiku_content::ItemUse::DrawBow, r553_archer(5)),
+      (haiku_content::ItemUse::Block, guard),
+    ];
+    for (kind, mut p) in users {
+      issue_lava_tick(&mut p, &mut w, &r503_press());
+      let slow = r563_walk(&mut p, &mut w, 10);
+      let using = p.using.expect("the use runs through the walk");
+      assert_eq!(using.kind, kind);
+      assert!(
+        (slow - USE_SLOW_FACTOR * plain).abs() < 1e-9,
+        "{kind:?} moved {slow} a tick and the walker {plain}"
+      );
+    }
+  }
+
+  /// The move along +z in the first tick from rest of a player at `feet`
+  /// who pushes forward, in flight when `flying` is set and with a shield
+  /// raised when `using` is set (R563). The slow-down is the same in
+  /// every game mode but spectator, so the player is creative, who may
+  /// fly.
+  fn r563_first_step(
+    w: &mut World,
+    feet: Vec3,
+    flying: bool,
+    using: bool,
+  ) -> f64 {
+    let mut p = Player::new(feet, GameMode::Creative, Content::get());
+    p.abilities.flying = flying;
+    if using {
+      p.using = Some(r563_shield_use());
+    }
+    let forward = PlayerInput {
+      forward: 1.0,
+      ..PlayerInput::default()
+    };
+    p.apply_movement(&forward, w).moved.z
+  }
+
+  /// The first steps of two such players: one with free hands, and one
+  /// with the shield raised (R563).
+  fn r563_pair(w: &mut World, feet: Vec3, flying: bool) -> (f64, f64) {
+    let free = r563_first_step(w, feet, flying, false);
+    let held = r563_first_step(w, feet, flying, true);
+    (free, held)
+  }
+
+  #[test]
+  fn r563_the_slow_down_holds_in_air_water_lava_and_flight() {
+    // The push of the body in the air and in a fluid is a constant times
+    // the input and does not read the speed (`Body::walk`), so the factor
+    // is on the input. A factor on the speed alone would fail here.
+    let high = Vec3::new(8.5, 100.0, 8.5);
+    let pool = Vec3::new(8.5, 1.0, 8.5);
+    let mut air = r363_world();
+    let mut water = r525_water_world();
+    let mut lava = issue_lava_world();
+    let cases = [
+      ("the air", r563_pair(&mut air, high, false)),
+      ("flight", r563_pair(&mut air, high, true)),
+      ("water", r563_pair(&mut water, pool, false)),
+      ("lava", r563_pair(&mut lava, pool, false)),
+    ];
+    for (name, (free, held)) in cases {
+      assert!(free > 0.0, "{name}: the free step is {free}");
+      assert!(
+        (held - USE_SLOW_FACTOR * free).abs() < 1e-12,
+        "{name}: {held} with the shield up and {free} without"
+      );
+    }
+    // The rise of flight is not slowed: 0.05 a tick, the flying speed
+    // (L4056).
+    let mut flyer = Player::new(high, GameMode::Creative, Content::get());
+    flyer.abilities.flying = true;
+    flyer.using = Some(r563_shield_use());
+    let up = PlayerInput {
+      jump: true,
+      ..PlayerInput::default()
+    };
+    let rise = flyer.apply_movement(&up, &mut air).moved.y;
+    assert!((rise - 0.05).abs() < 1e-12, "the rise is {rise}");
+  }
+
+  /// A survival player who stands settled on the hunger floor (R563).
+  fn r563_settled(w: &mut World) -> Player {
+    let mut p = issue_hunger_player();
+    for _ in 0..3 {
+      issue_lava_tick(&mut p, w, &PlayerInput::default());
+    }
+    assert!(p.body.on_ground, "the player did not settle on the floor");
+    p
+  }
+
+  #[test]
+  fn r563_the_use_factor_multiplies_onto_the_sneak_speed() {
+    let mut w = issue_hunger_floor(1);
+    let forward = PlayerInput {
+      forward: 1.0,
+      ..PlayerInput::default()
+    };
+    let mut sneaker = r563_settled(&mut w);
+    sneaker.sneaking = true;
+    let crept = sneaker.apply_movement(&forward, &mut w).moved.z;
+    let mut both = r563_settled(&mut w);
+    both.sneaking = true;
+    both.using = Some(r563_shield_use());
+    let held = both.apply_movement(&forward, &mut w).moved.z;
+    // The sneak step from rest is 0.1 times 0.3 (L4048, L4050).
+    assert!((crept - 0.03).abs() < 1e-4, "the sneak step is {crept}");
+    assert!(
+      (held - USE_SLOW_FACTOR * crept).abs() < 1e-12,
+      "{held} with the shield up and {crept} without"
+    );
+  }
+
+  #[test]
+  fn r563_letting_go_gives_the_walking_speed_back() {
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    p.food.level = 10;
+    *p.inventory.hand_mut(Hand::Main) = Some(r503_apples(2));
+    issue_lava_tick(&mut p, &mut w, &r503_press());
+    let slow = r563_walk(&mut p, &mut w, 10);
+    assert!(p.using.is_some(), "the meal ended during the walk");
+    let walk = PlayerInput {
+      forward: 1.0,
+      ..PlayerInput::default()
+    };
+    let mut fast = 0.0;
+    for _ in 0..10 {
+      let from = p.body.pos.z;
+      issue_lava_tick(&mut p, &mut w, &walk);
+      fast = p.body.pos.z - from;
+    }
+    assert!(p.using.is_none(), "the release did not end the meal");
+    assert!(slow < 0.05, "the eater moved {slow} a tick");
+    assert!(fast > 0.21, "after the release the step is {fast}");
+  }
+
+  #[test]
+  fn r563_a_rider_in_a_boat_steers_at_full_strength() {
+    // The slow-down is of the walk. The oars are not slowed (APPROX).
+    let mut w = r363_world();
+    let mut p = player(GameMode::Survival);
+    p.board(EntityId(7), Vec3::new(8.5, 100.0, 8.5));
+    p.using = Some(r563_shield_use());
+    let forward = PlayerInput {
+      forward: 1.0,
+      ..PlayerInput::default()
+    };
+    p.apply_movement(&forward, &mut w);
+    assert_eq!(p.steer, (1.0, 0.0));
+  }
+
+  #[test]
+  fn r563_a_spectator_is_not_slowed() {
+    // A spectator cannot use an item (L4177). A press still gives one a
+    // use state, which must not slow the flight.
+    let mut air = r363_world();
+    let high = Vec3::new(8.5, 100.0, 8.5);
+    let forward = PlayerInput {
+      forward: 1.0,
+      ..PlayerInput::default()
+    };
+    let mut free = Player::new(high, GameMode::Spectator, Content::get());
+    let plain = free.apply_movement(&forward, &mut air).moved.z;
+    let mut held = Player::new(high, GameMode::Spectator, Content::get());
+    held.using = Some(r563_shield_use());
+    let step = held.apply_movement(&forward, &mut air).moved.z;
+    // The level flight of a spectator is 0.05 a tick from rest (L4056).
+    assert!((plain - 0.05).abs() < 1e-12, "the free step is {plain}");
+    assert_eq!(step, plain);
+  }
+
   /// A survival player who carries an issued helmet, an issued bow in the
   /// off hand, a cursed and a plain stack, and an issued cursor stack in
   /// an open crafting table (R535).
@@ -5425,7 +6331,11 @@ mod tests {
 
   /// Kills `p` and returns the drops of its death event.
   fn die(p: &mut Player, w: &mut World) -> Vec<ItemStack> {
-    let src = DamageSource::new(DamageType::PlayerAttack);
+    // R560: the blow is of a type that ignores armour. A blow that armour
+    // reduces would wear the issued helmet by 250 points and break it, so
+    // that it could no longer vanish at the death, which these tests are
+    // about.
+    let src = DamageSource::new(DamageType::Generic);
     p.hurt(&src, 1000.0, w, &mut Rng::new(0));
     assert!(p.dead);
     let mut events = Vec::new();
@@ -5446,17 +6356,166 @@ mod tests {
     let mut p = issued_carrier(c);
     let drops = die(&mut p, &mut w);
     let kinds: Vec<_> = drops.iter().map(|s| s.def(c).kind).collect();
-    assert_eq!(kinds, vec![ItemKind::Coal], "coal alone drops");
+    // R572: the screen ends with the death, so the three plain sticks of
+    // the grid drop with the inventory. Before R572 this test pinned that
+    // they stayed in the grid of a menu that outlived the death.
+    assert_eq!(
+      kinds,
+      vec![ItemKind::Coal, ItemKind::Stick],
+      "the coal and the plain sticks drop"
+    );
+    assert_eq!(drops[1].count, 3, "the plain sticks of the grid");
     assert!(drops.iter().all(|s| !s.issued));
     assert_eq!(p.inventory.destroy_issued(), 0, "nothing issued is left");
-    let table = p.menu.as_ref().expect("the screen is still open");
+    let table = p.menu.as_ref().expect("the session closes the menu");
     assert!(table.cursor.is_none(), "the issued cursor stack is gone");
     let blocks = BlockEntities::new();
     let cell = |i: usize| {
       table.stack(SlotRef::Grid(i), &p.inventory, &blocks, c)
     };
     assert!(cell(0).is_none(), "and the issued grid one");
-    assert_eq!(cell(1).map(|s| s.count), Some(3));
+    assert!(cell(1).is_none(), "the plain sticks left the grid");
+  }
+
+  #[test]
+  fn r572_a_death_drops_what_the_open_screen_holds() {
+    // Spec 9.9.1 (L4137): the inventory contents drop. The cursor stack
+    // and the grid of the open screen are the player's too.
+    let c = Content::get();
+    let mut w = r363_world();
+    let mut p = issue_hunger_player();
+    let mut screen = Menu::inventory();
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(1);
+    let stage = [
+      (20, ItemStack::of(ItemKind::Diamond, 7, c), 1),
+      (21, ItemStack::of(ItemKind::Stick, 4, c), 0),
+    ];
+    for (slot, stack, cell) in stage {
+      *p.inventory.slot_mut(slot) = Some(stack);
+      let lift = ClickAction::Primary(SlotRef::Player(slot));
+      screen.click(lift, &mut p.inventory, &mut blocks, c, &mut rng);
+      if cell > 0 {
+        let put = ClickAction::Primary(SlotRef::Grid(cell - 1));
+        screen.click(put, &mut p.inventory, &mut blocks, c, &mut rng);
+      }
+    }
+    assert!(screen.cursor.is_some(), "the sticks are on the cursor");
+    p.menu = Some(screen);
+    let drops = die(&mut p, &mut w);
+    let count = |kind: ItemKind| -> u32 {
+      drops
+        .iter()
+        .filter(|s| s.def(c).kind == kind)
+        .map(|s| u32::from(s.count))
+        .sum()
+    };
+    assert_eq!(count(ItemKind::Diamond), 7, "the grid stack drops");
+    assert_eq!(count(ItemKind::Stick), 4, "the cursor stack drops");
+    let left = p.menu.as_ref().expect("the session closes the menu");
+    assert!(left.cursor.is_none(), "the cursor is empty");
+    let held = left.stack(SlotRef::Grid(0), &p.inventory, &blocks, c);
+    assert!(held.is_none(), "the grid is empty");
+    assert!(p.inventory.take_all().is_empty(), "nothing is kept");
+  }
+
+  #[test]
+  fn r572_a_kept_inventory_takes_back_what_the_screen_holds() {
+    let c = Content::get();
+    let mut w = r363_world();
+    w.rules.keep_inventory = true;
+    let mut p = issue_hunger_player();
+    let mut screen = Menu::inventory();
+    let mut blocks = BlockEntities::new();
+    let mut rng = Rng::new(1);
+    *p.inventory.slot_mut(20) = Some(ItemStack::of(ItemKind::Diamond, 7, c));
+    let lift = ClickAction::Primary(SlotRef::Player(20));
+    screen.click(lift, &mut p.inventory, &mut blocks, c, &mut rng);
+    p.menu = Some(screen);
+    let drops = die(&mut p, &mut w);
+    assert!(drops.is_empty(), "a kept inventory drops nothing");
+    let diamond = c.items.id(ItemKind::Diamond);
+    assert_eq!(p.inventory.count(diamond), 7, "the cursor stack is kept");
+    let left = p.menu.as_ref().expect("the session closes the menu");
+    assert!(left.cursor.is_none(), "the cursor is empty");
+  }
+
+  /// `count` items of the food `kind` as one stack (R572).
+  fn r572_food(kind: haiku_content::FoodKind, count: u8) -> ItemStack {
+    ItemStack::of(ItemKind::Food(kind), count, Content::get())
+  }
+
+  #[test]
+  fn r572_an_eaten_stew_leaves_its_bowl_in_the_hand() {
+    // [L2390] stews and soups turn into a Bowl.
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let stew = r572_food(haiku_content::FoodKind::MushroomStew, 1);
+    for hand in [Hand::Main, Hand::Off] {
+      let mut p = issue_hunger_player();
+      p.food.level = 10;
+      *p.inventory.hand_mut(hand) = Some(stew.clone());
+      r503_press_and_hold(&mut p, &mut w);
+      assert!(p.food.level > 10, "the stew is not eaten");
+      let held = p.inventory.hand(hand).map(|s| (s.item, s.count));
+      assert_eq!(held, Some((c.items.id(ItemKind::Bowl), 1)));
+    }
+  }
+
+  #[test]
+  fn r572_a_honey_bottle_cures_poison_and_gives_its_bottle_back() {
+    // [L2664][L2693] it removes Poison only; [L2390] it turns into a
+    // Glass Bottle. A stack keeps its hand, so the bottle goes beside it.
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    let honey = r572_food(haiku_content::FoodKind::HoneyBottle, 3);
+    *p.inventory.hand_mut(Hand::Main) = Some(honey);
+    for effect in [StatusEffect::Poison, StatusEffect::FireResistance] {
+      p.effects.add(timed_effect(effect, 0, 5000));
+    }
+    r503_press_and_hold(&mut p, &mut w);
+    assert!(p.effects.get(StatusEffect::Poison).is_none(), "still poisoned");
+    assert!(p.effects.get(StatusEffect::FireResistance).is_some());
+    let left = p.inventory.hand(Hand::Main).map(|s| s.count);
+    assert_eq!(left, Some(2), "one bottle of honey is drunk");
+    let glass = c.items.id(ItemKind::GlassBottle);
+    assert_eq!(p.inventory.count(glass), 1, "its bottle is kept");
+  }
+
+  #[test]
+  fn r572_a_suspicious_stew_gives_the_effect_of_its_flower() {
+    // [L2853] Oxeye Daisy: Regeneration for 140 ticks.
+    let c = Content::get();
+    let mut w = issue_hunger_floor(1);
+    let mut p = issue_hunger_player();
+    let mut stew = r572_food(haiku_content::FoodKind::SuspiciousStew, 1);
+    stew.stew_effect = Some((StatusEffect::Regeneration, 140));
+    *p.inventory.hand_mut(Hand::Main) = Some(stew);
+    r503_press_and_hold(&mut p, &mut w);
+    let effect = p.effects.get(StatusEffect::Regeneration);
+    assert_eq!(effect.expect("the stew has its effect").amplifier, 0);
+    let held = p.inventory.hand(Hand::Main).map(|s| s.item);
+    assert_eq!(held, Some(c.items.id(ItemKind::Bowl)));
+  }
+
+  #[test]
+  fn r572_a_bottle_with_no_room_falls_at_the_feet() {
+    let c = Content::get();
+    let mut p = issue_hunger_player();
+    for slot in 0..PlayerInventory::MAIN.end {
+      *p.inventory.slot_mut(slot) =
+        Some(ItemStack::of(ItemKind::Stick, 64, c));
+    }
+    let mut events = Vec::new();
+    p.leave_remainder(Hand::Main, ItemKind::GlassBottle, &mut events);
+    let [PlayerEvent::ItemsSpilled { pos, stacks }] = events.as_slice()
+    else {
+      panic!("the bottle is not spilled: {events:?}");
+    };
+    assert_eq!(*pos, p.body.pos);
+    assert_eq!(stacks.len(), 1);
+    assert_eq!(stacks[0].item, c.items.id(ItemKind::GlassBottle));
   }
 
   #[test]

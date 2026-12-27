@@ -12,6 +12,8 @@ use haiku_content::{
 use haiku_core::{BinReader, BinWriter, Codec, CodecError, Rgb, Rng};
 
 use crate::CompassTarget;
+use crate::stack_look::SLOT_TAG_LOOK;
+use haiku_content::ArmorTrim;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -98,7 +100,7 @@ const EFFECT_CODE_INSTANT_HEALTH: u8 = 14;
 /// (decision R83).
 const EFFECT_CODE_INSTANT_DAMAGE: u8 = 15;
 
-/// Disk code of the Water Breathing effect (R547). The codes 16 to 22
+/// Disk code of the Water Breathing effect (R547). The codes from 16 on
 /// follow the order of `StatusEffect::ALL` and are never reused.
 const EFFECT_CODE_WATER_BREATHING: u8 = 16;
 
@@ -119,6 +121,9 @@ const EFFECT_CODE_OOZING: u8 = 21;
 
 /// Disk code of the Infested effect (R547).
 const EFFECT_CODE_INFESTED: u8 = 22;
+
+/// Disk code of the Hero of the Village effect (R575). No item has it.
+const EFFECT_CODE_HERO_OF_THE_VILLAGE: u8 = 23;
 
 /// Number of slots a shulker box carries on its item (Spec 4.4.12,
 /// L1741; R247).
@@ -268,6 +273,15 @@ pub struct ItemStack {
   /// has none. The custom name is `name`. `with_custom_potion` and
   /// `decode_slot` check the item.
   pub custom_potion: Option<CustomPotion>,
+  /// The dye colour of a dyed item (elytra spec, "Leather armor dyeing
+  /// (vanilla)" and "Addition: dyeable elytra"; R565). `None` for an
+  /// undyed item and for every item that cannot be dyed. `with_dyed` and
+  /// `decode_slot` check the item (stack_look.rs).
+  pub dyed: Option<Rgb>,
+  /// The armour trim of the item (elytra spec, "Armor trims"; R566).
+  /// `None` for an item without one and for every item that takes none.
+  /// `with_trim` and `decode_slot` check the item (stack_look.rs).
+  pub trim: Option<ArmorTrim>,
 }
 
 // --------------------------------------------------------------------------
@@ -307,6 +321,8 @@ impl ItemStack {
       compass: None,
       issued: false,
       custom_potion: None,
+      dyed: None,
+      trim: None,
     }
   }
 
@@ -362,6 +378,8 @@ impl ItemStack {
       && self.compass == other.compass
       && self.issued == other.issued
       && self.custom_potion == other.custom_potion
+      && self.dyed == other.dyed
+      && self.trim == other.trim
   }
 
   /// Takes `n` items off this stack into a new stack with the same
@@ -656,6 +674,11 @@ impl ItemStack {
       ItemStack::encode_slot(&Some(inner), w, c);
       return;
     }
+    if stack.dyed.is_some() || stack.trim.is_some() {
+      // R565, R566: the look wraps the ordinary record of the same stack.
+      ItemStack::encode_look(stack, w, c);
+      return;
+    }
     let potion_item = PotionForm::of_item(stack.def(c).kind).is_some();
     assert!(
       stack.potion.is_some() == potion_item,
@@ -782,7 +805,7 @@ impl ItemStack {
   ///
   /// # Errors
   ///
-  /// Any reader error; `InvalidValue` for a tag outside 0 to 7, a
+  /// Any reader error; `InvalidValue` for a tag outside 0 to 8, a
   /// count of 0 or above the max stack, damage the item cannot carry
   /// (a broken or non-durable item), a stew effect that is unknown or
   /// on an item other than Suspicious Stew, shulker contents that do
@@ -801,6 +824,9 @@ impl ItemStack {
     }
     if tag == SLOT_TAG_ISSUED {
       return ItemStack::decode_issued(r, ctx);
+    }
+    if tag == SLOT_TAG_LOOK {
+      return ItemStack::decode_look(r, ctx);
     }
     let known = (SLOT_TAG_PLAIN..=SLOT_TAG_COMPASS).contains(&tag)
       || tag == SLOT_TAG_CUSTOM_POTION;
@@ -960,6 +986,8 @@ impl ItemStack {
       compass,
       issued: false,
       custom_potion,
+      dyed: None,
+      trim: None,
     }))
   }
 
@@ -1069,6 +1097,7 @@ fn effect_code(effect: StatusEffect) -> u8 {
     StatusEffect::Weaving => EFFECT_CODE_WEAVING,
     StatusEffect::Oozing => EFFECT_CODE_OOZING,
     StatusEffect::Infested => EFFECT_CODE_INFESTED,
+    StatusEffect::HeroOfTheVillage => EFFECT_CODE_HERO_OF_THE_VILLAGE,
   }
 }
 
@@ -1712,13 +1741,13 @@ mod tests {
 
   #[test]
   fn r247_an_unknown_tag_is_rejected() {
-    // Tag 7 is the custom potion tag since R547, so 8 is the first tag
-    // no slot uses.
+    // Tag 7 is the custom potion tag since R547 and tag 8 the look tag
+    // since R565, so 9 is the first tag no slot uses.
     assert_eq!(
-      decode(&[8]).0,
+      decode(&[9]).0,
       Err(CodecError::InvalidValue {
         what: SLOT_TAG_FIELD,
-        value: 8,
+        value: 9,
       })
     );
   }
@@ -2455,6 +2484,8 @@ mod tests {
     assert_eq!(effect_code(StatusEffect::InstantDamage), 15, "unchanged");
     assert_eq!(effect_code(StatusEffect::WaterBreathing), 16);
     assert_eq!(effect_code(StatusEffect::Infested), 22);
+    // R575 adds one at the end.
+    assert_eq!(effect_code(StatusEffect::HeroOfTheVillage), 23);
   }
 
   #[test]

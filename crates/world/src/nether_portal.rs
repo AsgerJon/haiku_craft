@@ -213,8 +213,9 @@ pub(crate) fn portal_supported(
 /// by Warded Obsidian anywhere, so that a blast leaves it standing (R531).
 ///
 /// The stronghold's two portals are lit when the world is made and "can
-/// not be put out" (design 13.3). A Nether Portal block has blast
-/// resistance 0, so without this rule a blast would clear it, and the
+/// not be put out" (design 13.3). A blast reads the resistance of a Nether
+/// Portal block, -1 (L1763, R572), as 0, so without this rule a blast
+/// would clear it, and the
 /// portal block rule of `portal_supported` would then see a gap only
 /// in a neighbour update. The surface is walked along the cells of the
 /// same axis, at most `SURFACE_WALK` cells, and counts as warded when any

@@ -98,6 +98,12 @@ pub enum GameRuleKey {
   SpectatorsGenerateChunks,
   /// Entity cramming threshold (Spec 9.12.2).
   MaxEntityCramming,
+  /// Trade rebalance (villager document, section 2; R573).
+  TradeRebalance,
+  /// Reduced master books (villager document, section 2; R573).
+  ReducedMasterBooks,
+  /// Smarter villagers (villager document, sections 2 and 16; R573).
+  SmarterVillagers,
 }
 
 // --------------------------------------------------------------------------
@@ -105,9 +111,10 @@ pub enum GameRuleKey {
 // --------------------------------------------------------------------------
 
 impl GameRuleKey {
-  /// Every rule in `GameRules` field order.
+  /// Every rule in `GameRules` field order. The save format keys the
+  /// rules by their place here, so a new rule is appended at the end.
   /// Variant table, exempt from C7 (R85).
-  pub const ALL: [GameRuleKey; 28] = [
+  pub const ALL: [GameRuleKey; 31] = [
     GameRuleKey::AdvanceTime,
     GameRuleKey::UpdateWeather,
     GameRuleKey::RandomTickSpeed,
@@ -136,6 +143,9 @@ impl GameRuleKey {
     GameRuleKey::DeathMessages,
     GameRuleKey::SpectatorsGenerateChunks,
     GameRuleKey::MaxEntityCramming,
+    GameRuleKey::TradeRebalance,
+    GameRuleKey::ReducedMasterBooks,
+    GameRuleKey::SmarterVillagers,
   ];
 
   /// The `GameRules` field name, which the gamerule command takes.
@@ -169,6 +179,9 @@ impl GameRuleKey {
       GameRuleKey::DeathMessages => "death_messages",
       GameRuleKey::SpectatorsGenerateChunks => "spectators_generate_chunks",
       GameRuleKey::MaxEntityCramming => "max_entity_cramming",
+      GameRuleKey::TradeRebalance => "trade_rebalance",
+      GameRuleKey::ReducedMasterBooks => "reduced_master_books",
+      GameRuleKey::SmarterVillagers => "smarter_villagers",
     }
   }
 

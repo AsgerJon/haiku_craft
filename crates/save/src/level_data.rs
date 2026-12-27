@@ -23,6 +23,11 @@ use crate::version_entry::VersionEntry;
 /// a level without a creation time.
 const CREATED_TAG: u8 = 0xC7;
 
+/// The byte before the game rules that were added after the first 28
+/// (R573). It differs from the tag above and from the form byte of the
+/// stronghold record, which takes its place in a level without the field.
+const ADDED_RULES_TAG: u8 = 0xC8;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -136,8 +141,13 @@ impl Codec for LevelData {
       w.u8(CREATED_TAG);
       w.u64(created);
     }
+    // R573 field: the rules that the positional form above does not hold,
+    // behind a tag and with a count. An older level has none.
+    w.u8(ADDED_RULES_TAG);
+    self.rules.encode_added(w);
     // R532 field, after the R249 ones, so that an older level reads
-    // without it.
+    // without it. It stays the last field: its decoder reads its tails
+    // (R535, R549) from whatever bytes remain.
     Codec::encode(&self.strongholds, w);
   }
 
@@ -158,7 +168,7 @@ impl Codec for LevelData {
     let difficulty = <Difficulty as Codec>::decode(r)?;
     let difficulty_locked = r.bool()?;
     let commands_allowed = r.bool()?;
-    let rules = <GameRules as Codec>::decode(r)?;
+    let mut rules = <GameRules as Codec>::decode(r)?;
     let last_played_ms = r.u64()?;
     let mut version_history = Vec::new();
     for _ in 0..r.u32()? {
@@ -179,6 +189,12 @@ impl Codec for LevelData {
     if r.peek() == Some(CREATED_TAG) {
       r.u8()?;
       created_ms = Some(r.u64()?);
+    }
+    // A level from before R573 has no such tag, and its added rules stay
+    // at their defaults.
+    if r.peek() == Some(ADDED_RULES_TAG) {
+      r.u8()?;
+      rules.decode_added(r)?;
     }
     let mut strongholds = StrongholdRecord::new();
     if r.remaining() > 0 {
@@ -254,6 +270,7 @@ fn count_of(n: usize) -> u32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::shrine_sinking::ShrineSinking;
   use haiku_core::Rng;
 
   fn sample() -> LevelData {
@@ -292,6 +309,10 @@ mod tests {
     }
   }
 
+  /// The bytes of the added rules in a level: the tag, the count and the
+  /// three on/off rules of R573.
+  const ADDED_RULES_BYTES: usize = 5;
+
   #[test]
   fn r249_a_level_without_the_dimension_fields_reads_as_the_overworld() {
     let mut level = sample();
@@ -302,8 +323,9 @@ mod tests {
     Codec::encode(&level, &mut w);
     let mut bytes = w.into_bytes();
     // An older level ends before the R249 fields: a dimension byte and a
-    // zero portal count, and before the empty R532 record of 5 bytes.
-    bytes.truncate(bytes.len() - 5 - 5);
+    // zero portal count, before the added rules of R573, and before the
+    // empty R532 record of 5 bytes.
+    bytes.truncate(bytes.len() - 5 - ADDED_RULES_BYTES - 5);
     let mut r = BinReader::new(&bytes);
     let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
     r.finish().expect("no trailing bytes");
@@ -318,8 +340,9 @@ mod tests {
     let full = w.into_bytes();
     let mut record = BinWriter::new();
     Codec::encode(&level.strongholds, &mut record);
-    // A level of R249 ends right after its portals: cut the record off.
-    let old = &full[..full.len() - record.len()];
+    // A level of R249 ends right after its portals: cut off the record
+    // and the added rules of R573 before it.
+    let old = &full[..full.len() - record.len() - ADDED_RULES_BYTES];
     let mut r = BinReader::new(old);
     let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
     r.finish().expect("no trailing bytes");
@@ -340,8 +363,8 @@ mod tests {
     let mut w = BinWriter::new();
     Codec::encode(&level, &mut w);
     let with = w.into_bytes();
-    // The field is a tag and a u64. Without it the file has the form it
-    // had before R550, which still reads, as a world of unknown age.
+    // The field is a tag and a u64. A file without it still reads, as a
+    // world of unknown age.
     assert_eq!(with.len(), without.len() + 9);
     let mut r = BinReader::new(&with);
     let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
@@ -355,10 +378,89 @@ mod tests {
   }
 
   #[test]
+  fn r549_a_sinking_is_the_end_of_the_level_and_old_levels_still_read() {
+    let mut level = sample();
+    level.created_ms = Some(1_600_000_000_123);
+    let mut w = BinWriter::new();
+    Codec::encode(&level, &mut w);
+    let without = w.into_bytes();
+    level.strongholds.set_sinking(Some(ShrineSinking {
+      site: 18,
+      start: 98_900,
+      forced: false,
+    }));
+    let mut w = BinWriter::new();
+    Codec::encode(&level, &mut w);
+    let with = w.into_bytes();
+    // The 14 bytes of the sinking are the last of the file, after the
+    // creation time and the record.
+    assert_eq!(with.len(), without.len() + 14);
+    assert_eq!(&with[..without.len()], &without[..]);
+    let mut r = BinReader::new(&with);
+    let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    assert_eq!(back, level);
+    let start = back.strongholds.sinking().map(|s| s.start);
+    assert_eq!(start, Some(98_900));
+    // A level written before R549 reads with no sinking.
+    let mut r = BinReader::new(&without);
+    let old = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    assert_eq!(old.strongholds.sinking(), None);
+  }
+
+  #[test]
   fn r550_the_tag_is_no_first_byte_of_a_stronghold_record() {
     let mut w = BinWriter::new();
     Codec::encode(&StrongholdRecord::new(), &mut w);
-    assert_ne!(w.into_bytes()[0], CREATED_TAG);
+    let first = w.into_bytes()[0];
+    assert_ne!(first, CREATED_TAG);
+    assert_ne!(first, ADDED_RULES_TAG, "nor the tag of R573");
+    assert_ne!(CREATED_TAG, ADDED_RULES_TAG);
+  }
+
+  #[test]
+  fn r573_the_villager_switches_ride_with_the_level() {
+    let mut level = sample();
+    level.rules.trade_rebalance = false;
+    level.rules.reduced_master_books = true;
+    level.rules.smarter_villagers = false;
+    for created in [None, Some(1_600_000_000_123)] {
+      level.created_ms = created;
+      let mut w = BinWriter::new();
+      Codec::encode(&level, &mut w);
+      let bytes = w.into_bytes();
+      let mut r = BinReader::new(&bytes);
+      let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
+      r.finish().expect("no trailing bytes");
+      assert_eq!(back, level);
+    }
+  }
+
+  #[test]
+  fn r573_a_level_from_before_the_added_rules_reads_their_defaults() {
+    // The file of a build with 28 rules: this one without the field, which
+    // stands before the stronghold record. The switches are off their
+    // defaults here, so that the read shows where they come from.
+    let mut level = sample();
+    level.rules.keep_inventory = true;
+    level.rules.trade_rebalance = false;
+    level.created_ms = Some(1_600_000_000_123);
+    let mut w = BinWriter::new();
+    Codec::encode(&level, &mut w);
+    let full = w.into_bytes();
+    let mut record = BinWriter::new();
+    Codec::encode(&level.strongholds, &mut record);
+    let tail = full.len() - record.len();
+    let mut old = full[..tail - ADDED_RULES_BYTES].to_vec();
+    old.extend_from_slice(&full[tail..]);
+    let mut r = BinReader::new(&old);
+    let back = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    assert!(back.rules.keep_inventory, "an older rule keeps its value");
+    assert!(back.rules.trade_rebalance, "the default of the new rule");
+    level.rules.trade_rebalance = true;
+    assert_eq!(back, level);
   }
 
   #[test]

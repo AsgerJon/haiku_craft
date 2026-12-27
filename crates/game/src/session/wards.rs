@@ -33,10 +33,11 @@ impl Session {
   /// the record and the running fight (R534), and lights the central
   /// lamps of the arenas, which burn whatever the record says, so that a
   /// stronghold of chunks made before them is mended when its chunks
-  /// load (R544). It also removes the hostile creatures that stand in a
-  /// safe part.
+  /// load (R544). A chunk of the box that loads also loses every Ward
+  /// block that the plan does not name (R549). It also removes the
+  /// hostile creatures that stand in a safe part.
   ///
-  /// A pass is due when the near plan changes, when a chunk of its cells
+  /// A pass is due when the near plan changes, when a chunk of its box
   /// is loaded or unloaded, when the record changed at this stronghold,
   /// when a fight asked, and once a second, so "when a chunk of a
   /// stronghold loads, set its wards, gates and lamps from the record"
@@ -89,6 +90,11 @@ impl Session {
     let gone = self.shrine_gone(site, &entry, &cells);
     changed += cells.reconcile_shrine(&mut self.world, gone);
     let mask = cells.loaded_mask(&self.world);
+    // R549: a chunk of the box that became `Full` since the last pass
+    // loses the Ward blocks that the plan does not name. A chunk made
+    // before R544 holds such blocks under the last ward.
+    let fresh = mask & !self.sync.mask();
+    changed += cells.clear_stray_wards(&mut self.world, fresh);
     self.sync.made(mask, self.world.game_time);
     changed
   }
@@ -107,7 +113,8 @@ mod tests {
   use haiku_world::SetBlockFlags;
 
   use super::super::stronghold_fixture::{
-    full_cells, go, is_kind, middle, open, room, run, scratch, site_of,
+    full_cells, go, is_kind, middle, open, reopen, room, run, scratch,
+    site_of,
   };
   use super::*;
   use crate::command::Command;
@@ -307,6 +314,55 @@ mod tests {
       assert_eq!(session.world.block(*c), Some(lit), "mended at {c:?}");
     }
     session.close().expect("closes");
+  }
+
+  #[test]
+  fn r549_a_stray_ward_of_an_old_chunk_goes_when_the_chunk_loads() {
+    let dir = scratch("stray_ward");
+    let mut session = open(&dir);
+    let (_, plan) = site_of(&session);
+    let cells = StrongholdCells::of(&plan, Content::get());
+    let (_, ward_state) = cells.barrier_states();
+    let camp = middle(&room(&plan, PlanPart::Camp, 0));
+    go(&mut session, camp);
+    // The last ward of the Well stair is the lowest one. A chunk made
+    // before R544 holds it one cell lower, so its lowest row lies under
+    // the ward of the plan, where the plan has a stair.
+    let last = *plan
+      .boxes_of(PlanPart::Ward)
+      .min_by_key(|b| b.area.lo[1])
+      .expect("a stronghold has wards");
+    let a = last.area;
+    let stray: Vec<BlockPos> = (a.lo[2]..=a.hi[2])
+      .map(|z| BlockPos::new(a.lo[0], a.lo[1] - 1, z))
+      .collect();
+    assert_eq!(full_cells(&session, &stray).len(), stray.len());
+    for c in &stray {
+      assert!(!is_kind(&session, *c, BlockKind::Ward), "new at {c:?}");
+      session
+        .world
+        .set_block(*c, ward_state, SetBlockFlags::RAW)
+        .expect("loaded");
+    }
+    // A pass over chunks that were loaded before leaves them: only a
+    // chunk that loads is read. So the save holds the stray Wards.
+    run(&mut session, 25);
+    for c in &stray {
+      assert!(is_kind(&session, *c, BlockKind::Ward), "kept at {c:?}");
+    }
+    session.close().expect("closes");
+    let mut again = reopen(&dir);
+    go(&mut again, camp);
+    for c in &stray {
+      assert!(is_kind(&again, *c, BlockKind::Air), "gone at {c:?}");
+    }
+    // The wards of the plan stand: the record holds no credit.
+    let wards = full_cells(&again, cells.ward_cells(last.slot));
+    assert_eq!(wards.len(), cells.ward_cells(last.slot).len());
+    assert!(wards
+      .iter()
+      .all(|c| again.world.block(*c) == Some(ward_state)));
+    again.close().expect("closes");
   }
 
   #[test]
