@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_core::{Rgb, Vec3};
+use haiku_core::{Direction, Rgb, Vec3};
 
 use crate::camera::Camera;
 use crate::framebuffer::Framebuffer;
@@ -133,6 +133,26 @@ impl Rasterizer {
       d.dot(self.up) as f32,
       d.dot(self.forward) as f32,
     ]
+  }
+
+  /// The place of the eye, in the coordinates of the world.
+  pub(crate) fn eye(&self) -> Vec3 {
+    self.eye
+  }
+
+  /// Whether the eye sees a face that looks to `looks` and lies in the plane
+  /// through the point `p`, across that way (R683).
+  ///
+  /// A face with a way is seen only from the side to which it looks, and one
+  /// without from both. `turned_away` in the terrain shader is the same rule
+  /// on the GPU.
+  pub(crate) fn sees(&self, looks: Option<Direction>, p: Vec3) -> bool {
+    let Some(way) = looks else {
+      return true;
+    };
+    let (dx, dy, dz) = way.offset();
+    let out = Vec3::new(f64::from(dx), f64::from(dy), f64::from(dz));
+    out.dot(self.eye - p) > 0.0
   }
 
   /// Fills a camera-space triangle and returns how many triangles went
@@ -289,6 +309,8 @@ fn unpack(a: &Packed, tile: u32) -> Vertex {
     sky_light: a[6],
     shade: a[7],
     tint: [a[8], a[9], a[10]],
+    // The face was asked for its side before it came here (`sees`).
+    looks: None,
   }
 }
 
@@ -381,6 +403,7 @@ mod tests {
       sky_light: 15.0,
       shade: 1.0,
       tint: [1.0, 1.0, 1.0],
+      looks: None,
     }
   }
 

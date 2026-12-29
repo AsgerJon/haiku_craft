@@ -39,7 +39,7 @@ const OLD_SUFFIX: &str = "_old";
 ///
 /// `Io` when the temporary file cannot be written, synced, or renamed,
 /// or when `path` names no file.
-pub(crate) fn write_atomic(
+pub fn write_atomic(
   path: &Path,
   bytes: &[u8],
 ) -> Result<(), SaveError> {
@@ -71,6 +71,15 @@ pub(crate) fn write_keeping_old(
     Err(source) => return Err(SaveError::io(path, source)),
   }
   fs::rename(&temp, path).map_err(|source| SaveError::io(path, source))
+}
+
+/// Creates the folder `path` and any missing parents.
+///
+/// # Errors
+///
+/// `Io` when the folder cannot be created.
+pub(crate) fn make_dir(path: &Path) -> Result<(), SaveError> {
+  fs::create_dir_all(path).map_err(|source| SaveError::io(path, source))
 }
 
 /// Writes `bytes` to `path` and syncs them to disk before returning.

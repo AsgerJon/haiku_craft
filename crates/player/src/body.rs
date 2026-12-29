@@ -91,6 +91,10 @@ const CLIMB_SPEED: f64 = 0.2;
 /// value.
 const POP_SPEED: f64 = 0.3;
 
+/// How far past the wall that stopped it a body in a fluid looks for a
+/// ledge to climb onto, in blocks. APPROX, our own (R594).
+const LEDGE_REACH: f64 = 0.1;
+
 /// Horizontal speed of a hop out of lava (L1961).
 const LAVA_HOP_SPEED: f64 = 0.3;
 
@@ -146,6 +150,11 @@ const AIR_RECOVERY: i32 = 4;
 /// Air value at which drowning damage falls due; air then resets to 0
 /// (L4031).
 const DROWN_FLOOR: i32 = -20;
+
+/// Half the side of the box at the eyes that `is_head_in_wall` looks at, in
+/// blocks: next to nothing, so that a ceiling right over the head does not
+/// count (own tunable, R661).
+const EYE_HALF: f64 = 0.01;
 
 /// Drowning damage per hit, in points (L4031).
 const DROWNING_DAMAGE: f32 = 2.0;
@@ -319,6 +328,17 @@ impl Body {
     self.prev_pos.lerp(self.pos, f64::from(partial))
   }
 
+  /// Takes the body into another space of the End, whose places differ by
+  /// a drift (R602): `now` is added to its place, `prev` to that of the
+  /// last tick, and `now - prev` to its velocity, so that it stands, or
+  /// moves, in the new space as it did in the old one, and every frame
+  /// between the two ticks shows it where it was. The fall distance stays.
+  pub fn cross(&mut self, now: Vec3, prev: Vec3) {
+    self.pos = self.pos + now;
+    self.prev_pos = self.prev_pos + prev;
+    self.velocity = self.velocity + (now - prev);
+  }
+
   /// The kind of the block under the feet, read the way the support is
   /// read (R385), or `None` in an unloaded chunk.
   pub fn ground_kind(&self, w: &World) -> Option<BlockKind> {
@@ -344,6 +364,19 @@ impl Body {
     self.velocity.y = JUMP_STRENGTH * jump;
     self.on_ground = false;
     true
+  }
+
+  /// Whether the head is inside of a solid block: a full cube that lets no
+  /// light through lies at the eyes (Spec 9.4; the playtest of 28 December
+  /// 2026, 8; R661). Glass and leaves are none.
+  ///
+  /// # Panics
+  ///
+  /// When the feet position is not finite.
+  pub fn is_head_in_wall(&self, w: &World) -> bool {
+    let eyes = self.pos + Vec3::new(0.0, self.params.eye_height, 0.0);
+    let half = Vec3::new(EYE_HALF, EYE_HALF, EYE_HALF);
+    w.is_in_wall(Aabb::new(eyes - half, eyes + half))
   }
 
   /// Advances the air supply by one tick and returns the drowning damage
@@ -467,8 +500,10 @@ impl Body {
   ///
   /// The move resolves collisions with `World::move_aabb`, climbs ledges
   /// up to the step height on the ground, and updates velocity, fall
-  /// distance, and landing (Spec 5.3.1 to 5.3.3, 9.5, 9.6.1). Flight
-  /// uses no gravity. The owner applies landing damage.
+  /// distance, and landing (Spec 5.3.1 to 5.3.3, 9.5, 9.6.1). Gravity
+  /// is the share of it that the dimension of `w` leaves (R626), in the
+  /// air as in water and lava. Flight uses none. The owner applies landing
+  /// damage.
   ///
   /// # Panics
   ///
@@ -530,7 +565,7 @@ impl Body {
     } else {
       AIR_DRAG
     };
-    let gravity = self.params.gravity;
+    let gravity = w.dimension.pull(self.params.gravity);
     let mut vel = self.velocity;
     let swimming = self.swims() && input.z > 0.0;
     if self.in_water {
@@ -574,6 +609,15 @@ impl Body {
     self.pos = self.pos + sweep.motion;
     self.on_ground = sweep.on_ground;
     self.horizontal_collision = sweep.hit_x || sweep.hit_z;
+    // A short step on the axes that a block stopped.
+    let past = |hit: bool, way: f64| {
+      if hit { way.signum() * LEDGE_REACH } else { 0.0 }
+    };
+    let blocked = Vec3::new(
+      past(sweep.hit_x, motion.x),
+      0.0,
+      past(sweep.hit_z, motion.z),
+    );
     if sweep.hit_x {
       vel.x = 0.0;
     }
@@ -617,9 +661,11 @@ impl Body {
         vel.y += WATER_SWIM_UP * input.y.max(0.0);
       }
       if self.horizontal_collision {
+        // Only at the surface (L1951): water that falls down a shaft
+        // would lift the body up its walls (R594).
         if climbing {
           vel.y = CLIMB_SPEED;
-        } else if self.step_out_free(w) {
+        } else if self.at_surface(w) && self.ledge_ahead(w, blocked) {
           vel.y = POP_SPEED;
         }
       }
@@ -636,7 +682,7 @@ impl Body {
       }
       // A held jump lifts the body out of lava (APPROX, R469).
       vel.y += LAVA_SWIM_UP * input.y.max(0.0);
-      if self.horizontal_collision && self.step_out_free(w) {
+      if self.horizontal_collision && self.ledge_ahead(w, blocked) {
         vel.y = POP_SPEED;
         let heading = Vec3::new(motion.x, 0.0, motion.z);
         if heading.length_sq() > 0.0 {
@@ -815,15 +861,26 @@ impl Body {
       + look * (input.z.min(1.0) * WATER_ACCEL)
   }
 
-  /// Whether the body, raised by one step, has room to climb onto the
-  /// ledge it bumps (Spec 5.3.2). APPROX: the test uses the box raised
-  /// in place, not the box at the bump.
-  fn step_out_free(&self, w: &World) -> bool {
-    let raised =
-      self
-        .aabb()
-        .offset(Vec3::new(0.0, self.params.step_height, 0.0));
+  /// Whether the body is at the surface of the water that it is in: the eyes
+  /// are out of it, or, for one so low that they never are, the surface is
+  /// no more than a step over the feet (R651).
+  fn at_surface(&self, w: &World) -> bool {
+    let step = self.params.step_height;
+    !self.eyes_in_water || water_depth(w, self.pos) <= step
+  }
+
+  /// Whether the body could step onto the block that stopped it on the
+  /// way `blocked` (L1951): raised by one step it has room where it is,
+  /// and a little further along that way too.
+  ///
+  /// A wall that goes on above the step gives no room there, so a body
+  /// in shallow water beside one stays down (the owner's
+  /// features/shallow_water.md, R594).
+  fn ledge_ahead(&self, w: &World, blocked: Vec3) -> bool {
+    let up = Vec3::new(0.0, self.params.step_height, 0.0);
+    let raised = self.aabb().offset(up);
     w.collisions(raised).is_empty()
+      && w.collisions(raised.offset(blocked)).is_empty()
   }
 
   /// The motion a sneaking body keeps so that it does not walk off a
@@ -1332,6 +1389,75 @@ mod tests {
     assert!(level.z > up.z && up.z > 1.0, "the swim still goes forward");
     let straight = swim(-90.0);
     assert!(straight.y > 5.0 && straight.z.abs() < 1e-6);
+  }
+
+  /// A sea of water from y 1 to `top` with a wall at x 10 and up, from the
+  /// floor up to and without `wall` (R594).
+  fn r594_shore(top: i32, wall: i32) -> World {
+    let mut w = r525_sea(top);
+    for x in 10..16 {
+      for z in 0..16 {
+        for y in 1..wall {
+          put(&mut w, x, y, z, BlockKind::Rock(RockKind::Stone));
+        }
+      }
+    }
+    w
+  }
+
+  /// The highest place of the feet while a body walks east against the
+  /// wall for three seconds, from the place `x` and the height `y`.
+  fn r594_push_east(w: &World, (x, y): (f64, f64)) -> f64 {
+    let mut b = Body::new(Vec3::new(x, y, 8.5), BodyParams::player());
+    // At this yaw forward is east.
+    b.yaw = -90.0;
+    let mut top = y;
+    for _ in 0..60 {
+      b.update_fluids(w);
+      b.travel(w, Vec3::new(0.0, 0.0, 1.0), 0.1, false);
+      top = top.max(b.pos.y);
+    }
+    assert!(b.pos.x > 9.5, "it reached the wall: {:?}", b.pos);
+    top
+  }
+
+  #[test]
+  fn r594_a_tall_wall_does_not_lift_a_body_in_shallow_water() {
+    // One block of water before a wall of five: he stays on the floor.
+    let w = r594_shore(1, 6);
+    assert_eq!(r594_push_east(&w, (9.0, 1.0)), 1.0);
+    // Sinking down a flooded shaft beside a wall, he sinks on.
+    let w = r594_shore(12, 40);
+    assert_eq!(r594_push_east(&w, (9.0, 8.0)), 8.0);
+  }
+
+  #[test]
+  fn r594_a_body_at_the_surface_still_climbs_onto_the_shore() {
+    // The surface is at 6 8/9 and the shore at 7. He is right before it,
+    // with the feet half a block under it, where a held jump keeps him.
+    let w = r594_shore(6, 7);
+    let top = r594_push_east(&w, (9.6, 6.5));
+    assert!(top >= 7.0, "he is not out of the water: {top}");
+  }
+
+  #[test]
+  fn r651_a_low_body_swims_up_onto_the_rim_of_a_shallow_pool() {
+    // One block of water before a rim of one. Its eyes stay under the
+    // surface as long as it floats.
+    let w = r594_shore(1, 2);
+    let params = BodyParams {
+      width: 0.5,
+      height: 0.3,
+      eye_height: 0.13,
+      ..BodyParams::player()
+    };
+    let mut b = Body::new(Vec3::new(9.0, 1.0, 8.5), params);
+    b.yaw = -90.0;
+    for _ in 0..60 {
+      b.update_fluids(&w);
+      b.travel(&w, Vec3::new(0.0, 1.0, 1.0), 0.1, false);
+    }
+    assert!(b.pos.y >= 2.0 && b.pos.x > 10.0, "in the pool: {:?}", b.pos);
   }
 
   #[test]

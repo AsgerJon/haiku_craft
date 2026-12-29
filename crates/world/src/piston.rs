@@ -89,7 +89,8 @@ fn is_powered(w: &World, pos: BlockPos, facing: Direction) -> bool {
 /// redstone dust (APPROX, R309). A block of two parts pops too, since one
 /// half cannot move alone (R572): the documents name the doors (L1475,
 /// L2266), and a bed is taken as one of the "most non-full blocks" of
-/// L1475 (APPROX).
+/// L1475 (APPROX). A banner pops as well (L1475, R652): it was pushed along
+/// before, which would have left its layers behind.
 fn pops(w: &World, s: BlockStateId) -> bool {
   let kind = w.kind_of(s);
   let blocks = &w.content().blocks;
@@ -102,12 +103,13 @@ fn pops(w: &World, s: BlockStateId) -> bool {
       | BlockKind::Lava
       | BlockKind::RedstoneWire
   ) || two_part
+    || kind.is_banner()
     || blocks.info(s).flags.contains(StateFlags::WASHABLE)
 }
 
 /// What the cell `pos` is to a push or pull by the piston at `base` (Spec
 /// 5.9.2; R309). A pull cannot move a push-only block, Glazed Terracotta
-/// (L1477).
+/// (L1477). A warded cell stops the move, also when it is empty (R602).
 fn classify(
   w: &World,
   pos: BlockPos,
@@ -116,6 +118,9 @@ fn classify(
 ) -> Cell {
   if pos == base {
     return Cell::Own;
+  }
+  if w.is_warded(pos) {
+    return Cell::Stop;
   }
   let Some(s) = w.block(pos) else {
     return Cell::Stop;
@@ -595,6 +600,27 @@ mod tests {
   }
 
   #[test]
+  fn r652_a_banner_in_front_is_popped_and_its_entity_is_told_of() {
+    let mut w = flat_world();
+    let banner = BlockKind::Banner(haiku_content::DyeColor::Red);
+    let at = BlockPos::new(0, 64, -1);
+    put_kind(&mut w, at, banner);
+    piston_at(&mut w, BlockPos::new(0, 64, 0), Direction::North, false);
+    w.drain_events();
+    put_kind(&mut w, BlockPos::new(0, 64, 1), source());
+    run_ticks(&mut w, MOVE_TICKS);
+    assert_eq!(kind(&w, 0, 64, -2), Some(BlockKind::Air), "not moved");
+    let events = w.drain_events();
+    let place = |wanted: fn(&WorldEvent) -> bool| {
+      events.iter().position(wanted).expect("the event came")
+    };
+    // The drop comes first, so that it can take the layers (R652).
+    let drop = place(|e| matches!(e, WorldEvent::DropItems { .. }));
+    let lost = place(|e| matches!(e, WorldEvent::BlockEntityLost { .. }));
+    assert!(drop < lost);
+  }
+
+  #[test]
   fn r309_power_from_the_cell_above_extends_the_piston() {
     let mut w = flat_world();
     put_kind(&mut w, BlockPos::new(0, 64, -1), stone());
@@ -793,5 +819,52 @@ mod tests {
       assert_eq!(w.kind_at(hit), Some(BlockKind::PistonHead), "{hit:?}");
       assert_eq!(w.kind_at(other), Some(BlockKind::Air), "{hit:?}");
     }
+  }
+
+  #[test]
+  fn r602_a_piston_pushes_nothing_into_an_empty_warded_cell() {
+    let mut w = flat_world();
+    let ward = BlockPos::new(0, 64, -2);
+    w.set_wards(vec![(ward, ward)]);
+    put_kind(&mut w, BlockPos::new(0, 64, -1), stone());
+    piston_at(&mut w, BlockPos::new(0, 64, 0), Direction::North, false);
+    put_kind(&mut w, BlockPos::new(0, 64, 1), source());
+    run_ticks(&mut w, MOVE_TICKS);
+    assert_eq!(kind(&w, 0, 64, -1), Some(stone()), "it stays");
+    assert_eq!(kind(&w, 0, 64, -2), Some(BlockKind::Air));
+    assert_eq!(extended(&w, 0, 64, 0), 0, "the piston does not extend");
+  }
+
+  #[test]
+  fn r602_a_slime_block_drags_nothing_out_of_a_ward() {
+    let mut w = flat_world();
+    let ward = BlockPos::new(1, 65, -1);
+    w.set_wards(vec![(ward, ward)]);
+    put_kind(&mut w, BlockPos::new(0, 65, -1), BlockKind::SlimeBlock);
+    put_kind(&mut w, ward, stone());
+    piston_at(&mut w, BlockPos::new(0, 65, 0), Direction::North, false);
+    put_kind(&mut w, BlockPos::new(0, 65, 1), source());
+    run_ticks(&mut w, MOVE_TICKS);
+    assert_eq!(w.kind_at(ward), Some(stone()));
+    let slime = Some(BlockKind::SlimeBlock);
+    assert_eq!(kind(&w, 0, 65, -1), slime, "nothing moves");
+    assert_eq!(extended(&w, 0, 65, 0), 0);
+  }
+
+  #[test]
+  fn r602_a_sticky_piston_pulls_nothing_out_of_a_ward() {
+    let mut w = flat_world();
+    let (src, ward) = (BlockPos::new(0, 64, 1), BlockPos::new(0, 64, -2));
+    piston_at(&mut w, BlockPos::new(0, 64, 0), Direction::North, true);
+    put_kind(&mut w, src, source());
+    run_ticks(&mut w, MOVE_TICKS);
+    assert_eq!(kind(&w, 0, 64, -1), Some(BlockKind::PistonHead));
+    put_kind(&mut w, ward, stone());
+    w.set_wards(vec![(ward, ward)]);
+    clear(&mut w, src);
+    run_ticks(&mut w, MOVE_TICKS);
+    assert_eq!(extended(&w, 0, 64, 0), 0, "it goes back");
+    assert_eq!(kind(&w, 0, 64, -1), Some(BlockKind::Air), "with nothing");
+    assert_eq!(w.kind_at(ward), Some(stone()));
   }
 }

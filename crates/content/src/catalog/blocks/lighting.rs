@@ -21,8 +21,8 @@
 
 use crate::blocks::block_row::BlockRow;
 use crate::{
-  BlockKind, BlockLoot, BlockModel, CopperStage, ItemKind, PropertySpec,
-  RenderLayer, StateFlags, ToolKind,
+  BlockKind, BlockLoot, BlockModel, CopperStage, FortuneRule, ItemKind,
+  PropertySpec, RenderLayer, StateFlags, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -269,7 +269,9 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1725] Glowstone: light 15. APPROX: hardness 0.3 and resistance
-  // 0.3 (no value given), any tool, drops itself (no drop rule given).
+  // 0.3 (no value given), any tool. It drops 2 to 4 dust, and Fortune
+  // raises the chance of more without ever passing 4, the dust it is made
+  // of (the owner's second report of 28 December, issue 4; R674).
   BlockRow {
     kind: BlockKind::Glowstone,
     name: "glowstone",
@@ -277,10 +279,19 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     hardness: 0.3,
     resistance: 0.3,
     light: 15,
+    loot: BlockLoot::Item {
+      item: ItemKind::GlowstoneDust,
+      min: 2,
+      max: 4,
+    },
+    fortune: FortuneRule::Adds { most: Some(4) },
     ..BlockRow::SOLID
   },
   // [L1725] Sea Lantern: light 15. APPROX: hardness 0.3 and resistance
-  // 0.3 (no value given), any tool, drops itself (no drop rule given).
+  // 0.3 (no value given), any tool. It breaks into Prismarine Crystals, as
+  // Glowstone does into dust, and only Silk Touch lifts it whole (the
+  // owner's report names it, R675). APPROX: 2 to 3 crystals, a figure of
+  // our own: about half of the 5 it is made of (L2841).
   BlockRow {
     kind: BlockKind::SeaLantern,
     name: "sea_lantern",
@@ -288,6 +299,11 @@ pub(crate) const LIGHTING: &[BlockRow] = &[
     hardness: 0.3,
     resistance: 0.3,
     light: 15,
+    loot: BlockLoot::Item {
+      item: ItemKind::PrismarineCrystals,
+      min: 2,
+      max: 3,
+    },
     ..BlockRow::SOLID
   },
   // [L1725] Ochre Froglight: light 15. APPROX: hardness 0.3 and

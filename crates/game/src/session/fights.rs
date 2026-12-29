@@ -1,14 +1,35 @@
 //! The fights of the stronghold in the session (stronghold design 9.1,
-//! 11.1, 11.2; R534): the start, the waves behind closed gates, the win
-//! and the loss.
+//! 11.1; R534; the owner's waves, R670): the start, the waves behind closed
+//! gates, the win and the loss.
 //!
 //! One fight runs at most, for the one player: it starts when a player
 //! without the arena's credit stands on the arena floor, and ends in a
 //! win (the credit is granted, the gates open, the lamps are lit) or a
-//! loss (the defenders vanish and the gates open). A save and a reload
-//! in the middle of a fight is a loss on load (APPROX): the fight is
-//! runtime state, and `tick_fights` removes the defenders that a loaded
-//! chunk brings back, since no running fight owns them.
+//! loss (the defenders vanish and the gates open).
+//!
+//! The gates (R697): the 24 cells of an arena are solid in the tick in which
+//! its fight starts. That is all that is done to them here. What is seen of
+//! it, and the opening after the fight, is in `session/tallies.rs`, which is
+//! told of the end by `TallyWatch::note_end`.
+//!
+//! A level has three waves, one in each of its arenas (`FightTable`), so the
+//! credits of the record are the waves that are beaten, and no save needs
+//! more. What becomes of them (R670):
+//!
+//! - He who dies in a stronghold begins the level he was on anew from its
+//!   first wave: the credits of every level that he has begun and not
+//!   finished are gone (`restart_level`). A finished level stays finished.
+//! - He who leaves an arena in the middle of a wave without dying, by a
+//!   pearl or a command, since the gates are closed, loses that wave alone.
+//!   It comes again whole when he steps in again (APPROX: the owner speaks
+//!   of a death only).
+//! - So does he who leaves the game in the middle of a wave: the fight is
+//!   runtime state, and `tick_fights` removes the defenders that a loaded
+//!   chunk brings back, since no running fight owns them (APPROX).
+//!
+//! Nothing hostile joins a wave: none spawns by itself in a stronghold, no
+//! defender calls another (`Mob::take_reinforcement`), and whatever a
+//! command or an egg puts there is gone within half a second (`wards.rs`).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -19,12 +40,13 @@ use haiku_core::{Aabb, BlockPos, ChunkPos, Rng, Vec3, CHUNK_WIDTH};
 use haiku_gen::{CellBox, PlanPart, PointKind, ARENA_PLACE_SLOTS};
 use haiku_mobs::{Defender, SummonError};
 use haiku_player::GameMode;
+use haiku_save::{STRONGHOLD_ARENAS, STRONGHOLD_LEVELS};
 use haiku_world::{ChunkStatus, Difficulty, SetBlockFlags};
 
 use super::Session;
 use crate::defender_unit::DefenderUnit;
 use crate::fight::Fight;
-use crate::wave_plan::WavePlan;
+use crate::fight_table::FightTable;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -37,6 +59,9 @@ const PLAYER_DISTANCE: f64 = 8.0;
 /// The cells above the floor that the arena clears for a creature when
 /// no free place was found: the tallest defender is 2.4 high (R490).
 const RECLAIM_HEIGHT: i32 = 3;
+
+/// The arena with the last wave of a level (R670).
+const LAST_ARENA: u8 = STRONGHOLD_ARENAS - 1;
 
 /// The salt of the stream that places creatures (R534).
 const PLACE_SALT: u64 = 0x504C_4143_455F_3534;
@@ -75,7 +100,7 @@ impl Session {
   /// The arena the player stands in, as `(site, level, arena)`, or
   /// `None` when he is in no arena of a stronghold. The gates and the
   /// doors are not the floor of an arena.
-  fn arena_here(&self) -> Option<(u32, u8, u8)> {
+  pub(super) fn arena_here(&self) -> Option<(u32, u8, u8)> {
     let place = self.stronghold_place()?;
     let plan = self.stronghold_plan()?;
     if plan.is_sanctuary() {
@@ -133,27 +158,23 @@ impl Session {
       // at once on entry; the design says nothing about Peaceful.
       self.level.strongholds.grant(site, level, arena);
       self.chat.push(format!(
-        "Level {level}, {}: won at once, there are no creatures on \
-Peaceful.",
-        arena_name(arena)
+        "{}: won at once, there are no creatures on Peaceful.",
+        FightTable::title(level, arena, 0)
       ));
+      // R697: the gates never shut on him, and show the win all the same.
+      self.tallies.note_end(key, true);
       self.sync.ask();
       self.reconcile_stronghold();
       return;
     }
-    let content = self.world.content();
-    let waves = WavePlan::draw(self.level.seed, site, level, arena, content);
     let seed = self.level.seed as u64 ^ PLACE_SALT;
     let rng = Rng::new(seed.wrapping_add(self.world.game_time));
-    let fight = Fight::new(key, room.area, room.feet, waves, rng);
+    let fight = Fight::new(key, room.area, room.feet, rng);
+    self.chat.push(format!("{}: the gates close.", fight.title()));
     self.fight = Some(fight);
     cells.set_gates(&mut self.world, level, arena, true);
     self.sync.ask();
     self.summon_wave(0);
-    self.chat.push(format!(
-      "Level {level}, {}: the gates close.",
-      arena_name(arena)
-    ));
   }
 
   /// Advances the running fight `key`: ends it when it is lost or won,
@@ -188,37 +209,69 @@ Peaceful.",
     }
   }
 
-  /// Ends the running fight: the defenders vanish, the gates open, and
-  /// on a win the credit is granted and the lamps of the arena are lit
-  /// (design 11.1).
+  /// Ends the running fight: the defenders vanish, and on a win the credit
+  /// is granted and the lamps of the arena are lit (design 11.1).
   ///
-  /// A fight that is lost in another dimension, or after the chunks of
-  /// its gates unloaded, cannot write its gates: the block pass opens them
-  /// when the chunks load again.
+  /// The gates hear of it and open by their own ticks, the bar first
+  /// (`tick_tallies`; R697): some 12 ticks later a body may pass. Of a fight
+  /// that is lost in another dimension, or after the chunks of its gates
+  /// unloaded, they never hear. They are shut then, and open like any other
+  /// when he comes.
   fn finish_fight(&mut self, won: bool) {
     let fight = self.fight.take().expect("a fight runs");
     let (site, level, arena) = fight.key();
     self.entities.remove_defenders_except(None);
-    if let Some(cells) = self.sync.cells_of(site) {
-      cells.set_gates(&mut self.world, level, arena, false);
-    }
+    self.tallies.note_end(fight.key(), won);
+    let title = fight.title();
     if won {
       let first = self.level.strongholds.grant(site, level, arena);
-      if first {
+      if first && arena == LAST_ARENA {
         self.chat.push(format!(
-          "Level {level}, {}: won. The gates open and the lights come on.",
-          arena_name(arena)
+          "{title}: won. The level is done and the way on is open."
+        ));
+      } else if first {
+        self.chat.push(format!(
+          "{title}: won. The gates open and the lights come on."
         ));
       }
     } else {
       self.chat.push(format!(
-        "Level {level}, {}: lost. The defenders vanish and the gates \
-open.",
-        arena_name(arena)
+        "{title}: lost. The defenders vanish and the gates open."
       ));
     }
     self.sync.ask();
     self.reconcile_stronghold();
+  }
+
+  /// Has every level of the stronghold that the player has begun and not
+  /// finished begin anew from its first wave, and says so. Called when he
+  /// dies; a death outside every stronghold takes nothing (the owner; R670).
+  ///
+  /// The way leads through one level after the other, so but for commands
+  /// there is one such level at most, the one he was on.
+  pub(super) fn restart_level(&mut self) {
+    let Some(plan) = self.stronghold_plan() else {
+      return;
+    };
+    if plan.is_sanctuary() {
+      return;
+    }
+    let site = plan.site().index;
+    for level in plan.site().first_number()..=STRONGHOLD_LEVELS {
+      let record = &mut self.level.strongholds;
+      if record.has_credit(site, level, LAST_ARENA) {
+        continue;
+      }
+      let mut begun = false;
+      for arena in 0..LAST_ARENA {
+        begun |= record.revoke(site, level, arena);
+      }
+      if begun {
+        self.chat.push(format!(
+          "Level {level} begins anew from its first wave."
+        ));
+      }
+    }
   }
 
   /// Summons the wave `index` of the running fight.
@@ -230,14 +283,14 @@ open.",
   fn summon_wave(&mut self, index: usize) {
     let fight = self.fight.as_mut().expect("a fight runs");
     fight.wave = index;
-    let units = fight.plan.waves[index].clone();
+    let units = fight.waves[index];
     let key = fight.key();
     let mut rng = fight.rng.clone();
     let home = fight.home;
     let mark = Defender::new(key, home.lo, home.hi);
     let mut taken: Vec<Vec3> = Vec::new();
     for unit in units {
-      let feet = self.place_defender(&unit, mark, &mut rng, &taken);
+      let feet = self.place_defender(unit, mark, &mut rng, &taken);
       taken.push(feet);
     }
     let fight = self.fight.as_mut().expect("a fight runs");
@@ -392,34 +445,32 @@ fn part_of(arena: u8) -> PlanPart {
   }
 }
 
-/// The name of the arena `arena` for the chat.
-fn arena_name(arena: u8) -> &'static str {
-  match arena {
-    0 => "first rank arena",
-    1 => "second rank arena",
-    _ => "champion arena",
-  }
-}
-
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-  use haiku_content::{BlockKind, Content, PropertyKey};
+  use haiku_content::{
+    BlockKind, Content, DamageSource, DamageType, MobKind, PropertyKey,
+  };
   use haiku_gen::PlanPart;
-  use haiku_mobs::EntityKind;
+  use haiku_mobs::{EntityKind, SpawnReason};
   use haiku_save::RecordChange;
   use haiku_world::Difficulty;
 
   use super::super::stronghold_fixture::{
     arena_part, full_cells, go, is_kind, kill_defenders, living, middle,
-    open, reopen, room, run, run_until, scratch, site_of, stand,
+    open, reopen, room, run, run_until, scratch, site_of, stand, told_in,
     wait_ring,
   };
   use super::*;
+  use crate::fight_table::Waves;
   use crate::stronghold_cells::StrongholdCells;
+
+  /// The ticks after a fight by which both of its gates let a body pass, at
+  /// every level (R697).
+  const GATES_FREE: u32 = 15;
 
   /// Everything that one fixture test needs of the world.
   struct Scene {
@@ -461,12 +512,20 @@ mod tests {
       go(&mut self.session, middle(&b));
     }
 
-    /// Whether every gate cell of `arena` holds `kind`.
-    fn gates_are(&self, arena: u8, kind: BlockKind) -> bool {
+    /// Whether every gate cell of `arena` lets a body pass (`open`) or
+    /// stops it. All of them must hold a gate (R697).
+    fn gates_stand(&self, arena: u8, open: bool) -> bool {
       let all = self.cells.gate_cells(self.level, arena);
       let cells = full_cells(&self.session, all);
       assert!(!cells.is_empty(), "the arena has gates in loaded chunks");
-      cells.iter().all(|c| is_kind(&self.session, *c, kind))
+      let want = Some(u8::from(open));
+      cells.iter().all(|c| {
+        let gate = is_kind(&self.session, *c, BlockKind::TallyGate);
+        assert!(gate, "{c:?} is a cell of a gate");
+        let state = self.session.world.block(*c).expect("it is loaded");
+        let blocks = &Content::get().blocks;
+        blocks.value(state, PropertyKey::Open) == want
+      })
     }
 
     /// Whether every lamp of `arena` is lit (`true`) or unlit.
@@ -486,15 +545,37 @@ mod tests {
         .all(|c| self.session.world.block(*c) == Some(want))
     }
 
-    /// The wave plan the world draws for `arena` of the first level.
-    fn waves(&self, arena: u8) -> WavePlan {
-      WavePlan::draw(
-        crate::session::stronghold_fixture::SEED,
-        self.site,
-        self.level,
-        arena,
-        Content::get(),
-      )
+    /// The waves of `arena` of the first level.
+    fn waves(&self, arena: u8) -> Waves {
+      FightTable::waves(self.level, arena)
+    }
+
+    /// The kinds of the defenders, living and dead, sorted by name.
+    fn kinds(&self) -> Vec<String> {
+      let store = &self.session.entities;
+      let mut names: Vec<String> = store
+        .defenders()
+        .iter()
+        .map(|(id, _, _)| match &store.get(*id).expect("there").kind {
+          EntityKind::Mob(mob) => format!("{:?}", mob.kind),
+          _ => panic!("a defender is a mob"),
+        })
+        .collect();
+      names.sort();
+      names
+    }
+
+    /// Kills the player where he stands and runs the ticks that deal with
+    /// his death. Returns what the chat said.
+    fn die(&mut self) -> Vec<String> {
+      let src = DamageSource::new(DamageType::GenericKill);
+      let session = &mut self.session;
+      let mut rng = Rng::new(0);
+      session
+        .player
+        .hurt(&src, 1000.0, &mut session.world, &mut rng);
+      assert!(session.player.dead, "nothing stops this death");
+      told_in(session, 3)
     }
 
     /// The record changes of the next `n` ticks, all together.
@@ -509,45 +590,32 @@ mod tests {
   }
 
   #[test]
-  fn r534_a_fight_starts_on_the_floor_and_runs_its_waves_in_order() {
+  fn r534_a_fight_starts_on_the_floor_and_ends_with_its_wave() {
     let mut t = scene("waves");
     let arena = 0;
     let waves = t.waves(arena);
     t.go_hall();
     assert!(t.session.fight().is_none(), "the hall starts nothing");
-    assert!(t.gates_are(arena, BlockKind::Air));
+    assert!(t.gates_stand(arena, false), "nobody is near them");
     assert!(t.lamps_lit(arena, false));
     t.enter(arena);
     let fight = t.session.fight().expect("the fight started on entry");
     assert_eq!(fight.key(), (t.site, t.level, arena));
     assert_eq!(fight.wave, 0);
     // The gates close and the first wave stands.
-    assert!(t.gates_are(arena, BlockKind::WardedGrate));
-    assert_eq!(living(&t.session), waves.waves[0].len());
-    let kinds = |s: &Session| {
-      let mut v: Vec<_> = s
-        .entities
-        .defenders()
-        .iter()
-        .map(|(id, _, _)| match &s.entities.get(*id).unwrap().kind {
-          EntityKind::Mob(m) => format!("{:?}", m.kind),
-          _ => panic!("a mob"),
-        })
-        .collect();
-      v.sort();
-      v
-    };
+    assert!(t.gates_stand(arena, false));
+    assert_eq!(living(&t.session), waves[0].len());
     let mut want: Vec<String> =
-      waves.waves[0].iter().map(|u| format!("{:?}", u.kind)).collect();
+      waves[0].iter().map(|u| format!("{:?}", u.kind)).collect();
     want.sort();
-    assert_eq!(kinds(&t.session), want, "the drawn creatures");
+    assert_eq!(t.kinds(), want, "the creatures of the table");
     // Each wave comes when the last of the one before has fallen.
     let mut fallen = 0;
-    for (i, wave) in waves.waves.iter().enumerate() {
+    for (i, wave) in waves.iter().enumerate() {
       let fight = t.session.fight().expect("still running");
       assert_eq!(fight.wave, i);
       assert_eq!(living(&t.session), wave.len(), "wave {i}");
-      assert!(t.gates_are(arena, BlockKind::WardedGrate), "wave {i}");
+      assert!(t.gates_stand(arena, false), "wave {i}");
       // A wave that is not fully down does not bring the next.
       if wave.len() > 1 {
         let ids: Vec<_> = t.session.entities.defenders();
@@ -562,7 +630,7 @@ mod tests {
         fallen += 1;
       }
       let rest = kill_defenders(&mut t.session);
-      if i + 1 < waves.waves.len() {
+      if i + 1 < waves.len() {
         run(&mut t.session, 3);
         fallen += rest as u32;
         assert_eq!(t.session.fight().expect("running").fallen, fallen);
@@ -580,8 +648,10 @@ mod tests {
       .filter(|c| matches!(c, RecordChange::Granted { .. }))
       .count();
     assert_eq!(granted, 1, "the credit is granted once: {changes:?}");
-    assert!(t.gates_are(arena, BlockKind::Air), "the gates open");
     assert!(t.lamps_lit(arena, true), "the lights come on");
+    // The bar lifts first (R697).
+    run(&mut t.session, GATES_FREE);
+    assert!(t.gates_stand(arena, true), "the gates open");
     // Nothing was farmed: no item and no orb lies in the arena. Only
     // the arena is looked at: elsewhere in the loaded chunks an animal
     // may have left an item of its own (a hen's egg), which is no drop
@@ -598,14 +668,81 @@ mod tests {
   }
 
   #[test]
-  fn r534_a_blocked_floor_does_not_stop_the_next_wave() {
+  fn r670_a_level_is_three_waves_in_a_row_one_in_each_arena() {
+    let mut t = scene("level");
+    let level = t.level;
+    for arena in 0..3_u8 {
+      t.enter(arena);
+      let fight = t.session.fight().expect("the wave comes with him");
+      assert_eq!(fight.key(), (t.site, level, arena));
+      let title = format!("Level {level}, wave {} of 3", arena + 1);
+      assert_eq!(fight.title(), title);
+      let want = t.waves(arena)[0];
+      assert_eq!(living(&t.session), want.len(), "{title}");
+      let kinds: Vec<String> =
+        want.iter().map(|u| format!("{:?}", u.kind)).collect();
+      assert_eq!(t.kinds(), kinds, "{title}");
+      // All but one are dead: the wave goes on and the gates stay closed.
+      let ids: Vec<_> = t.session.entities.defenders();
+      for (id, _, _) in &ids[1..] {
+        let entity = t.session.entities.get_mut(*id).expect("there");
+        if let EntityKind::Mob(mob) = &mut entity.kind {
+          mob.health = 0.0;
+        }
+      }
+      run(&mut t.session, 3);
+      assert!(t.session.fight().is_some(), "{title}");
+      assert!(t.gates_stand(arena, false), "{title}");
+      kill_defenders(&mut t.session);
+      let lines = told_in(&mut t.session, 3);
+      assert!(t.session.fight().is_none(), "{title}");
+      run(&mut t.session, GATES_FREE);
+      assert!(t.gates_stand(arena, true), "{title}");
+      let done = lines.iter().any(|l| l.contains("The level is done"));
+      assert_eq!(done, arena == 2, "{lines:?}");
+      let record = t.session.stronghold_record();
+      assert_eq!(record.has_champion_credit(t.site, level), arena == 2);
+      // The dead lie for a while; the next wave is counted without them.
+      run(&mut t.session, 30);
+    }
+  }
+
+  #[test]
+  fn r670_no_other_creature_stays_beside_a_wave() {
+    let mut t = scene("alone");
+    t.enter(0);
+    let wave = living(&t.session);
+    let at = t.session.player.body.pos;
+    let mut rng = Rng::new(3);
+    let creeper = t
+      .session
+      .entities
+      .summon(
+        MobKind::Creeper,
+        at + Vec3::new(1.0, 0.0, 0.0),
+        SpawnReason::Command,
+        &t.session.world,
+        &mut rng,
+      )
+      .expect("a command may summon in an arena");
+    run(&mut t.session, 12);
+    assert!(t.session.entities.get(creeper).is_none(), "it is gone");
+    assert_eq!(living(&t.session), wave, "the wave is all there");
+  }
+
+  #[test]
+  fn r534_a_blocked_floor_does_not_stop_a_wave() {
     // A player who fills the arena floor with blocks must not crash the
-    // game or skip a wave: the arena clears a place for each creature.
+    // game or skip a wave: the arena clears a place for each creature. He
+    // does it while a won credit keeps the arena quiet.
     let mut t = scene("blocked");
-    let arena = 0;
+    let arena = 1;
     let waves = t.waves(arena);
+    t.session
+      .stronghold_record_mut()
+      .grant(t.site, t.level, arena);
     t.enter(arena);
-    assert!(t.session.fight().is_some(), "the fight started");
+    assert!(t.session.fight().is_none(), "the arena is quiet");
     let b = room(&t.plan, arena_part(arena), t.level);
     let stone = Content::get()
       .blocks
@@ -625,11 +762,11 @@ mod tests {
         }
       }
     }
-    kill_defenders(&mut t.session);
-    run_until(&mut t.session, "the second wave", None, |s| {
-      s.fight().is_some_and(|f| f.wave == 1)
-    });
-    assert_eq!(living(&t.session), waves.waves[1].len(), "all of wave 2");
+    t.session
+      .stronghold_record_mut()
+      .revoke(t.site, t.level, arena);
+    run_until(&mut t.session, "the wave", None, |s| s.fight().is_some());
+    assert_eq!(living(&t.session), waves[0].len(), "all of the wave");
   }
 
   #[test]
@@ -640,12 +777,12 @@ mod tests {
     run(&mut t.session, 40);
     assert!(t.session.fight().is_none(), "no fight with the credit");
     assert_eq!(living(&t.session), 0);
-    assert!(t.gates_are(0, BlockKind::Air));
+    assert!(t.gates_stand(0, false), "they open when he comes to them");
     assert!(t.lamps_lit(0, true), "a won arena's lamps are lit");
     // The next arena is still a fight, and the won one is not touched.
     t.enter(1);
     assert_eq!(t.session.fight().expect("started").arena, 1);
-    assert!(t.gates_are(0, BlockKind::Air));
+    assert!(t.gates_stand(0, false));
     assert!(t.lamps_lit(1, false));
     // Walking back into the won arena ends the fight as lost, and the
     // won arena stays empty.
@@ -656,52 +793,87 @@ mod tests {
   }
 
   #[test]
-  fn r534_dying_loses_the_fight_resets_it_and_keeps_earlier_wins() {
+  fn r670_he_who_dies_begins_the_level_anew_and_keeps_the_finished_ones() {
     let mut t = scene("death");
-    t.session.stronghold_record_mut().grant(t.site, t.level, 0);
-    t.enter(1);
-    assert!(t.session.fight().is_some());
-    assert!(t.gates_are(1, BlockKind::WardedGrate));
-    let before = t.session.stronghold_record().clone();
-    t.session.player.health = 0.0;
-    run_until(&mut t.session, "the death", None, |s| s.player.dead);
-    run(&mut t.session, 2);
+    let (site, level) = (t.site, t.level);
+    assert!(level < 5, "the stronghold of the tests has levels below");
+    let below = level + 1;
+    // The first level is done, and he is at the last wave of the second.
+    let record = t.session.stronghold_record_mut();
+    for arena in 0..3 {
+      record.grant(site, level, arena);
+    }
+    record.grant(site, below, 0);
+    record.grant(site, below, 1);
+    let last = room(&t.plan, arena_part(2), below);
+    go(&mut t.session, middle(&last));
+    let fight = t.session.fight().expect("the last wave");
+    assert_eq!(fight.key(), (site, below, 2));
+    let lines = t.die();
     assert!(t.session.fight().is_none(), "a dead player loses");
     assert_eq!(living(&t.session), 0, "the defenders vanish");
-    assert_eq!(t.session.stronghold_record(), &before, "nothing won");
-    assert!(t.session.stronghold_record().has_credit(t.site, t.level, 0));
-    assert!(t.gates_are(1, BlockKind::Air), "the gates open");
-    assert!(t.lamps_lit(0, true), "an earlier win stays won");
-    assert!(t.lamps_lit(1, false));
-    // The fight can start again.
+    let anew = format!("Level {below} begins anew from its first wave.");
+    let told = lines.iter().filter(|l| **l == anew).count();
+    assert_eq!(told, 1, "{lines:?}");
+    let record = t.session.stronghold_record();
+    for arena in 0..3 {
+      assert!(record.has_credit(site, level, arena), "done stays done");
+      assert!(!record.has_credit(site, below, arena), "arena {arena}");
+    }
+    // He comes back to its first arena, and the first wave comes again.
     t.session.respawn();
     run_until(&mut t.session, "the respawn", None, |s| !s.player.dead);
-    t.enter(1);
-    let fight = t.session.fight().expect("it starts again");
-    assert_eq!(fight.wave, 0);
-    assert_eq!(fight.fallen, 0);
-    assert_eq!(living(&t.session), t.waves(1).waves[0].len());
+    let first = room(&t.plan, arena_part(0), below);
+    go(&mut t.session, middle(&first));
+    let fight = t.session.fight().expect("the first wave");
+    assert_eq!((fight.key(), fight.wave), ((site, below, 0), 0));
+    let wave = FightTable::waves(below, 0)[0].len();
+    assert_eq!(living(&t.session), wave);
+    // The lamps of the finished level, right above him, are still lit.
+    assert!(t.lamps_lit(0, true));
   }
 
   #[test]
-  fn r534_leaving_the_arena_by_teleport_loses_the_fight() {
+  fn r670_a_death_outside_the_stronghold_takes_no_wave() {
+    let mut t = scene("death_outside");
+    t.session.stronghold_record_mut().grant(t.site, t.level, 0);
+    let bounds = t.plan.bounds();
+    let (x, z) = (f64::from(bounds.hi[0]), f64::from(bounds.lo[2]));
+    let feet = Vec3::new(x + 40.0, 200.0, z);
+    go(&mut t.session, feet);
+    assert!(t.session.stronghold_index().is_none(), "he is outside");
+    let lines = t.die();
+    assert!(lines.iter().all(|l| !l.contains("begins anew")), "{lines:?}");
+    let record = t.session.stronghold_record();
+    assert!(record.has_credit(t.site, t.level, 0));
+  }
+
+  #[test]
+  fn r534_leaving_the_arena_by_teleport_loses_the_wave_alone() {
     let mut t = scene("leave");
+    t.session.stronghold_record_mut().grant(t.site, t.level, 0);
     t.enter(2);
     assert!(t.session.fight().is_some());
-    assert!(t.gates_are(2, BlockKind::WardedGrate));
+    assert!(t.gates_stand(2, false));
     t.go_hall();
     assert!(t.session.fight().is_none());
     assert_eq!(living(&t.session), 0);
-    assert!(t.gates_are(2, BlockKind::Air));
-    assert!(!t.session.stronghold_record().has_credit(t.site, t.level, 2));
-    assert!(t.session.stronghold_record().touched_sites().is_empty());
+    // They open, and shut again 40 ticks after the loss, at half the pace.
+    run(&mut t.session, 80);
+    assert!(t.gates_stand(2, false), "nobody is there");
+    let record = t.session.stronghold_record();
+    assert!(!record.has_credit(t.site, t.level, 2));
+    assert!(record.has_credit(t.site, t.level, 0), "a wave stays beaten");
+    // It comes again whole.
+    t.enter(2);
+    assert_eq!(living(&t.session), t.waves(2)[0].len());
   }
 
   #[test]
   fn r534_a_reload_in_the_middle_of_a_fight_is_a_loss_on_load() {
     let mut t = scene("reload");
     t.enter(1);
-    let first = t.waves(1).waves[0].len();
+    let first = t.waves(1)[0].len();
     assert_eq!(living(&t.session), first);
     // The creatures are written with their chunk, tagged.
     let Scene { session, dir, .. } = t;
@@ -726,21 +898,29 @@ mod tests {
   }
 
   #[test]
-  fn r534_gates_that_a_save_holds_closed_open_when_their_chunks_load() {
+  fn r697_grates_of_an_old_save_become_gates_when_their_chunks_load() {
     let mut t = scene("stale_gates");
     // The arena is won, so that standing in it starts nothing.
     t.session.stronghold_record_mut().grant(t.site, t.level, 1);
     t.enter(1);
     assert!(t.session.fight().is_none());
-    assert!(t.gates_are(1, BlockKind::Air));
-    // A save of a lost fight: the gates are grates and no fight runs.
-    t.cells.set_gates(&mut t.session.world, t.level, 1, true);
+    assert!(t.gates_stand(1, false));
+    // A world that was saved in a fight before R697: the gates are grates
+    // and no fight runs.
+    let grate = Content::get().blocks.default_state(BlockKind::WardedGrate);
+    let old = t.cells.gate_cells(t.level, 1).to_vec();
+    assert_eq!(full_cells(&t.session, &old).len(), 24);
+    for at in old {
+      t.session
+        .world
+        .set_block(at, grate, SetBlockFlags::RAW)
+        .expect("the gates are loaded");
+    }
     for pos in t.cells.chunks().to_vec() {
       if let Some(chunk) = t.session.world.chunk_mut(pos) {
         chunk.dirty = true;
       }
     }
-    assert!(t.gates_are(1, BlockKind::WardedGrate));
     let (site, level) = (t.site, t.level);
     let Scene { session, dir, .. } = t;
     session.close().expect("saves");
@@ -755,10 +935,24 @@ mod tests {
     let gate = full_cells(&again, cells.gate_cells(level, 1));
     assert!(!gate.is_empty(), "the gate chunks are loaded");
     assert!(
-      gate.iter().all(|c| is_kind(&again, *c, BlockKind::Air)),
-      "the gates of a won arena open on load"
+      gate.iter().all(|c| is_kind(&again, *c, BlockKind::TallyGate)),
+      "no grate is left"
     );
     assert!(again.stronghold_record().has_credit(site, level, 1));
+    // And they open for him, though he comes from within.
+    let mut gates = cells.tallies().iter();
+    let gate = *gates.find(|g| g.key == (site, level, 1)).expect("a gate");
+    let (x, _, z) = gate.arena.offset();
+    let near = Vec3::new(f64::from(x), 0.0, f64::from(z)) * 2.0;
+    let feet = Vec3::new(
+      f64::from(gate.foot.x) + 0.5,
+      f64::from(gate.foot.y),
+      f64::from(gate.foot.z) + 0.5,
+    );
+    stand(&mut again, feet + near);
+    run(&mut again, 20);
+    let open = again.world.block(gate.foot);
+    assert_eq!(open, Some(gate.blocks(true)[1]), "it lets him out");
   }
 
   #[test]
@@ -770,8 +964,9 @@ mod tests {
     assert!(t.session.fight().is_none());
     assert_eq!(living(&t.session), 0, "no creature exists on Peaceful");
     assert!(t.session.stronghold_record().has_credit(t.site, t.level, 0));
-    assert!(t.gates_are(0, BlockKind::Air));
     assert!(t.lamps_lit(0, true));
+    run(&mut t.session, GATES_FREE);
+    assert!(t.gates_stand(0, true), "they show the win (R697)");
     // The second arena is won on entry too, in its turn.
     t.enter(1);
     run(&mut t.session, 3);
@@ -804,7 +999,7 @@ mod tests {
     let mut t = scene("gate_body");
     // The feet are in the arena, one tenth from the wall, and the body
     // reaches into the gate cells of that wall: no fight starts, so that
-    // the grate does not close on him.
+    // the gate does not close on him.
     let gate = t.cells.gate_cells(t.level, 0)[0];
     let b = room(&t.plan, PlanPart::FirstRank, t.level);
     let south = gate.z > b.area.hi[2];

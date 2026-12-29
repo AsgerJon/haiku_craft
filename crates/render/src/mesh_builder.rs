@@ -6,15 +6,19 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  Biome, BlockKind, BlockModel, BlockStateId, Content, FluidKind, FluidState,
-  GrassModifier, PropertyKey, RailShape, RenderLayer, RockKind, StateFlags,
-  StateInfo, TallFlower, TintKind,
+  BlockKind, BlockModel, BlockStateId, Content, FluidKind, FluidState,
+  PropertyKey, RailShape, RenderLayer, RockKind, StateFlags, StateInfo,
+  TallFlower, TintKind,
 };
-use haiku_core::{mix64, Aabb, Axis, BlockPos, Direction, Rgb, SECTION_SIZE};
+use haiku_core::{
+  Aabb, Axis, BlockPos, Direction, Rgb, GATE_HEART, SECTION_SIZE,
+};
 
+use crate::biome_tint::{biome_tint, WHITE};
 use crate::lod::Lod;
 use crate::section_mesh::SectionMesh;
 use crate::section_snapshot::SectionSnapshot;
+use crate::shulker_picture::{box_uv, part_role};
 use crate::texture_atlas::TextureAtlas;
 use crate::texture_id::{
   has_six_way_front, Front, TextureId, ROLE_BASE, ROLE_BOTTOM, ROLE_FRONT,
@@ -26,8 +30,10 @@ use crate::vertex::Vertex;
 mod cactus_fire;
 mod coarse;
 mod face_picture;
+mod glass;
 mod hanging;
 mod plants;
+mod portal_sheet;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -118,41 +124,6 @@ const SLOT_KEYS: [PropertyKey; 6] = [
 /// The honey level whose front shows the honey file (APPROX: the top of the
 /// 0 to 5 range of L1520, R232; the spec names no honey front).
 const HONEY_FULL_LEVEL: u8 = 5;
-
-/// No tint: white multiplies nothing (Spec 13.1.7).
-const WHITE: Rgb = Rgb::from_hex(0xFFFFFF);
-
-/// Grass colour at cold and dry climate, 0x00RRGGBB (Spec 13.1.7, R21).
-const GRASS_COLD_DRY: u32 = 0x8DB36A;
-
-/// Grass colour at hot and dry climate, 0x00RRGGBB (Spec 13.1.7, R21).
-const GRASS_HOT_DRY: u32 = 0xBFB755;
-
-/// Grass colour at cold and wet climate, 0x00RRGGBB (Spec 13.1.7, R21).
-const GRASS_COLD_WET: u32 = 0x6AB060;
-
-/// Grass colour at hot and wet climate, 0x00RRGGBB (Spec 13.1.7, R21).
-const GRASS_HOT_WET: u32 = 0x4BA83A;
-
-/// Foliage colour at cold and dry climate (Spec 13.1.7, R21).
-const FOLIAGE_COLD_DRY: u32 = 0x7CA56E;
-
-/// Foliage colour at hot and dry climate (Spec 13.1.7, R21).
-const FOLIAGE_HOT_DRY: u32 = 0xAEA42A;
-
-/// Foliage colour at cold and wet climate (Spec 13.1.7, R21).
-const FOLIAGE_COLD_WET: u32 = 0x4FA14B;
-
-/// Foliage colour at hot and wet climate (Spec 13.1.7, R21).
-const FOLIAGE_HOT_WET: u32 = 0x3CA23A;
-
-/// The grey-green swamp tone that varies across a swamp (Spec 13.1.7
-/// (L6050), R21).
-const SWAMP_GRASS_TONE: u32 = 0x4C6B3A;
-
-/// How far the swamp tone reaches into the grass colour (Spec 13.1.7,
-/// R21).
-const SWAMP_GRASS_MIX: f32 = 0.35;
 
 /// The two diagonal planes of a cross plant, as four corners each in
 /// block units (structural, R123; Spec 13.2.1 (L6075)).
@@ -248,9 +219,6 @@ const FILL_DIVISOR: f32 = 9.0;
 /// two would flicker.
 const HELD_FLUID_INSET: f32 = 1.0 / 256.0;
 
-/// The seed mixed into column noise (own value, R127).
-const COLUMN_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -265,7 +233,8 @@ type CellBox = [[f32; 3]; 2];
 /// occlusion (Spec 13.1.4), and tinted by the biome (Spec 13.1.7).
 /// Slabs, stairs, fences, gates, walls, panes, carpets, snow layers,
 /// and farmland are meshed box by box; the other drawn models are
-/// meshed by `cell` (Spec 13.2.1).
+/// meshed by `cell` (Spec 13.2.1). Glass blocks and glass panes, whose
+/// pictures join over a window, are meshed in `glass.rs` (R615).
 #[derive(Debug)]
 pub struct MeshBuilder<'a> {
   content: &'static Content,
@@ -284,6 +253,13 @@ pub struct MeshBuilder<'a> {
   /// The padded cells that hold a pedestal or a keystone pedestal, whose
   /// item is drawn apart from the mesh (R537).
   pedestals: Vec<[usize; 3]>,
+  /// The padded cells that hold a wing mount, whose great wings are drawn
+  /// apart from the mesh (R600), and the middle cells of wing gates, which
+  /// are drawn apart as a whole (R632).
+  mounts: Vec<[usize; 3]>,
+  /// The padded cells that hold a banner, which is drawn apart as a whole
+  /// (R652).
+  banners: Vec<[usize; 3]>,
 }
 
 // --------------------------------------------------------------------------
@@ -309,6 +285,8 @@ impl<'a> MeshBuilder<'a> {
       chests: Vec::new(),
       signs: Vec::new(),
       pedestals: Vec::new(),
+      mounts: Vec::new(),
+      banners: Vec::new(),
     }
   }
 
@@ -339,6 +317,9 @@ impl<'a> MeshBuilder<'a> {
     let signs = self.signs.iter().map(|c| cell_pos(origin, *c)).collect();
     let pedestals =
       self.pedestals.iter().map(|c| cell_pos(origin, *c)).collect();
+    let mounts = self.mounts.iter().map(|c| cell_pos(origin, *c)).collect();
+    let banners =
+      self.banners.iter().map(|c| cell_pos(origin, *c)).collect();
     SectionMesh::new(
       pos,
       revision,
@@ -350,6 +331,8 @@ impl<'a> MeshBuilder<'a> {
     )
     .with_signs(signs)
     .with_pedestals(pedestals)
+    .with_mounts(mounts)
+    .with_banners(banners)
   }
 
   /// Meshes the section at level `lod` (R365).
@@ -370,6 +353,11 @@ impl<'a> MeshBuilder<'a> {
       return;
     }
     let info = *self.content.blocks.info(state);
+    if let Some(first) = self.atlas.glass(info.block) {
+      self.glass(cell, info, first);
+      self.held_fluid(cell, info);
+      return;
+    }
     let model = self.content.blocks.def(info.block).model;
     let front = self.front_of(state);
     if matches!(model, BlockModel::Chest | BlockModel::ShulkerBox) {
@@ -386,6 +374,11 @@ impl<'a> MeshBuilder<'a> {
     }
     if model == BlockModel::Pedestal {
       self.pedestals.push(cell);
+    }
+    let gate_heart =
+      model == BlockModel::WingGate && self.is_gate_heart(state);
+    if model == BlockModel::WingMount || gate_heart {
+      self.mounts.push(cell);
     }
     match model {
       BlockModel::Cube => self.cube(cell, info, None, front),
@@ -415,21 +408,11 @@ impl<'a> MeshBuilder<'a> {
       | BlockModel::WallSign
       | BlockModel::HangingSign
       | BlockModel::WallHangingSign => self.shaped(cell, info, None),
-      // R375: a banner is its board, with its post when standing, drawn
-      // with the outline boxes of its state (block_shapes.rs).
-      // The pole of a standing banner is drawn up to the cloth only, as
-      // its faces lie in those of the cloth (R556).
+      // R652: a banner moves and shows its layers, so it is a figure that
+      // is drawn apart (`banner_draw.rs`). Until then it was a stiff board
+      // in the mesh (R375).
       BlockModel::StandingBanner | BlockModel::WallBanner => {
-        let content = self.content;
-        let shape = content.blocks.shape(info.outline);
-        let cloth = shape.last().map_or(0.0, |b| b.min.y as f32);
-        let boxes = shape.iter().map(cell_box).map(|mut b| {
-          if b[0][1] < cloth {
-            b[1][1] = cloth;
-          }
-          b
-        });
-        self.boxed(cell, info, None, None, boxes);
+        self.banners.push(cell);
       }
       // R376: a coral plant, fan, or wall fan is its outline boxes (APPROX
       // shapes, block_shapes.rs), drawn with the pack's own file for it.
@@ -495,10 +478,13 @@ impl<'a> MeshBuilder<'a> {
       | BlockModel::Brazier
       | BlockModel::Bell
       | BlockModel::NetherPortal
-      | BlockModel::EndPortal
+      | BlockModel::EndPortalFrame
       | BlockModel::Pointed
       | BlockModel::ChorusPost
-      | BlockModel::DecoratedPot => self.shaped(cell, info, front),
+      | BlockModel::DecoratedPot
+      | BlockModel::WingMount
+      | BlockModel::Helm => self.shaped(cell, info, front),
+      BlockModel::EndPortal => self.portal_sheet(cell, info),
       BlockModel::Campfire => {
         self.shaped(cell, info, front);
         self.campfire_flames(cell, info);
@@ -511,6 +497,7 @@ impl<'a> MeshBuilder<'a> {
       | BlockModel::Stem
       | BlockModel::Cocoa
       | BlockModel::Vine
+      | BlockModel::Multiface
       | BlockModel::LilyPad
       | BlockModel::SeaPickle
       | BlockModel::TurtleEgg
@@ -522,7 +509,11 @@ impl<'a> MeshBuilder<'a> {
       BlockModel::Cactus | BlockModel::Fire => {
         self.cactus_fire(cell, state, info)
       }
-      BlockModel::Invisible => {}
+      // R632, R695: the leaves and the frame of a gate move and shine, so
+      // none of its cells is in the mesh.
+      BlockModel::Invisible
+      | BlockModel::WingGate
+      | BlockModel::TallyGate => {}
     }
     if model != BlockModel::Fluid {
       self.held_fluid(cell, info);
@@ -564,6 +555,8 @@ impl<'a> MeshBuilder<'a> {
   }
 
   /// Emits the faces of a slab or stairs at `cell`, box by box (Spec 4.3).
+  /// Of a chest and a shulker box it is what lies below the lid
+  /// (`StateInfo::drawn`; R223, R681).
   fn shaped(
     &mut self,
     cell: [usize; 3],
@@ -571,7 +564,7 @@ impl<'a> MeshBuilder<'a> {
     front: Option<Front>,
   ) {
     let content = self.content;
-    let boxes = content.blocks.shape(info.outline).iter().map(cell_box);
+    let boxes = content.blocks.shape(info.drawn).iter().map(cell_box);
     self.boxed(cell, info, None, front, boxes);
   }
 
@@ -590,10 +583,17 @@ impl<'a> MeshBuilder<'a> {
     boxes: impl Iterator<Item = CellBox>,
   ) {
     // A Nether Portal glows: its faces take full light whatever the cells
-    // around them hold (R254).
-    let glows =
-      self.content.blocks.def(info.block).kind == BlockKind::NetherPortal;
+    // around them hold (R254). So does a Sculk Catalyst in its bloom, though
+    // it lights nothing more round it than at rest (R679, APPROX).
+    let kind = self.content.blocks.def(info.block).kind;
+    let glows = kind == BlockKind::NetherPortal || self.blooms_in(cell);
+    // The top of a Wing Loom at work glows too, though the block lights
+    // nothing round it (R600, APPROX; the End ship design, 15).
+    let bright_top =
+      kind == BlockKind::WingLoom && self.filled_top_in(cell, info);
+    let one_sided = self.is_one_sided(info);
     let state = self.state_at(cell);
+    let lid_way = self.lid_way(state, kind);
     for b in boxes {
       for face in Direction::ALL {
         let (a, u, v) = plane_axes(face);
@@ -627,14 +627,36 @@ impl<'a> MeshBuilder<'a> {
           if let Some(picture) = picture {
             vertex.uv = picture.uv(face, &b, p);
           }
-          if glows {
+          if let Some(way) = lid_way {
+            vertex.uv = box_uv(face, way, p);
+          }
+          if glows || (bright_top && face == Direction::Up) {
             vertex.block_light = FULL_LIGHT;
             vertex.sky_light = FULL_LIGHT;
           }
+          vertex.looks = one_sided.then_some(face);
           self.layer_mut(layer).push(vertex);
         }
       }
     }
+  }
+
+  /// Whether the faces of the block of `info` are seen from their outer side
+  /// alone (R683).
+  ///
+  /// So are those of a closed block that one sees through: glass and panes
+  /// of every kind, ice, the ward, and what else is in the translucent
+  /// layer. Its far sides would show their inner side through the near ones,
+  /// with their frame and their dark shade. A fluid is seen from inside too,
+  /// and a Nether Portal is a sheet, so both keep two sides, as leaves and
+  /// plants do.
+  fn is_one_sided(&self, info: StateInfo) -> bool {
+    if self.atlas.glass(info.block).is_some() {
+      return true;
+    }
+    let model = self.content.blocks.def(info.block).model;
+    info.render_layer == RenderLayer::Translucent
+      && !matches!(model, BlockModel::Fluid | BlockModel::NetherPortal)
   }
 
   /// The layer a face with the tile `texture` is drawn in, for a block of
@@ -673,10 +695,15 @@ impl<'a> MeshBuilder<'a> {
       // (R556).
       let stone = BlockKind::Rock(RockKind::Cobblestone);
       TextureId::for_face(self.content.blocks.id(stone), face, None)
+    } else if let Some(texture) = self.end_frame_part(info, b) {
+      texture
     } else if self.inside_face_in(cell, info, face) {
       TextureId::for_inside(info.block)
     } else if face == Direction::Up && self.filled_top_in(cell, info) {
       TextureId::for_filled_top(info.block)
+    } else if face != Direction::Down && self.blooms_in(cell) {
+      // R679: the top is the one above, and no bloom is on the bottom.
+      TextureId::for_lit(info.block)
     } else if self.lit_as_a_whole_in(cell) {
       TextureId::for_lit(info.block)
     } else if self.filled_side_in(cell, info, face) {
@@ -704,7 +731,10 @@ impl<'a> MeshBuilder<'a> {
   /// covers by its boxes; any other neighbour covers only as a full cube.
   /// A solid neighbour whose touching face is cut out for the holes of its
   /// picture (`layer_for`) hides the faces of its own kind only, or the
-  /// holes would look into space that has no mesh (R564).
+  /// holes would look into space that has no mesh (R564). A shulker box
+  /// hides nothing, not even of a box of its colour: its lid is not in the
+  /// mesh, and once that has moved away one looks at the box behind it
+  /// (R681).
   fn hides(
     &self,
     beyond: [usize; 3],
@@ -715,7 +745,8 @@ impl<'a> MeshBuilder<'a> {
     let neighbour = self.content.blocks.info(self.state_at(beyond));
     let same = neighbour.block == info.block;
     let opaque = neighbour.render_layer == RenderLayer::Solid || same;
-    if !opaque {
+    let has_lid = neighbour.drawn != neighbour.outline;
+    if !opaque || has_lid {
       return false;
     }
     let content = self.content;
@@ -916,23 +947,15 @@ impl<'a> MeshBuilder<'a> {
       let (b, s) = self.light_at(outside);
       (f32::from(b), f32::from(s), 1.0)
     };
-    // The left edge of a picture is at the left of one who looks at the
-    // face from outside, so no face shows it mirrored (R556).
-    let uv = match face {
-      Direction::Up | Direction::Down => [p[0], p[2]],
-      Direction::North => [1.0 - p[0], 1.0 - p[1]],
-      Direction::South => [p[0], 1.0 - p[1]],
-      Direction::West => [p[2], 1.0 - p[1]],
-      Direction::East => [1.0 - p[2], 1.0 - p[1]],
-    };
     Vertex {
       position: local_position(cell, p),
-      uv,
+      uv: face_uv(face, p),
       tile: texture.index() as u32,
       block_light,
       sky_light,
       shade: face_shade(face) * ao,
       tint: unit_rgb(tint),
+      looks: None,
     }
   }
 
@@ -1116,6 +1139,7 @@ impl<'a> MeshBuilder<'a> {
             sky_light: f32::from(sky_light),
             shade: CROSS_SHADE,
             tint: unit_rgb(tint),
+            looks: None,
           };
           self.layer_mut(info.render_layer).push(vertex);
         }
@@ -1150,6 +1174,7 @@ impl<'a> MeshBuilder<'a> {
           sky_light: f32::from(sky_light),
           shade: CROSS_SHADE,
           tint,
+          looks: None,
         };
         self.layer_mut(info.render_layer).push(vertex);
       }
@@ -1202,6 +1227,7 @@ impl<'a> MeshBuilder<'a> {
           sky_light: f32::from(sky_light),
           shade: CROSS_SHADE,
           tint: [1.0, 1.0, 1.0],
+          looks: None,
         };
         self.layer_mut(info.render_layer).push(vertex);
       }
@@ -1248,6 +1274,7 @@ impl<'a> MeshBuilder<'a> {
             sky_light: f32::from(sky_light),
             shade: CROSS_SHADE,
             tint: unit_rgb(tint),
+            looks: None,
           };
           self.layer_mut(info.render_layer).push(vertex);
         }
@@ -1322,6 +1349,7 @@ impl<'a> MeshBuilder<'a> {
             sky_light: f32::from(sky_light),
             shade: CROSS_SHADE,
             tint: unit_rgb(tint),
+            looks: None,
           };
           self.layer_mut(info.render_layer).push(vertex);
         }
@@ -1344,50 +1372,7 @@ impl<'a> MeshBuilder<'a> {
     let origin = self.snapshot.pos().min_block();
     let wx = origin.x + cell[0] as i32 - 1;
     let wz = origin.z + cell[2] as i32 - 1;
-    self.biome_tint(kind, biome, wx, wz)
-  }
-
-  /// The biome colour of a tint kind at world column (`wx`, `wz`).
-  fn biome_tint(
-    &self,
-    kind: TintKind,
-    biome: Biome,
-    wx: i32,
-    wz: i32,
-  ) -> Rgb {
-    let def = self.content.biome(biome);
-    match kind {
-      TintKind::None => WHITE,
-      TintKind::Grass => {
-        let base = match def.grass_color {
-          Some(colour) => colour,
-          None => gradient(
-            (GRASS_COLD_DRY, GRASS_HOT_DRY),
-            (GRASS_COLD_WET, GRASS_HOT_WET),
-            def.temperature,
-            def.downfall,
-          ),
-        };
-        match def.grass_modifier {
-          GrassModifier::None => base,
-          GrassModifier::Swamp => base.lerp(
-            Rgb::from_hex(SWAMP_GRASS_TONE),
-            SWAMP_GRASS_MIX * column_noise(wx, wz),
-          ),
-        }
-      }
-      TintKind::Foliage => match def.foliage_color {
-        Some(colour) => colour,
-        None => gradient(
-          (FOLIAGE_COLD_DRY, FOLIAGE_HOT_DRY),
-          (FOLIAGE_COLD_WET, FOLIAGE_HOT_WET),
-          def.temperature,
-          def.downfall,
-        ),
-      },
-      TintKind::Water => def.water_color,
-      TintKind::Fixed(colour) => colour,
-    }
+    biome_tint(self.content, kind, biome, wx, wz)
   }
 
   /// The atlas tile list of one render layer, for appending to.
@@ -1404,6 +1389,13 @@ impl<'a> MeshBuilder<'a> {
     self.snapshot.state(cell[0], cell[1], cell[2])
   }
 
+  /// Whether `state`, a cell of a wing gate, is the middle one, from which
+  /// the whole gate is drawn (R632).
+  fn is_gate_heart(&self, state: BlockStateId) -> bool {
+    let cell = self.content.blocks.value(state, PropertyKey::GateCell);
+    cell == Some(GATE_HEART)
+  }
+
   /// The block and sky light of snapshot cell `cell`.
   fn light_at(&self, cell: [usize; 3]) -> (u8, u8) {
     let block = self.snapshot.block_light(cell[0], cell[1], cell[2]);
@@ -1417,15 +1409,13 @@ impl<'a> MeshBuilder<'a> {
     info.flags.contains(StateFlags::FULL_CUBE)
   }
 
-  /// Whether the block at snapshot cell `cell` shows its filled top: an
-  /// End Portal Frame with its eye in (R229), a Composter at the ready
-  /// level (R231), or an inverted Daylight Detector (R306).
+  /// Whether the block at snapshot cell `cell` shows its filled top: a
+  /// Composter at the ready level (R231), an inverted Daylight Detector
+  /// (R306), a Wing Loom at work (R600), or a Sculk Catalyst in bloom
+  /// (R679).
   fn filled_top_in(&self, cell: [usize; 3], info: StateInfo) -> bool {
     let state = self.state_at(cell);
     match self.content.blocks.def(info.block).kind {
-      BlockKind::EndPortalFrame => {
-        self.content.blocks.value(state, PropertyKey::Eye) == Some(1)
-      }
       BlockKind::Composter => {
         self.content.blocks.value(state, PropertyKey::Level)
           == Some(COMPOSTER_READY_LEVEL)
@@ -1433,16 +1423,29 @@ impl<'a> MeshBuilder<'a> {
       BlockKind::DaylightDetector => {
         self.content.blocks.value(state, PropertyKey::Inverted) == Some(1)
       }
+      BlockKind::WingLoom => {
+        self.content.blocks.value(state, PropertyKey::Lit) == Some(1)
+      }
+      BlockKind::SculkCatalyst => self.blooms_in(cell),
       _ => false,
     }
+  }
+
+  /// Whether snapshot cell `cell` holds a Sculk Catalyst in its bloom
+  /// (R679).
+  fn blooms_in(&self, cell: [usize; 3]) -> bool {
+    let state = self.state_at(cell);
+    let blocks = &self.content.blocks;
+    blocks.kind_of(state) == BlockKind::SculkCatalyst
+      && blocks.value(state, PropertyKey::Bloom) == Some(1)
   }
 
   /// Whether the block at snapshot cell `cell` is lit as a whole, so that
   /// every face shows its lit tile: a lit Redstone Lamp (R233), a
   /// lit Candle of any colour (R235), a Cave Vines with berries (R251), a
   /// lit Campfire or Soul Campfire (R253), a lit Redstone Torch (R303), or a
-  /// lit Brazier (R528) or Warded Lamp (R531). A Repeater or Comparator is
-  /// lit while powered (R304).
+  /// lit Brazier (R528), Warded Lamp (R531) or Ship Lamp (R600). A Repeater
+  /// or Comparator is lit while powered (R304).
   fn lit_as_a_whole_in(&self, cell: [usize; 3]) -> bool {
     let state = self.state_at(cell);
     if self.content.blocks.kind_of(state).is_diode() {
@@ -1463,6 +1466,7 @@ impl<'a> MeshBuilder<'a> {
         | BlockKind::RedstoneWallTorch
         | BlockKind::Brazier
         | BlockKind::WardedLamp
+        | BlockKind::ShipLamp
     );
     lit_kind && self.content.blocks.value(state, PropertyKey::Lit) == Some(1)
   }
@@ -1616,6 +1620,13 @@ impl<'a> MeshBuilder<'a> {
           Some(ROLE_TOP)
         }
       }
+      // R681: the base of a shulker box has its bottom behind the way it
+      // opens, and its sides round that way.
+      BlockModel::ShulkerBox => {
+        let state = self.state_at(cell);
+        let way = self.lid_way(state, self.content.blocks.kind_of(state))?;
+        Some(part_role(face, way, ROLE_BOTTOM))
+      }
       BlockModel::Cauldron
         if face == Direction::Up && b[1][1] < UNIT_BOX[1][1] =>
       {
@@ -1640,6 +1651,20 @@ impl<'a> MeshBuilder<'a> {
       }
       _ => None,
     }
+  }
+
+  /// The way the lid of a shulker box of `kind` in `state` opens (R681), or
+  /// None for any other block.
+  fn lid_way(
+    &self,
+    state: BlockStateId,
+    kind: BlockKind,
+  ) -> Option<Direction> {
+    if !kind.is_shulker_box() {
+      return None;
+    }
+    let raw = self.content.blocks.value(state, PropertyKey::Facing)?;
+    Some(Direction::from_index(usize::from(raw)))
   }
 
   /// The front of a block with a facing property, and whether it is lit
@@ -1758,6 +1783,21 @@ fn rail_quad(rise: Option<Direction>) -> [[f32; 3]; 4] {
     quad[k][1] = 1.0 + RAIL_HEIGHT;
   }
   quad
+}
+
+/// The texture coordinates of the point `p` of a cube's face `face`, with
+/// `p` from 0 to 1 across the cube.
+///
+/// The left edge of a picture is at the left of one who looks at the face
+/// from outside, so no face shows it mirrored (R556).
+fn face_uv(face: Direction, p: [f32; 3]) -> [f32; 2] {
+  match face {
+    Direction::Up | Direction::Down => [p[0], p[2]],
+    Direction::North => [1.0 - p[0], 1.0 - p[1]],
+    Direction::South => [p[0], 1.0 - p[1]],
+    Direction::West => [p[2], 1.0 - p[1]],
+    Direction::East => [1.0 - p[2], 1.0 - p[1]],
+  }
 }
 
 /// The triangle order of a face: front when its normal points positive.
@@ -1960,31 +2000,6 @@ fn unit_rgb(c: Rgb) -> [f32; 3] {
   ]
 }
 
-/// A colour from a climate map (Spec 13.1.7).
-///
-/// `dry` and `wet` are the (cold, hot) corners of the dry and wet rows.
-/// Temperature picks the column; downfall, scaled by temperature, picks
-/// the row. Both are clamped to 0 to 1 (APPROX, R21).
-fn gradient(
-  dry: (u32, u32),
-  wet: (u32, u32),
-  temperature: f32,
-  downfall: f32,
-) -> Rgb {
-  let t = temperature.clamp(0.0, 1.0);
-  let h = downfall.clamp(0.0, 1.0) * t;
-  let dry_row = Rgb::from_hex(dry.0).lerp(Rgb::from_hex(dry.1), t);
-  let wet_row = Rgb::from_hex(wet.0).lerp(Rgb::from_hex(wet.1), t);
-  dry_row.lerp(wet_row, h)
-}
-
-/// A deterministic value in [0, 1] for world column (`wx`, `wz`).
-fn column_noise(wx: i32, wz: i32) -> f32 {
-  let key = (u64::from(wx as u32) << 32) | u64::from(wz as u32);
-  let hash = mix64(key ^ COLUMN_SEED);
-  (hash >> 40) as f32 / (1_u64 << 24) as f32
-}
-
 /// The horizontal unit vector of `d` as (`x`, `z`), for a horizontal
 /// direction (R167).
 fn horizontal_unit(d: Direction) -> [f32; 2] {
@@ -2007,7 +2022,8 @@ mod tests {
   use crate::texture_pack::TexturePack;
   use crate::texture_pack_image::encode_png;
   use haiku_content::{
-    BlockKind, CopperStage, DyeColor, PropertyKey, RockKind, WoodType,
+    Biome, BlockKind, CopperStage, DyeColor, PropertyKey, RockKind,
+    WoodType,
   };
   use haiku_core::SectionPos;
 
@@ -2551,16 +2567,54 @@ mod tests {
   }
 
   #[test]
-  fn r237_a_shulker_box_is_listed_for_its_lid_and_meshed_as_its_base() {
+  fn r681_a_shulker_box_is_listed_for_its_lid_and_meshed_as_its_base() {
     let content = Content::get();
     let atlas = TextureAtlas::build(content);
     let shulker = content.blocks.default_state(BlockKind::ShulkerBox);
-    let snap = snapshot_with(&[([9, 9, 9], shulker)]);
+    let id = content.blocks.id(BlockKind::ShulkerBox);
+    let [side, bottom] = [ROLE_SIDE, ROLE_BOTTOM]
+      .map(|role| TextureId::for_part(id, role).index() as u32);
+    for way in Direction::ALL {
+      let raw = way.index() as u8;
+      let turned =
+        content.blocks.with_value(shulker, PropertyKey::Facing, raw);
+      let snap = snapshot_with(&[([9, 9, 9], turned)]);
+      let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+      assert_eq!(mesh.chests(), &[BlockPos::new(8, 8, 8)]);
+      assert!(mesh.layer(RenderLayer::Solid).is_empty());
+      // The base is four boxes of six faces each, in the cutout layer.
+      let base = mesh.layer(RenderLayer::Cutout);
+      assert_eq!(base.len(), 4 * 6 * 6, "{way:?}");
+      // It lies in the half of the cell behind the way the lid goes. How
+      // high a corner is, it shows by its place in the picture too.
+      let axis = usize::from(way.axis().index());
+      for vertex in base {
+        let at = vertex.position[axis] - 8.0;
+        let high = if is_positive(way) { at } else { 1.0 - at };
+        assert!((0.0..=0.5).contains(&high), "{way:?}: {high}");
+        if vertex.tile == side {
+          assert_eq!(vertex.uv[1], 1.0 - high, "{way:?}");
+        } else {
+          assert_eq!(vertex.tile, bottom, "{way:?}");
+        }
+      }
+      let ends = base.iter().filter(|vertex| vertex.tile == bottom).count();
+      assert_eq!(ends, 4 * 2 * 6, "{way:?}");
+    }
+  }
+
+  #[test]
+  fn r681_a_shulker_box_hides_no_face_of_the_box_beside_it() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let up = content.blocks.default_state(BlockKind::ShulkerBox);
+    let raw = Direction::North.index() as u8;
+    let north = content.blocks.with_value(up, PropertyKey::Facing, raw);
+    let snap = snapshot_with(&[([9, 9, 9], up), ([10, 9, 9], north)]);
     let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
-    assert_eq!(mesh.chests(), &[BlockPos::new(8, 8, 8)]);
-    // The base is one box with six faces, in the cutout layer (R237).
-    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 6 * 6);
-    assert!(mesh.layer(RenderLayer::Solid).is_empty());
+    // The lid of the second one uncovers half a side of the first.
+    let base = 4 * 6 * 6;
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 2 * base);
   }
 
   #[test]
@@ -2591,6 +2645,169 @@ mod tests {
     let snap = snapshot_with(&[([9, 9, 9], chest)]);
     let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
     assert!(mesh.pedestals().is_empty());
+  }
+
+  #[test]
+  fn r600_a_wing_mount_is_listed_for_its_wings_and_its_hook_is_meshed() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let mount = content.blocks.default_state(BlockKind::WingMount);
+    let snap = snapshot_with(&[([9, 9, 9], mount)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    assert_eq!(mesh.mounts(), &[BlockPos::new(8, 8, 8)]);
+    assert!(mesh.pedestals().is_empty() && mesh.signs().is_empty());
+    // The plate and the peg, two triangles for each of their six faces.
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 2 * 6 * 6);
+    // The other blocks of the ship list none.
+    for kind in [BlockKind::Helm, BlockKind::WingLoom, BlockKind::ShipLamp] {
+      let state = content.blocks.default_state(kind);
+      let snap = snapshot_with(&[([9, 9, 9], state)]);
+      let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+      assert!(mesh.mounts().is_empty(), "{kind:?}");
+      assert!(mesh.triangle_count() > 0, "{kind:?} is drawn");
+    }
+  }
+
+  #[test]
+  fn r652_a_banner_is_listed_and_no_longer_meshed() {
+    use haiku_content::DyeColor;
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let red = DyeColor::Red;
+    for kind in [BlockKind::Banner(red), BlockKind::WallBanner(red)] {
+      let state = content.blocks.default_state(kind);
+      let snap = snapshot_with(&[([9, 9, 9], state)]);
+      let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+      assert_eq!(mesh.banners(), &[BlockPos::new(8, 8, 8)], "{kind:?}");
+      assert_eq!(mesh.triangle_count(), 0, "{kind:?} is a figure");
+      // The section is still drawn, and also seen from beside it.
+      assert!(!mesh.is_empty() && mesh.has_extras() && mesh.reaches_out());
+    }
+  }
+
+  #[test]
+  fn r632_a_gate_is_listed_once_and_no_cell_of_it_is_meshed() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let blocks = &content.blocks;
+    let gate = blocks.default_state(BlockKind::WingGate);
+    // A gate along x whose lowest cell is the padded cell (5, 9, 9).
+    let cells: Vec<([usize; 3], BlockStateId)> = (0..9)
+      .map(|cell| {
+        let number = usize::from(cell);
+        let place = [5 + number % 3, 9 + number / 3, 9];
+        let state = blocks.with_value(gate, PropertyKey::GateCell, cell);
+        (place, state)
+      })
+      .collect();
+    let snap = snapshot_with(&cells);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    assert_eq!(mesh.mounts(), &[BlockPos::new(5, 9, 8)], "its heart");
+    assert_eq!(mesh.triangle_count(), 0, "it is drawn apart");
+    assert!(!mesh.is_empty(), "and still it is to be drawn");
+  }
+
+  #[test]
+  fn r695_no_cell_of_a_tally_gate_is_meshed_or_listed() {
+    // The session lists the gates that a frame draws (`TallySight`), so a
+    // section with nothing else has nothing to draw.
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let blocks = &content.blocks;
+    let gate = blocks.default_state(BlockKind::TallyGate);
+    let cells: Vec<([usize; 3], BlockStateId)> = (0..12)
+      .map(|cell| {
+        let number = usize::from(cell);
+        let place = [5 + number % 3, 5 + number / 3, 9];
+        let state = blocks.with_value(gate, PropertyKey::TallyCell, cell);
+        (place, state)
+      })
+      .collect();
+    let snap = snapshot_with(&cells);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    assert!(mesh.is_empty() && mesh.mounts().is_empty());
+    assert_eq!(mesh.triangle_count(), 0);
+  }
+
+  #[test]
+  fn r600_a_helm_is_meshed_as_its_foot_its_post_and_its_wheel() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let helm = content.blocks.default_state(BlockKind::Helm);
+    let snap = snapshot_with(&[([9, 9, 9], helm)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    // Foot, post, four bars and four spokes, of six faces each.
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 10 * 6 * 6);
+    assert!(mesh.layer(RenderLayer::Solid).is_empty());
+  }
+
+  /// The tiles of the solid faces of the block `state` alone in its
+  /// section, and the light of each of their corners from the block.
+  fn lone_cube(state: BlockStateId) -> Vec<(u32, f32)> {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let snap = snapshot_with(&[([9, 9, 9], state)]);
+    let mesh = MeshBuilder::new(content, &atlas, &snap, false).build();
+    let solid = mesh.layer(RenderLayer::Solid);
+    assert_eq!(solid.len(), 6 * 6, "a full cube");
+    solid.iter().map(|v| (v.tile, v.block_light)).collect()
+  }
+
+  #[test]
+  fn r600_a_lit_ship_lamp_shows_its_lit_tile_on_every_face() {
+    let blocks = &Content::get().blocks;
+    let block = blocks.id(BlockKind::ShipLamp);
+    let lit_tile = TextureId::for_lit(block).index() as u32;
+    let dark = blocks.default_state(BlockKind::ShipLamp);
+    assert!(lone_cube(dark).iter().all(|(tile, _)| *tile != lit_tile));
+    let lit = blocks.with_value(dark, PropertyKey::Lit, 1);
+    assert!(lone_cube(lit).iter().all(|(tile, _)| *tile == lit_tile));
+  }
+
+  #[test]
+  fn r600_a_wing_loom_at_work_has_a_glowing_top_and_its_front_stays() {
+    let blocks = &Content::get().blocks;
+    let block = blocks.id(BlockKind::WingLoom);
+    let top = TextureId::for_face(block, Direction::Up, None);
+    let bright = TextureId::for_filled_top(block);
+    let count = |tiles: &[(u32, f32)], tile: TextureId| {
+      let tile = tile.index() as u32;
+      tiles.iter().filter(|(t, _)| *t == tile).count()
+    };
+    let idle = blocks.default_state(BlockKind::WingLoom);
+    let tiles = lone_cube(idle);
+    assert_eq!((count(&tiles, top), count(&tiles, bright)), (6, 0));
+    assert!(tiles.iter().all(|(_, light)| *light == 0.0), "it is dark");
+    let busy = blocks.with_value(idle, PropertyKey::Lit, 1);
+    let tiles = lone_cube(busy);
+    assert_eq!((count(&tiles, top), count(&tiles, bright)), (0, 6));
+    // Only the top glows, and the block gives no light to its other faces.
+    for (tile, light) in tiles {
+      let glows = tile == bright.index() as u32;
+      assert_eq!(light, if glows { FULL_LIGHT } else { 0.0 });
+    }
+  }
+
+  #[test]
+  fn r679_a_catalyst_in_bloom_glows_and_shows_its_bloom() {
+    let blocks = &Content::get().blocks;
+    let block = blocks.id(BlockKind::SculkCatalyst);
+    let bottom = TextureId::for_face(block, Direction::Down, None);
+    let (top, side) =
+      (TextureId::for_filled_top(block), TextureId::for_lit(block));
+    let count = |tiles: &[(u32, f32)], tile: TextureId| {
+      let tile = tile.index() as u32;
+      tiles.iter().filter(|(t, _)| *t == tile).count()
+    };
+    let rest = blocks.default_state(BlockKind::SculkCatalyst);
+    let tiles = lone_cube(rest);
+    assert_eq!((count(&tiles, top), count(&tiles, side)), (0, 0));
+    assert!(tiles.iter().all(|(_, light)| *light == 0.0));
+    let open = blocks.with_value(rest, PropertyKey::Bloom, 1);
+    let tiles = lone_cube(open);
+    let counts = [top, side, bottom].map(|tile| count(&tiles, tile));
+    assert_eq!(counts, [6, 24, 6], "the top, four sides, the bottom");
+    assert!(tiles.iter().all(|(_, light)| *light == FULL_LIGHT));
   }
 
   #[test]
@@ -2769,6 +2986,33 @@ mod tests {
     // The post has no arms, and no neighbour hides any of its faces.
     assert_eq!(mesh.layer(RenderLayer::Solid).len(), 6 * 6);
     assert!(mesh.layer(RenderLayer::Cutout).is_empty());
+  }
+
+  #[test]
+  fn r625_an_open_gate_is_drawn_as_two_leaves_at_its_ends() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let gate = BlockKind::FenceGate(WoodType::Oak);
+    let shut = content.blocks.default_state(gate);
+    let open = content.blocks.with_value(shut, PropertyKey::Open, 1);
+    let mesh = |state: BlockStateId| {
+      let snap = snapshot_with(&[([9, 9, 9], state)]);
+      MeshBuilder::new(content, &atlas, &snap, false).build()
+    };
+    let (shut, open) = (mesh(shut), mesh(open));
+    assert_eq!(shut.layer(RenderLayer::Solid).len(), 6 * 6);
+    let leaves = open.layer(RenderLayer::Solid);
+    assert_eq!(leaves.len(), 2 * 6 * 6, "two leaves of six faces each");
+    assert!(open.layer(RenderLayer::Cutout).is_empty());
+    // The gate faces north, where z is low, and its middle is free. The
+    // cell lies at 8 on each axis.
+    for v in leaves {
+      let (x, z) = (v.position[0] - 8.0, v.position[2] - 8.0);
+      assert!(x <= 3.0 / 16.0 || x >= 13.0 / 16.0, "x {x}");
+      assert!((2.0 / 16.0..=10.0 / 16.0).contains(&z), "z {z}");
+    }
+    let tiles = (solid_tiles(&shut), solid_tiles(&open));
+    assert_eq!(tiles.0, tiles.1, "the pictures of the shut gate");
   }
 
   #[test]

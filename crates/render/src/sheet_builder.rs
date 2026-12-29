@@ -109,6 +109,15 @@ impl SheetBuilder {
     self.moving.get(&strip).copied()
   }
 
+  /// The picture that tile `tile` shows, by its index (R615).
+  ///
+  /// # Panics
+  ///
+  /// When no such tile was added.
+  pub(crate) fn picture(&self, tile: usize) -> &[u32] {
+    &self.pictures[self.slots[tile]]
+  }
+
   /// The number of tiles added so far.
   pub(crate) fn len(&self) -> usize {
     self.slots.len()
@@ -184,6 +193,7 @@ mod tests {
     assert_eq!(sheet.len(), 5);
     assert_eq!(sheet.slot_showing(&plain(2)), Some(1));
     assert_eq!(sheet.slot_showing(&plain(9)), None);
+    assert_eq!(sheet.picture(3), plain(1), "the fourth tile");
     let (width, height, pixels, slots) = sheet.finish();
     assert_eq!(slots, vec![0, 1, 0, 0, 2]);
     assert_eq!(height, TILE_SIDE, "three pictures fit in one row");

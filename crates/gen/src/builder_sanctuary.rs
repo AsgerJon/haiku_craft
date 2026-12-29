@@ -12,6 +12,19 @@
 //! shells. It gives no heights. Here the plinth is 2 cells high, the
 //! roof is 9 cells above the floor and 2 thick, 16 columns carry it, the
 //! dais is 2 cells high with a step on each side, and the pit is 2 deep.
+//!
+//! THE ENDS OF THE FLIGHTS (R629, see `builder_level.rs`): 5 free cells in
+//! every lane before and behind the steps. So
+//!
+//! * the steps of the plinth lie between the columns and not before them,
+//!   where a cheek of the plinth's height closes the flight;
+//! * at the front the portal, the anchors and the chests stand 2 cells from
+//!   the edge, so the plinth reaches 3 cells further there, as a forecourt
+//!   in the open, and its steps lie at the edge of that;
+//! * in the west there are none behind the anchors, where the staging area
+//!   lies at the edge;
+//! * an apron of the dais's height lies round the End portal's dais, since
+//!   the frames stand 2 cells from its edge.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -63,6 +76,20 @@ const ANCHOR_COLUMNS: [i32; 4] = [-14, -12, -10, -8];
 /// 13.4: 2).
 const CHEST_COLUMNS: [i32; 2] = [-6, -5];
 
+/// The cells that the plinth reaches further at the front (R629).
+const FORECOURT: i32 = 3;
+
+/// The lanes between the columns of one side, from the west or the north
+/// end: the flights of the plinth lie in them (R629).
+const BAYS: [(i32, i32); 3] = [(-15, -9), (-7, 7), (9, 15)];
+
+/// Half the width of the End portal's dais (design 13.4).
+const DAIS_HALF: i32 = 4;
+
+/// Half the width of the apron round that dais: the frames stand 2 cells
+/// from the axis, so 5 cells are free before the step at its edge (R629).
+const APRON_HALF: i32 = 7;
+
 /// The place number of the sanctuary among the staging places.
 const SANCTUARY_PLACE: u8 = 6;
 
@@ -92,28 +119,13 @@ impl PlanBuilder {
     let f = FLOOR_HALF;
     let plinth = self.bx((-f, f), (base, base + PLINTH - 1), (-f, f));
     self.fill_warded(plinth);
-    // The flight on each side (R544, the rule of a flight in
-    // `builder_shaft.rs`): the plinth's top blocks lie at `base + 1` and
-    // the roof's under `base`, so two stairs stand at `base + 1` and
-    // `base`, in the rings 17 and 18 from the axis, with masonry under
-    // the upper one.
-    for k in 0..PLINTH {
-      let ring = f + 1 + k;
-      let y = base + PLINTH - 1 - k;
-      for (u, v, facing) in [
-        ((-f, f), (ring, ring), Direction::South),
-        ((-f, f), (-ring, -ring), Direction::North),
-        ((ring, ring), (-f, f), Direction::East),
-        ((-ring, -ring), (-f, f), Direction::West),
-      ] {
-        if y > base {
-          let under = self.bx(u, (base, y - 1), v);
-          self.fill_warded(under);
-        }
-        let step = self.bx(u, (y, y), v);
-        self.fill(step, StrongholdRole::Stair { facing });
-      }
-    }
+    let court = self.bx((-f, f), (base, FEET - 1), (f + 1, f + FORECOURT));
+    self.fill_warded(court);
+    self.plinth_flight(Direction::South, f + FORECOURT + 1, &BAYS);
+    self.plinth_flight(Direction::North, f + 1, &BAYS);
+    self.plinth_flight(Direction::East, f + 1, &BAYS);
+    // None in the last bay of the west, behind the anchors.
+    self.plinth_flight(Direction::West, f + 1, &BAYS[..2]);
     for &u in &COLUMNS {
       for &v in &COLUMNS {
         let column = self.bx((u, u), (FEET, FEET + CLEAR - 1), (v, v));
@@ -134,6 +146,39 @@ impl PlanBuilder {
     self.staging_area();
     self.end_portal();
     self.spawner_ring();
+  }
+
+  /// The flight of the plinth on the side `side`, whose upper stair lies
+  /// `ring` cells from the axis, in the lanes of `bays`, with a cheek at
+  /// each end of a bay (R629).
+  ///
+  /// By the rule of a flight (R544, `builder_shaft.rs`) the plinth's top
+  /// blocks lie at `base + 1` and the roof's under `base`, so two stairs
+  /// stand at `base + 1` and `base`, with masonry under the upper one.
+  fn plinth_flight(
+    &mut self,
+    side: Direction,
+    ring: i32,
+    bays: &[(i32, i32)],
+  ) {
+    let base = SANCTUARY_BASE_Y;
+    let tall = (base, base + PLINTH - 1);
+    for k in 0..PLINTH {
+      let y = base + PLINTH - 1 - k;
+      for &(from, to) in bays {
+        for cheek in [from - 1, to + 1] {
+          let post = self.ring_row(ring + k, side, (cheek, cheek), tall);
+          self.fill_warded(post);
+        }
+        if y > base {
+          let rows = (base, y - 1);
+          let under = self.ring_row(ring + k, side, (from, to), rows);
+          self.fill_warded(under);
+        }
+        let step = self.ring_row(ring + k, side, (from, to), (y, y));
+        self.fill(step, StrongholdRole::Stair { facing: side });
+      }
+    }
   }
 
   /// The Nether portal at the front, with the arrival cell in the aisle
@@ -200,20 +245,20 @@ impl PlanBuilder {
   /// The End portal on its dais at the centre: twelve frame cells, three
   /// to a side round a three by three opening, the corners empty, no
   /// eyes, and a pit of lava under the opening behind the rim of the
-  /// dais (design 13.4).
+  /// dais (design 13.4). An apron of the dais's height lies round it, with
+  /// a step on each side (R629).
   fn end_portal(&mut self) {
     let y = FEET;
-    let dais = self.bx((-4, 4), (y - 1, y), (-4, 4));
+    let wide = (-APRON_HALF, APRON_HALF);
+    let apron = self.bx(wide, (y, y), wide);
+    self.fill_warded(apron);
+    let half = (-DAIS_HALF, DAIS_HALF);
+    let dais = self.bx(half, (y - 1, y), half);
     self.fill(dais, StrongholdRole::Accent);
     self.name_box(PlanPart::EndDais, 0, 0, dais, (y + 1, 0));
-    for (u, v, facing) in [
-      ((-4, 4), (5, 5), Direction::South),
-      ((-4, 4), (-5, -5), Direction::North),
-      ((5, 5), (-4, 4), Direction::East),
-      ((-5, -5), (-4, 4), Direction::West),
-    ] {
-      let steps = self.bx(u, (y, y), v);
-      self.fill(steps, StrongholdRole::Stair { facing });
+    for facing in Direction::HORIZONTAL {
+      let step = self.ring_row(APRON_HALF + 1, facing, half, (y, y));
+      self.fill(step, StrongholdRole::Stair { facing });
     }
     let pit = self.bx((-1, 1), (y - 1, y), (-1, 1));
     self.fill(pit, StrongholdRole::Lava);

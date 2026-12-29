@@ -148,7 +148,8 @@ impl GameRuleKey {
     GameRuleKey::SmarterVillagers,
   ];
 
-  /// The `GameRules` field name, which the gamerule command takes.
+  /// The name that the gamerule command takes, which is that of the
+  /// `GameRules` field but for the radius of fire (R659).
   pub fn name(self) -> &'static str {
     match self {
       GameRuleKey::AdvanceTime => "advance_time",
@@ -159,7 +160,7 @@ impl GameRuleKey {
       GameRuleKey::RespawnRadius => "respawn_radius",
       GameRuleKey::SpawnMobs => "spawn_mobs",
       GameRuleKey::SpawnMonsters => "spawn_monsters",
-      GameRuleKey::FireSpreadRadius => "fire_spread_radius",
+      GameRuleKey::FireSpreadRadius => "fire_spread_radius_around_player",
       GameRuleKey::DrowningDamage => "drowning_damage",
       GameRuleKey::FallDamage => "fall_damage",
       GameRuleKey::FireDamage => "fire_damage",

@@ -5,10 +5,10 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockKind, Content, FoodKind, Ingredient, ItemId, ItemKind, Recipe,
-  ShapedRecipe, ShapelessRecipe, SmallFlower, StatusEffect,
+  stew_effect_of, Content, FoodKind, Ingredient, ItemId, ItemKind, Recipe,
+  ShapedRecipe, ShapelessRecipe, StatusEffect,
 };
-use haiku_content::{mix_dye_colors, DyeRecipe};
+use haiku_content::{mix_dye_colors, ArmsRecipe, BannerArms, DyeRecipe};
 use haiku_core::Rgb;
 
 use crate::{CraftMatch, ItemStack};
@@ -22,14 +22,6 @@ const PLAYER_GRID_WIDTH: u8 = 2;
 
 /// Side of the Crafting Table grid (L2805).
 const TABLE_GRID_WIDTH: u8 = 3;
-
-/// The effect each v1 stew flower gives, with its duration in ticks
-/// (Spec 7.2.3 (L2853); v1 flowers only, R23).
-const STEW_FLOWERS: [(SmallFlower, StatusEffect, u32); 3] = [
-  (SmallFlower::Allium, StatusEffect::FireResistance, 60),
-  (SmallFlower::OxeyeDaisy, StatusEffect::Regeneration, 140),
-  (SmallFlower::LilyOfTheValley, StatusEffect::Poison, 220),
-];
 
 // --------------------------------------------------------------------------
 // Types
@@ -91,12 +83,13 @@ impl CraftingGrid {
   /// and every cell fits, directly or mirrored left to right; cells
   /// outside the box are empty by construction. Shapeless: the filled
   /// cells form exactly the ingredient multiset (L2807-L2808). A
-  /// Suspicious Stew result carries its flower's effect (R23).
+  /// Suspicious Stew result carries its flower's effect, which nothing on
+  /// the item shows (suspicious stew document, 6.1; R596).
   ///
   /// # Panics
   ///
   /// When a recipe's count exceeds its item's stack size, or a stew
-  /// recipe holds no v1 stew flower.
+  /// recipe holds no flower of the document's table.
   pub fn find_match(&self, c: &Content) -> Option<CraftMatch> {
     let bounds = self.bounds()?;
     c.recipes.all().iter().find_map(|recipe| {
@@ -203,6 +196,7 @@ impl CraftingGrid {
       }
       Recipe::Shapeless(r) => self.shapeless_fits(r).then_some(false),
       Recipe::Dye(r) => self.dye_fits(r).then_some(false),
+      Recipe::Arms(r) => self.arms_pair(r).map(|_| false),
     }
   }
 
@@ -247,15 +241,19 @@ impl CraftingGrid {
 
   /// One craft's output; a stew takes the effect of its flower, and a
   /// Tipped Arrow the potion of its Lingering Potion (R547). A dye recipe
-  /// gives the item put in, dyed (R565).
+  /// gives the item put in, dyed (R565). A recipe for arms gives the bare
+  /// item put in with those of the banner (R652).
   fn result_of(&self, recipe: &Recipe, c: &Content) -> ItemStack {
     if let Recipe::Dye(r) = recipe {
       return self.dyed_result(r, c);
     }
+    if let Recipe::Arms(r) = recipe {
+      return self.arms_result(r, c);
+    }
     let (item, count) = recipe.result();
     let mut out = ItemStack::new(item, count, c);
     if out.def(c).kind == ItemKind::Food(FoodKind::SuspiciousStew) {
-      out.stew_effect = Some(self.stew_effect(c));
+      out.stew_effects = vec![self.stew_effect(c)];
     }
     if out.def(c).kind == ItemKind::TippedArrow {
       // The arrows take the potion of the Lingering Potion between them
@@ -284,17 +282,67 @@ impl CraftingGrid {
     out
   }
 
-  /// The effect the grid's stew flower gives (R23).
+  /// The effect the grid's flower gives a stew, with its ticks (suspicious
+  /// stew document, 5; R596).
   fn stew_effect(&self, c: &Content) -> (StatusEffect, u32) {
-    for stack in self.cells.iter().flatten() {
-      let kind = stack.def(c).kind;
-      for (flower, effect, ticks) in STEW_FLOWERS {
-        if kind == ItemKind::Block(BlockKind::Flower(flower)) {
-          return (effect, ticks);
-        }
-      }
+    let of_stack = |stack: &ItemStack| match stack.def(c).kind {
+      ItemKind::Block(kind) => stew_effect_of(kind),
+      _ => None,
+    };
+    let found = self.cells.iter().flatten().find_map(of_stack);
+    found.expect("a Suspicious Stew recipe holds a flower of the table")
+  }
+
+  /// The two stacks of the recipe for arms `r` when the filled cells are
+  /// exactly those, in any place: the bare one, and the banner that gives
+  /// its arms (L2863, L2864; R652). A shield that has arms is not bare
+  /// (APPROX), and a copy is made of a banner with layers only.
+  fn arms_pair(&self, r: &ArmsRecipe) -> Option<(&ItemStack, &ItemStack)> {
+    let mut filled = self.cells.iter().flatten();
+    let pair = (filled.next()?, filled.next()?);
+    if filled.next().is_some() {
+      return None;
     }
-    panic!("a Suspicious Stew recipe holds a v1 stew flower (R23)");
+    let fits = |bare: &ItemStack, banner: &ItemStack| {
+      r.base.matches(bare.item)
+        && bare.arms.is_none()
+        && r.banner.matches(banner.item)
+        && (banner.arms.is_some() || !r.copies())
+    };
+    if fits(pair.0, pair.1) {
+      Some(pair)
+    } else if fits(pair.1, pair.0) {
+      Some((pair.1, pair.0))
+    } else {
+      None
+    }
+  }
+
+  /// One craft of the recipe for arms `r` (R652). A shield keeps all that
+  /// it has, its wear, its enchantments, its name and the mark of a kit,
+  /// and takes the field and the layers of the banner. A copy gives two of
+  /// the banner with the layers, with its name if it has one: the copy, and
+  /// the one that was put in (L2863).
+  ///
+  /// # Panics
+  ///
+  /// When the grid does not hold `r`.
+  fn arms_result(&self, r: &ArmsRecipe, c: &Content) -> ItemStack {
+    let (bare, banner) =
+      self.arms_pair(r).expect("the grid holds the recipe for arms");
+    if r.copies() {
+      return ItemStack {
+        count: r.count,
+        ..banner.clone()
+      };
+    }
+    let arms: BannerArms =
+      banner.shown_arms(c).expect("a banner always shows arms");
+    let one = ItemStack {
+      count: r.count,
+      ..bare.clone()
+    };
+    one.with_arms(arms, c)
   }
 
   /// Whether the filled cells are exactly one item of the recipe's
@@ -319,9 +367,7 @@ impl CraftingGrid {
   /// with the mixed colour (elytra spec, "Colour mixing"; R565). The
   /// stored colour of the item takes part when it has one, before the
   /// colour of each dye. Every other property is kept: the damage, also
-  /// of wings at their last point, the enchantments, the name, the trim
-  /// and the issued mark. APPROX: an issued piece can be dyed, as design
-  /// 10.4 bars repair, combining, enchanting and stripping only.
+  /// of wings at their last point, the enchantments, the name and the trim.
   ///
   /// # Panics
   ///
@@ -379,7 +425,9 @@ fn assign(
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::{DyeColor, ToolKind, ToolMaterial, WoodType};
+  use haiku_content::{
+    BlockKind, DyeColor, SmallFlower, ToolKind, ToolMaterial, WoodType,
+  };
 
   fn content() -> &'static Content {
     Content::get()
@@ -387,6 +435,104 @@ mod tests {
 
   fn put(g: &mut CraftingGrid, i: usize, kind: ItemKind, n: u8) {
     *g.cell_mut(i) = Some(ItemStack::of(kind, n, content()));
+  }
+
+  /// A red field with a white chevron.
+  fn chevron() -> BannerArms {
+    use haiku_content::{BannerLayer, BannerPattern};
+    BannerArms::plain(DyeColor::Red).with_layer(BannerLayer {
+      pattern: BannerPattern::Chevron,
+      dye: DyeColor::White,
+    })
+  }
+
+  /// `n` red banners, with the layers of `chevron` or plain.
+  fn red_banner(n: u8, shown: bool) -> ItemStack {
+    let kind = ItemKind::Block(BlockKind::Banner(DyeColor::Red));
+    let plain = ItemStack::of(kind, n, content());
+    if shown {
+      plain.with_arms(chevron(), content())
+    } else {
+      plain
+    }
+  }
+
+  /// A 2 by 2 grid with the stacks `held` in its first cells.
+  fn grid_of(held: &[&ItemStack]) -> CraftingGrid {
+    let mut g = CraftingGrid::new(2);
+    for (i, stack) in held.iter().enumerate() {
+      *g.cell_mut(i) = Some((*stack).clone());
+    }
+    g
+  }
+
+  #[test]
+  fn r652_a_banner_with_layers_and_a_plain_one_give_two_with_layers() {
+    let c = content();
+    let (shown, plain) = (red_banner(3, true), red_banner(5, false));
+    for held in [[&shown, &plain], [&plain, &shown]] {
+      let mut g = grid_of(&held);
+      let m = g.find_match(c).expect("a copy (L2863)");
+      assert_eq!(m.result, red_banner(2, true));
+      assert!(g.consume(&m, c).is_empty());
+      let left: Vec<u8> =
+        (0..2).filter_map(|i| g.cell(i)).map(|s| s.count).collect();
+      let want: Vec<u8> = held.iter().map(|s| s.count - 1).collect();
+      assert_eq!(left, want, "one of each is used");
+    }
+  }
+
+  #[test]
+  fn r652_a_copy_needs_one_plain_banner_of_the_same_colour() {
+    let c = content();
+    let (shown, plain) = (red_banner(1, true), red_banner(1, false));
+    let blue = ItemKind::Block(BlockKind::Banner(DyeColor::Blue));
+    let blue = ItemStack::of(blue, 1, c);
+    for held in [
+      vec![&shown, &shown],
+      vec![&plain, &plain],
+      vec![&shown, &blue],
+      vec![&shown, &plain, &plain],
+      vec![&shown],
+    ] {
+      assert_eq!(grid_of(&held).find_match(c), None, "{held:?}");
+    }
+  }
+
+  #[test]
+  fn r652_a_shield_takes_the_arms_of_a_banner_and_keeps_all_it_has() {
+    use haiku_content::Enchantment;
+    let c = content();
+    let mut shield = ItemStack::of(ItemKind::Shield, 1, c)
+      .with_enchants(vec![(Enchantment::Unbreaking, 3)], c)
+      .with_vanishing(c);
+    shield.damage = 100;
+    shield.name = Some("Wall".to_string());
+    let banner = red_banner(2, true);
+    let mut g = grid_of(&[&banner, &shield]);
+    let m = g.find_match(c).expect("a shield with arms (L2864)");
+    let want = ItemStack {
+      arms: Some(chevron()),
+      ..shield.clone()
+    };
+    assert_eq!(m.result, want);
+    g.consume(&m, c);
+    assert_eq!(g.cell(0).map(|s| s.count), Some(1), "one banner is used");
+    assert!(g.cell(1).is_none());
+    // A plain banner gives its field alone.
+    let g = grid_of(&[&shield, &red_banner(1, false)]);
+    let plain = g.find_match(c).expect("a red shield").result;
+    let field = DyeColor::Red;
+    assert_eq!(plain.arms, Some(BannerArms::plain(field)));
+  }
+
+  #[test]
+  fn r652_a_shield_with_arms_takes_no_second_banner() {
+    let c = content();
+    let shield =
+      ItemStack::of(ItemKind::Shield, 1, c).with_arms(chevron(), c);
+    let g = grid_of(&[&shield, &red_banner(1, true)]);
+    assert_eq!(g.find_match(c), None);
   }
 
   fn result_kind(g: &CraftingGrid) -> Option<(ItemKind, u8)> {
@@ -641,27 +787,85 @@ mod tests {
     assert_eq!(g.cell(0).map(|s| s.count), Some(3));
   }
 
+  /// The stew of a bowl, the two `mushrooms` and `flower` in a 2 by 2 grid,
+  /// or `None`. They lie, in this order, in the cells `cells` (R596).
+  fn stew_of(
+    mushrooms: (BlockKind, BlockKind),
+    flower: BlockKind,
+    cells: [usize; 4],
+  ) -> Option<ItemStack> {
+    let mut g = CraftingGrid::new(2);
+    put(&mut g, cells[0], ItemKind::Bowl, 1);
+    put(&mut g, cells[1], ItemKind::Block(mushrooms.0), 1);
+    put(&mut g, cells[2], ItemKind::Block(mushrooms.1), 1);
+    put(&mut g, cells[3], ItemKind::Block(flower), 1);
+    g.find_match(content()).map(|m| m.result)
+  }
+
   #[test]
-  fn spec_7_2_3_suspicious_stew_takes_its_flower_effect() {
+  fn r596_test_1_two_red_mushrooms_and_an_allium_give_fire_resistance() {
+    // Suspicious stew document, 10.1.
     let c = content();
-    for (flower, effect, ticks) in STEW_FLOWERS {
-      let mut g = CraftingGrid::new(2);
-      put(&mut g, 0, ItemKind::Bowl, 1);
-      put(&mut g, 1, ItemKind::Block(BlockKind::BrownMushroom), 1);
-      put(&mut g, 2, ItemKind::Block(BlockKind::RedMushroom), 1);
-      put(&mut g, 3, ItemKind::Block(BlockKind::Flower(flower)), 1);
-      let m = g.find_match(c).expect("stew");
-      assert_eq!(
-        m.result.def(c).kind,
-        ItemKind::Food(FoodKind::SuspiciousStew)
-      );
-      assert_eq!(m.result.stew_effect, Some((effect, ticks)));
+    let red = BlockKind::RedMushroom;
+    let allium = BlockKind::Flower(SmallFlower::Allium);
+    let stew = stew_of((red, red), allium, [0, 1, 2, 3]).expect("a stew");
+    let kind = ItemKind::Food(FoodKind::SuspiciousStew);
+    assert_eq!((stew.def(c).kind, stew.count), (kind, 1));
+    let effects = [(StatusEffect::FireResistance, 60)];
+    assert_eq!(stew.stew_effects, effects);
+  }
+
+  #[test]
+  fn r596_any_two_mushrooms_and_any_flower_in_any_cells_give_a_stew() {
+    let red = BlockKind::RedMushroom;
+    let brown = BlockKind::BrownMushroom;
+    let shelf = BlockKind::ShelfMushroom;
+    let kinds = [red, brown, shelf];
+    let flowers: Vec<BlockKind> = BlockKind::all()
+      .into_iter()
+      .filter(|&kind| stew_effect_of(kind).is_some())
+      .collect();
+    assert_eq!(flowers.len(), 17, "the flowers of the document");
+    for flower in flowers {
+      let effect = stew_effect_of(flower).expect("just filtered");
+      for first in kinds {
+        for second in kinds {
+          for cells in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+            let stew = stew_of((first, second), flower, cells);
+            let stew = stew.expect("a stew for each");
+            assert_eq!(stew.stew_effects, [effect], "{flower:?}");
+          }
+        }
+      }
     }
   }
 
   #[test]
-  fn spec_7_2_3_stew_durations_are_60_140_220() {
-    assert_eq!(STEW_FLOWERS.map(|(_, _, t)| t), [60, 140, 220]);
+  fn r596_one_recipe_gives_every_stew_so_the_book_hides_the_flower() {
+    let c = content();
+    let stew = c.items.id(ItemKind::Food(FoodKind::SuspiciousStew));
+    let recipes = c.recipes.all().iter();
+    assert_eq!(recipes.filter(|r| r.result().0 == stew).count(), 1);
+    // A plant that is no flower of the table gives none.
+    let red = BlockKind::RedMushroom;
+    assert!(stew_of((red, red), red, [0, 1, 2, 3]).is_none());
+  }
+
+  #[test]
+  fn r596_test_2_two_stews_have_one_name_and_one_picture() {
+    // Suspicious stew document, 10.1: a poppy stew and a lily of the
+    // valley stew are the same item, which is all that names it and draws
+    // it. They differ in the stored list alone.
+    let red = BlockKind::RedMushroom;
+    let of = |flower| {
+      let kind = BlockKind::Flower(flower);
+      stew_of((red, red), kind, [0, 1, 2, 3]).expect("a stew")
+    };
+    let poppy = of(SmallFlower::Poppy);
+    let mut lily = of(SmallFlower::LilyOfTheValley);
+    assert_ne!(poppy, lily);
+    lily.stew_effects = poppy.stew_effects.clone();
+    assert_eq!(poppy, lily);
   }
 
   #[test]
@@ -673,7 +877,7 @@ mod tests {
     put(&mut g, 2, ItemKind::Block(BlockKind::RedMushroom), 1);
     let m = g.find_match(c).expect("mushroom stew");
     assert_eq!(m.result.def(c).kind, ItemKind::Food(FoodKind::MushroomStew));
-    assert_eq!(m.result.stew_effect, None);
+    assert!(m.result.stew_effects.is_empty());
   }
 
   #[test]

@@ -4,10 +4,13 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_content::{BannerArms, StatusEffect};
 use haiku_core::Rgb;
 use haiku_items::{ItemStack, MenuKind};
 
+use crate::chat_row::ChatRow;
 use crate::ui_rect::UiRect;
+use crate::wake_at::WakeAt;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -34,6 +37,12 @@ pub enum UiPrim {
   /// The tiled panel behind a list or a dialog (12.1.4).
   Panel {
     /// The area of the panel.
+    rect: UiRect,
+  },
+  /// The solid panel of a window with slots that has no picture of its own,
+  /// such as the Item Selection screen (R589).
+  SolidPanel {
+    /// The area of the window.
     rect: UiRect,
   },
   /// Darkens the canvas behind an in-world menu (12.1.4).
@@ -96,15 +105,23 @@ pub enum UiPrim {
     /// `None` (issue cua).
     selection: Option<(usize, usize)>,
   },
-  /// One row of a scrolling list, one line of text per entry (12.1.3).
+  /// One row of the list of worlds: the picture of the world on the left,
+  /// and one line of text per entry beside it (12.1.3, 12.2.3, R606). The
+  /// painter cuts a line that is too long for the row.
   ListRow {
     /// The area of the row.
     rect: UiRect,
-    /// The lines of text in the row.
+    /// The area of the picture, inside the row.
+    picture: UiRect,
+    /// The folder of the world, by which the window knows its picture.
+    folder: String,
+    /// The lines of text in the row, the name of the world first.
     lines: Vec<String>,
     /// Whether the row is the selected one.
     selected: bool,
   },
+  /// One row of the open chat (12.7.2, R592).
+  ChatRow(ChatRow),
   /// An inventory slot and the item shown in it (12.4).
   Slot {
     /// Left edge of the item in canvas units.
@@ -115,6 +132,27 @@ pub enum UiPrim {
     stack: Option<ItemStack>,
     /// Whether the cursor is over the slot.
     hovered: bool,
+  },
+  /// The slot that follows is the one made for the Super Ender Pearl
+  /// (R694). No pack has it in its picture of the inventory, so the painter
+  /// draws the cell of it there too, and in the empty slot the faint outline
+  /// of a pearl.
+  PearlPlace {
+    /// The `x` of the slot.
+    x: i32,
+    /// The `y` of the slot.
+    y: i32,
+  },
+  /// The veil over the item of a slot that cannot be used yet (L5563;
+  /// R650).
+  SlotVeil {
+    /// The `x` of the slot.
+    x: i32,
+    /// The `y` of the slot.
+    y: i32,
+    /// The part of its cooldown that the item still has to wait out, from 0
+    /// to 1.
+    share: f32,
   },
   /// An item drawn without a slot, such as the stack on the cursor.
   Item {
@@ -161,7 +199,8 @@ pub enum UiPrim {
     /// The fuel uses left, from 0 to 1.
     fraction: f32,
   },
-  /// A tooltip; each line has its own colour (12.4, 12.5.7).
+  /// A tooltip; each line has its own colour (12.4, 12.5.7). One that would
+  /// leave the canvas is moved inside it when it is painted (R590).
   Tooltip {
     /// Left edge of the tooltip in canvas units.
     x: i32,
@@ -187,6 +226,92 @@ pub enum UiPrim {
     rect: UiRect,
     /// The kind of the container, which names its picture.
     kind: MenuKind,
+  },
+  /// The icon of a status effect in the list beside the inventory (SS 8,
+  /// 9.4; R597). It does not flash, since the time left stands beside it.
+  EffectIcon {
+    /// Left edge of the icon in canvas units.
+    x: i32,
+    /// Top edge of the icon in canvas units.
+    y: i32,
+    /// The side of the icon in canvas units.
+    side: i32,
+    /// The effect.
+    effect: StatusEffect,
+    /// Whether the effect comes from a beacon.
+    ambient: bool,
+    /// Whether the effect has run out, which makes the icon red.
+    ended: bool,
+  },
+  /// An island of the screen of the bath: the land round a place where he
+  /// can wake, with its name and a line under it (docs/aether_design.md,
+  /// 11; R620). The window has its picture by `at`. The words are dark ink,
+  /// 26304F, without a shadow, each in the middle of the card.
+  Island {
+    /// The area of the picture. Its texels stay whole, so the painter may
+    /// leave a rim of it empty.
+    rect: UiRect,
+    /// The area of the island with its words, which has the width of a
+    /// `CardSize`; that says how far under its top they lie.
+    card: UiRect,
+    /// The place.
+    at: WakeAt,
+    /// The colour of the light at the place, `0xRRGGBB`.
+    light: u32,
+    /// The name, cut to the card, or nothing while the card is not whole in
+    /// view.
+    name: String,
+    /// The line under it, likewise.
+    line: String,
+    /// The scale of the name. The line has scale 1.
+    words: u32,
+    /// How much of all of it is there, from 0 for clear to 1.
+    alpha: f32,
+    /// Whether the place is picked, which has a white glow behind it.
+    picked: bool,
+    /// Whether he can wake there. An island that is not open is pale.
+    open: bool,
+    /// The top and the bottom of what is seen, in canvas units. An end that
+    /// cuts the picture fades it out over the 24 units before it.
+    shown: (i32, i32),
+  },
+  /// A button of the screen of the bath: a strip of white with dark ink on
+  /// it (docs/aether_design.md, 11; R620).
+  SoftButton {
+    /// The area of the button.
+    rect: UiRect,
+    /// The label drawn on the button.
+    label: String,
+    /// Whether the cursor is over the button.
+    hovered: bool,
+    /// Whether the button reacts to clicks. One that does not is pale.
+    enabled: bool,
+  },
+  /// A button of the Loom that offers a pattern, without the pattern, which
+  /// follows as a `Cloth` (L5529; R652).
+  PatternButton {
+    /// The area of the button.
+    rect: UiRect,
+    /// Whether the cursor is over the button.
+    hovered: bool,
+    /// Whether its pattern is the chosen one.
+    chosen: bool,
+  },
+  /// The scroller on the scroll bar of the Loom (L5529; R652).
+  PatternScroller {
+    /// Left edge of the scroller in canvas units.
+    x: i32,
+    /// Top edge of the scroller in canvas units.
+    y: i32,
+    /// Whether there is anything to scroll. One that has nothing is pale.
+    enabled: bool,
+  },
+  /// The front of the cloth of a banner, flat and still (R652).
+  Cloth {
+    /// The area that the cloth fills.
+    rect: UiRect,
+    /// What the cloth shows.
+    arms: BannerArms,
   },
 }
 

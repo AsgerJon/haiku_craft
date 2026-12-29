@@ -7,8 +7,9 @@
 //! vertical direction states, 1.5 / 3) and Potent Sulfur (1.5 / 6, dry
 //! state only). The non-rock rows of 4.4.1 (coral, wart, shroomlight,
 //! resin block, crying obsidian, ancient debris, nether gold ore) and Bone
-//! Block (4.4.14 decorative) are not in this table (R75). Silk touch is
-//! DEFER, so Stone and Deepslate drop their processed forms (L1593).
+//! Block (4.4.14 decorative) are not in this table (R75). Stone, Deepslate,
+//! and Nylium drop their processed forms, and themselves with Silk Touch
+//! (L1593, R675).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -18,8 +19,8 @@
 
 use crate::blocks::block_row::BlockRow;
 use crate::{
-  BlockKind, BlockLoot, BlockModel, HarvestTier, ItemKind, PropertySpec,
-  RenderLayer, RockKind, StateFlags, ToolKind,
+  BlockKind, BlockLoot, BlockModel, FortuneRule, HarvestTier, ItemKind,
+  PropertySpec, RenderLayer, RockKind, SilkRule, StateFlags, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -210,6 +211,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
     hardness: 55.0,
     resistance: 1200.0,
     loot: BlockLoot::Nothing,
+    silk: SilkRule::NoDifference,
     // CSV (textures/minecraft_mining_data.csv): min_tier never.
     harvest_tier: HarvestTier::Never,
     ..PICKAXE
@@ -496,9 +498,10 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
     resistance: 6.0,
     ..PICKAXE
   },
-  // [L1581] Gilded Blackstone 1.5 / 6; 2 to 5 Gold Nuggets at 10 percent
-  // (L1581). NOT IMPLEMENTED: fortune levels, which raise the chance
-  // (L1581), and silk touch, which gives the block (L1581), are DEFER.
+  // [L1581] Gilded Blackstone 1.5 / 6; 2 to 5 Gold Nuggets at 10 percent,
+  // at about 14, 25, and 100 percent with Fortune, otherwise itself. The
+  // spec has "otherwise itself with silk touch", which R675 reads as: the
+  // block where the nuggets fail, and always the block with Silk Touch.
   BlockRow {
     kind: BlockKind::Rock(RockKind::GildedBlackstone),
     name: "gilded_blackstone",
@@ -511,6 +514,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       max: 5,
       chance: 0.10,
     },
+    fortune: FortuneRule::Chances([0.14, 0.25, 1.0]),
     ..PICKAXE
   },
   // [L1582] Basalt 1.25 / 4.2, drops itself.
@@ -554,8 +558,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
   // [L1582] Crimson Nylium 0.4 hardness; resistance 0.4 is APPROX (one
   // value is stated). CSV (textures/minecraft_mining_data.csv): tool
   // pickaxe. Drops one Netherrack (count APPROX: L1582 states no count).
-  // Silk touch, which gives the Nylium (L1582), and spread onto Netherrack
-  // (a random tick) are not built.
+  // Silk Touch gives the Nylium (L1582). Spread onto Netherrack (a random
+  // tick) is not built.
   BlockRow {
     kind: BlockKind::CrimsonNylium,
     name: "crimson_nylium",
@@ -574,8 +578,8 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1582] Warped Nylium: as Crimson Nylium, 0.4 / 0.4 (resistance
-  // APPROX), drops one Netherrack (count APPROX). Silk
-  // touch and spread are not built.
+  // APPROX), drops one Netherrack (count APPROX), itself with Silk Touch.
+  // Spread is not built.
   // CSV (textures/minecraft_mining_data.csv): tool pickaxe.
   BlockRow {
     kind: BlockKind::WarpedNylium,
@@ -850,6 +854,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    silk: SilkRule::NoDifference,
     requires_tool: false,
     // CSV (textures/minecraft_mining_data.csv): tool none.
     mineable: None,
@@ -867,6 +872,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    silk: SilkRule::NoDifference,
     requires_tool: false,
     // CSV (textures/minecraft_mining_data.csv): tool none.
     mineable: None,
@@ -884,6 +890,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    silk: SilkRule::NoDifference,
     requires_tool: false,
     // CSV (textures/minecraft_mining_data.csv): tool none.
     mineable: None,
@@ -901,6 +908,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    silk: SilkRule::NoDifference,
     requires_tool: false,
     // CSV (textures/minecraft_mining_data.csv): tool none.
     mineable: None,
@@ -918,6 +926,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    silk: SilkRule::NoDifference,
     requires_tool: false,
     // CSV (textures/minecraft_mining_data.csv): tool none.
     mineable: None,
@@ -935,6 +944,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    silk: SilkRule::NoDifference,
     requires_tool: false,
     // CSV (textures/minecraft_mining_data.csv): tool none.
     mineable: None,
@@ -955,6 +965,7 @@ pub(crate) const STONE_AND_ROCK: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    silk: SilkRule::NoDifference,
     requires_tool: false,
     // CSV (textures/minecraft_mining_data.csv): tool none.
     mineable: None,

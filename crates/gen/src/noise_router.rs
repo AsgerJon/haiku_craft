@@ -66,6 +66,10 @@ const JAGGED_WAVELENGTH: f64 = 1500.0;
 /// steps (R145).
 const BASE_OCTAVES: usize = 2;
 
+/// The largest value of the 3D base noise, up or down: the sum of the
+/// amplitudes of its octaves, 1 and 1/2 (R657).
+pub(crate) const BASE_NOISE_LIMIT: f64 = 1.5;
+
 /// First-octave wavelength of the 3D base noise, in noise units. With the
 /// horizontal scale of 0.25 that is 32 blocks across, and 64 blocks up
 /// with the vertical scale of 0.125. At 1.0 (4 blocks across) the noise
@@ -271,12 +275,19 @@ impl NoiseRouter {
     self.column_value(&self.jagged, x, z)
   }
 
-  /// The fine 3D base noise at a block position (L459).
+  /// The fine 3D base noise at a block position (L459), for the tests: the
+  /// land reads it by `base_noise_in`, a column at a time.
+  #[cfg(test)]
   pub fn base_noise(&self, pos: BlockPos) -> f64 {
-    let (wx, wz) = self.warped(pos.x, pos.z);
+    self.base_noise_in(self.warped(pos.x, pos.z), pos.y)
+  }
+
+  /// The fine 3D base noise at height `y` of the column whose `warped`
+  /// position this is, for whoever reads many heights of one column (R657).
+  pub(crate) fn base_noise_in(&self, (wx, wz): (f64, f64), y: i32) -> f64 {
     self.base.sample3(
       wx * BASE_SCALE_XZ,
-      f64::from(pos.y) * BASE_SCALE_Y,
+      f64::from(y) * BASE_SCALE_Y,
       wz * BASE_SCALE_XZ,
     )
   }
@@ -342,6 +353,12 @@ mod tests {
     assert_eq!(a.climate(p), b.climate(p));
     assert_eq!(a.base_noise(p), b.base_noise(p));
     assert_eq!(a.jagged(12, -9), b.jagged(12, -9));
+  }
+
+  #[test]
+  fn r657_the_limit_of_the_base_noise_is_the_sum_of_its_octaves() {
+    let sum: f64 = halving(BASE_OCTAVES).iter().sum();
+    assert!((sum - BASE_NOISE_LIMIT).abs() < 1e-12, "{sum}");
   }
 
   #[test]

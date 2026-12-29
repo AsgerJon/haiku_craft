@@ -67,6 +67,9 @@ impl DebugOverlay {
   }
 
   /// Appends the lines that describe the open world and player.
+  ///
+  /// The place and the speed of one aboard an End ship are those that he
+  /// has in the land. Biome and light are read where his body is (R605).
   fn push_world_lines(
     &self,
     session: &Session,
@@ -75,7 +78,7 @@ impl DebugOverlay {
   ) {
     let body = &session.player.body;
     let world = &session.world;
-    let pos = body.pos;
+    let pos = session.place();
     let block = BlockPos::containing(pos);
     if !self.reduced_info {
       left.push(format!("XYZ {:.3} / {:.3} / {:.3}", pos.x, pos.y, pos.z));
@@ -86,10 +89,11 @@ impl DebugOverlay {
       left
         .push(format!("Section {} {} {}", section.x, section.y, section.z));
     }
-    let speed =
-      body.velocity.horizontal_length() * f64::from(TICKS_PER_SECOND);
+    let step = body.velocity + session.eye_drift().speed();
+    let speed = step.horizontal_length() * f64::from(TICKS_PER_SECOND);
     left.push(format!("Speed {speed:.2} blocks/s"));
-    let biome = world.biome(block).map(|b| b.name());
+    let own = BlockPos::containing(body.pos);
+    let biome = world.biome(own).map(|b| b.name());
     left.push(format!("Biome {}", describe(biome)));
     left.push(format!("Dimension {}", session.dimension().display_name()));
     // R533: the reading of a held Ender Compass, until the needle is drawn.
@@ -98,11 +102,13 @@ impl DebugOverlay {
     }
     left.push(format!(
       "Light block {} sky {}",
-      describe(world.block_light(block)),
-      describe(world.sky_light(block))
+      describe(world.block_light(own)),
+      describe(world.sky_light(own))
     ));
     right.push(format!("Day {}", world.clock.day()));
-    right.push(format!("Chunks loaded {}", world.chunk_positions().len()));
+    // Counted without the sorted list of their positions, since this is
+    // done in every frame (R583).
+    right.push(format!("Chunks loaded {}", world.loaded_chunks().count()));
   }
 }
 

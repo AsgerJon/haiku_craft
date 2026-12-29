@@ -1,6 +1,7 @@
 //! The models of the grown pig, cow and chicken in each coat (L3594;
 //! R571): the boxes of the temperate animal (R557), changed where the
-//! sheet of the cold or the warm coat is laid out differently.
+//! sheet of the cold or the warm coat is laid out differently. The brown
+//! mooshroom has the boxes of the red one (R596).
 //!
 //! The sheets of the pack show which nets a coat moves or adds: the warm
 //! cow has other horns, the cold cow has other horns, its snout in
@@ -45,7 +46,7 @@ pub(crate) fn coat_boxes(
   kind: MobKind,
   coat: Coat,
 ) -> Option<Vec<ModelBox>> {
-  if coat != Coat::Temperate && !Coat::worn_by(kind) {
+  if !coat.fits(kind) {
     return None;
   }
   let mut model = creature_boxes(kind)?;
@@ -117,6 +118,15 @@ mod tests {
         assert_eq!(has, Coat::worn_by(kind), "{kind:?} {coat:?}");
       }
     }
+  }
+
+  #[test]
+  fn r596_both_mooshrooms_have_the_boxes_of_the_temperate_cow() {
+    let cow = creature_boxes(MobKind::Cow);
+    for coat in [Coat::Temperate, Coat::Brown] {
+      assert_eq!(coat_boxes(MobKind::Mooshroom, coat), cow, "{coat:?}");
+    }
+    assert_eq!(coat_boxes(MobKind::Cow, Coat::Brown), None);
   }
 
   #[test]

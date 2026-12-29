@@ -4,23 +4,34 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use crate::bar_trial::BarTrial;
 use crate::command_error::CommandError;
 use crate::command_output::CommandOutput;
 use crate::coord_arg::CoordArg;
+use crate::dragon_op::DragonOp;
+use crate::dream_op::DreamOp;
+use crate::enchant_op::EnchantOp;
 use crate::kill_target::KillTarget;
+use crate::mood_name::MoodName;
 use crate::permission_level::PermissionLevel;
+use crate::pose_name::PoseName;
+use crate::score_scene::ScoreScene;
 use crate::session::Session;
+use crate::ship_op::ShipOp;
 use crate::stronghold_op::StrongholdOp;
 use crate::time_query::TimeQuery;
+use crate::totem_op::TotemOp;
+use crate::tower_deed::TowerDeed;
 use crate::xp_op::XpOp;
 use crate::xp_unit::XpUnit;
+use haiku_audio::MusicTrack;
 use haiku_content::{
-  BlockStateId, Content, DamageSource, DamageType, ItemId, MobKind,
-  PotionForm, PotionType, StatusEffect,
+  BlockKind, BlockStateId, Content, DamageSource, DamageType, Enchantment,
+  ItemId, ItemKind, MobKind, PotionForm, PotionType, RockKind, StatusEffect,
 };
 use haiku_core::{BlockPos, Vec3, HORIZONTAL_LIMIT, TICKS_PER_DAY};
 use haiku_items::{ItemStack, PlayerInventory};
-use haiku_mobs::{SpawnReason, SummonError};
+use haiku_mobs::{BurstKind, SpawnReason, SummonError};
 use haiku_player::{EffectInstance, Experience, GameMode};
 use haiku_world::{
   Clock, Difficulty, GameRuleKey, GameRuleValue, SetBlockFlags, TimeMarker,
@@ -35,6 +46,10 @@ use haiku_world::{
 /// single-player world stores no display name, so this is our own
 /// tunable (R110).
 const SAY_SENDER: &str = "Player";
+
+/// The answer to a `give` of a second Super Ender Pearl (APPROX, our own
+/// words, R693).
+const ONE_SUPER_PEARL: &str = "There is one Super Ender Pearl for a player";
 
 /// The reply to a game mode change (Spec 9.10 (L4164)).
 const GAMEMODE_UPDATED: &str = "Your game mode has been updated";
@@ -188,6 +203,20 @@ pub enum Command {
   /// Prints where the ship of the nearest End City is moored (Spec
   /// 3.17.2 (L1410), R567).
   LocateEndCity,
+  /// Plays, stops or lists the animations of a totem's pop (R580).
+  Totem(TotemOp),
+  /// Enchants the item in the main hand, or takes its enchantments off
+  /// (Spec 9.13.2, R590).
+  Enchant(EnchantOp),
+  /// Boards, rebuilds or describes the nearest great End ship (the End
+  /// ship design, 9; R600).
+  Ship(ShipOp),
+  /// Leads into the dream or out of it, or writes its island anew
+  /// (docs/aether_design.md, 9.5; R616).
+  Dream(DreamOp),
+  /// Leads to any moment of the story of the dragon, or shows a part of it
+  /// (docs/dragon_design.md, 11.4; R640).
+  Dragon(DragonOp),
 }
 
 // --------------------------------------------------------------------------
@@ -247,6 +276,11 @@ impl Command {
       "effect" => parse_effect(&args),
       "locate" => parse_locate(&args),
       "stronghold" => parse_stronghold(&args),
+      "totem" => parse_totem(&args),
+      "enchant" => parse_enchant(&args),
+      "ship" => parse_ship(&args),
+      "dream" => parse_dream(&args),
+      "dragon" => parse_dragon(&args, content),
       other => Err(CommandError::Unknown(other.to_string())),
     }
   }
@@ -375,6 +409,11 @@ impl Command {
       Command::LocateStronghold => session.locate_stronghold(),
       Command::Stronghold(op) => session.stronghold_command(op),
       Command::LocateEndCity => session.locate_end_city(),
+      Command::Totem(op) => session.totem_command(op),
+      Command::Enchant(op) => session.enchant_command(op),
+      Command::Ship(op) => session.ship_command(op),
+      Command::Dream(op) => session.dream_command(op),
+      Command::Dragon(op) => session.dragon_command(op),
     }
   }
 }
@@ -785,6 +824,183 @@ fn parse_stronghold(args: &[&str]) -> Result<Command, CommandError> {
   Ok(Command::Stronghold(op))
 }
 
+/// Parses the arguments of `totem`. A name of several words is taken with
+/// one space between them (R580).
+fn parse_totem(args: &[&str]) -> Result<Command, CommandError> {
+  let usage = "totem <play [name]|stop|info>";
+  let op = match args {
+    ["play"] => TotemOp::Play(None),
+    ["play", name @ ..] => TotemOp::Play(Some(name.join(" "))),
+    ["stop"] => TotemOp::Stop,
+    ["info"] => TotemOp::Info,
+    _ => return Err(CommandError::Syntax { usage }),
+  };
+  Ok(Command::Totem(op))
+}
+
+/// Parses the arguments of `enchant`. Without a number the level is 1
+/// (R590).
+fn parse_enchant(args: &[&str]) -> Result<Command, CommandError> {
+  let usage = "enchant <enchantment> [level] | clear";
+  let (word, level) = match args {
+    ["clear"] => return Ok(Command::Enchant(EnchantOp::Clear)),
+    ["clear", ..] => return Err(CommandError::Syntax { usage }),
+    [word] => (*word, 1),
+    [word, level] => (*word, parse_i64(level, usage)?),
+    _ => return Err(CommandError::Syntax { usage }),
+  };
+  let enchantment =
+    Enchantment::from_command_name(word).ok_or_else(|| {
+      CommandError::Failed(format!("Unknown enchantment: {word}"))
+    })?;
+  let name = enchantment.display_name();
+  let highest = enchantment.max_level();
+  if level < 1 {
+    return Err(CommandError::Failed(format!(
+      "The lowest level of {name} is 1, not {level}"
+    )));
+  }
+  if level > i64::from(highest) {
+    return Err(CommandError::Failed(format!(
+      "The highest level of {name} is {highest}, not {level}"
+    )));
+  }
+  let level =
+    u8::try_from(level).expect("the level was held to 1 to the highest");
+  Ok(Command::Enchant(EnchantOp::Put(enchantment, level)))
+}
+
+/// Parses the arguments of `ship` (R600).
+fn parse_ship(args: &[&str]) -> Result<Command, CommandError> {
+  let usage = "ship <board|rebuild|status|wake|sail <ticks>|home|house>";
+  let op = match args {
+    ["board"] => ShipOp::Board,
+    ["rebuild"] => ShipOp::Rebuild,
+    ["status"] => ShipOp::Status,
+    ["wake"] => ShipOp::Wake,
+    ["sail", ticks] => {
+      let ticks =
+        parse_bounded(ticks, usage, "ticks", 0, DURATION_MAX_TICKS)?;
+      let ticks = u32::try_from(ticks)
+        .expect("the ticks were bounded to 0 and more above");
+      ShipOp::Sail(ticks)
+    }
+    ["home"] => ShipOp::Home,
+    ["house"] => ShipOp::House,
+    _ => return Err(CommandError::Syntax { usage }),
+  };
+  Ok(Command::Ship(op))
+}
+
+/// Parses the arguments of `dream`, which alone leads into the dream (R616).
+fn parse_dream(args: &[&str]) -> Result<Command, CommandError> {
+  let usage = "dream [wake|rebuild|status]";
+  let op = match args {
+    [] => DreamOp::Enter,
+    ["wake"] => DreamOp::Wake,
+    ["rebuild"] => DreamOp::Rebuild,
+    ["status"] => DreamOp::Status,
+    _ => return Err(CommandError::Syntax { usage }),
+  };
+  Ok(Command::Dream(op))
+}
+
+/// Parses the arguments of `dragon`, one arm for each of its forms
+/// (`DragonOp::FORMS`; R640).
+fn parse_dragon(
+  args: &[&str],
+  content: &Content,
+) -> Result<Command, CommandError> {
+  let word = args.first().map_or("", |word| *word);
+  let usage = DragonOp::usage(word);
+  let wrong = CommandError::Syntax { usage };
+  // A number from 0 to `most`, which fits a byte.
+  let count = |text: &str,
+               what: &'static str,
+               most: u8|
+   -> Result<u8, CommandError> {
+    let value = parse_bounded(text, usage, what, 0, i64::from(most))?;
+    Ok(u8::try_from(value).expect("the number was bounded to a byte"))
+  };
+  let ticks = |text: &str| -> Result<u32, CommandError> {
+    let value = parse_bounded(text, usage, "ticks", 0, DURATION_MAX_TICKS)?;
+    Ok(u32::try_from(value).expect("the ticks were bounded above"))
+  };
+  let op = match args {
+    ["status"] => DragonOp::Status,
+    ["stage"] => DragonOp::Stage,
+    ["harbour"] => DragonOp::Harbour,
+    ["reset"] => DragonOp::Reset,
+    ["come"] => DragonOp::Come,
+    ["phase", "one"] => DragonOp::PhaseOne,
+    ["phase", "two"] => DragonOp::PhaseTwo,
+    ["tower", number, deed] => {
+      let number = parse_bounded(number, usage, "tower", 1, 4)?;
+      let number = u8::try_from(number).expect("it was bounded to 1 to 4");
+      let deed = TowerDeed::from_name(deed).ok_or(wrong)?;
+      DragonOp::Tower(number, deed)
+    }
+    ["heart", arrows] => DragonOp::Heart(count(arrows, "arrows", 5)?),
+    ["end", "arrows"] => DragonOp::End { by_hand: false },
+    ["end", "hand"] => DragonOp::End { by_hand: true },
+    ["wreck"] => DragonOp::Wreck,
+    ["gone"] => DragonOp::Gone,
+    ["pose", "off"] => DragonOp::Pose(None),
+    ["pose", pose] => {
+      DragonOp::Pose(Some(PoseName::from_name(pose).ok_or(wrong)?))
+    }
+    ["pass"] => DragonOp::Pass { aside: false },
+    ["pass", "aside"] => DragonOp::Pass { aside: true },
+    ["fireball"] => DragonOp::Fireball,
+    ["shades"] => DragonOp::Shades,
+    ["bar", "locked", studs] => {
+      DragonOp::Bar(Some(BarTrial::Locked(count(studs, "studs", 4)?)))
+    }
+    ["bar", "hearts", hearts] => {
+      DragonOp::Bar(Some(BarTrial::Hearts(count(hearts, "hearts", 6)?)))
+    }
+    ["bar", "clock", left] => {
+      DragonOp::Bar(Some(BarTrial::Clock(ticks(left)?)))
+    }
+    ["bar", "off"] => DragonOp::Bar(None),
+    ["mood", mood] => {
+      DragonOp::Mood(MoodName::from_name(mood).ok_or(wrong)?)
+    }
+    ["burst", kind] => {
+      DragonOp::Burst(burst_kind(kind, content).ok_or(wrong)?)
+    }
+    ["music", "fight"] => DragonOp::Music(Some(MusicTrack::Fight)),
+    ["music", "anger"] => DragonOp::Music(Some(MusicTrack::Anger)),
+    ["music", "fall"] => DragonOp::Music(Some(MusicTrack::Fall)),
+    ["music", "off"] => DragonOp::Music(None),
+    ["score", scene] => {
+      DragonOp::Score(ScoreScene::from_name(scene).ok_or(wrong)?, 0)
+    }
+    ["score", scene, tick] => {
+      let scene = ScoreScene::from_name(scene).ok_or(wrong)?;
+      DragonOp::Score(scene, ticks(tick)?)
+    }
+    _ => return Err(wrong),
+  };
+  Ok(Command::Dragon(op))
+}
+
+/// The burst whose word is `name`, or `None`. The rubble is Purpur, of which
+/// the towers of the stage are built (APPROX, R640).
+fn burst_kind(name: &str, content: &Content) -> Option<BurstKind> {
+  let purpur = BlockKind::Rock(RockKind::PurpurBlock);
+  match name {
+    "rubble" => {
+      Some(BurstKind::Rubble(content.blocks.default_state(purpur)))
+    }
+    "dust" => Some(BurstKind::Dust),
+    "embers" => Some(BurstKind::Embers),
+    "shards" => Some(BurstKind::Shards),
+    "sparks" => Some(BurstKind::Sparks),
+    _ => None,
+  }
+}
+
 /// Parses `say`, whose message is the rest of the line.
 fn parse_say(rest: &str) -> Result<Command, CommandError> {
   let message = rest.trim();
@@ -978,6 +1194,11 @@ fn set_difficulty(
 
 /// Gives the player `count` items, dropping what does not fit (Spec
 /// 9.13.2 (L4303)).
+///
+/// # Errors
+///
+/// `Failed` for a second Super Ender Pearl: there is one for a player, and
+/// one that lies on the ground would be no longer his (R693).
 fn give(
   session: &mut Session,
   item: ItemId,
@@ -986,6 +1207,10 @@ fn give(
   let content = session.world.content();
   let def = content.items.def(item);
   let name = def.name;
+  let unique = def.kind == ItemKind::SuperEnderPearl;
+  if unique && (count > 1 || session.player.has_super_pearl()) {
+    return Err(CommandError::Failed(ONE_SUPER_PEARL.to_owned()));
+  }
   let max = u32::from(def.max_stack);
   let feet = session.player.saved_feet();
   let mut left = count;
@@ -1038,7 +1263,8 @@ fn give_potion(
 }
 
 /// Removes matching items, or only counts them when `max` is 0 (Spec
-/// 9.13.2 (L4304)).
+/// 9.13.2 (L4304)). It is the one thing that takes the Super Ender Pearl
+/// from the player; the next way into the End gives him a new one (R693).
 fn clear(
   session: &mut Session,
   item: Option<ItemId>,
@@ -1058,7 +1284,7 @@ fn clear(
 fn count_items(inventory: &PlayerInventory, item: Option<ItemId>) -> u32 {
   match item {
     Some(id) => inventory.count(id),
-    None => (0..=PlayerInventory::OFFHAND)
+    None => (0..=PlayerInventory::PEARL)
       .filter_map(|i| inventory.slot(i))
       .map(|stack| u32::from(stack.count))
       .sum(),
@@ -1140,12 +1366,14 @@ fn xp(
   Ok(CommandOutput::line(text))
 }
 
-/// Moves the player to the given coordinates (Spec 9.13.2 (L4314)).
+/// Moves the player to the given coordinates (Spec 9.13.2 (L4314)). They
+/// are those of the land: he is off an End ship by them, or in her when
+/// they lie where she is seen now (R605).
 fn teleport(
   session: &mut Session,
   coords: &[CoordArg; 3],
 ) -> Result<CommandOutput, CommandError> {
-  let target = resolve_point(coords, session.player.body.pos)?;
+  let target = resolve_point(coords, session.place())?;
   let y = BlockPos::containing(target).y;
   if !session.world.dimension.heights.contains_y(y) {
     return Err(CommandError::OutOfRange {
@@ -1156,9 +1384,10 @@ fn teleport(
   // A sleeper leaves his bed, and frees it while its chunk is loaded
   // (R572).
   session.player.wake_up(&mut session.world);
+  let feet = session.own_space(target);
   let body = &mut session.player.body;
-  body.pos = target;
-  body.prev_pos = target;
+  body.pos = feet;
+  body.prev_pos = feet;
   body.velocity = Vec3::ZERO;
   body.fall_distance = 0.0;
   body.on_ground = false;
@@ -1168,16 +1397,18 @@ fn teleport(
   )))
 }
 
-/// Creates a v1 mob at the given place, or at the player's feet.
+/// Creates a v1 mob at the given place of the land, or at the player's
+/// feet. Where an End ship is seen it stands aboard her (R605).
 fn summon(
   session: &mut Session,
   mob: MobKind,
   at: Option<[CoordArg; 3]>,
 ) -> Result<CommandOutput, CommandError> {
-  let base = session.player.body.pos;
   let feet = match &at {
-    Some(coords) => resolve_point(coords, base)?,
-    None => base,
+    Some(coords) => {
+      session.own_space(resolve_point(coords, session.place())?)
+    }
+    None => session.player.body.pos,
   };
   session
     .entities
@@ -1203,17 +1434,19 @@ fn summon_failure(err: SummonError) -> CommandError {
   CommandError::Failed(text.to_string())
 }
 
-/// Changes the block at one position (Spec 9.13.2 (L4329)).
+/// Changes the block at one position (Spec 9.13.2 (L4329)). It is one of
+/// the land, or of the End ship that is seen there (R605).
 fn set_block(
   session: &mut Session,
   at: [CoordArg; 3],
   state: BlockStateId,
 ) -> Result<CommandOutput, CommandError> {
-  let base = session.player.body.pos;
-  let pos = BlockPos::containing(resolve_point(&at, base)?);
+  let point = resolve_point(&at, session.place())?;
+  let pos = BlockPos::containing(point);
+  let own = session.own_cell(pos, point - pos.center());
   session
     .world
-    .set_block(pos, state, SetBlockFlags::DEFAULT)
+    .set_block(own, state, SetBlockFlags::DEFAULT)
     .map_err(world_failure)?;
   let name = session.world.content().blocks.describe(state);
   Ok(CommandOutput::line(format!(
@@ -1225,14 +1458,18 @@ fn set_block(
 /// Replaces every block in the box between two corners (Spec 9.13.2
 /// (L4329)). Nothing changes unless every position is loaded and in
 /// the height range.
+///
+/// The corners are places of the land, and each cell of the box is one of
+/// the land or of the End ship that is seen there (R605).
 fn fill(
   session: &mut Session,
   from: [CoordArg; 3],
   to: [CoordArg; 3],
   state: BlockStateId,
 ) -> Result<CommandOutput, CommandError> {
-  let base = session.player.body.pos;
-  let first = BlockPos::containing(resolve_point(&from, base)?);
+  let base = session.place();
+  let corner = resolve_point(&from, base)?;
+  let first = BlockPos::containing(corner);
   let second = BlockPos::containing(resolve_point(&to, base)?);
   let lo = BlockPos::new(
     first.x.min(second.x),
@@ -1259,7 +1496,11 @@ fn fill(
       value: count,
     });
   }
-  for pos in box_positions(lo, hi) {
+  let within = corner - first.center();
+  let cells: Vec<BlockPos> = box_positions(lo, hi)
+    .map(|pos| session.own_cell(pos, within))
+    .collect();
+  for &pos in &cells {
     if !session.world.dimension.heights.contains_y(pos.y) {
       return Err(CommandError::OutOfRange {
         what: "y",
@@ -1270,7 +1511,7 @@ fn fill(
       return Err(world_failure(WorldError::ChunkNotLoaded(pos.chunk())));
     }
   }
-  for pos in box_positions(lo, hi) {
+  for pos in cells {
     session
       .world
       .set_block(pos, state, SetBlockFlags::DEFAULT)
@@ -1513,6 +1754,200 @@ mod tests {
   }
 
   #[test]
+  fn r580_totem_plays_stops_and_lists_at_level_2() {
+    let totem = |op| -> Result<Command, CommandError> {
+      Ok(Command::Totem(op))
+    };
+    assert_eq!(parse("totem play"), totem(TotemOp::Play(None)));
+    let named = TotemOp::Play(Some("my dance".to_string()));
+    assert_eq!(parse("Totem PLAY My  Dance"), totem(named));
+    assert_eq!(parse("totem stop"), totem(TotemOp::Stop));
+    assert_eq!(parse("totem info"), totem(TotemOp::Info));
+    for line in ["totem", "totem pop", "totem stop now", "totem info a"] {
+      let result = parse(line);
+      assert!(matches!(result, Err(CommandError::Syntax { .. })), "{line}");
+    }
+    assert_eq!(
+      Command::Totem(TotemOp::Info).needed(),
+      PermissionLevel::GameMaster
+    );
+  }
+
+  #[test]
+  fn r590_enchant_takes_a_name_with_a_level_or_clear_at_level_2() {
+    let put = |e, level| -> Result<Command, CommandError> {
+      Ok(Command::Enchant(EnchantOp::Put(e, level)))
+    };
+    let sharpness = Enchantment::Sharpness;
+    assert_eq!(parse("enchant sharpness"), put(sharpness, 1));
+    assert_eq!(parse("enchant sharpness 5"), put(sharpness, 5));
+    assert_eq!(parse("Enchant minecraft:Sharpness 2"), put(sharpness, 2));
+    let curse = Enchantment::CurseOfBinding;
+    assert_eq!(parse("enchant curse_of_binding"), put(curse, 1));
+    let clear = Command::Enchant(EnchantOp::Clear);
+    assert_eq!(parse("enchant clear"), Ok(clear.clone()));
+    assert_eq!(clear.needed(), PermissionLevel::GameMaster);
+    for line in [
+      "enchant",
+      "enchant clear 1",
+      "enchant sharpness five",
+      "enchant sharpness 1 2",
+    ] {
+      let result = parse(line);
+      assert!(matches!(result, Err(CommandError::Syntax { .. })), "{line}");
+    }
+    for line in ["enchant sharpness 0", "enchant sharpness 6"] {
+      let result = parse(line);
+      assert!(matches!(result, Err(CommandError::Failed(_))), "{line}");
+    }
+  }
+
+  #[test]
+  fn r600_ship_takes_its_seven_words_at_level_2() {
+    let words = [
+      ("ship board", ShipOp::Board),
+      ("Ship REBUILD", ShipOp::Rebuild),
+      ("ship status", ShipOp::Status),
+      ("ship wake", ShipOp::Wake),
+      ("ship sail 0", ShipOp::Sail(0)),
+      ("ship sail 2400", ShipOp::Sail(2_400)),
+      ("ship home", ShipOp::Home),
+      ("ship house", ShipOp::House),
+    ];
+    for (line, op) in words {
+      assert_eq!(parse(line), Ok(Command::Ship(op)), "{line}");
+      let needed = Command::Ship(op).needed();
+      assert_eq!(needed, PermissionLevel::GameMaster, "{line}");
+    }
+    for line in ["ship", "ship sail", "ship board now", "ship sail soon"] {
+      let result = parse(line);
+      assert!(matches!(result, Err(CommandError::Syntax { .. })), "{line}");
+    }
+    assert_eq!(
+      parse("ship sail -1"),
+      Err(CommandError::OutOfRange {
+        what: "ticks",
+        value: -1,
+      })
+    );
+  }
+
+  #[test]
+  fn r616_dream_takes_its_three_words_or_none_at_level_2() {
+    let words = [
+      ("dream", DreamOp::Enter),
+      ("dream wake", DreamOp::Wake),
+      ("Dream REBUILD", DreamOp::Rebuild),
+      ("dream status", DreamOp::Status),
+    ];
+    for (line, op) in words {
+      assert_eq!(parse(line), Ok(Command::Dream(op)), "{line}");
+      let needed = Command::Dream(op).needed();
+      assert_eq!(needed, PermissionLevel::GameMaster, "{line}");
+    }
+    for line in ["dream on", "dream wake up", "dream rebuild 1"] {
+      let result = parse(line);
+      assert!(matches!(result, Err(CommandError::Syntax { .. })), "{line}");
+    }
+  }
+
+  /// The lines that the form `form` of `dragon` stands for, each word of it
+  /// in turn, and 7 for a number (R640).
+  fn typed_out(form: &str) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for part in form.split(' ') {
+      let part = part.replace('#', "7");
+      lines = lines
+        .iter()
+        .flat_map(|line| {
+          part.split('|').map(move |word| format!("{line} {word}"))
+        })
+        .collect();
+    }
+    lines
+  }
+
+  #[test]
+  fn r640_every_form_of_dragon_is_parsed_at_level_2() {
+    let mut ops: Vec<DragonOp> = Vec::new();
+    for form in DragonOp::FORMS {
+      for line in typed_out(form) {
+        let Ok(Command::Dragon(op)) = parse(&line) else {
+          panic!("{line}: {:?}", parse(&line));
+        };
+        assert!(!ops.contains(&op), "{line} is no news");
+        let needed = Command::Dragon(op).needed();
+        assert_eq!(needed, PermissionLevel::GameMaster, "{line}");
+        ops.push(op);
+      }
+    }
+    // Nine forms of one word, 2 phases, 4 towers by 5 deeds, 6 hearts, 2
+    // ends, 8 poses, a pass aside, 5 and 7 bars, a clock and no bar, 8
+    // moods, 5 bursts, 4 musics and 5 scenes.
+    assert_eq!(ops.len(), 84);
+  }
+
+  #[test]
+  fn r640_the_dragon_command_takes_its_words_and_numbers_and_no_others() {
+    let words = [
+      ("dragon status", DragonOp::Status),
+      ("Dragon STAGE", DragonOp::Stage),
+      ("dragon tower 1 glass", DragonOp::Tower(1, TowerDeed::Glass)),
+      ("dragon tower 2 push", DragonOp::Tower(2, TowerDeed::Push)),
+      ("dragon tower 4 down", DragonOp::Tower(4, TowerDeed::Down)),
+      ("dragon heart 5", DragonOp::Heart(5)),
+      ("dragon end hand", DragonOp::End { by_hand: true }),
+      ("dragon pose smile", DragonOp::Pose(Some(PoseName::Smile))),
+      ("dragon pose off", DragonOp::Pose(None)),
+      ("dragon pass", DragonOp::Pass { aside: false }),
+      ("dragon bar locked 0", DragonOp::Bar(Some(BarTrial::Locked(0)))),
+      ("dragon bar clock 400", DragonOp::Bar(Some(BarTrial::Clock(400)))),
+      ("dragon mood hush", DragonOp::Mood(MoodName::Hush)),
+      ("dragon burst dust", DragonOp::Burst(BurstKind::Dust)),
+      ("dragon music fall", DragonOp::Music(Some(MusicTrack::Fall))),
+      ("dragon score hand", DragonOp::Score(ScoreScene::Hand, 0)),
+      ("dragon score wreck 60", DragonOp::Score(ScoreScene::Wreck, 60)),
+    ];
+    for (line, op) in words {
+      assert_eq!(parse(line), Ok(Command::Dragon(op)), "{line}");
+    }
+    for line in [
+      "dragon",
+      "dragon on",
+      "dragon status now",
+      "dragon phase three",
+      "dragon tower 1",
+      "dragon tower 1 up",
+      "dragon tower one glass",
+      "dragon heart",
+      "dragon end",
+      "dragon pose sit",
+      "dragon pass by",
+      "dragon bar locked",
+      "dragon bar 3",
+      "dragon mood off",
+      "dragon burst sand",
+      "dragon music on",
+      "dragon score",
+      "dragon score wreck soon",
+    ] {
+      let result = parse(line);
+      assert!(matches!(result, Err(CommandError::Syntax { .. })), "{line}");
+    }
+    for (line, what, value) in [
+      ("dragon tower 0 glass", "tower", 0),
+      ("dragon tower 5 glass", "tower", 5),
+      ("dragon heart 6", "arrows", 6),
+      ("dragon bar locked 5", "studs", 5),
+      ("dragon bar hearts 7", "hearts", 7),
+      ("dragon bar clock -1", "ticks", -1),
+    ] {
+      let want = Err(CommandError::OutOfRange { what, value });
+      assert_eq!(parse(line), want, "{line}");
+    }
+  }
+
+  #[test]
   fn spec_9_13_2_give_bounds_the_count() {
     assert_eq!(
       parse("give nonsense 1"),
@@ -1658,6 +2093,23 @@ mod tests {
       parse("effect give nothing 5"),
       Err(CommandError::Failed(_))
     ));
+  }
+
+  #[test]
+  fn r678_the_effect_command_knows_haste_with_its_level() {
+    // The amplifier is the level less one, as for every effect.
+    let give = |duration, amplifier| -> Result<Command, CommandError> {
+      Ok(Command::EffectGive {
+        effect: StatusEffect::Haste,
+        duration,
+        amplifier,
+      })
+    };
+    assert_eq!(parse("effect give haste 600"), give(Some(600), 0));
+    assert_eq!(parse("effect give haste 600 1"), give(Some(600), 1));
+    assert_eq!(parse("effect give haste infinite 4"), give(None, 4));
+    let clear = Command::EffectClear(Some(StatusEffect::Haste));
+    assert_eq!(parse("effect clear haste"), Ok(clear));
   }
 
   #[test]

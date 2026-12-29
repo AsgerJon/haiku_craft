@@ -9,6 +9,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use crate::items::stew_flower::STEW_FLOWER_ITEMS;
 use crate::recipes::ingredient_row::IngredientRow;
 use crate::recipes::recipe_row::RecipeRow;
 use crate::{
@@ -36,6 +37,14 @@ const WOODEN_SLABS: &[ItemKind] = &[
   ItemKind::Block(BlockKind::WoodSlab(WoodType::Bamboo)),
   ItemKind::Block(BlockKind::WoodSlab(WoodType::Crimson)),
   ItemKind::Block(BlockKind::WoodSlab(WoodType::Warped)),
+];
+
+/// The three mushrooms that a suspicious stew takes two of (suspicious stew
+/// document, 6.1; R596).
+const STEW_MUSHROOMS: &[ItemKind] = &[
+  ItemKind::Block(BlockKind::RedMushroom),
+  ItemKind::Block(BlockKind::BrownMushroom),
+  ItemKind::Block(BlockKind::ShelfMushroom),
 ];
 
 /// Building, redstone, and food recipes (Spec 7.2.3).
@@ -6779,65 +6788,15 @@ pub(crate) const BUILDING_RECIPES: &[RecipeRow] = &[
     result: ItemKind::Food(FoodKind::RabbitStew),
     count: 1,
   },
-  // [L2853] Suspicious Stew: bowl, 2 mushrooms, Allium.
-  // APPROX: no yield in spec, 1 used.
-  // NOTE: v1 flowers only (decision R23); effect has no RecipeRow field.
+  // [R596] Suspicious Stew: a bowl, two mushrooms of any kinds and one
+  // flower (suspicious stew document, 6.1). The crafting grid gives the
+  // result the effect of its flower (`stew_effect_of`).
   RecipeRow::Shapeless {
     ingredients: &[
       IngredientRow::Item(ItemKind::Bowl),
-      IngredientRow::AnyOf(&[
-        ItemKind::Block(BlockKind::BrownMushroom),
-        ItemKind::Block(BlockKind::RedMushroom),
-      ]),
-      IngredientRow::AnyOf(&[
-        ItemKind::Block(BlockKind::BrownMushroom),
-        ItemKind::Block(BlockKind::RedMushroom),
-      ]),
-      IngredientRow::Item(ItemKind::Block(BlockKind::Flower(
-        SmallFlower::Allium,
-      ))),
-    ],
-    result: ItemKind::Food(FoodKind::SuspiciousStew),
-    count: 1,
-  },
-  // [L2853] Suspicious Stew: bowl, 2 mushrooms, Oxeye Daisy.
-  // APPROX: no yield in spec, 1 used.
-  // NOTE: v1 flowers only (decision R23); effect has no RecipeRow field.
-  RecipeRow::Shapeless {
-    ingredients: &[
-      IngredientRow::Item(ItemKind::Bowl),
-      IngredientRow::AnyOf(&[
-        ItemKind::Block(BlockKind::BrownMushroom),
-        ItemKind::Block(BlockKind::RedMushroom),
-      ]),
-      IngredientRow::AnyOf(&[
-        ItemKind::Block(BlockKind::BrownMushroom),
-        ItemKind::Block(BlockKind::RedMushroom),
-      ]),
-      IngredientRow::Item(ItemKind::Block(BlockKind::Flower(
-        SmallFlower::OxeyeDaisy,
-      ))),
-    ],
-    result: ItemKind::Food(FoodKind::SuspiciousStew),
-    count: 1,
-  },
-  // [L2853] Suspicious Stew: bowl, 2 mushrooms, Lily of the Valley.
-  // APPROX: no yield in spec, 1 used.
-  // NOTE: v1 flowers only (decision R23); effect has no RecipeRow field.
-  RecipeRow::Shapeless {
-    ingredients: &[
-      IngredientRow::Item(ItemKind::Bowl),
-      IngredientRow::AnyOf(&[
-        ItemKind::Block(BlockKind::BrownMushroom),
-        ItemKind::Block(BlockKind::RedMushroom),
-      ]),
-      IngredientRow::AnyOf(&[
-        ItemKind::Block(BlockKind::BrownMushroom),
-        ItemKind::Block(BlockKind::RedMushroom),
-      ]),
-      IngredientRow::Item(ItemKind::Block(BlockKind::Flower(
-        SmallFlower::LilyOfTheValley,
-      ))),
+      IngredientRow::AnyOf(STEW_MUSHROOMS),
+      IngredientRow::AnyOf(STEW_MUSHROOMS),
+      IngredientRow::AnyOf(&STEW_FLOWER_ITEMS),
     ],
     result: ItemKind::Food(FoodKind::SuspiciousStew),
     count: 1,

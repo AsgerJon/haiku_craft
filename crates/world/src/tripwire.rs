@@ -14,9 +14,14 @@
 //! A change to a string or hook queues the hooks of its line, so the dust
 //! beside a hook follows the change.
 //!
+//! The two hooks click when their line comes on and when it goes off, by
+//! `WorldEvent::PartMoved` (L6277; R612). APPROX: each at its own place,
+//! since they may stand 42 apart, and none when the line is broken.
+//!
 //! Gaps: the use that places a string (R311), so `link_tripwire` is the only
 //! way to make a line; a broken hook leaves its strings in place, inert
-//! (the spec names no rule for it); the sound and particles (L6277).
+//! (the spec names no rule for it); the particles, and the sounds of a
+//! string that is strung or parted (L6277).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -150,14 +155,38 @@ pub(crate) fn output(w: &World, pos: BlockPos) -> u8 {
   let Some((strings, _)) = run(w, pos, facing_dir(w, s)) else {
     return 0;
   };
-  let lit = strings.iter().any(|&p| {
-    w.block(p)
-      .is_some_and(|t| w.value(t, PropertyKey::Powered) == 1)
-  });
-  if lit {
+  if is_lit(w, &strings) {
     MAX_POWER
   } else {
     0
+  }
+}
+
+/// Whether one of the `strings` of a line is powered, so that its hooks
+/// are on (R311).
+fn is_lit(w: &World, strings: &[BlockPos]) -> bool {
+  strings.iter().any(|&p| {
+    w.block(p)
+      .is_some_and(|t| w.value(t, PropertyKey::Powered) == 1)
+  })
+}
+
+/// Has the hooks at `hooks` click as they come on, or as they go off
+/// (L6277; R612).
+fn click(w: &mut World, hooks: [BlockPos; 2], on: bool) {
+  for hook in hooks {
+    let s = w.block(hook).expect("a hook of a line is loaded");
+    w.part_moved(hook.center(), s, on);
+  }
+}
+
+/// Has the hooks of the line through the string at `pos` click when the
+/// power that this string has just lost was the last of the line (R612).
+fn click_off(w: &mut World, pos: BlockPos) {
+  if let Some((strings, near, far)) = line_of(w, pos) {
+    if !is_lit(w, &strings) {
+      click(w, [near, far], false);
+    }
   }
 }
 
@@ -203,11 +232,16 @@ pub(crate) fn settle(w: &mut World, pos: BlockPos, touched: bool) -> bool {
   let s = set(w, pos, s, PropertyKey::Touched, u8::from(touched));
   let armed = w.value(s, PropertyKey::Disarmed) == 0;
   let powered = w.value(s, PropertyKey::Powered) == 1;
-  if touched && armed && !powered && line_of(w, pos).is_some() {
-    let on = w.with(s, PropertyKey::Powered, 1);
-    w.put(pos, on);
-    w.schedule_state(pos, on, RECHECK_TICKS);
-    return true;
+  if touched && armed && !powered {
+    if let Some((strings, near, far)) = line_of(w, pos) {
+      if !is_lit(w, &strings) {
+        click(w, [near, far], true);
+      }
+      let on = w.with(s, PropertyKey::Powered, 1);
+      w.put(pos, on);
+      w.schedule_state(pos, on, RECHECK_TICKS);
+      return true;
+    }
   }
   powered
 }
@@ -233,6 +267,7 @@ pub(crate) fn release_tick(w: &mut World, pos: BlockPos) {
   if powered {
     let off = w.with(s, PropertyKey::Powered, 0);
     w.put(pos, off);
+    click_off(w, pos);
   }
 }
 
@@ -249,9 +284,13 @@ pub(crate) fn disarm(w: &mut World, pos: BlockPos) -> bool {
   if w.value(s, PropertyKey::Disarmed) == 1 {
     return false;
   }
+  let powered = w.value(s, PropertyKey::Powered) == 1;
   let next = w.with(s, PropertyKey::Disarmed, 1);
   let next = w.with(next, PropertyKey::Powered, 0);
   w.put(pos, next);
+  if powered {
+    click_off(w, pos);
+  }
   true
 }
 
@@ -334,8 +373,8 @@ pub(crate) fn queue_hooks(w: &mut World, pos: BlockPos) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::world::tests::{all_chunks, flat_world, put_kind};
-  use crate::{BreakContext, SetBlockFlags};
+  use crate::world::tests::{all_chunks, flat_world, moved, put_kind};
+  use crate::{BreakContext, SetBlockFlags, WorldEvent};
   use haiku_content::AttachFace;
 
   /// Advances `n` game ticks, running the due scheduled ticks.
@@ -508,9 +547,8 @@ mod tests {
     w.link_tripwire(a, BlockPos::new(4, 64, 0)).expect("linked");
     let string = BlockPos::new(2, 64, 0);
     let ctx = BreakContext {
-      tool_correct: true,
       shears: true,
-      drop_items: true,
+      ..BreakContext::BARE
     };
     let broken = w.break_block(string, ctx).expect("loaded");
     assert!(broken.drops.is_empty(), "shears give nothing");
@@ -560,5 +598,41 @@ mod tests {
     assert_eq!(w.value(s, PropertyKey::HorizontalAxis), 0, "x by default");
     assert_eq!(w.value(s, PropertyKey::Disarmed), 0);
     assert_eq!(w.value(s, PropertyKey::Touched), 0);
+  }
+
+  #[test]
+  fn r612_the_two_hooks_click_once_for_the_whole_line() {
+    let mut w = flat_world();
+    let (a, _) = line_with_dust(&mut w, 4);
+    let b = BlockPos::new(4, 64, 0);
+    w.link_tripwire(a, b).expect("linked");
+    w.drain_events();
+    let kind = BlockKind::TripwireHook;
+    let clicks = |on: bool| {
+      [a, b].map(|hook| WorldEvent::PartMoved {
+        at: hook.center(),
+        kind,
+        on,
+      })
+    };
+    let strings = [BlockPos::new(2, 64, 0), BlockPos::new(3, 64, 0)];
+    w.settle_tripwire(strings[0], true);
+    assert_eq!(w.drain_events(), clicks(true), "each hook where it is");
+    w.settle_tripwire(strings[1], true);
+    assert!(moved(&mut w).is_empty(), "the line is on already");
+    for string in strings {
+      w.settle_tripwire(string, false);
+    }
+    run_ticks(&mut w, 9);
+    assert!(moved(&mut w).is_empty(), "both strings are held");
+    run_ticks(&mut w, 1);
+    assert_eq!(w.drain_events(), clicks(false), "with the last string");
+    // Shears take the power out of a string, and the line with it.
+    w.settle_tripwire(strings[0], true);
+    w.drain_events();
+    assert!(disarm(&mut w, strings[0]));
+    assert_eq!(w.drain_events(), clicks(false));
+    assert!(disarm(&mut w, strings[1]), "it had no power");
+    assert!(moved(&mut w).is_empty());
   }
 }

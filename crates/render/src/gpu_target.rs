@@ -19,6 +19,17 @@ pub(crate) const COLOUR_FORMAT: wgpu::TextureFormat =
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat =
   wgpu::TextureFormat::Depth32Float;
 
+/// The clear colour of the world target, black as on the CPU path.
+const CLEAR_COLOUR: wgpu::Color = wgpu::Color {
+  r: 0.0,
+  g: 0.0,
+  b: 0.0,
+  a: 1.0,
+};
+
+/// The depth a cleared pixel holds: the far end of reversed-Z.
+pub(crate) const CLEAR_DEPTH: f32 = 0.0;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -28,8 +39,12 @@ pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat =
 ///
 /// The world and the hand are drawn into them. The colour is then bound
 /// as a texture by the composite pass, which lays the HUD and the screens
-/// over it into a target of its own (`GpuShot`, lag stage 27), so the
-/// colour is never copied to the CPU from here.
+/// over it into a target of its own (`GpuShot`, lag stage 27). The colour
+/// is copied for the CPU from here in one frame only: that of which the
+/// picture of a saved world is made (`GpuPicture`, R606).
+///
+/// The clouds read the depth of the land and write their own into it, and
+/// no pass may do both with one texture. So they read a copy (R587).
 #[derive(Debug)]
 pub(crate) struct GpuTarget {
   /// Width in pixels, the frame width.
@@ -40,6 +55,8 @@ pub(crate) struct GpuTarget {
   colour: wgpu::Texture,
   /// The depth texture the passes test and write.
   depth: wgpu::Texture,
+  /// The depth of the land, copied from `depth` for the clouds (R587).
+  land: wgpu::Texture,
 }
 
 // --------------------------------------------------------------------------
@@ -71,7 +88,8 @@ impl GpuTarget {
       dimension: wgpu::TextureDimension::D2,
       format: COLOUR_FORMAT,
       usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::TEXTURE_BINDING,
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC,
       view_formats: &[],
     });
     let depth = device.create_texture(&wgpu::TextureDescriptor {
@@ -81,7 +99,19 @@ impl GpuTarget {
       sample_count: 1,
       dimension: wgpu::TextureDimension::D2,
       format: DEPTH_FORMAT,
-      usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+      usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::COPY_SRC,
+      view_formats: &[],
+    });
+    let land = device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("land depth"),
+      size,
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format: DEPTH_FORMAT,
+      usage: wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_DST,
       view_formats: &[],
     });
     GpuTarget {
@@ -89,6 +119,7 @@ impl GpuTarget {
       height,
       colour,
       depth,
+      land,
     }
   }
 
@@ -115,6 +146,110 @@ impl GpuTarget {
     self
       .depth
       .create_view(&wgpu::TextureViewDescriptor::default())
+  }
+
+  /// Begins the first pass of a picture, over a cleared colour and depth
+  /// (R592).
+  pub(crate) fn begin<'encoder>(
+    &self,
+    encoder: &'encoder mut wgpu::CommandEncoder,
+  ) -> wgpu::RenderPass<'encoder> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+      label: Some("world"),
+      color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        view: &self.colour_view(),
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+          load: wgpu::LoadOp::Clear(CLEAR_COLOUR),
+          store: wgpu::StoreOp::Store,
+        },
+      })],
+      depth_stencil_attachment: Some(
+        wgpu::RenderPassDepthStencilAttachment {
+          view: &self.depth_view(),
+          depth_ops: Some(wgpu::Operations {
+            load: wgpu::LoadOp::Clear(CLEAR_DEPTH),
+            store: wgpu::StoreOp::Store,
+          }),
+          stencil_ops: None,
+        },
+      ),
+      occlusion_query_set: None,
+      timestamp_writes: None,
+      multiview_mask: None,
+    })
+  }
+
+  /// Records the copy of the colour as it is now, between two passes, into
+  /// `buffer`, with `row_bytes` bytes from row to row (R606).
+  pub(crate) fn copy_colour(
+    &self,
+    encoder: &mut wgpu::CommandEncoder,
+    buffer: &wgpu::Buffer,
+    row_bytes: u32,
+  ) {
+    encoder.copy_texture_to_buffer(
+      self.colour.as_image_copy(),
+      wgpu::TexelCopyBufferInfo {
+        buffer,
+        layout: wgpu::TexelCopyBufferLayout {
+          offset: 0,
+          bytes_per_row: Some(row_bytes),
+          rows_per_image: Some(self.height),
+        },
+      },
+      self.colour.size(),
+    );
+  }
+
+  /// Records the copy of the depth as it is now, between two passes, and
+  /// returns a view of the copy, for the clouds to read (R587).
+  pub(crate) fn copy_depth(
+    &self,
+    encoder: &mut wgpu::CommandEncoder,
+  ) -> wgpu::TextureView {
+    encoder.copy_texture_to_texture(
+      self.depth.as_image_copy(),
+      self.land.as_image_copy(),
+      self.depth.size(),
+    );
+    self
+      .land
+      .create_view(&wgpu::TextureViewDescriptor::default())
+  }
+
+  /// Begins a pass that draws on over the colour and the depth that the
+  /// passes before it left (R587).
+  pub(crate) fn resume<'encoder>(
+    &self,
+    encoder: &'encoder mut wgpu::CommandEncoder,
+  ) -> wgpu::RenderPass<'encoder> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+      label: Some("world over the clouds"),
+      color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        view: &self.colour_view(),
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+          load: wgpu::LoadOp::Load,
+          store: wgpu::StoreOp::Store,
+        },
+      })],
+      depth_stencil_attachment: Some(
+        wgpu::RenderPassDepthStencilAttachment {
+          view: &self.depth_view(),
+          depth_ops: Some(wgpu::Operations {
+            load: wgpu::LoadOp::Load,
+            store: wgpu::StoreOp::Store,
+          }),
+          stencil_ops: None,
+        },
+      ),
+      occlusion_query_set: None,
+      timestamp_writes: None,
+      multiview_mask: None,
+    })
   }
 }
 

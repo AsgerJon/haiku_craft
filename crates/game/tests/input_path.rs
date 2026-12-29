@@ -602,7 +602,7 @@ fn walking_forward_follows_the_view_at_every_yaw() {
   }
   for step in 0..8 {
     game
-      .handle_input(InputEvent::MouseMove { dx: 60.0, dy: 0.0 })
+      .handle_input(InputEvent::MouseMove { dx: 400.0, dy: 0.0 })
       .expect("turn");
     game.tick().expect("tick");
     recentre(&mut game);
@@ -628,7 +628,7 @@ fn strafing_right_goes_to_the_right_of_the_view() {
   }
   for step in 0..4 {
     game
-      .handle_input(InputEvent::MouseMove { dx: 90.0, dy: 0.0 })
+      .handle_input(InputEvent::MouseMove { dx: 600.0, dy: 0.0 })
       .expect("turn");
     game.tick().expect("tick");
     recentre(&mut game);

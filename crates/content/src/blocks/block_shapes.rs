@@ -42,6 +42,11 @@ const GATE: (u8, u8) = (6, 10);
 /// How far an in-wall gate is lowered (APPROX; (L1659) gives none).
 const GATE_IN_WALL_DROP: u8 = 3;
 
+/// Thickness of a leaf of an open fence gate (APPROX, R625: the documents
+/// give no size). A player is 9.6 pixels wide (L3932), so he walks between
+/// the two leaves, which stand 10 pixels apart, and through no wood.
+const GATE_LEAF_DEPTH: u8 = 3;
+
 /// Wall post: 8 wide, from 4 to 12 (L1556).
 const WALL_POST: (u8, u8) = (4, 12);
 
@@ -374,10 +379,19 @@ const COCOA: (u8, u8, u8) = (4, 5, 12);
 /// steps over.
 const SCULK_SENSOR_HEIGHT: u8 = 2;
 
-/// The base of a shulker box: the lower half of its cell, under the lid
-/// that is drawn apart from the mesh (APPROX, R237: the spec gives no
-/// shape). Its collision is the whole cell, `FULL_BOX`.
-const SHULKER_BASE: [u8; 6] = [0, 0, 0, FULL, HALF, FULL];
+/// The drawn base of a shulker box that opens upward, in its cell: a plate
+/// 4 high and on it, up to the middle of the cell, a cross. In the four
+/// corners that the cross leaves free stand the legs of the lid, which is
+/// drawn apart from the mesh (R681; read off the box's sheet in the pack,
+/// where the sides of the lid have a gap 8 wide and 4 high between two legs,
+/// and those of the base a part as large that stands up into it). Its
+/// collision and its outline are the whole cell, `FULL_BOX`.
+const SHULKER_BASE: [[u8; 6]; 4] = [
+  [0, 0, 0, FULL, 4, FULL],
+  [4, 4, 0, 12, HALF, FULL],
+  [0, 4, 4, 4, HALF, 12],
+  [12, 4, 4, FULL, HALF, 12],
+];
 
 /// The span of a Nether Portal pane across its thin axis, 6 to 10 (R249,
 /// the portal model of the certified texture data).
@@ -406,6 +420,19 @@ const ANVIL_TOP_DEEP: (u8, u8) = (3, 13);
 /// The height of an enchanting table (L1564). Its footprint is the whole
 /// cell, as the spec gives only the height (APPROX, R244).
 const ENCHANTING_TABLE_HEIGHT: u8 = 12;
+
+/// The height of the surface of an End Portal, a little under the rim of its
+/// frame (APPROX, R662).
+const END_PORTAL_HEIGHT: u8 = 12;
+
+/// The box of an End Portal Frame. The picture of its side fills 13 of 16
+/// rows (APPROX, R662).
+const END_FRAME_BOX: [u8; 6] = [0, 0, 0, FULL, 13, FULL];
+
+/// The box of the eye on an End Portal Frame. The eye fills the 8 texels in
+/// the middle of its picture, and its sides are in the rows over them
+/// (APPROX, R662).
+const END_EYE_BOX: [u8; 6] = [4, 13, 4, 12, FULL, 12];
 
 /// The box of an enchanting table: 16 across, 12 high, and 16 deep (R244).
 const ENCHANTING_TABLE_BOX: [u8; 6] =
@@ -491,6 +518,52 @@ const BRAZIER_FLOOR: [u8; 6] = [2, 8, 2, 14, 10, 14];
 /// The wall of a brazier's bowl: 2 thick, from 10 up to 13 (APPROX, R528).
 const BRAZIER_WALL: (u8, u8, u8) = (2, 10, 13);
 
+/// The plate of a wing mount: 6 by 6 and 2 thick, against its wall, as
+/// (lowest, highest, thickness) (APPROX, R600).
+const MOUNT_PLATE: (u8, u8, u8) = (5, 11, 2);
+
+/// The peg of a wing mount: 2 by 2, and 6 out from its wall, as (lowest,
+/// highest, reach) (APPROX, R600).
+const MOUNT_PEG: (u8, u8, u8) = (7, 9, 6);
+
+/// The foot of a helm: 8 wide and 2 high, centred (APPROX, R600).
+const HELM_FOOT: [u8; 6] = [4, 0, 4, 12, 2, 12];
+
+/// The post of a helm: 4 wide, from 2 up to the hub of the wheel at 10,
+/// centred (APPROX, R600).
+const HELM_POST: [u8; 6] = [6, 2, 6, 10, 10, 10];
+
+/// The wheel of a helm lies this far in from the face that its facing
+/// names, from its front to its back: just before the post (APPROX, R600).
+const HELM_WHEEL: (u8, u8) = (4, 6);
+
+/// The four bars and the four spokes of a helm's wheel, each as its span
+/// across and its span up, in pixels: the bars above, below, left and
+/// right, then the spokes in the same order (APPROX, R600). The ring is 14
+/// across and 14 high, and the spokes meet at its middle, 8 across and 9
+/// up.
+const HELM_RING: [((u8, u8), (u8, u8)); 8] = [
+  ((1, 15), (14, 16)),
+  ((1, 15), (2, 4)),
+  ((1, 3), (4, 14)),
+  ((13, 15), (4, 14)),
+  ((7, 9), (10, 14)),
+  ((7, 9), (4, 8)),
+  ((3, 8), (8, 10)),
+  ((8, 13), (8, 10)),
+];
+
+/// The leaves of a wing gate: 4 thick in the middle of the wall, from 6 to
+/// 10 (APPROX, R632).
+const WING_GATE_LEAF: (u8, u8) = (6, 10);
+
+/// The leaves of a tally gate that is shut: 8 thick in the middle of the
+/// wall, from 4 to 12 (APPROX, R695). A body of 0.6 that leans on it has its
+/// middle 0.05 before the cell of the gate. One 4 thick, as the leaves of a
+/// wing gate, would let the middle into that cell, where he is no longer in
+/// the arena, and the wave would be lost.
+const TALLY_LEAF: (u8, u8) = (4, 12);
+
 /// The thickness of a piston head's plate, the part on its front (APPROX,
 /// R309: the spec gives no head shape; the game's plate is 4 thick).
 const PISTON_PLATE: u8 = 4;
@@ -552,6 +625,57 @@ pub(crate) fn state_shapes(
     }
   };
   (collision, outline)
+}
+
+/// The boxes that the mesh of a section draws for one state, where they are
+/// not its outline: of a chest and of a shulker box the part below the lid,
+/// since the lid moves and is drawn apart (R223, R681). `None` for a model
+/// that is drawn as its outline.
+///
+/// # Panics
+///
+/// When the schema lacks a key the model reads.
+pub(crate) fn drawn_shape(
+  model: BlockModel,
+  props: &[PropertySpec],
+  values: &[u8],
+) -> Option<Vec<[u8; 6]>> {
+  let get = |key: PropertyKey| -> u8 { value(props, values, key) };
+  match model {
+    BlockModel::Chest => {
+      let footprint = chest_footprint(
+        get(PropertyKey::HorizontalFacing),
+        ChestType::from_index(get(PropertyKey::ChestType)),
+      );
+      Some(vec![chest_box(footprint, CHEST_BODY_HEIGHT)])
+    }
+    BlockModel::ShulkerBox => {
+      let facing = get(PropertyKey::Facing);
+      Some(SHULKER_BASE.map(|b| tipped(b, facing)).to_vec())
+    }
+    _ => None,
+  }
+}
+
+/// The box `b` of a body that points up, for the same body when it points to
+/// `facing`, a `Direction` index (R681). The body must look the same from
+/// all four sides, since only its top is told where to go.
+///
+/// # Panics
+///
+/// When `facing` is above 5, which the key never gives.
+fn tipped(b: [u8; 6], facing: u8) -> [u8; 6] {
+  let [x0, low, z0, x1, high, z1] = b;
+  let (far_low, far_high) = (FULL - high, FULL - low);
+  match facing {
+    0 => [x0, far_low, z0, x1, far_high, z1],
+    1 => b,
+    2 => [x0, z0, far_low, x1, z1, far_high],
+    3 => [x0, z0, low, x1, z1, high],
+    4 => [far_low, x0, z0, far_high, x1, z1],
+    5 => [low, x0, z0, high, x1, z1],
+    _ => panic!("a facing is 0 to 5, not {facing}"),
+  }
 }
 
 /// The model's own (collision, outline) boxes.
@@ -631,13 +755,14 @@ fn model_shapes(
       } else {
         FULL
       };
-      let outline = vec![gate_leaf(facing, top)];
-      let collision = if get(PropertyKey::Open) == 1 {
-        Vec::new()
+      if get(PropertyKey::Open) == 1 {
+        // R625: the open passage has no collision (L1555). A look, an arrow
+        // or a creature's sight meets the two leaves only.
+        (Vec::new(), open_gate_leaves(facing, top))
       } else {
-        vec![gate_leaf(facing, BARRIER_HEIGHT)]
-      };
-      (collision, outline)
+        let collision = vec![gate_leaf(facing, BARRIER_HEIGHT)];
+        (collision, vec![gate_leaf(facing, top)])
+      }
     }
     BlockModel::Wall => {
       let sides = [
@@ -784,12 +909,9 @@ fn model_shapes(
         get(PropertyKey::HorizontalFacing),
         ChestType::from_index(get(PropertyKey::ChestType)),
       );
-      // The collision is the whole chest. The drawn outline is the body,
-      // as the lid is drawn apart from it (R223).
-      (
-        vec![chest_box(footprint, CHEST_HEIGHT)],
-        vec![chest_box(footprint, CHEST_BODY_HEIGHT)],
-      )
+      // The whole chest with its lid, so that a look at the lid meets it
+      // (R682). The mesh draws the body only (`drawn_shape`).
+      same(vec![chest_box(footprint, CHEST_HEIGHT)])
     }
     BlockModel::Cactus => {
       let (lo, hi) = CACTUS;
@@ -804,7 +926,7 @@ fn model_shapes(
     BlockModel::Rod => {
       same(vec![rod(facing_axis(get(PropertyKey::Facing)))])
     }
-    BlockModel::Vine => {
+    BlockModel::Vine | BlockModel::Multiface => {
       let faces = [
         get(PropertyKey::Up) == 1,
         get(PropertyKey::North) == 1,
@@ -812,7 +934,12 @@ fn model_shapes(
         get(PropertyKey::South) == 1,
         get(PropertyKey::West) == 1,
       ];
-      (Vec::new(), vine(faces))
+      let mut panels = vine(faces);
+      // R680: a sculk vein lies on the floor of its cell too.
+      if model == BlockModel::Multiface && get(PropertyKey::Down) == 1 {
+        panels.push([0, 0, 0, FULL, VINE, FULL]);
+      }
+      (Vec::new(), panels)
     }
     BlockModel::Candle => (Vec::new(), candles(get(PropertyKey::Candles))),
     BlockModel::SeaPickle => {
@@ -832,7 +959,9 @@ fn model_shapes(
       same(vec![[0, 0, 0, FULL, SCULK_SENSOR_HEIGHT, FULL]])
     }
     BlockModel::Composter => same(composter_walls()),
-    BlockModel::ShulkerBox => (vec![FULL_BOX], vec![SHULKER_BASE]),
+    // R681: base and lid together, whichever way the box opens. The mesh
+    // draws the base only (`drawn_shape`).
+    BlockModel::ShulkerBox => same(vec![FULL_BOX]),
     BlockModel::Cake => {
       let (lo, hi) = CAKE_FOOTPRINT;
       let bites = get(PropertyKey::Bites);
@@ -868,12 +997,51 @@ fn model_shapes(
       same(vec![PEDESTAL_BASE, PEDESTAL_SHAFT, PEDESTAL_PLATE])
     }
     BlockModel::Brazier => same(brazier_boxes()),
+    // R600: the hook of the great wings stops nobody.
+    BlockModel::WingMount => {
+      (Vec::new(), mount_boxes(get(PropertyKey::HorizontalFacing)))
+    }
+    // R600: one walks through the wheel and is stopped by the post.
+    BlockModel::Helm => {
+      let post = vec![HELM_FOOT, HELM_POST];
+      let mut all = post.clone();
+      all.extend(helm_wheel(get(PropertyKey::HorizontalFacing)));
+      (post, all)
+    }
+    // R632: an open gate stops neither a body nor an arrow nor the aim.
+    BlockModel::WingGate => {
+      if get(PropertyKey::Open) == 1 {
+        same(Vec::new())
+      } else {
+        let along = get(PropertyKey::HorizontalAxis);
+        same(vec![upright_pane(along, WING_GATE_LEAF)])
+      }
+    }
+    // R695: as the wing gate. The wall runs across the way to the arena, so
+    // along x (0) when that lies in the north or the south.
+    BlockModel::TallyGate => {
+      if get(PropertyKey::Open) == 1 {
+        same(Vec::new())
+      } else {
+        let along = get(PropertyKey::HorizontalFacing) % 2;
+        same(vec![upright_pane(along, TALLY_LEAF)])
+      }
+    }
     BlockModel::NetherPortal => {
       (Vec::new(), vec![nether_portal(get(PropertyKey::HorizontalAxis))])
     }
-    // APPROX, R392: the spec gives no shape for the End Portal, so its
-    // surface is a full cube with no collision (L166).
-    BlockModel::EndPortal => (Vec::new(), vec![FULL_BOX]),
+    // APPROX, R392, R662: the spec gives no shape for the End Portal, so it
+    // reaches from the floor up to its surface, with no collision (L166).
+    BlockModel::EndPortal => {
+      (Vec::new(), vec![[0, 0, 0, FULL, END_PORTAL_HEIGHT, FULL]])
+    }
+    BlockModel::EndPortalFrame => {
+      let mut boxes = vec![END_FRAME_BOX];
+      if get(PropertyKey::Eye) == 1 {
+        boxes.push(END_EYE_BOX);
+      }
+      same(boxes)
+    }
     BlockModel::Pointed => same(pointed(
       get(PropertyKey::SpeleothemThickness),
       get(PropertyKey::VerticalDirection),
@@ -920,11 +1088,20 @@ fn pointed(thickness: u8, direction: u8) -> Vec<[u8; 6]> {
 ///
 /// When `axis` is above 1, which the `HorizontalAxis` key never gives.
 fn nether_portal(axis: u8) -> [u8; 6] {
-  let (lo, hi) = NETHER_PORTAL_PANE;
+  upright_pane(axis, NETHER_PORTAL_PANE)
+}
+
+/// A pane as wide and as high as its cell along `axis` (0 is x, 1 is z),
+/// between `lo` and `hi` across the other horizontal axis.
+///
+/// # Panics
+///
+/// When `axis` is above 1, which the `HorizontalAxis` key never gives.
+fn upright_pane(axis: u8, (lo, hi): (u8, u8)) -> [u8; 6] {
   match axis {
     0 => [0, 0, lo, FULL, FULL, hi],
     1 => [lo, 0, 0, hi, FULL, FULL],
-    _ => panic!("a nether portal axis is 0 or 1, not {axis}"),
+    _ => panic!("a horizontal axis is 0 or 1, not {axis}"),
   }
 }
 
@@ -1236,6 +1413,31 @@ fn gate_leaf(facing: u8, top: u8) -> [u8; 6] {
     [0, 0, GATE.0, FULL, top, GATE.1]
   } else {
     [GATE.0, 0, 0, GATE.1, top, FULL]
+  }
+}
+
+/// The two leaves of an open fence gate, `top` high (L1555; R625). Each is
+/// half of the shut gate, 8 long, turned by a quarter about the post at its
+/// end, so that it reaches from the back of the post toward `facing`. The
+/// post is the part of the leaf inside `GATE`. APPROX: the side, the length
+/// and the thickness are ours.
+fn open_gate_leaves(facing: u8, top: u8) -> Vec<[u8; 6]> {
+  let far = FULL - GATE_LEAF_DEPTH;
+  let (lo, hi) = if matches!(facing, 0 | 3) {
+    (GATE.1 - HALF, GATE.1)
+  } else {
+    (GATE.0, GATE.0 + HALF)
+  };
+  if matches!(facing, 0 | 2) {
+    vec![
+      [0, 0, lo, GATE_LEAF_DEPTH, top, hi],
+      [far, 0, lo, FULL, top, hi],
+    ]
+  } else {
+    vec![
+      [lo, 0, 0, hi, top, GATE_LEAF_DEPTH],
+      [lo, 0, far, hi, top, FULL],
+    ]
   }
 }
 
@@ -1586,6 +1788,30 @@ fn brazier_boxes() -> Vec<[u8; 6]> {
   ]
 }
 
+/// The plate and the peg of a wing mount whose room lies toward `facing`,
+/// on the wall behind it (R600, APPROX).
+fn mount_boxes(facing: u8) -> Vec<[u8; 6]> {
+  let wall = opposite(facing);
+  [MOUNT_PLATE, MOUNT_PEG]
+    .map(|(lo, hi, reach)| against(wall, reach, lo, hi, lo, hi))
+    .to_vec()
+}
+
+/// The bars and spokes of the wheel of a helm whose steersman stands
+/// toward `facing` (R600, APPROX).
+fn helm_wheel(facing: u8) -> Vec<[u8; 6]> {
+  let (near, far) = HELM_WHEEL;
+  HELM_RING
+    .map(|((lat0, lat1), (y0, y1))| match facing {
+      0 => [lat0, y0, near, lat1, y1, far],
+      1 => [FULL - far, y0, lat0, FULL - near, y1, lat1],
+      2 => [lat0, y0, FULL - far, lat1, y1, FULL - near],
+      3 => [near, y0, lat0, far, y1, lat1],
+      _ => panic!("horizontal side {facing} is outside 0..=3"),
+    })
+    .to_vec()
+}
+
 /// The boxes of a lectern (R246, APPROX): a base, a post, and a book rest.
 fn lectern_boxes() -> Vec<[u8; 6]> {
   vec![LECTERN_BASE, LECTERN_POST, LECTERN_REST]
@@ -1623,6 +1849,83 @@ mod tests {
     }
     let top = collision.iter().map(|b| b[4]).max();
     assert_eq!(top, Some(13), "the bowl is lower than the cell");
+  }
+
+  #[test]
+  fn r600_a_wing_mount_hangs_on_the_wall_behind_its_facing() {
+    let spec = PropertySpec::HORIZONTAL_FACING;
+    // Toward the east: the wall is the west one, at x 0.
+    let (collision, east) = model_shapes(BlockModel::WingMount, spec, &[1]);
+    assert!(collision.is_empty(), "it stops nobody");
+    assert_eq!(east, vec![[0, 5, 5, 2, 11, 11], [0, 7, 7, 6, 9, 9]]);
+    // Toward the north: the wall is the south one, at z 16.
+    let (_, north) = model_shapes(BlockModel::WingMount, spec, &[0]);
+    assert_eq!(north, vec![[5, 5, 14, 11, 11, 16], [7, 7, 10, 9, 9, 16]]);
+  }
+
+  #[test]
+  fn r600_the_wheel_of_a_helm_stands_before_its_post_on_every_side() {
+    let spec = PropertySpec::HORIZONTAL_FACING;
+    for facing in 0..4 {
+      let (post, all) = model_shapes(BlockModel::Helm, spec, &[facing]);
+      assert_eq!(post, vec![HELM_FOOT, HELM_POST], "facing {facing}");
+      assert_eq!(all.len(), 10, "foot, post, four bars, four spokes");
+      for b in &all[2..] {
+        assert!(b[0] < b[3] && b[1] < b[4] && b[2] < b[5], "{b:?} empty");
+        // The wheel lies between 4 and 6 from the face of the steersman.
+        let span = match facing {
+          0 => (b[2], b[5]),
+          1 => (FULL - b[3], FULL - b[0]),
+          2 => (FULL - b[5], FULL - b[2]),
+          _ => (b[0], b[3]),
+        };
+        assert_eq!(span, HELM_WHEEL, "facing {facing}, {b:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn r632_a_shut_gate_is_a_pane_in_the_wall_and_an_open_one_is_nothing() {
+    let spec = PropertySpec::WING_GATE;
+    for cell in 0..9 {
+      for lit in 0..2 {
+        let shapes = |axis, open| {
+          model_shapes(BlockModel::WingGate, spec, &[axis, cell, open, lit])
+        };
+        let along_x = vec![[0, 0, 6, 16, 16, 10]];
+        assert_eq!(shapes(0, 0), (along_x.clone(), along_x));
+        let along_z = vec![[6, 0, 0, 10, 16, 16]];
+        assert_eq!(shapes(1, 0), (along_z.clone(), along_z));
+        assert_eq!(shapes(0, 1), (vec![], vec![]), "cell {cell}");
+        assert_eq!(shapes(1, 1), (vec![], vec![]), "cell {cell}");
+      }
+    }
+  }
+
+  #[test]
+  fn r695_a_shut_tally_gate_is_a_pane_of_8_and_an_open_one_is_nothing() {
+    let spec = PropertySpec::TALLY_GATE;
+    // North, east, south, west: the side of the arena.
+    let along_x = vec![[0, 0, 4, 16, 16, 12]];
+    let along_z = vec![[4, 0, 0, 12, 16, 16]];
+    let panes = [&along_x, &along_z, &along_x, &along_z];
+    for (facing, pane) in (0_u8..).zip(panes) {
+      for cell in 0..12 {
+        for marks in 1..=5 {
+          let shapes = |open| {
+            let values = [facing, cell, marks, open];
+            model_shapes(BlockModel::TallyGate, spec, &values)
+          };
+          assert_eq!(shapes(0), (pane.clone(), pane.clone()), "{facing}");
+          assert_eq!(shapes(1), (vec![], vec![]), "{facing}, {cell}");
+        }
+      }
+    }
+    // A body leaning on it stays out of its cell with its middle.
+    let (lo, _) = TALLY_LEAF;
+    let half_a_body = 0.3;
+    assert!(f64::from(lo) / 16.0 < half_a_body);
+    assert!(f64::from(WING_GATE_LEAF.0) / 16.0 > half_a_body);
   }
 
   #[test]
@@ -1793,6 +2096,20 @@ mod tests {
   }
 
   #[test]
+  fn r680_a_sculk_vein_has_a_panel_on_each_of_its_six_faces() {
+    let props = PropertySpec::SCULK_VEIN;
+    let boxes = |values: &[u8]| {
+      let (c, o) = model_shapes(BlockModel::Multiface, props, values);
+      assert!(c.is_empty(), "nobody bumps into a vein");
+      o
+    };
+    assert_eq!(boxes(&[0, 0, 0, 0, 0, 1]), vec![[0, 0, 0, 16, 1, 16]]);
+    assert_eq!(boxes(&[1, 0, 0, 0, 0, 0]), vec![[0, 15, 0, 16, 16, 16]]);
+    assert_eq!(boxes(&[1; 6]).len(), 6);
+    assert!(boxes(&[0; 6]).is_empty());
+  }
+
+  #[test]
   fn r252_a_chorus_post_is_a_full_height_post_with_no_collision() {
     let (c, o) = model_shapes(BlockModel::ChorusPost, &[], &[]);
     assert!(c.is_empty());
@@ -1878,11 +2195,70 @@ mod tests {
   }
 
   #[test]
-  fn r237_a_shulker_box_collides_as_a_cell_and_draws_its_base() {
-    let (c, o) =
-      state_shapes(BlockModel::ShulkerBox, CollisionRule::Model, &[], &[]);
-    assert_eq!(c, vec![FULL_BOX], "the whole cell collides");
-    assert_eq!(o, vec![[0, 0, 0, 16, 8, 16]], "the base is the lower half");
+  fn r681_a_shulker_box_is_met_as_a_whole_cell_and_drawn_as_its_base() {
+    let props = [PropertySpec::new(PropertyKey::Facing, 0, 5, 1)];
+    for facing in 0..6_u8 {
+      let model = BlockModel::ShulkerBox;
+      let rule = CollisionRule::Model;
+      let (c, o) = state_shapes(model, rule, &props, &[facing]);
+      assert_eq!(c, vec![FULL_BOX], "the whole cell collides");
+      assert_eq!(o, vec![FULL_BOX], "and a look meets it on every side");
+      let drawn = drawn_shape(model, &props, &[facing]).expect("a base");
+      // The base fills the half of the cell that the lid moves away from.
+      let axis = usize::from(facing_axis(facing));
+      let up = facing % 2 == 1;
+      let low = drawn.iter().map(|b| b[axis]).min().expect("four boxes");
+      let high = drawn.iter().map(|b| b[axis + 3]).max().expect("four");
+      let half = if up { (0, HALF) } else { (HALF, FULL) };
+      assert_eq!((low, high), half, "facing {facing}");
+      let volume: u32 = drawn
+        .iter()
+        .map(|b| {
+          (0..3).map(|a| u32::from(b[a + 3] - b[a])).product::<u32>()
+        })
+        .sum();
+      assert_eq!(volume, 16 * 16 * 4 + (16 * 16 - 4 * 4 * 4) * 4);
+    }
+  }
+
+  #[test]
+  fn r681_the_plate_of_the_base_lies_on_what_the_box_was_set_against() {
+    let props = [PropertySpec::new(PropertyKey::Facing, 0, 5, 1)];
+    let plates = [
+      [0, 12, 0, 16, 16, 16],
+      [0, 0, 0, 16, 4, 16],
+      [0, 0, 12, 16, 16, 16],
+      [0, 0, 0, 16, 16, 4],
+      [12, 0, 0, 16, 16, 16],
+      [0, 0, 0, 4, 16, 16],
+    ];
+    for (facing, plate) in (0_u8..).zip(plates) {
+      let drawn = drawn_shape(BlockModel::ShulkerBox, &props, &[facing])
+        .expect("a base");
+      assert_eq!(drawn[0], plate, "facing {facing}");
+    }
+  }
+
+  #[test]
+  fn r682_a_look_at_the_lid_of_a_chest_meets_the_chest() {
+    let props = [
+      PropertySpec::new(PropertyKey::HorizontalFacing, 0, 3, 0),
+      PropertySpec::new(PropertyKey::ChestType, 0, 2, 0),
+    ];
+    for facing in 0..4_u8 {
+      for t in 0..3_u8 {
+        let values = [facing, t];
+        let (c, o) = model_shapes(BlockModel::Chest, &props, &values);
+        assert_eq!(c, o, "the lid is met too");
+        assert_eq!(o[0][4], CHEST_HEIGHT);
+        let drawn = drawn_shape(BlockModel::Chest, &props, &values)
+          .expect("a body");
+        assert_eq!(drawn[0][4], CHEST_BODY_HEIGHT);
+        assert_eq!(drawn[0][..4], o[0][..4], "over the same floor");
+        assert_eq!(drawn[0][5], o[0][5]);
+      }
+    }
+    assert_eq!(drawn_shape(BlockModel::Cube, &[], &[]), None);
   }
 
   #[test]
@@ -2026,6 +2402,19 @@ mod tests {
     };
     assert!(covers([8, 1, 8]), "the floor is under the middle");
     assert!(!covers([8, 8, 8]), "the middle above the floor is open");
+  }
+
+  #[test]
+  fn r662_an_end_portal_frame_is_13_high_and_its_eye_stands_on_it() {
+    let props = PropertySpec::END_PORTAL_FRAME;
+    let (c, o) = model_shapes(BlockModel::EndPortalFrame, props, &[0]);
+    assert_eq!(o, vec![[0, 0, 0, 16, 13, 16]]);
+    assert_eq!(c, o, "the collision is the same boxes");
+    let (c, o) = model_shapes(BlockModel::EndPortalFrame, props, &[1]);
+    assert_eq!(o, vec![[0, 0, 0, 16, 13, 16], [4, 13, 4, 12, 16, 12]]);
+    assert_eq!(c, o);
+    let (c, o) = model_shapes(BlockModel::EndPortal, &[], &[]);
+    assert_eq!((c, o), (Vec::new(), vec![[0, 0, 0, 16, 12, 16]]));
   }
 
   #[test]
@@ -2206,6 +2595,56 @@ mod tests {
     let (c, o) = model_shapes(BlockModel::PistonHead, props, &[3, 0]);
     assert_eq!(c.len(), 2, "the plate and the pole");
     assert_eq!(c, o, "the outline is the same two boxes");
+  }
+
+  /// The (collision, outline) boxes of a fence gate that faces `facing`
+  /// (R625).
+  fn gate_boxes(
+    facing: u8,
+    open: bool,
+    in_wall: bool,
+  ) -> (Vec<[u8; 6]>, Vec<[u8; 6]>) {
+    let values = [facing, u8::from(open), u8::from(in_wall), 0];
+    model_shapes(BlockModel::FenceGate, PropertySpec::FENCE_GATE, &values)
+  }
+
+  #[test]
+  fn r625_a_shut_gate_is_one_leaf_and_24_high_to_a_body() {
+    for (facing, low, high) in [
+      (0, [0, 0, 6, 16, 16, 10], [0, 0, 6, 16, 24, 10]),
+      (1, [6, 0, 0, 10, 16, 16], [6, 0, 0, 10, 24, 16]),
+      (2, [0, 0, 6, 16, 16, 10], [0, 0, 6, 16, 24, 10]),
+      (3, [6, 0, 0, 10, 16, 16], [6, 0, 0, 10, 24, 16]),
+    ] {
+      let (collision, outline) = gate_boxes(facing, false, false);
+      assert_eq!(outline, vec![low], "facing {facing}");
+      assert_eq!(collision, vec![high], "facing {facing} (L1555)");
+    }
+  }
+
+  #[test]
+  fn r625_the_leaves_of_an_open_gate_turn_toward_its_facing() {
+    for (facing, one, other) in [
+      (0, [0, 0, 2, 3, 16, 10], [13, 0, 2, 16, 16, 10]),
+      (1, [6, 0, 0, 14, 16, 3], [6, 0, 13, 14, 16, 16]),
+      (2, [0, 0, 6, 3, 16, 14], [13, 0, 6, 16, 16, 14]),
+      (3, [2, 0, 0, 10, 16, 3], [2, 0, 13, 10, 16, 16]),
+    ] {
+      let (collision, outline) = gate_boxes(facing, true, false);
+      assert!(collision.is_empty(), "the passage is free (L1555)");
+      assert_eq!(outline, vec![one, other], "facing {facing}");
+    }
+  }
+
+  #[test]
+  fn r625_a_gate_beside_a_wall_is_lowered_open_or_shut() {
+    for facing in 0..4 {
+      for open in [false, true] {
+        let (collision, outline) = gate_boxes(facing, open, true);
+        assert!(outline.iter().all(|b| b[4] == 13), "facing {facing}");
+        assert!(collision.iter().all(|b| b[4] == 24), "still a fence");
+      }
+    }
   }
 
   #[test]

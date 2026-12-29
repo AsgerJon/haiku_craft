@@ -5,10 +5,10 @@
 //! These rows are left out, because their items are not in the catalog.
 //! Cartographer: the regional maps (level 2), the compass, the ocean
 //! monument map and the trial chambers map (level 3), the item frame
-//! (level 4), the globe banner pattern and the woodland mansion map (level
-//! 5). Fletcher: the crossbow (level 3) and the enchanted crossbow (level
-//! 5). Leatherworker: the leather horse armour (level 4). A map of this
-//! game points to no place, so no map row could be told from another.
+//! (level 4) and the woodland mansion map (level 5). Fletcher: the crossbow
+//! (level 3) and the enchanted crossbow (level 5). Leatherworker: the
+//! leather horse armour (level 4). A map of this game points to no place,
+//! so no map row could be told from another.
 //!
 //! The leather of the Leatherworker stands here undyed: `draw_offers` of
 //! `haiku_items` dyes each item as it draws the offer (10.2, Dyed leather;
@@ -22,8 +22,8 @@ use crate::catalog::trades::rows::{
   buy, one, plain, sell, sell_dear, EM,
 };
 use crate::{
-  ArmorMaterial, ArmorPiece, BlockKind, DyeColor, FoodKind, ItemKind, Trade,
-  TradeGoods, VillagerType,
+  ArmorMaterial, ArmorPiece, BlockKind, DyeColor, FoodKind, ItemKind,
+  PatternItem, Trade, TradeGoods, VillagerType,
 };
 
 // --------------------------------------------------------------------------
@@ -65,8 +65,9 @@ const BANNERS: [(DyeColor, &[VillagerType]); 15] = [
 // Implementation
 // --------------------------------------------------------------------------
 
-/// Cartographer, levels 1 to 5 (11.3). No item of its levels 3 and 5 is in
-/// the catalog, so those pools are empty.
+/// Cartographer, levels 1 to 5 (11.3). No item of its level 3 is in the
+/// catalog, so that pool is empty. The Globe pattern of level 5 came with
+/// R652.
 pub(crate) fn cartographer() -> [Vec<Trade>; 5] {
   let banner = |(dye, homes): (DyeColor, &'static [VillagerType])| {
     sell(2, one(ItemKind::Block(BlockKind::Banner(dye))), 12, 15).only(homes)
@@ -79,7 +80,7 @@ pub(crate) fn cartographer() -> [Vec<Trade>; 5] {
     vec![buy(ItemKind::Block(BlockKind::GlassPane), 11, 12, 10)],
     Vec::new(),
     BANNERS.into_iter().map(banner).collect(),
-    Vec::new(),
+    vec![sell(8, one(ItemKind::BannerPattern(PatternItem::Globe)), 12, 30)],
   ]
 }
 

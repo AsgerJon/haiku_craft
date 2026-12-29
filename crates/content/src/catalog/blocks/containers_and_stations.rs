@@ -43,7 +43,8 @@
 use crate::blocks::block_row::BlockRow;
 use crate::{
   BlockKind, BlockLoot, BlockModel, CopperStage, DyeColor, Flammability,
-  HarvestTier, ItemKind, PropertySpec, RenderLayer, StateFlags, ToolKind,
+  HarvestTier, ItemKind, PropertySpec, RenderLayer, SilkRule, StateFlags,
+  ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -65,11 +66,11 @@ const FURNACE_TYPE: BlockRow = BlockRow {
 /// Shared rule of the Shulker Box and its 16 dyed forms (R237).
 ///
 /// The spec gives hardness and resistance 2 / 2 (L1712, L1741), and says the
-/// box copies its stored items when broken (L1712, 4.4.12). That copy is
-/// not built: the items spill, as a chest's do (APPROX). Pickaxe is the
+/// box copies its stored items when broken (L1712, 4.4.12), so they ride on
+/// its item (R247). Pickaxe is the
 /// effective tool (L2432), and the spec names no drop gate, so
-/// `requires_tool` is false (APPROX). Six facings, default up (APPROX,
-/// `PropertySpec::SHULKER_BOX`).
+/// `requires_tool` is false (APPROX). Its facing is the way its lid opens,
+/// one of six, default up (R681, `PropertySpec::SHULKER_BOX`).
 /// Stacks to 1 (L2367). It holds items, so it has a block entity (L1741).
 /// APPROX: the SOLID flags, as the spec names no spawn or redstone rule.
 /// APPROX: opacity 0 and the Cutout layer, so a lifted lid does not leave
@@ -77,9 +78,7 @@ const FURNACE_TYPE: BlockRow = BlockRow {
 /// 0 and no flammability, as the spec gives neither. APPROX: the open
 /// state defaults to false, as the spec gives no default open state.
 ///
-/// Gaps (R237): the copy of the stored items (L1712), custom names (L1742),
-/// placement from a dispenser (L2277), dyeing a dyed box (L2862), and the
-/// open and close sounds (L6276).
+/// Gaps (R237): custom names (L1742) and dyeing a dyed box (L2862).
 const SHULKER_BOX: BlockRow = BlockRow {
   hardness: 2.0,
   resistance: 2.0,
@@ -459,6 +458,7 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     requires_tool: true,
     light: 4,
     loot: BlockLoot::Nothing,
+    silk: SilkRule::NoDifference,
     ..BlockRow::SOLID
   },
   // [L1741][L1751] Vault 50 / 50, no drop (L1741). APPROX: pickaxe, as the
@@ -476,6 +476,7 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     mineable: Some(ToolKind::Pickaxe),
     requires_tool: true,
     loot: BlockLoot::Nothing,
+    silk: SilkRule::NoDifference,
     ..BlockRow::SOLID
   },
   // [L1741][L1779][L2433] Bee Nest 0.3, axe. APPROX: resistance 0.3 (only
@@ -683,8 +684,9 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
   // name and drops itself (L1742). Built (R307): its power trigger (L2273),
   // the 4 tick action (L2274), the random non-empty slot and the click on
   // an empty one (L2275), and the plain drop, which takes the dropper's
-  // rule (L2277, the spec's "drops it like a dropper"). GAPS (R307): the
-  // item special behaviours (L2277), so every item takes the plain drop;
+  // rule (L2277, the spec's "drops it like a dropper"). It sets a shulker
+  // box down as a block (L2277, R681). GAPS (R307): the special behaviours
+  // of the other items (L2277), so every other item takes the plain drop;
   // the sounds, including the click (L6276); the triggered picture, as the
   // pack has none. Its comparator reading (L2153) is built in R364. No
   // recipe: L2847 names it with none.
@@ -893,8 +895,9 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1741][L1779][L2433][L1725] Campfire 2 / 2 (L1741), the axe (L1779,
-  // L2433). Light 15 while lit (L1725), by the Lit key. Drops 2 Charcoal
-  // (L1741). APPROX: the lit default (`PropertySpec::CAMPFIRE`, R253), as
+  // L2433). Light 15 while lit (L1725), by the Lit key. Drops 2 Charcoal,
+  // itself with Silk Touch (L1741). APPROX: the lit default
+  // (`PropertySpec::CAMPFIRE`, R253), as
   // the spec gives none. APPROX: requires_tool false, as L1741 gives no tool
   // gate and the axe is the effective tool. APPROX: opacity 0 and the SOLID
   // flags, as the spec names neither; the low box of `BlockModel::Campfire`
@@ -905,8 +908,7 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
   // Gaps (R253): lighting and extinguishing (the shovel, L2442, and flint
   // and steel, L2277), cooking (L2895, L2942), fuel, the signal fire flag
   // (L1518), the contact damage of 1 per contact (L2060, L2325; no block
-  // contact damage path is built), silk touch giving the block (L1741), and
-  // the animated fire picture (L6130).
+  // contact damage path is built), and the animated fire picture (L6130).
   BlockRow {
     kind: BlockKind::Campfire,
     name: "campfire",
@@ -951,8 +953,10 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     },
     ..BlockRow::SOLID
   },
-  // [L1741] Decorated Pot 0 / 0 (L1741): instant to break, and it drops
-  // itself (L1741). APPROX: requires_tool false, as the spec names no tool
+  // [L1741][L2758] Decorated Pot 0 / 0 (L1741): instant to break, and it
+  // drops itself (L1741), but a tool cracks it, so that it falls to its 4
+  // bricks (L2758, L2853; R675). Silk Touch prevents that (L4852).
+  // APPROX: requires_tool false, as the spec names no tool
   // gate, and no mineable tag, as no list in L1779 to L1782 names it.
   // APPROX: opacity 0 as a non-full model, and the SOLID flags, as the spec
   // names neither. APPROX: no block entity, since its contents are not
@@ -960,10 +964,10 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
   // to L1737 name none). APPROX: the box of `BlockModel::DecoratedPot`
   // (R253); the spec gives no pot shape, and no facing (none is named).
   // Gaps (R253):
-  // the four decorated faces of bricks and sherds (6.10.2, L2870), the sherd
-  // drops and the cracking into parts when a sword, axe, pickaxe, shovel,
-  // hoe, trident, or mace breaks it (L1741, 6.10.2), the shatter and insert
-  // sounds (L6276), and the pot's contents (6.10.2).
+  // the four decorated faces of bricks and sherds (6.10.2, L2870) and the
+  // sherds among its parts, the trident and the mace that crack it too
+  // (6.10.2; the game has neither), the shatter and insert sounds (L6276),
+  // and the pot's contents (6.10.2).
   BlockRow {
     kind: BlockKind::DecoratedPot,
     name: "decorated_pot",
@@ -972,6 +976,13 @@ pub(crate) const CONTAINERS_AND_STATIONS: &[BlockRow] = &[
     resistance: 0.0,
     model: BlockModel::DecoratedPot,
     opacity: 0,
+    loot: BlockLoot::ToolOr {
+      tools: &ToolKind::ALL,
+      item: ItemKind::Brick,
+      count: 4,
+      otherwise: ItemKind::Block(BlockKind::DecoratedPot),
+      otherwise_count: 1,
+    },
     ..BlockRow::SOLID
   },
 ];
@@ -1380,10 +1391,17 @@ mod tests {
   }
 
   #[test]
-  fn r253_a_decorated_pot_is_a_0_and_0_block_that_drops_itself() {
+  fn r253_a_decorated_pot_is_a_0_and_0_block_that_a_tool_cracks() {
     let r = row(BlockKind::DecoratedPot);
     assert_eq!((r.hardness, r.resistance), (0.0, 0.0), "L1741");
-    assert_eq!(r.loot, BlockLoot::Itself, "L1741: drops itself");
+    let loot = BlockLoot::ToolOr {
+      tools: &ToolKind::ALL,
+      item: ItemKind::Brick,
+      count: 4,
+      otherwise: ItemKind::Block(BlockKind::DecoratedPot),
+      otherwise_count: 1,
+    };
+    assert_eq!(r.loot, loot, "itself (L1741), bricks to a tool (L2758)");
     assert_eq!(r.model, BlockModel::DecoratedPot, "APPROX, R253");
     let content = Content::get();
     let state = content.blocks.default_state(BlockKind::DecoratedPot);

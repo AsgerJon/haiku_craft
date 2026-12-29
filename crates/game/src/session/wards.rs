@@ -6,6 +6,9 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_core::Aabb;
+use haiku_player::GameMode;
+
 use super::Session;
 
 // --------------------------------------------------------------------------
@@ -13,8 +16,9 @@ use super::Session;
 // --------------------------------------------------------------------------
 
 /// The ticks between two removals of the hostile creatures that stand in
-/// a safe part of a plan. APPROX: the design says such a creature
-/// "cannot enter"; a creature cannot walk in (the structure is sealed and
+/// a part of a plan and are no defenders. APPROX: the design says such a
+/// creature "cannot enter" a safe part, and the owner wants none beside a
+/// wave (R670); a creature cannot walk in (the structure is sealed and
 /// natural spawning is refused there), so this catches only what a
 /// command or an egg puts there, within half a second.
 const SAFE_SWEEP_PERIOD: u64 = 10;
@@ -29,13 +33,17 @@ const SAFE_SWEEP_PERIOD: u64 = 10;
 
 impl Session {
   /// Tick step: follows the stronghold or sanctuary near the player, and
-  /// when a pass is due makes its wards, gates and arena lamps agree with
-  /// the record and the running fight (R534), and lights the central
+  /// when a pass is due makes its wards and arena lamps agree with the
+  /// record and its gates with the running fight (R534), sets the gates
+  /// where none stands yet (R697), and lights the central
   /// lamps of the arenas, which burn whatever the record says, so that a
   /// stronghold of chunks made before them is mended when its chunks
   /// load (R544). A chunk of the box that loads also loses every Ward
-  /// block that the plan does not name (R549). It also removes the
-  /// hostile creatures that stand in a safe part.
+  /// block that the plan does not name (R549), and the corbels over the
+  /// gates of its arenas while no fight runs (R698). It also removes the
+  /// hostile creatures that stand in a part of it, and brings the rooms that
+  /// were written before R629 to the plan (`halls.rs`), and with each pass
+  /// the signs and the vaults of land from before R669 (`lore.rs`).
   ///
   /// A pass is due when the near plan changes, when a chunk of its box
   /// is loaded or unloaded, when the record changed at this stronghold,
@@ -56,8 +64,9 @@ impl Session {
     let cells = self.sync.follow(site, &plan, self.world.content());
     let now = self.world.game_time;
     if now.is_multiple_of(SAFE_SWEEP_PERIOD) {
-      self.entities.remove_hostiles_in(cells.safe_zones());
+      self.entities.remove_hostiles_in(cells.swept_zones());
     }
+    self.mend_halls(&plan);
     if plan.is_sanctuary() {
       return;
     }
@@ -65,12 +74,15 @@ impl Session {
     let changed = self.record_changes.iter().any(|c| c.site() == site);
     if self.sync.is_due(mask, changed, now) {
       self.reconcile_stronghold();
+      self.mend_rewards(&plan);
     }
   }
 
   /// Makes the wards, gates and arena lamps of the stronghold near the
   /// player agree with the record and the running fight, now. Returns
   /// how many cells it changed. Does nothing when no stronghold is near.
+  ///
+  /// A gate that nobody bars stays as `tick_tallies` has it (R697).
   pub(super) fn reconcile_stronghold(&mut self) -> u32 {
     let Some((site, _)) = self.stronghold.near_plan() else {
       return 0;
@@ -85,7 +97,17 @@ impl Session {
       .as_ref()
       .filter(|f| f.site == site)
       .map(|f| (f.level, f.arena));
-    let mut changed = cells.reconcile(&mut self.world, &entry, running);
+    // R697: no gate comes to be round a body.
+    let goes_through = self.player.game_mode == GameMode::Spectator;
+    let him = (!goes_through).then(|| self.player.body.aabb());
+    let entities = &self.entities;
+    let stands = |cell: Aabb| {
+      him.is_some_and(|him| him.intersects(&cell)) || entities.occupied(cell)
+    };
+    let mut changed =
+      cells.reconcile(&mut self.world, &entry, running, &stands);
+    // R698: the corbels of old land make room for the crowns of the gates.
+    changed += cells.clear_crowns(&mut self.world, running);
     // R538: the walls of the shrine follow the record and the sinking.
     let gone = self.shrine_gone(site, &entry, &cells);
     changed += cells.reconcile_shrine(&mut self.world, gone);
@@ -164,7 +186,7 @@ mod tests {
       f64::from(ward.area.lo[2] + ward.area.hi[2]) / 2.0 + 0.5,
     );
     go(&mut session, at);
-    let (_, ward_state) = cells.barrier_states();
+    let ward_state = cells.ward_state();
     let cell = cells.ward_cells(credit)[0];
     assert_eq!(session.world.block(cell), Some(ward_state));
     // No credit: the body is stopped at the ward.
@@ -231,7 +253,7 @@ mod tests {
     assert!(open_cells
       .iter()
       .all(|c| is_kind(&session, *c, BlockKind::Air)));
-    let (_, ward_state) = cells.barrier_states();
+    let ward_state = cells.ward_state();
     let shut = full_cells(&session, cells.ward_cells(credits[1]));
     assert!(!shut.is_empty(), "the next ward is in a loaded chunk");
     assert!(shut
@@ -317,12 +339,38 @@ mod tests {
   }
 
   #[test]
+  fn r698_the_corbels_of_old_land_go_from_over_the_gates() {
+    let dir = scratch("corbels");
+    let mut session = open(&dir);
+    let (site, plan) = site_of(&session);
+    let hall = room(&plan, PlanPart::Staging, site.first_number());
+    go(&mut session, middle(&hall));
+    let crowns = full_cells(&session, &haiku_gen::crown_cells(&plan));
+    assert!(!crowns.is_empty(), "gates in loaded chunks");
+    let b = &Content::get().blocks;
+    let brick = b.default_state(BlockKind::WardedStoneBricks);
+    for c in &crowns {
+      assert!(is_kind(&session, *c, BlockKind::Air), "new land: {c:?}");
+      // As the land was written before.
+      session
+        .world
+        .set_block(*c, brick, SetBlockFlags::RAW)
+        .expect("loaded");
+    }
+    run(&mut session, 25);
+    for c in &crowns {
+      assert!(is_kind(&session, *c, BlockKind::Air), "gone at {c:?}");
+    }
+    session.close().expect("closes");
+  }
+
+  #[test]
   fn r549_a_stray_ward_of_an_old_chunk_goes_when_the_chunk_loads() {
     let dir = scratch("stray_ward");
     let mut session = open(&dir);
     let (_, plan) = site_of(&session);
     let cells = StrongholdCells::of(&plan, Content::get());
-    let (_, ward_state) = cells.barrier_states();
+    let ward_state = cells.ward_state();
     let camp = middle(&room(&plan, PlanPart::Camp, 0));
     go(&mut session, camp);
     // The last ward of the Well stair is the lowest one. A chunk made

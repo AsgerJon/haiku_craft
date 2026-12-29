@@ -10,7 +10,7 @@
 // --------------------------------------------------------------------------
 
 use crate::climate_sample::ClimateSample;
-use crate::noise_router::NoiseRouter;
+use crate::noise_router::{NoiseRouter, BASE_NOISE_LIMIT};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -226,6 +226,9 @@ impl TerrainShaper {
   /// `NoiseRouter::jagged` for the column and `base_3d` is
   /// `NoiseRouter::base_noise` for the position. Pass 0.0 as `base_3d`
   /// for the simplified density of the preliminary surface (L496).
+  ///
+  /// For the tests: the land is filled by `density_in`, a column at a time.
+  #[cfg(test)]
   pub fn density(
     &self,
     y: i32,
@@ -233,10 +236,33 @@ impl TerrainShaper {
     jagged: f64,
     base_3d: f64,
   ) -> f64 {
-    let terrain = self.height_gradient(y)
-      + self.offset(c)
-      + self.jaggedness(c) * JAGGED_HALF * jagged;
-    let mut shape = terrain * self.factor(c);
+    self.density_in(y, self.column_terms(c, jagged), base_3d)
+  }
+
+  /// What the density formula takes from the climate of a column, the same
+  /// at every height: the offset, the jagged part and the factor (R657).
+  pub(crate) fn column_terms(
+    &self,
+    c: &ClimateSample,
+    jagged: f64,
+  ) -> [f64; 3] {
+    [
+      self.offset(c),
+      self.jaggedness(c) * JAGGED_HALF * jagged,
+      self.factor(c),
+    ]
+  }
+
+  /// The density at height `y` of the column with these `column_terms`,
+  /// for whoever asks for many heights of one column (R657).
+  pub(crate) fn density_in(
+    &self,
+    y: i32,
+    [offset, jagged, factor]: [f64; 3],
+    base_3d: f64,
+  ) -> f64 {
+    let terrain = self.height_gradient(y) + offset + jagged;
+    let mut shape = terrain * factor;
     if shape < 0.0 {
       shape *= NEGATIVE_SHRINK;
     }
@@ -256,13 +282,53 @@ impl TerrainShaper {
     z: i32,
   ) -> i32 {
     let c = router.column_climate(x, z);
-    let jagged = router.jagged(x, z);
+    let terms = self.column_terms(&c, router.jagged(x, z));
     for y in (PRELIM_BOTTOM..=PRELIM_TOP).rev() {
-      if self.density(y, &c, jagged, 0.0) > 0.0 {
+      if self.density_in(y, terms, 0.0) > 0.0 {
         return y;
       }
     }
     PRELIM_BOTTOM
+  }
+
+  /// The highest solid block of the column (`x`, `z`) as the terrain is
+  /// really made, before the carvers cut it (R657).
+  ///
+  /// The preliminary surface leaves the fine base noise out, which moves
+  /// the ground up or down by several blocks. Whatever has to lie level
+  /// with the land asks here. It is a function of the seed and the column,
+  /// so every chunk gets the same answer.
+  ///
+  /// It reads the noise only below the height that its strongest value
+  /// could fill, some 40 heights a column.
+  pub(crate) fn land_surface(
+    &self,
+    router: &NoiseRouter,
+    x: i32,
+    z: i32,
+  ) -> i32 {
+    let c = router.column_climate(x, z);
+    let terms = self.column_terms(&c, router.jagged(x, z));
+    // With the same noise all the way up the density only falls, so half
+    // of the heights go with each look. The bottom of the world is always
+    // solid and the top always empty (L491).
+    let (mut solid, mut empty) = (MIN_Y, PRELIM_TOP);
+    while empty - solid > 1 {
+      let y = solid + (empty - solid) / 2;
+      if self.density_in(y, terms, BASE_NOISE_LIMIT) > 0.0 {
+        solid = y;
+      } else {
+        empty = y;
+      }
+    }
+    let warped = router.warped(x, z);
+    (MIN_Y..=solid)
+      .rev()
+      .find(|&y| {
+        let base = router.base_noise_in(warped, y);
+        self.density_in(y, terms, base) > 0.0
+      })
+      .unwrap_or(MIN_Y)
   }
 
   /// The chance that the bottom layer is unbreakable at `y` (L426).
@@ -370,6 +436,7 @@ fn weight(x: f64, lo: f64, hi: f64) -> f64 {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use haiku_core::BlockPos;
 
   /// A climate with the given continentalness, erosion, and peaks.
   fn climate(c: f64, e: f64, pv: f64) -> ClimateSample {
@@ -472,6 +539,48 @@ mod tests {
         assert!((PRELIM_BOTTOM..=PRELIM_TOP).contains(&y), "y {y}");
       }
     }
+  }
+
+  #[test]
+  fn r657_the_terms_of_a_column_are_the_same_at_every_height() {
+    let shaper = TerrainShaper::new();
+    let router = NoiseRouter::new(17);
+    for (x, z) in [(0, 0), (-913, 377), (5_120, -8_044)] {
+      let column = router.column_climate(x, z);
+      let jagged = router.jagged(x, z);
+      let terms = shaper.column_terms(&column, jagged);
+      let warped = router.warped(x, z);
+      for y in (MIN_Y..PRELIM_TOP).step_by(7) {
+        let here = column.clone().with_height(y);
+        let base = router.base_noise(BlockPos::new(x, y, z));
+        assert_eq!(router.base_noise_in(warped, y), base);
+        let want = shaper.density(y, &here, jagged, base);
+        assert_eq!(shaper.density_in(y, terms, base), want, "at {y}");
+      }
+    }
+  }
+
+  #[test]
+  fn r657_the_land_surface_is_the_first_solid_block_from_above() {
+    // Read as the generator reads it, from the top of the world down.
+    let shaper = TerrainShaper::new();
+    let router = NoiseRouter::new(17);
+    let mut apart = 0;
+    for x in (-600..600).step_by(75) {
+      for z in (-600..600).step_by(75) {
+        let c = router.column_climate(x, z);
+        let jagged = router.jagged(x, z);
+        let want = (MIN_Y..PRELIM_TOP).rev().find(|&y| {
+          let base = router.base_noise(BlockPos::new(x, y, z));
+          shaper.density(y, &c, jagged, base) > 0.0
+        });
+        let found = shaper.land_surface(&router, x, z);
+        assert_eq!(Some(found), want, "column {x}, {z}");
+        let simple = shaper.preliminary_surface(&router, x, z);
+        apart = apart.max((found - simple).abs());
+      }
+    }
+    assert!(apart > 2, "the two surfaces differ by {apart} at most");
   }
 
   #[test]

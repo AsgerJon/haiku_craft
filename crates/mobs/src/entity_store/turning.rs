@@ -7,7 +7,8 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockKind, Enchantment, MobKind, PlaceKind, StatusEffect, PLACE_RANGE,
+  BlockKind, Enchantment, MobCue, MobKind, PlaceKind, StatusEffect,
+  PLACE_RANGE,
 };
 use haiku_core::{BlockPos, EntityId, Rng};
 use haiku_items::ItemStack;
@@ -184,6 +185,8 @@ impl EntityStore {
       villager.thank(now);
     }
     self.find_old_job(id, ctx.world);
+    let was = MobKind::ZombieVillager;
+    self.cry_as(id, was, MobCue::Converted, ctx.player);
   }
 
   /// Lets the cured villager `id` find work: "One that never traded loses

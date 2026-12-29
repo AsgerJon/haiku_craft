@@ -34,6 +34,10 @@ const SPRINT_HUNGER: i32 = 6;
 /// Saturation gained per nutrition point, times the modifier (L4013).
 const EAT_SATURATION_FACTOR: f32 = 2.0;
 
+/// Saturation gained with each hunger point of the Saturation effect
+/// (suspicious stew document, 5; R596).
+const FEED_SATURATION: f32 = 2.0;
+
 /// Saturated regeneration: the cap on the saturation used (L3952).
 const SATURATED_CAP: f32 = 6.0;
 
@@ -142,6 +146,17 @@ impl FoodData {
     );
     self.level = (self.level + i32::from(nutrition)).min(MAX_HUNGER);
     let gain = f32::from(nutrition) * modifier * EAT_SATURATION_FACTOR;
+    self.saturation = (self.saturation + gain).min(self.level as f32);
+  }
+
+  /// Takes `points` hunger points of the Saturation effect, and 2
+  /// saturation points with each (suspicious stew document, 5; R596).
+  ///
+  /// The hunger rises first and the saturation is held to the new hunger,
+  /// as at a meal, so 7 ticks after a stew leave as much of both.
+  pub(crate) fn feed(&mut self, points: i32) {
+    self.level = (self.level + points).min(MAX_HUNGER);
+    let gain = points as f32 * FEED_SATURATION;
     self.saturation = (self.saturation + gain).min(self.level as f32);
   }
 
@@ -375,6 +390,21 @@ mod tests {
     f.eat(20, 1.0);
     assert_eq!(f.level, 20);
     assert_eq!(f.saturation, 20.0);
+  }
+
+  #[test]
+  fn r596_the_saturation_effect_feeds_one_point_with_two() {
+    let mut f = FoodData::new();
+    f.level = 10;
+    f.saturation = 0.0;
+    f.feed(1);
+    assert_eq!((f.level, f.saturation), (11, 2.0));
+    f.saturation = 11.0;
+    f.feed(1);
+    assert_eq!((f.level, f.saturation), (12, 12.0), "up to the hunger");
+    f.level = 20;
+    f.feed(1);
+    assert_eq!((f.level, f.saturation), (20, 14.0), "a full bar");
   }
 
   #[test]

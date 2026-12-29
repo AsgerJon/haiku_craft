@@ -5,12 +5,14 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockKind, Content, ContentCodec, DecodeContext};
-use haiku_core::{BinReader, BinWriter, CodecError};
+use haiku_content::{
+  BannerArms, BlockKind, Content, ContentCodec, DecodeContext,
+};
+use haiku_core::{BinReader, BinWriter, Codec, CodecError};
 
 use crate::{
-  BrewingStand, Container, Furnace, Hopper, ItemStack, Pedestal,
-  PedestalKind, SignText, SpawnerEntity,
+  BrewingStand, Container, Furnace, Hopper, ItemStack, Lectern, Pedestal,
+  PedestalKind, SignText, SpawnerEntity, WingLoom,
 };
 
 // --------------------------------------------------------------------------
@@ -44,7 +46,8 @@ const HOPPER_TAG: u8 = 5;
 const BREWING_TAG: u8 = 6;
 
 /// Disk tag of a sign record: 7, after the brewing stand's tag (R424).
-/// Its layout is `SignText::encode`.
+/// Its layout is `SignText::encode`. A sign of which a side glows has the
+/// tag `GLOWING_SIGN_TAG`.
 const SIGN_TAG: u8 = 7;
 
 /// Disk tag of a pedestal record: 8, after the sign's tag (R533). Its
@@ -56,9 +59,37 @@ const PEDESTAL_TAG: u8 = 8;
 /// then the delay.
 const SPAWNER_TAG: u8 = 9;
 
+/// Disk tag of a Wing Loom record: 10, after the spawner's tag (R601).
+/// Its layout is `WingLoom::encode`: the fruit slot, the wings slot, then
+/// the ticks of work left.
+const LOOM_TAG: u8 = 10;
+
+/// Disk tag of a lectern record: 11, after the Wing Loom's tag (R601).
+/// Its layout is `Lectern::encode`: the book, then whether it is fixed.
+const LECTERN_TAG: u8 = 11;
+
+/// Disk tag of a banner record: 12, after the lectern's tag (R652). Its
+/// layout is `BannerArms::encode`: the field, then the layers.
+const BANNER_TAG: u8 = 12;
+
+/// Disk tag of the record of a sign that glows: 13, after the banner's tag
+/// (R668). Its layout is that of a sign with one byte more at the end, the
+/// sides that glow (`SignText::glow_byte`). A sign that does not glow is
+/// written as before, and every older record reads as one.
+const GLOWING_SIGN_TAG: u8 = 13;
+
+/// Disk tag of the record of a sign that is dyed or waxed: 14, after that of
+/// a glowing one (R686). Its layout is that of a sign with the four bytes of
+/// `SignText::finish` at the end. Every other sign is written as before.
+const FINISHED_SIGN_TAG: u8 = 14;
+
 /// Field name for an unknown block entity tag (crate README, Disk
 /// layout; decision R83).
 const TAG_FIELD: &str = "block entity tag";
+
+/// Field name for a banner record without a layer, which none is written
+/// for (R652).
+const BARE_BANNER_FIELD: &str = "layers of a banner entity";
 
 /// Slots of a chest, barrel, or shulker box (Spec 12.4, L5521).
 const CHEST_SLOTS: usize = 27;
@@ -104,6 +135,16 @@ pub enum BlockEntity {
   /// A Spawner's creature kind, wake range and clock (R540). Small, so
   /// not boxed.
   Spawner(SpawnerEntity),
+  /// A Wing Loom's fruit, wings and work in progress (the End ship
+  /// design, 7.6; R601). Boxed, as the stacks inside are large.
+  WingLoom(Box<WingLoom>),
+  /// The book on a lectern of an End ship or of the house at the harbour
+  /// (the End ship design, 7.6; R601). Small, so not boxed.
+  Lectern(Lectern),
+  /// The arms of a placed banner that has layers (6.10.1, L1710; R652). A
+  /// banner without a layer has no entity, as before R652: its block tells
+  /// its colour. Small, so not boxed.
+  Banner(BannerArms),
 }
 
 // --------------------------------------------------------------------------
@@ -116,7 +157,9 @@ impl BlockEntity {
   ///
   /// A furnace is not here, since its station is chosen by its kind at
   /// its screen. A chest, barrel, and shulker box all keep a chest's 27
-  /// slots (R223, R237).
+  /// slots (R223, R237). Nor is a lectern: only the session gives one an
+  /// entity, and one without takes no use (R601). Nor is a banner: only the
+  /// placing of one with layers gives it an entity (R652).
   pub fn empty_for(kind: BlockKind) -> Option<BlockEntity> {
     match kind {
       BlockKind::Dispenser => {
@@ -132,6 +175,7 @@ impl BlockEntity {
       BlockKind::BrewingStand => {
         Some(BlockEntity::BrewingStand(Box::default()))
       }
+      BlockKind::WingLoom => Some(BlockEntity::WingLoom(Box::default())),
       kind if kind.is_sign() => Some(BlockEntity::Sign(Box::default())),
       // R533: a pedestal of either kind keeps one item and a clock.
       kind if PedestalKind::of_block(kind).is_some() => {
@@ -169,7 +213,10 @@ impl BlockEntity {
       | BlockEntity::BrewingStand(_)
       | BlockEntity::Sign(_)
       | BlockEntity::Pedestal(_)
-      | BlockEntity::Spawner(_) => None,
+      | BlockEntity::Spawner(_)
+      | BlockEntity::WingLoom(_)
+      | BlockEntity::Lectern(_)
+      | BlockEntity::Banner(_) => None,
     }
   }
 
@@ -187,7 +234,10 @@ impl BlockEntity {
       | BlockEntity::BrewingStand(_)
       | BlockEntity::Sign(_)
       | BlockEntity::Pedestal(_)
-      | BlockEntity::Spawner(_) => None,
+      | BlockEntity::Spawner(_)
+      | BlockEntity::WingLoom(_)
+      | BlockEntity::Lectern(_)
+      | BlockEntity::Banner(_) => None,
     }
   }
 
@@ -222,6 +272,11 @@ impl BlockEntity {
       // APPROX (R540): the spec's table of analog blocks lists no
       // spawner.
       BlockEntity::Spawner(_) => 0,
+      // APPROX (R601): the loom is our own block, so it gives none. A
+      // lectern gives none either, as it does without an entity.
+      BlockEntity::WingLoom(_) | BlockEntity::Lectern(_) => 0,
+      // The spec's table of analog blocks lists no banner (L2153; R652).
+      BlockEntity::Banner(_) => 0,
     }
   }
 }
@@ -257,10 +312,24 @@ impl ContentCodec for BlockEntity {
         w.u8(BREWING_TAG);
         b.encode(w, content);
       }
-      BlockEntity::Sign(text) => {
-        w.u8(SIGN_TAG);
-        text.encode(w, content);
-      }
+      BlockEntity::Sign(text) => match (text.finish(), text.glow_byte()) {
+        (Some(finish), _) => {
+          w.u8(FINISHED_SIGN_TAG);
+          text.encode(w, content);
+          for byte in finish {
+            w.u8(byte);
+          }
+        }
+        (None, 0) => {
+          w.u8(SIGN_TAG);
+          text.encode(w, content);
+        }
+        (None, glow) => {
+          w.u8(GLOWING_SIGN_TAG);
+          text.encode(w, content);
+          w.u8(glow);
+        }
+      },
       BlockEntity::Pedestal(p) => {
         w.u8(PEDESTAL_TAG);
         p.encode(w, content);
@@ -268,6 +337,18 @@ impl ContentCodec for BlockEntity {
       BlockEntity::Spawner(s) => {
         w.u8(SPAWNER_TAG);
         s.encode(w);
+      }
+      BlockEntity::WingLoom(loom) => {
+        w.u8(LOOM_TAG);
+        loom.encode(w, content);
+      }
+      BlockEntity::Lectern(lectern) => {
+        w.u8(LECTERN_TAG);
+        lectern.encode(w);
+      }
+      BlockEntity::Banner(arms) => {
+        w.u8(BANNER_TAG);
+        arms.encode(w);
       }
     }
   }
@@ -296,11 +377,35 @@ impl ContentCodec for BlockEntity {
         let text = SignText::decode(r, ctx)?;
         Ok(BlockEntity::Sign(Box::new(text)))
       }
+      GLOWING_SIGN_TAG => {
+        let text = SignText::decode(r, ctx)?.with_glow_byte(r.u8()?)?;
+        Ok(BlockEntity::Sign(Box::new(text)))
+      }
+      FINISHED_SIGN_TAG => {
+        let text = SignText::decode(r, ctx)?;
+        let finish = [r.u8()?, r.u8()?, r.u8()?, r.u8()?];
+        Ok(BlockEntity::Sign(Box::new(text.with_finish(finish)?)))
+      }
       PEDESTAL_TAG => {
         let pedestal = Pedestal::decode(r, ctx)?;
         Ok(BlockEntity::Pedestal(Box::new(pedestal)))
       }
       SPAWNER_TAG => Ok(BlockEntity::Spawner(SpawnerEntity::decode(r)?)),
+      LOOM_TAG => {
+        let loom = WingLoom::decode(r, ctx)?;
+        Ok(BlockEntity::WingLoom(Box::new(loom)))
+      }
+      LECTERN_TAG => Ok(BlockEntity::Lectern(Lectern::decode(r)?)),
+      BANNER_TAG => {
+        let arms = BannerArms::decode(r)?;
+        if arms.is_plain() {
+          return Err(CodecError::InvalidValue {
+            what: BARE_BANNER_FIELD,
+            value: 0,
+          });
+        }
+        Ok(BlockEntity::Banner(arms))
+      }
       tag => Err(CodecError::InvalidValue {
         what: TAG_FIELD,
         value: u64::from(tag),
@@ -452,17 +557,42 @@ mod tests {
 
   #[test]
   fn decode_rejects_unknown_tags() {
-    // Tag 9 is the spawner record (R540), so 10 is the first unknown tag.
-    let bytes = [10_u8];
+    // Tag 13 is the glowing sign (R668), so 14 is the first unknown tag.
+    let bytes = [14_u8];
     let mut r = BinReader::new(&bytes);
     let mut ctx = DecodeContext::new(content());
     assert_eq!(
       BlockEntity::decode(&mut r, &mut ctx),
       Err(CodecError::InvalidValue {
         what: TAG_FIELD,
-        value: 10,
+        value: 14,
       })
     );
+  }
+
+  #[test]
+  fn r652_a_banner_keeps_its_layers_under_a_tag_of_its_own() {
+    use haiku_content::{BannerLayer, BannerPattern, DyeColor};
+    let c = content();
+    let bare = BannerArms::plain(DyeColor::Red);
+    let arms = bare.with_layer(BannerLayer {
+      pattern: BannerPattern::Chevron,
+      dye: DyeColor::White,
+    });
+    let entity = BlockEntity::Banner(arms);
+    let mut w = BinWriter::new();
+    entity.encode(&mut w, c);
+    assert_eq!(w.into_bytes(), [12, 14, 1, 15, 0]);
+    assert_eq!(round_trip(&entity), entity);
+    // It is no container, and only its placing makes one.
+    assert!(entity.container().is_none());
+    assert_eq!(entity.fullness(c), 0);
+    let banner = BlockKind::Banner(DyeColor::Red);
+    assert_eq!(BlockEntity::empty_for(banner), None);
+    // A record without a layer is never written, and none is read.
+    let mut r = BinReader::new(&[12, 14, 0]);
+    let mut ctx = DecodeContext::new(c);
+    assert!(BlockEntity::decode(&mut r, &mut ctx).is_err());
   }
 
   #[test]
@@ -661,6 +791,60 @@ mod tests {
   }
 
   #[test]
+  fn r668_a_glowing_sign_is_the_old_record_with_a_byte_at_its_end() {
+    let c = content();
+    let bytes_of = |text: &SignText| {
+      let mut w = BinWriter::new();
+      BlockEntity::Sign(Box::new(text.clone())).encode(&mut w, c);
+      w.into_bytes()
+    };
+    let mut text = SignText::default();
+    text.set_line(SignSide::Front, 0, "Spawn");
+    let plain = bytes_of(&text);
+    assert_eq!(plain[0], 7, "a sign that does not glow, as before");
+    text.set_glow(SignSide::Front, true);
+    let glowing = bytes_of(&text);
+    assert_eq!(glowing[0], 13);
+    assert_eq!(glowing[1..plain.len()], plain[1..]);
+    assert_eq!(glowing[plain.len()..], [1], "the front");
+    let e = BlockEntity::Sign(Box::new(text));
+    assert_eq!(round_trip(&e), e);
+  }
+
+  #[test]
+  fn r686_a_dyed_or_waxed_sign_keeps_its_finish_and_others_their_record() {
+    use haiku_content::DyeColor;
+    let c = content();
+    let bytes_of = |text: &SignText| {
+      let mut w = BinWriter::new();
+      BlockEntity::Sign(Box::new(text.clone())).encode(&mut w, c);
+      w.into_bytes()
+    };
+    let mut text = SignText::default();
+    text.set_line(SignSide::Front, 0, "Spawn");
+    let plain = bytes_of(&text);
+    assert!(text.set_dye(SignSide::Front, DyeColor::Cyan));
+    assert!(!text.set_dye(SignSide::Front, DyeColor::Cyan), "it is cyan");
+    let dyed = bytes_of(&text);
+    assert_eq!(dyed[0], 14);
+    assert_eq!(dyed[1..plain.len()], plain[1..]);
+    assert_eq!(dyed[plain.len()..], [0, 9, 15, 0], "cyan, black, no wax");
+    let e = BlockEntity::Sign(Box::new(text.clone()));
+    assert_eq!(round_trip(&e), e);
+    // Dyed black it is as it was before.
+    assert!(text.set_dye(SignSide::Front, DyeColor::Black));
+    assert_eq!(bytes_of(&text), plain);
+    assert!(text.wax() && !text.wax(), "wax holds once");
+    text.set_glow(SignSide::Back, true);
+    let e = BlockEntity::Sign(Box::new(text.clone()));
+    assert_eq!(round_trip(&e), e);
+    assert_eq!(bytes_of(&text)[plain.len()..], [2, 15, 15, 1]);
+    for bad in [[4, 15, 15, 0], [0, 16, 15, 0], [0, 15, 15, 2]] {
+      assert!(text.clone().with_finish(bad).is_err(), "{bad:?}");
+    }
+  }
+
+  #[test]
   fn r533_a_pedestal_of_either_kind_keeps_a_pedestal_entity() {
     let c = content();
     for kind in [BlockKind::Pedestal, BlockKind::KeystonePedestal] {
@@ -710,8 +894,61 @@ mod tests {
     assert!(BlockEntity::empty_for(BlockKind::Spawner).is_none());
   }
 
+  /// The bytes of `e`.
+  fn bytes_of(e: &BlockEntity) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    e.encode(&mut w, content());
+    w.into_bytes()
+  }
+
   #[test]
-  fn r535_a_provision_chest_keeps_a_chest_container_with_issued_stacks() {
+  fn r601_a_wing_loom_round_trips_under_tag_ten() {
+    let c = content();
+    let fruit = ItemKind::Food(haiku_content::FoodKind::ChorusFruit);
+    let e = BlockEntity::WingLoom(Box::new(WingLoom {
+      fruit: Some(ItemStack::of(fruit, 9, c)),
+      wings: None,
+      work_left: 123,
+    }));
+    assert_eq!(bytes_of(&e)[0], 10, "the tag follows the spawner's 9");
+    assert_eq!(round_trip(&e), e);
+  }
+
+  #[test]
+  fn r601_a_lectern_round_trips_under_tag_eleven() {
+    let e = BlockEntity::Lectern(Lectern {
+      book: Some(crate::BookId::WarmWater),
+      fixed: true,
+    });
+    assert_eq!(bytes_of(&e), [11, 2, 1], "the tag follows the loom's 10");
+    assert_eq!(round_trip(&e), e);
+  }
+
+  #[test]
+  fn r601_a_loom_starts_empty_and_a_lectern_has_no_empty_form() {
+    let c = content();
+    let loom = BlockEntity::empty_for(BlockKind::WingLoom);
+    assert_eq!(loom, Some(BlockEntity::WingLoom(Box::default())));
+    let bare = BlockEntity::Lectern(Lectern::default());
+    for e in [loom.expect("a loom keeps one"), bare] {
+      assert!(e.container().is_none(), "its slots are not a chest's");
+      assert_eq!(e.fullness(c), 0);
+    }
+    // One that a player or a villager sets down behaves as before.
+    assert!(BlockEntity::empty_for(BlockKind::Lectern).is_none());
+  }
+
+  #[test]
+  fn r601_the_block_of_a_loom_tells_when_it_loses_its_entity() {
+    use haiku_content::StateFlags;
+    let c = content();
+    let state = c.blocks.default_state(BlockKind::WingLoom);
+    let flags = c.blocks.info(state).flags;
+    assert!(flags.contains(StateFlags::HAS_BLOCK_ENTITY));
+  }
+
+  #[test]
+  fn r535_a_provision_chest_keeps_a_chest_container_with_its_kit() {
     let c = content();
     let e = BlockEntity::empty_for(BlockKind::ProvisionChest)
       .expect("a provision chest keeps a container");
@@ -720,15 +957,9 @@ mod tests {
       panic!("a chest container");
     };
     *chest.slot_mut(2) =
-      Some(ItemStack::of(ItemKind::Arrow, 32, c).with_issued());
+      Some(ItemStack::of(ItemKind::Bow, 1, c).with_vanishing(c));
     *chest.slot_mut(3) = Some(ItemStack::of(ItemKind::Arrow, 32, c));
     let saved = BlockEntity::Chest(chest);
-    let back = round_trip(&saved);
-    assert_eq!(back, saved);
-    let BlockEntity::Chest(back) = back else {
-      panic!("a chest container");
-    };
-    assert!(back.slot(2).expect("issued arrows").issued);
-    assert!(!back.slot(3).expect("free arrows").issued);
+    assert_eq!(round_trip(&saved), saved);
   }
 }

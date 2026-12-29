@@ -2,8 +2,9 @@
 //!
 //! APPROX: mobs steer straight at their goal, since the spec gives no
 //! path finding, so a wall stops a mob until its goal moves (R100).
-//! APPROX: a hostile mob notices, hunts and shoots only with a clear
-//! line of sight to the player (see `sees_player`).
+//! APPROX: a hostile mob notices and hunts the player only with a clear
+//! line of sight to him (see `sees_player`). One with a bow keeps him in
+//! mind for three seconds more (`mob/archery.rs`; R689).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -19,7 +20,7 @@ use haiku_content::Coat;
 use haiku_core::{
   BinReader, BinWriter, BlockPos, Codec, CodecError, EntityId, Rng, Vec3,
 };
-use haiku_items::{EquipmentSlot, ItemStack, TradeList};
+use haiku_items::{ArmorStats, EquipmentSlot, ItemStack, TradeList};
 use haiku_player::{
   ActiveEffects, Body, BodyParams, DamageWindow, EffectInstance, HurtOutcome,
   Player,
@@ -29,24 +30,32 @@ use haiku_world::{
   GameRuleValue, World,
 };
 
-use crate::arrow::{ARROW_RULES, ARROW_SIZE};
+use crate::archer::Archer;
 use crate::blow::Blow;
 use crate::defender::Defender;
 use crate::entity::{decode_index, encode_index};
 use crate::entity_event::EntityEvent;
 use crate::equipment::Equipment;
 use crate::kill_context::KillContext;
+use crate::knockback::{along, knock, SHIELD_KNOCKBACK};
+use crate::mark::Mark;
 use crate::mob_brain::{panics_on, MobBrain, WANDER_ARRIVE};
+use crate::mob_shot::MobShot;
 use crate::mob_tick_context::MobTickContext;
 use crate::prey::Prey;
 use crate::vex_flight::VexFlight;
 use crate::villager::Villager;
 
+mod archery;
 mod doses;
+mod feuding;
 mod guarding;
+mod hopping;
+mod mooshroom;
 mod striding;
 mod turned;
 mod villager_state;
+mod wading;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -128,6 +137,10 @@ const HELMET_WEAR_CHANCE: f64 = 0.1;
 /// percent (spec 5.7, 6.5, 8.5; R527).
 const EQUIPMENT_DROP_CHANCE: f64 = 0.085;
 
+/// What each level of Looting adds to that chance, 1 point in 100 (L4848;
+/// bow document, 10; R691).
+const EQUIPMENT_LOOTING_STEP: f64 = 0.01;
+
 /// Points of a blow by hand from a skeleton that has no bow (spec 6.3).
 /// A weapon it carries adds its own figure, as for a zombie.
 const BOWLESS_DAMAGE: f32 = 2.0;
@@ -139,6 +152,10 @@ const PLAYER_CREDIT_TICKS: i32 = 100;
 /// Ticks a dead mob lies before it may be removed (architecture
 /// section 8: the dying tip turns it 90 degrees over 20 ticks).
 const DEATH_TICKS: u32 = 20;
+
+/// Points of each hit on a head inside of a solid block, half a heart as
+/// for the player (the playtest of 28 December 2026, 8; R661).
+const WALL_DAMAGE: f32 = 1.0;
 
 /// Burn counter set by a daylight ignition (L2056).
 const BURN_TICKS: i32 = 160;
@@ -232,7 +249,7 @@ const FALL_SHORT: i32 = 5;
 
 /// Distance within which a cat sends a creeper fleeing, in blocks (Spec
 /// 7.4).
-const CAT_SCARE_RANGE: f64 = 6.0;
+pub(crate) const CAT_SCARE_RANGE: f64 = 6.0;
 
 /// APPROX: the factor of a creeper's speed in flight from a cat, over its
 /// speed in pursuit. Spec 7.4 says flight is faster but gives no factor,
@@ -244,7 +261,7 @@ const FLIGHT_SPEED: f64 = 1.5;
 /// gives no range, so the figure of the creeper's flight from a cat
 /// (`CAT_SCARE_RANGE`, spec 7.4) is taken. Its speed is `FLIGHT_SPEED`
 /// times the creature's own speed, as the creeper's.
-const WOLF_SCARE_RANGE: f64 = CAT_SCARE_RANGE;
+pub(crate) const WOLF_SCARE_RANGE: f64 = CAT_SCARE_RANGE;
 
 /// Share of its detection range that a creature keeps against a player
 /// who wears the head of its own kind (four-creatures spec 3.2, 7.2;
@@ -259,75 +276,10 @@ const WITHER_SKULL_CHANCE: f64 = 0.025;
 /// (four-creatures spec 8.5; R530): 1 point in 100.
 const WITHER_SKULL_LOOTING_STEP: f64 = 0.01;
 
-/// Ticks in one skeleton shot cycle on Easy and Normal, from one release
-/// to the next: one shot every 2 seconds (Spec 6.3).
-const SHOT_INTERVAL: i32 = 40;
-
-/// Ticks in one skeleton shot cycle on Hard: one shot every second
-/// (Spec 6.3).
-const HARD_SHOT_INTERVAL: i32 = 20;
-
-/// Ticks a skeleton draws its bow before each shot, one second (Spec 6.3).
-/// The arrow is released when the draw ends.
-const DRAW_TICKS: i32 = 20;
-
-// The shot cycle must hold its draw, so that the cooldown after a release
-// is never negative (Spec 6.3).
-const _: () = assert!(
-  DRAW_TICKS <= HARD_SHOT_INTERVAL,
-  "a skeleton draws within the Hard shot cycle"
-);
-
-/// Distance within which a skeleton draws and shoots, in blocks (Spec 6.3).
-const SHOOT_RANGE: f64 = 15.0;
-
 /// APPROX: the distance within which a sneaking player is noticed, in
 /// blocks. Spec 3.2 gives 14 cells for the creeper and no figure for the
 /// others, so 14 is used for all four hostile creatures.
 const SNEAK_NOTICE_RANGE: f64 = 14.0;
-
-/// APPROX: the half-angle of the aim scatter of a skeleton on Easy, in
-/// degrees. Spec 6.3 says the scatter is widest on Easy but gives no
-/// angle, so 6 is ours.
-const SCATTER_EASY: f64 = 6.0;
-
-/// APPROX: the half-angle of the aim scatter of a skeleton on Normal, in
-/// degrees. Spec 6.3 gives no angle, so 4 is ours.
-const SCATTER_NORMAL: f64 = 4.0;
-
-/// APPROX: the half-angle of the aim scatter of a skeleton on Hard, in
-/// degrees. Spec 6.3 says the scatter is least on Hard but gives no
-/// angle, so 1 is ours.
-const SCATTER_HARD: f64 = 1.0;
-
-/// Damage of a skeleton arrow on Easy, the lowest and highest whole
-/// points, both included (Spec 6.3).
-const ARROW_DAMAGE_EASY: (i32, i32) = (2, 4);
-
-/// Damage of a skeleton arrow on Normal, the lowest and highest whole
-/// points, both included (Spec 6.3).
-const ARROW_DAMAGE_NORMAL: (i32, i32) = (3, 5);
-
-/// Damage of a skeleton arrow on Hard, the lowest and highest whole
-/// points, both included (Spec 6.3). APPROX for all three damage ranges:
-/// the spec gives the ranges but not how a point is drawn, so each point
-/// in a range is equally likely.
-const ARROW_DAMAGE_HARD: (i32, i32) = (4, 8);
-
-/// Distance a skeleton backs off within, in blocks (R102).
-const BACKOFF_RANGE: f64 = 3.0;
-
-/// Distance a skeleton closes in from beyond, in blocks (R102).
-const HOLD_RANGE: f64 = 10.0;
-
-/// Ticks a skeleton backs away (R102).
-const RETREAT_TICKS: u32 = 20;
-
-/// Speed of a skeleton arrow in blocks per tick (L4764).
-const ARROW_SPEED: f64 = 1.6;
-
-/// Chance per tick that a skeleton changes its strafing side (R102).
-const STRAFE_FLIP: f64 = 0.05;
 
 /// Shortest chicken egg timer, in ticks (R103).
 const EGG_MIN: i32 = 6000;
@@ -420,8 +372,8 @@ pub struct Mob {
   /// stands between `SWELL_RANGE` and `CANCEL_RANGE` (Spec 7.2). Runtime
   /// only: it is not saved.
   lit: bool,
-  /// Ticks until the next melee hit, or until a skeleton's next draw may
-  /// start (Spec 6.3).
+  /// Ticks until the next melee hit, or until the next draw of one with a
+  /// bow may start (bow document, 4).
   pub attack_cooldown: i32,
   /// Ticks until a chicken lays its next egg.
   pub egg_timer: i32,
@@ -437,21 +389,21 @@ pub struct Mob {
   threat: Option<Vec3>,
   /// Self-inflicted damage waiting for `take_harm`.
   harm: Vec<(DamageType, f32)>,
-  /// The arrow shot this tick, as its start, its velocity and the damage
-  /// rolled for it (Spec 6.3), waiting for `take_arrow`.
-  arrow: Option<(Vec3, Vec3, u8)>,
+  /// The arrow shot this tick (bow document, 6), waiting for `take_arrow`.
+  /// Boxed, since it is seldom there.
+  shot: Option<Box<MobShot>>,
   /// Whether an egg was laid this tick, waiting for `take_egg`.
   egg: bool,
   /// Whether this zombie was hurt, by any cause, so that it may call a
   /// reinforcement (Spec 5.6; R530), waiting for `take_reinforcement`.
   /// Runtime only: it is not saved, so a loaded zombie starts with none.
   reinforce_call: bool,
-  /// The current strafing side of a skeleton, true for left.
+  /// The way in which one with a bow circles its target, true for its left.
   strafe_left: bool,
-  /// Ticks of the bow draw under way, from 0 up to `DRAW_TICKS` (Spec
-  /// 6.3). Runtime only: it is not saved, so a loaded skeleton draws from
-  /// 0 (`encode` and `decode` do not touch it).
-  draw_ticks: i32,
+  /// What one with a bow knows of its target, and how far its shot is (bow
+  /// document, 4; R689). Runtime only: it is not saved, so a loaded skeleton
+  /// draws from the beginning (`encode` and `decode` do not touch it).
+  archer: Archer,
   /// Ticks left of Love mode, `LOVE_TICKS` after a breeding food, and 0
   /// when the animal is not in love [L3611]. A villager counts the ticks
   /// of its courtship with it (R575). Saved from R447.
@@ -483,9 +435,10 @@ pub struct Mob {
   /// chunk's fight anyway.
   death_reported: bool,
   /// The coat of a pig, a cow or a chicken, by the climate of the place
-  /// where it came into being (L3594; R571). Temperate for every other
-  /// kind. Saved from R571 in the tail of the chunk's entity blob
-  /// (`coats.rs`), which an older blob lacks.
+  /// where it came into being (L3594; R571), and the colour of a mooshroom
+  /// (L3603; R596). Temperate for every other kind. Saved from R571 in the
+  /// tail of the chunk's entity blob (`coats.rs`), which an older blob
+  /// lacks.
   coat: Coat,
   /// What only a villager has: its biome type, trades and places, and what
   /// it remembers (villager document, section 4; R574). A zombie villager
@@ -498,6 +451,20 @@ pub struct Mob {
   /// The strike it made at another creature this tick, waiting for
   /// `take_blow` (R576). Runtime only.
   blow: Option<Blow>,
+  /// The creature that has struck it with an arrow or a blow, and the ticks
+  /// left for which it goes for that one (bow document, 8.1; R690). Runtime
+  /// only.
+  grudge: Option<(EntityId, u32)>,
+  /// That creature, as the store found it for this tick (R690). Runtime
+  /// only, and boxed, since it is seldom there.
+  foe: Option<Box<Mark>>,
+  /// The effect of the flower that a brown mooshroom ate, with its ticks,
+  /// until a bowl takes it (stew document, 6.2; R596). `None` for every
+  /// other creature. Saved from R596 in `TAG_MOB_FLOWER` records.
+  flower: Option<(StatusEffect, u32)>,
+  /// Ticks left for which it smokes, since it refused a flower (stew
+  /// document, 6.2; R596). Runtime only.
+  smoke: u8,
 }
 
 // --------------------------------------------------------------------------
@@ -548,11 +515,11 @@ impl Mob {
       max_health,
       threat: None,
       harm: Vec::new(),
-      arrow: None,
+      shot: None,
       egg: false,
       reinforce_call: false,
       strafe_left: false,
-      draw_ticks: 0,
+      archer: Archer::default(),
       love_ticks: 0,
       breed_cooldown: 0,
       growth,
@@ -566,6 +533,10 @@ impl Mob {
       villager: Mob::fresh_villager(kind),
       prey: None,
       blow: None,
+      grudge: None,
+      foe: None,
+      flower: None,
+      smoke: 0,
     };
     // The gear is rolled last, so that every roll above keeps its place
     // in the seeded sequence (R527).
@@ -575,9 +546,10 @@ impl Mob {
 
   /// Rolls the gear that depends on the difficulty, at the creation of a
   /// creature (four-creatures spec 5.2; R527). A zombie gets its weapon
-  /// and armour, replacing what it carried. Every other kind keeps the
-  /// gear `Mob::new` gave it, since the skeleton's bow and the wither
-  /// skeleton's sword do not depend on the difficulty (spec 6.1, 8.1).
+  /// and armour, replacing what it carried, and the bow of a skeleton may be
+  /// enchanted (bow document, 9; R691). Every other kind keeps the gear
+  /// `Mob::new` gave it, since the wither skeleton's sword does not depend
+  /// on the difficulty (spec 8.1).
   ///
   /// `EntityStore::summon` calls it with the difficulty of that moment,
   /// so natural spawns, spawn eggs and commands all roll. A summoner that
@@ -588,8 +560,14 @@ impl Mob {
     content: &Content,
     rng: &mut Rng,
   ) {
-    if self.kind == MobKind::Zombie {
-      self.equipment = Equipment::rolled_zombie(difficulty, content, rng);
+    match self.kind {
+      MobKind::Zombie => {
+        self.equipment = Equipment::rolled_zombie(difficulty, content, rng);
+      }
+      MobKind::Skeleton => {
+        self.equipment.roll_bow(difficulty, content, rng);
+      }
+      _ => {}
     }
   }
 
@@ -896,11 +874,11 @@ impl Mob {
       max_health,
       threat,
       harm: Vec::new(),
-      arrow: None,
+      shot: None,
       egg: false,
       reinforce_call: false,
       strafe_left,
-      draw_ticks: 0,
+      archer: Archer::default(),
       love_ticks: 0,
       breed_cooldown: 0,
       growth: 0,
@@ -914,6 +892,10 @@ impl Mob {
       villager: Mob::fresh_villager(kind),
       prey: None,
       blow: None,
+      grudge: None,
+      foe: None,
+      flower: None,
+      smoke: 0,
     }))
   }
 
@@ -1067,7 +1049,7 @@ impl Mob {
   }
 
   /// The coat the creature wears (L3594; R571): temperate for every kind
-  /// but the pig, the cow and the chicken.
+  /// but the pig, the cow, the chicken and the brown mooshroom (R596).
   pub fn coat(&self) -> Coat {
     self.coat
   }
@@ -1076,11 +1058,10 @@ impl Mob {
   ///
   /// # Panics
   ///
-  /// When a kind that has no coats is given another coat than the
-  /// temperate one.
+  /// When its kind cannot wear the coat (`Coat::fits`).
   pub fn set_coat(&mut self, coat: Coat) {
     assert!(
-      coat == Coat::Temperate || Coat::worn_by(self.kind),
+      coat.fits(self.kind),
       "a {:?} has no {coat:?} coat",
       self.kind
     );
@@ -1245,13 +1226,12 @@ impl Mob {
     true
   }
 
-  /// The arrow a skeleton loosed this tick, as (start, velocity, damage),
-  /// where the damage is rolled for the shot (Spec 6.3).
+  /// The arrow that the creature loosed this tick (bow document, 6).
   ///
   /// The store shoots it with `EntityStore::shoot_mob_arrow`, owned by the
   /// mob. Call this once after each `tick`.
-  pub fn take_arrow(&mut self) -> Option<(Vec3, Vec3, u8)> {
-    self.arrow.take()
+  pub fn take_arrow(&mut self) -> Option<MobShot> {
+    self.shot.take().map(|shot| *shot)
   }
 
   /// Whether a chicken laid an egg this tick.
@@ -1334,14 +1314,24 @@ impl Mob {
     self.damage_window.tick();
     self.last_player_hit = (self.last_player_hit - 1).max(0);
     self.attack_cooldown = (self.attack_cooldown - 1).max(0);
+    self.cool_down();
     self.tick_effects(def.undead);
     self.tick_fire(body, ctx.world, def.burns_in_daylight, ctx.rng);
+    let lies = self.villager().is_some_and(|v| v.is_asleep());
+    let solid = self.kind != MobKind::Vex && !lies;
+    if solid && body.is_head_in_wall(ctx.world) {
+      // R661: as for the player, half a heart every half second. A villager
+      // that lies in bed has its head on the pillow and not at the height
+      // of its eyes.
+      self.harm.push((DamageType::InWall, WALL_DAMAGE));
+    }
     if gap(body, ctx).length() <= IDLE_RANGE {
       self.idle_ticks = 0;
     } else {
       self.idle_ticks = self.idle_ticks.saturating_add(1);
     }
     self.tick_breeding();
+    self.smoke = self.smoke.saturating_sub(1);
     if self.kind == MobKind::Chicken {
       self.egg_timer -= 1;
       if self.egg_timer <= 0 {
@@ -1374,6 +1364,8 @@ impl Mob {
     if self.health <= 0.0 {
       return events;
     }
+    // R651: in water and in lava it comes out over the rim.
+    let (input, speed) = self.wade(body, ctx.world, (input, speed), gait);
     // A creature thrown back by a blow does not walk while it reels, so
     // the blow carries it as far as its push says and is not walked off
     // in the same tick (R546).
@@ -1383,11 +1375,14 @@ impl Mob {
     } else {
       input
     };
+    // R667: over a block in its way it jumps.
+    self.hop(body, ctx.world, input);
     let pace = self.travel_speed(speed);
     let outcome = body.travel(ctx.world, input, pace, false);
     if let Some(distance) = outcome.landed {
       if !def.fall_immune {
-        self.land(distance, outcome.landed_on, content);
+        let hurts = ctx.world.dimension.falls_hurt;
+        self.land(distance, outcome.landed_on, hurts, content);
       }
     }
     // A defender never leaves its arena, whatever it chases (R534).
@@ -1418,7 +1413,8 @@ impl Mob {
 
   /// Applies a hit of `amount` from `src` and reports the outcome.
   ///
-  /// The window, natural armor (L2556), and Resistance apply first. A
+  /// The window, natural and worn armor (L2556), Resistance and the
+  /// Protection of worn armour (R670) apply first. A
   /// hit that lands on a passive animal makes it run when the damage
   /// kind is one of those in L4643, every hit makes a villager run (R576),
   /// and a hit by the player makes a hostile mob hunt that player. A zombie
@@ -1464,6 +1460,12 @@ impl Mob {
       dealt *= self.effects.resistance_factor();
     }
     dealt = dealt.max(0.0);
+    // R670: the enchantments of worn armour protect a creature as they do
+    // the player (L4682).
+    if !src.kind.bypasses_invulnerability() {
+      let points = self.equipment.protection(src.kind);
+      dealt = ArmorStats::protect(dealt, points);
+    }
     self.health -= dealt;
     if dealt > 0.0 {
       // R574: every harm wakes a villager.
@@ -1473,6 +1475,8 @@ impl Mob {
       self.react(src, def);
       if src.attacker_is_player {
         self.last_player_hit = PLAYER_CREDIT_TICKS;
+        // R690: the last one who struck it is the one that it goes for.
+        self.grudge = None;
       }
       // A zombie hurt by any cause may call one (spec 5.6: "a zombie
       // that is hurt"; R530). Until R530 only a hit by the player did.
@@ -1568,14 +1572,21 @@ impl Mob {
         stacks.push(ItemStack::of(skull, 1, content));
       }
     }
-    // Each carried or worn piece drops with chance 8.5 percent, to a
-    // player's kill only, with the durability it has left (spec 5.7,
-    // 6.5, 8.5, 3.6; R527). APPROX: the spec does not say what durability
-    // the piece has.
+    // Each carried or worn piece drops with chance 8.5 percent, and a point
+    // in 100 more for each level of Looting (L4848; bow document, 10;
+    // R691), to a player's kill only, with the durability it has left (spec
+    // 5.7, 6.5, 8.5, 3.6; R527). APPROX: the spec does not say what
+    // durability the piece has. A bow is worn by a random amount (bow
+    // document, 10). One with the Curse of Vanishing never drops (R670).
     if kill.by_player {
+      let chance = EQUIPMENT_DROP_CHANCE
+        + EQUIPMENT_LOOTING_STEP * f64::from(kill.looting);
       for piece in self.equipment.pieces() {
-        if rng.chance(EQUIPMENT_DROP_CHANCE) {
-          stacks.push(piece.clone());
+        if piece.vanishes_on_death() {
+          continue;
+        }
+        if rng.chance(chance) {
+          stacks.push(Equipment::as_dropped(piece, content, rng));
         }
       }
     }
@@ -1688,14 +1699,16 @@ impl Mob {
     }
   }
 
-  /// Queues the fall damage of a landing (L1939), and adds the fall to a
-  /// creeper's fuse (Spec 7.2).
+  /// Queues the fall damage of a landing (L1939), where a fall `hurts`,
+  /// which it does not in the End (R626), and adds the fall to a creeper's
+  /// fuse (Spec 7.2).
   ///
   /// The caller skips fall-immune kinds (L4583).
   fn land(
     &mut self,
     distance: f64,
     on: Option<BlockStateId>,
+    hurts: bool,
     content: &Content,
   ) {
     let factor = match on {
@@ -1715,7 +1728,7 @@ impl Mob {
       0.0
     };
     let points = fall_points(distance - raised - slack, factor);
-    if points > 0.0 {
+    if hurts && points > 0.0 {
       self.harm.push((DamageType::Fall, points));
     }
     if let MobAttack::Explode { fuse, .. } = content.mob(self.kind).attack {
@@ -1835,15 +1848,25 @@ impl Mob {
     if let MobAttack::Explode { .. } = def.attack {
       return self.creeper_step(id, body, ctx, def, scare, events);
     }
+    let content = ctx.world.content();
     // A skeleton and a wither skeleton run from a wolf (four-creatures
     // spec 6.4, 8.4; R530), as a creeper runs from a cat, and do not
     // draw or strike while they run.
     if let Some(feet) =
       scare.filter(|feet| (*feet - body.pos).length() <= WOLF_SCARE_RANGE)
     {
-      self.draw_ticks = 0;
+      self.lower_bow(body);
       let away = body.pos - feet;
       return walk(body, away.x, away.z, def.movement_speed * FLIGHT_SPEED);
+    }
+    // One with a bow has its own way of fighting (R689).
+    if let Some(kind) = self.bow_kind(content) {
+      return self.shoot_it_out(body, ctx, def, kind);
+    }
+    self.lower_bow(body);
+    // A creature that another one has struck goes for that one (R690).
+    if let Some(foe) = self.foe_as_prey() {
+      return self.chase(foe, body, def, content);
     }
     let dist = gap(body, ctx).length();
     // A witch has no attack yet, so nobody is its target (R576).
@@ -1856,12 +1879,10 @@ impl Mob {
       let nearer = (prey.feet - body.pos).length() < dist
         && self.last_player_hit == 0;
       if nearer || !noticed {
-        let content = ctx.world.content();
         return self.chase(prey, body, def, content);
       }
     }
     if !noticed {
-      self.draw_ticks = 0;
       if matches!(
         self.brain,
         MobBrain::Hunt { .. } | MobBrain::Retreat { .. }
@@ -1870,21 +1891,6 @@ impl Mob {
       }
       let speed = self.speed(def);
       return self.roam(body, ctx.rng, speed);
-    }
-    if let MobBrain::Retreat { from, ticks } = self.brain {
-      // A skeleton that lost its bow stops backing away and fights by
-      // hand (spec 6.3).
-      if ticks > 0 && self.equipment.has_bow(ctx.world.content()) {
-        self.brain = MobBrain::Retreat {
-          from,
-          ticks: ticks - 1,
-        };
-        let away = body.pos - from;
-        // A backing skeleton keeps drawing (Spec 6.3).
-        let to = gap(body, ctx);
-        self.draw_bow(body, ctx, def, to);
-        return walk(body, away.x, away.z, def.movement_speed);
-      }
     }
     self.brain = MobBrain::Hunt {
       target: EntityId::PLAYER,
@@ -1905,9 +1911,26 @@ impl Mob {
   /// credit's own 100 ticks are taken. The full range still binds, since
   /// it is "the distance within which a creature can take a target" (Spec
   /// 2), and so does the line of sight.
+  ///
+  /// A player on his way home from a dream, or there with his eyes not yet
+  /// open, is no target either, not even of one that he has hit
+  /// (`Player::sheltered`; APPROX, R618). Nothing hurts him, and a creeper
+  /// would blow up the bed that he wakes in.
   fn notices(
     &self,
     body: &Body,
+    ctx: &MobTickContext<'_>,
+    def: &MobDef,
+    dist: f64,
+  ) -> bool {
+    self.heeds(ctx, def, dist) && self.sees_player(body, ctx, def)
+  }
+
+  /// Whether the player, `dist` blocks away, is one whom the creature would
+  /// go for if it saw him: all of `notices` but the line of sight. One with
+  /// a bow asks this of a player who has gone behind cover (R689).
+  fn heeds(
+    &self,
     ctx: &MobTickContext<'_>,
     def: &MobDef,
     dist: f64,
@@ -1916,7 +1939,8 @@ impl Mob {
       return false;
     }
     let player = &*ctx.player;
-    if player.dead || player.abilities.invulnerable {
+    let spared = player.abilities.invulnerable || player.sheltered;
+    if player.dead || spared {
       return false;
     }
     let invisible = player.effects.get(StatusEffect::Invisibility).is_some();
@@ -1935,10 +1959,7 @@ impl Mob {
     } else {
       range
     };
-    if dist > range {
-      return false;
-    }
-    self.sees_player(body, ctx, def)
+    dist <= range
   }
 
   /// Whether `player` wears the head of this creature's own kind (spec
@@ -1985,14 +2006,12 @@ impl Mob {
   ) -> (Vec3, f64) {
     let to = gap(body, ctx);
     match self.kind {
+      // A skeleton without a bow walks up and hits by hand (spec 6.3; bow
+      // document, 3). One with a bow never reaches `hunt` (R689).
       MobKind::Zombie
+      | MobKind::Skeleton
       | MobKind::WitherSkeleton
       | MobKind::ZombieVillager => self.melee(id, body, ctx, def, to),
-      // A skeleton without a bow walks up and hits by hand (spec 6.3).
-      MobKind::Skeleton if !self.equipment.has_bow(ctx.world.content()) => {
-        self.melee(id, body, ctx, def, to)
-      }
-      MobKind::Skeleton => self.shoot_or_hold(body, ctx, def, to),
       // A creeper never reaches `hunt`, since `hostile` hands it to
       // `creeper_step` first, so this arm stands. A vex has its own step
       // (`vex_step`) and never reaches it either (R540).
@@ -2002,7 +2021,7 @@ impl Mob {
       // (R433), the Rabbit (R440), the Fox (R441), the Armadillo (R442),
       // the Llama (R444), and the Camel (R445) are friendly Creatures. The
       // Iron Golem is one too, and the Witch has no attack, so `hostile`
-      // never sends it here (R576).
+      // never sends it here (R576). The Mooshroom is friendly (R596).
       MobKind::Pig
       | MobKind::Cow
       | MobKind::Sheep
@@ -2017,7 +2036,8 @@ impl Mob {
       | MobKind::Llama
       | MobKind::Camel
       | MobKind::IronGolem
-      | MobKind::Witch => stand(),
+      | MobKind::Witch
+      | MobKind::Mooshroom => stand(),
     }
   }
 
@@ -2077,10 +2097,7 @@ impl Mob {
     VexFlight::step(body, ctx.world, wish);
     if reach <= VEX_REACH && self.attack_cooldown == 0 {
       let damage = self.blow_damage(def, ctx.world.content());
-      let src = DamageSource::new(DamageType::MobAttack)
-        .by(id, false)
-        .at(body.pos);
-      ctx.player.hurt(&src, damage, ctx.world, ctx.rng);
+      self.strike_player(id, body, ctx, damage);
       self.attack_cooldown = MELEE_COOLDOWN;
     }
   }
@@ -2103,10 +2120,7 @@ impl Mob {
       walk(body, to.x, to.z, self.speed(def))
     };
     if in_reach && self.attack_cooldown == 0 {
-      let src = DamageSource::new(DamageType::MobAttack)
-        .by(id, false)
-        .at(body.pos);
-      let outcome = ctx.player.hurt(&src, damage, ctx.world, ctx.rng);
+      let outcome = self.strike_player(id, body, ctx, damage);
       // A blow that lands withers the player (four-creatures spec 8.3).
       if outcome.dealt > 0.0 && self.kind == MobKind::WitherSkeleton {
         ctx.player.wither();
@@ -2114,6 +2128,37 @@ impl Mob {
       self.attack_cooldown = MELEE_COOLDOWN;
     }
     motion
+  }
+
+  /// Strikes the player for `damage` points from where the creature stands,
+  /// and says what the blow did.
+  ///
+  /// A blow that his shield stops throws the creature back a little, along
+  /// the way it came, with `SHIELD_KNOCKBACK` (APPROX, R650), and one with
+  /// an axe puts his shield out of use (L2546, by
+  /// `Equipment::disables_shield`).
+  fn strike_player(
+    &mut self,
+    id: EntityId,
+    body: &mut Body,
+    ctx: &mut MobTickContext<'_>,
+    damage: f32,
+  ) -> HurtOutcome {
+    let content = ctx.world.content();
+    let src = DamageSource::new(DamageType::MobAttack)
+      .by(id, false)
+      .at(body.pos);
+    let axe = self.equipment.disables_shield(content);
+    let outcome =
+      ctx.player.take_blow(&src, damage, axe, ctx.world, ctx.rng);
+    if outcome.blocked {
+      let back = body.pos - ctx.player.body.pos;
+      let push = along(back.x, back.z, SHIELD_KNOCKBACK, ctx.rng);
+      let resistance = self.knockback_resistance(content);
+      knock(body, push, SHIELD_KNOCKBACK, resistance);
+      self.reel();
+    }
+    outcome
   }
 
   /// The points of one blow by hand on Normal, before the difficulty rule
@@ -2149,104 +2194,6 @@ impl Mob {
     // never falls below 0 (Spec 10.9.2; R548).
     let blow = hand + self.equipment.weapon_figure(content);
     (blow + self.effects.attack_bonus()).max(0.0)
-  }
-
-  /// Holds range, strafes, and draws the bow (Spec 6.3, 8.3.5).
-  ///
-  /// A skeleton closer than `BACKOFF_RANGE` retreats instead. It draws
-  /// and shoots while it moves (Spec 6.3).
-  fn shoot_or_hold(
-    &mut self,
-    body: &mut Body,
-    ctx: &mut MobTickContext<'_>,
-    def: &MobDef,
-    to: Vec3,
-  ) -> (Vec3, f64) {
-    let dist = to.length();
-    let motion = if dist < BACKOFF_RANGE {
-      self.brain = MobBrain::Retreat {
-        from: ctx.player.body.pos,
-        ticks: RETREAT_TICKS,
-      };
-      walk(body, -to.x, -to.z, def.movement_speed)
-    } else if dist > HOLD_RANGE {
-      walk(body, to.x, to.z, def.movement_speed)
-    } else {
-      if ctx.rng.chance(STRAFE_FLIP) {
-        self.strafe_left = !self.strafe_left;
-      }
-      face(body, to.x, to.z);
-      let side = if self.strafe_left { -1.0 } else { 1.0 };
-      (Vec3::new(side, 0.0, 0.0), def.movement_speed)
-    };
-    self.draw_bow(body, ctx, def, to);
-    motion
-  }
-
-  /// Advances the bow draw by one tick, and looses the arrow when the draw
-  /// ends (Spec 6.3).
-  ///
-  /// The draw runs only while the target is within `SHOOT_RANGE`, and a
-  /// draw that leaves the range starts again from 0. `notices` has already
-  /// checked the line of sight on this tick, and `hostile` resets the draw
-  /// when the mob loses it. `attack_cooldown` keeps counting through a
-  /// cancelled draw, so the pace of the shots holds.
-  fn draw_bow(
-    &mut self,
-    body: &Body,
-    ctx: &mut MobTickContext<'_>,
-    def: &MobDef,
-    to: Vec3,
-  ) {
-    if to.length() > SHOOT_RANGE
-      || !self.equipment.has_bow(ctx.world.content())
-    {
-      self.draw_ticks = 0;
-      return;
-    }
-    if self.draw_ticks >= DRAW_TICKS {
-      self.loose(body, ctx, def);
-      self.draw_ticks = 0;
-      // The next draw starts when this cooldown ends. The cooldown is the
-      // cycle less the draw, so a cycle is one draw and one cooldown
-      // (Spec 6.3). On Hard it is 0, so the next draw starts at once.
-      self.attack_cooldown = shot_cycle(ctx.world.difficulty) - DRAW_TICKS;
-    }
-    if self.attack_cooldown == 0 {
-      self.draw_ticks += 1;
-    }
-  }
-
-  /// Looses an arrow from the drawn bow at the player's eyes (Spec 6.3).
-  ///
-  /// The aim rises to meet the drop of the flight, then scatters inside
-  /// the cone of the difficulty. The damage is rolled for the difficulty.
-  /// Nothing is loosed when the eyes coincide.
-  fn loose(
-    &mut self,
-    body: &Body,
-    ctx: &mut MobTickContext<'_>,
-    def: &MobDef,
-  ) {
-    let difficulty = ctx.world.difficulty;
-    let eye = body.pos + Vec3::new(0.0, def.eye_height, 0.0);
-    // The arrow's body stands on its start, so its middle flies half its
-    // size higher than the start. The aim lowers by that, so that the
-    // middle of the arrow, which the strike test follows, passes the
-    // player's eyes. Without it a Hard skeleton, whose scatter is 1
-    // degree, flew over the head of a player 10 blocks away (R530, M5).
-    let rise = Vec3::new(0.0, 0.5 * ARROW_SIZE, 0.0);
-    let target = ctx.player.eye_pos() - rise;
-    let Some(aim) =
-      aim_direction(eye, target, ARROW_SPEED, ARROW_RULES.gravity)
-    else {
-      return;
-    };
-    let dir = scatter(aim, scatter_degrees(difficulty), ctx.rng);
-    let (lo, hi) = arrow_damage(difficulty);
-    let points = u8::try_from(ctx.rng.range_i32(lo, hi))
-      .expect("a skeleton arrow damage fits in a byte");
-    self.arrow = Some((eye, dir * ARROW_SPEED, points));
   }
 
   /// One tick of a creeper: its fuse, its flight from a cat, and its walk
@@ -2297,7 +2244,7 @@ impl Mob {
     // tick the fuse runs where it did not run before. A fuse that was
     // cancelled and starts again hisses again.
     if running && !self.lit {
-      events.push(EntityEvent::Hissed(body.pos));
+      events.push(EntityEvent::Hissed { id, at: body.pos });
     }
     self.lit = running;
     if running {
@@ -2442,82 +2389,9 @@ fn fall_swell(swell: i32, distance: f64, fuse: i32) -> i32 {
   swell.saturating_add(added).min(cap)
 }
 
-/// The skeleton shot cycle on `difficulty`, in ticks (Spec 6.3).
-///
-/// # Panics
-///
-/// On Peaceful, where no mob takes a target (Spec 2), so no shot is made.
-fn shot_cycle(difficulty: Difficulty) -> i32 {
-  match difficulty {
-    Difficulty::Easy | Difficulty::Normal => SHOT_INTERVAL,
-    Difficulty::Hard => HARD_SHOT_INTERVAL,
-    Difficulty::Peaceful => {
-      panic!("a skeleton takes no target on Peaceful, so no shot is made")
-    }
-  }
-}
-
-/// The half-angle of the aim scatter on `difficulty`, in degrees
-/// (Spec 6.3).
-///
-/// # Panics
-///
-/// On Peaceful, where no mob takes a target (Spec 2), so no shot is made.
-fn scatter_degrees(difficulty: Difficulty) -> f64 {
-  match difficulty {
-    Difficulty::Easy => SCATTER_EASY,
-    Difficulty::Normal => SCATTER_NORMAL,
-    Difficulty::Hard => SCATTER_HARD,
-    Difficulty::Peaceful => {
-      panic!("a skeleton takes no target on Peaceful, so no shot is made")
-    }
-  }
-}
-
-/// The lowest and highest whole damage of a skeleton arrow on
-/// `difficulty`, both included (Spec 6.3).
-///
-/// # Panics
-///
-/// On Peaceful, where no mob takes a target (Spec 2), so no shot is made.
-fn arrow_damage(difficulty: Difficulty) -> (i32, i32) {
-  match difficulty {
-    Difficulty::Easy => ARROW_DAMAGE_EASY,
-    Difficulty::Normal => ARROW_DAMAGE_NORMAL,
-    Difficulty::Hard => ARROW_DAMAGE_HARD,
-    Difficulty::Peaceful => {
-      panic!("a skeleton takes no target on Peaceful, so no shot is made")
-    }
-  }
-}
-
-/// The direction an arrow of `speed` blocks per tick must take from `eye`
-/// to reach `target`, raised to meet the drop of its flight (Spec 6.3).
-///
-/// APPROX: the flight time is the distance over the speed, the drop is
-/// `0.5 * gravity * t * t` with no drag, and the aim point rises by it.
-/// Returns None when the two points coincide.
-fn aim_direction(
-  eye: Vec3,
-  target: Vec3,
-  speed: f64,
-  gravity: f64,
-) -> Option<Vec3> {
-  let to = target - eye;
-  if to.length_sq() <= 0.0 {
-    return None;
-  }
-  let flight = to.length() / speed;
-  let drop = 0.5 * gravity * flight * flight;
-  let aim = to + Vec3::new(0.0, drop, 0.0);
-  if aim.length_sq() <= 0.0 {
-    return None;
-  }
-  Some(aim.normalized())
-}
-
 /// A direction drawn uniformly inside the cone of half-angle `half_deg`
-/// degrees around the unit vector `axis` (Spec 6.3).
+/// degrees around the unit vector `axis`, for the player's bow (R553). A
+/// creature's shot strays by the rule of its own document (R690).
 ///
 /// APPROX: the spec says the aim scatters but gives no distribution, so
 /// the cosine of the angle from the axis is uniform over the cone.
@@ -2713,7 +2587,10 @@ mod tests {
   use haiku_core::{ChunkPos, DimensionHeights, CHUNK_WIDTH};
   use haiku_world::{Chunk, SetBlockFlags};
   use haiku_content::Biome;
+  use crate::arrow::{Arrow, ARROW_SIZE, SHOT_RULES};
+  use crate::bow_rules::SHOT_SPEED;
   use crate::natural_spawner::tests::{floor_world, sealed_world};
+  use crate::projectile::{fly, FlightStep};
 
   /// A function that sets one field of a mob in a test case.
   type Setter = fn(&mut Mob);
@@ -3072,7 +2949,7 @@ mod tests {
     let content = Content::get();
     let mut world = room(false);
     let mut creeper = sample(MobKind::Creeper, 25);
-    creeper.land(20.0, None, content);
+    creeper.land(20.0, None, true, content);
     assert_eq!(creeper.swell, 25, "a 20 block fall reaches fuse minus 5");
     let feet = Vec3::new(0.5, 63.0, 0.5);
     let near = Vec3::new(2.5, 63.0, 0.5);
@@ -3086,6 +2963,17 @@ mod tests {
     }
     assert_eq!(ticks, 5, "the blast comes 5 ticks after landing");
     assert_eq!(blasts, 1);
+  }
+
+  #[test]
+  fn r626_a_fall_that_does_not_hurt_still_adds_to_the_fuse() {
+    let content = Content::get();
+    for hurts in [true, false] {
+      let mut creeper = sample(MobKind::Creeper, 25);
+      creeper.land(20.0, None, hurts, content);
+      assert_eq!(creeper.swell, 25, "falls hurt: {hurts}");
+      assert_eq!(creeper.take_harm().is_empty(), !hurts);
+    }
   }
 
   #[test]
@@ -3972,10 +3860,10 @@ mod tests {
     mob.notices(&body, &ctx, content.mob(kind), dist)
   }
 
-  /// Arrows a skeleton shoots over a shot cycle and a draw, 60 ticks, with
+  /// Arrows a skeleton shoots over a shot cycle and a draw, 80 ticks, with
   /// the player at x 10.5 and the skeleton at x 1.5 (APPROX: R102). The
-  /// first arrow comes on tick 21 (Spec 6.3). The skeleton stands still
-  /// while it roams, so it stays in the chunk.
+  /// first arrow comes on tick 21 (bow document, 4). The skeleton stands
+  /// still while it roams, so it stays in the chunk.
   fn skeleton_shots(world: &mut World) -> u32 {
     let content = Content::get();
     let mut player = Player::new(
@@ -3992,7 +3880,7 @@ mod tests {
     let mut skeleton = sample(MobKind::Skeleton, 13);
     skeleton.brain = MobBrain::Idle { cooldown: 1000 };
     let mut shots = 0;
-    for _ in 0..DRAW_TICKS + SHOT_INTERVAL {
+    for _ in 0..80 {
       let mut ctx = MobTickContext {
         world: &mut *world,
         player: &mut player,
@@ -4072,9 +3960,9 @@ mod tests {
   const SKELETON_AT: Vec3 = Vec3::new(1.5, 63.0, 8.5);
   const PLAYER_AT: Vec3 = Vec3::new(10.5, 63.0, 8.5);
 
-  /// The arrows a skeleton shoots over `ticks` ticks in `world`, as (tick,
-  /// velocity, damage). Tick 1 is the first tick of hunting. The player's
-  /// feet are at `player_at(tick)`. APPROX: both bodies are put back
+  /// The arrows a skeleton shoots over `ticks` ticks in `world`, each with
+  /// its tick. Tick 1 is the first tick of hunting. The player's feet are
+  /// at `player_at(tick)`. APPROX: both bodies are put back
   /// between ticks, so the distance holds and a strafing skeleton stays in
   /// the test chunk.
   fn shots_over(
@@ -4082,7 +3970,7 @@ mod tests {
     feet: Vec3,
     player_at: &dyn Fn(u32) -> Vec3,
     ticks: u32,
-  ) -> Vec<(u32, Vec3, u8)> {
+  ) -> Vec<(u32, MobShot)> {
     let skeleton = sample(MobKind::Skeleton, 21);
     shots_by(skeleton, world, feet, player_at, ticks)
   }
@@ -4094,7 +3982,7 @@ mod tests {
     feet: Vec3,
     player_at: &dyn Fn(u32) -> Vec3,
     ticks: u32,
-  ) -> Vec<(u32, Vec3, u8)> {
+  ) -> Vec<(u32, MobShot)> {
     let content = Content::get();
     let mut player = Player::new(player_at(1), GameMode::Survival, content);
     let mut rng = Rng::new(21);
@@ -4113,8 +4001,8 @@ mod tests {
         rng: &mut rng,
       };
       skeleton.tick(EntityId(1), &mut body, &mut ctx, None);
-      if let Some((_, velocity, damage)) = skeleton.take_arrow() {
-        shots.push((tick, velocity, damage));
+      if let Some(shot) = skeleton.take_arrow() {
+        shots.push((tick, shot));
       }
     }
     shots
@@ -4129,32 +4017,46 @@ mod tests {
   }
 
   #[test]
-  fn spec_6_3_on_normal_arrows_are_40_ticks_apart() {
-    let mut world = room(false);
-    let shots = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 200);
-    assert_eq!(shots.len(), 5, "ticks 21, 61, 101, 141 and 181");
-    for pair in shots.windows(2) {
-      assert_eq!(pair[1].0 - pair[0].0, 40);
+  fn r689_the_arrows_are_60_ticks_apart_and_40_on_hard() {
+    // Bow document, 4. It wins over section 6.3 of the older document, which
+    // had 40 and 20, and over R687, which had 35 on Hard.
+    for (difficulty, every) in [
+      (Difficulty::Easy, 60),
+      (Difficulty::Normal, 60),
+      (Difficulty::Hard, 40),
+    ] {
+      let mut world = room(false);
+      world.difficulty = difficulty;
+      let shots = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 200);
+      let ticks: Vec<u32> = shots.iter().map(|(tick, _)| *tick).collect();
+      let want: Vec<u32> = (0..10)
+        .map(|n| 21 + n * every)
+        .filter(|tick| *tick <= 200)
+        .collect();
+      assert_eq!(ticks, want, "{difficulty:?}");
     }
   }
 
   #[test]
-  fn spec_6_3_on_hard_arrows_are_20_ticks_apart() {
+  fn r689_the_first_shot_at_a_new_target_has_no_wait() {
+    // Bow document, 4.1, step 1: whatever is left of the wait after a shot
+    // at another one.
     let mut world = room(false);
-    world.difficulty = Difficulty::Hard;
-    let shots = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 200);
-    assert_eq!(shots.len(), 9, "ticks 21, 41, ..., 181");
-    for pair in shots.windows(2) {
-      assert_eq!(pair[1].0 - pair[0].0, 20);
-    }
+    let mut skeleton = sample(MobKind::Skeleton, 21);
+    skeleton.attack_cooldown = 40;
+    let at = |_: u32| PLAYER_AT;
+    let shots = shots_by(skeleton, &mut world, SKELETON_AT, &at, 100);
+    let ticks: Vec<u32> = shots.iter().map(|(tick, _)| *tick).collect();
+    assert_eq!(ticks, [21, 81]);
   }
 
   #[test]
-  fn spec_6_3_no_arrow_from_15_5_blocks_but_the_skeleton_hunts() {
-    // The diagonal keeps both feet in the one test chunk (APPROX). The
-    // skeleton is put back at its feet each tick, so the target stays at
-    // 15.5 blocks for all 19 ticks, and the walk shows in the position
-    // that the tick leaves.
+  fn r689_from_15_5_blocks_it_walks_to_him_and_shoots_all_the_same() {
+    // Bow document, 4.2: the cycle runs whether it walks, circles or stands.
+    // The older one had no shot from beyond 15 blocks. The diagonal keeps
+    // both feet in the one test chunk (APPROX). The skeleton is put back at
+    // its feet each tick, so the target stays at 15.5 blocks, and the walk
+    // shows in the position that the tick leaves.
     let mut world = room(false);
     let content = Content::get();
     let feet = Vec3::new(0.5, 63.0, 0.5);
@@ -4165,7 +4067,7 @@ mod tests {
     let mut skeleton = sample(MobKind::Skeleton, 22);
     skeleton.brain = MobBrain::Idle { cooldown: 1000 };
     let mut rng = Rng::new(22);
-    for _ in 0..19 {
+    for tick in 1..=40 {
       body.pos = feet;
       body.velocity = Vec3::ZERO;
       let mut ctx = MobTickContext {
@@ -4176,7 +4078,7 @@ mod tests {
         rng: &mut rng,
       };
       skeleton.tick(EntityId(1), &mut body, &mut ctx, None);
-      assert!(skeleton.take_arrow().is_none(), "no arrow at 15.5 blocks");
+      assert_eq!(skeleton.take_arrow().is_some(), tick == 21, "{tick}");
       assert!(body.pos.x > feet.x, "it walks toward the player");
     }
     assert_eq!(
@@ -4189,50 +4091,81 @@ mod tests {
   }
 
   #[test]
-  fn spec_6_3_a_draw_cancelled_by_range_starts_again_from_zero() {
-    // Drawn for 10 ticks at 9 blocks, then 1 tick at 15.5, then at 9
-    // again. The draw restarts on tick 12, its 20th draw tick is tick 31,
-    // and the arrow comes on tick 32 (APPROX: the diagonal of
-    // `no_arrow_from_15_5_blocks`).
+  fn r689_one_who_leaves_its_range_is_drawn_at_from_the_beginning() {
+    // Drawn for 10 ticks at 9 blocks, then 1 tick at 16.5, where it notices
+    // nobody, then at 9 again. The draw begins anew on tick 12, and the
+    // arrow comes 20 ticks later. Up to 16 blocks it goes on drawing (bow
+    // document, 4.1).
     let mut world = room(false);
     let feet = Vec3::new(0.5, 63.0, 0.5);
-    let offset = 15.5 / 2f64.sqrt();
-    let far = Vec3::new(0.5 + offset, 63.0, 0.5 + offset);
     let near = Vec3::new(9.5, 63.0, 0.5);
-    let plan = |tick: u32| if tick == 11 { far } else { near };
-    let shots = shots_over(&mut world, feet, &plan, 60);
-    assert_eq!(shots.first().map(|shot| shot.0), Some(32));
-  }
-
-  #[test]
-  fn spec_6_3_the_aimed_arrow_rises_at_10_blocks() {
-    // Hard has the narrowest scatter, so the rise holds on every shot.
-    let mut world = room(false);
-    world.difficulty = Difficulty::Hard;
-    let player = Vec3::new(11.5, 63.0, 8.5);
-    let shots = shots_over(&mut world, SKELETON_AT, &|_| player, 200);
-    assert!(!shots.is_empty());
-    for (_, velocity, _) in &shots {
-      assert!(velocity.y > 0.0, "the arrow rises: {velocity:?}");
-      assert!((velocity.length() - ARROW_SPEED).abs() < 1e-9);
+    for (away, first) in [(16.5, 32), (15.5, 21)] {
+      let offset = away / 2f64.sqrt();
+      let far = Vec3::new(0.5 + offset, 63.0, 0.5 + offset);
+      let plan = |tick: u32| if tick == 11 { far } else { near };
+      let shots = shots_over(&mut world, feet, &plan, 60);
+      assert_eq!(shots.first().map(|shot| shot.0), Some(first), "{away}");
     }
   }
 
   #[test]
-  fn spec_6_3_the_aim_rises_by_the_drop_of_the_flight() {
-    let east = Vec3::new(10.0, 0.0, 0.0);
-    let straight =
-      aim_direction(Vec3::ZERO, east, 1.6, 0.0).expect("a distance");
-    assert!((straight.x - 1.0).abs() < 1e-12);
-    assert!(straight.y.abs() < 1e-12);
-    // The flight takes 10 / 1.6 ticks and falls 0.5 * g * t * t.
-    let t: f64 = 10.0 / 1.6;
-    let drop: f64 = 0.5 * 0.05 * t * t;
-    let raised =
-      aim_direction(Vec3::ZERO, east, 1.6, 0.05).expect("a distance");
-    let angle = raised.y.atan2(raised.x);
-    assert!((angle - (drop / 10.0).atan()).abs() < 1e-12);
-    assert!(aim_direction(Vec3::ZERO, Vec3::ZERO, 1.6, 0.05).is_none());
+  fn r690_the_aimed_arrow_rises_at_10_blocks() {
+    // Hard has the narrowest spread, so the rise holds on every shot. The
+    // error is not scaled back to length 1 (bow document, 6.2), so the speed
+    // is only about 1.6.
+    let mut world = room(false);
+    world.difficulty = Difficulty::Hard;
+    let player = Vec3::new(11.5, 63.0, 8.5);
+    let shots = shots_over(&mut world, SKELETON_AT, &|_| player, 200);
+    assert_eq!(shots.len(), 5);
+    for (_, shot) in &shots {
+      let start = SKELETON_AT + Vec3::new(0.0, 1.64, 0.0);
+      assert!((shot.from - start).length() < 1e-9, "{shot:?}");
+      assert!(shot.velocity.y > 0.0, "the arrow rises: {shot:?}");
+      let speed = shot.velocity.length();
+      assert!((speed / SHOT_SPEED - 1.0).abs() < 0.06, "{speed}");
+    }
+  }
+
+  /// How far over the feet of a player 10 blocks away the middle of each
+  /// arrow of a skeleton passes, where a dimension leaves `share` of the
+  /// gravity (R626).
+  fn r626_heights(share: f64) -> Vec<f64> {
+    let mut world = room(false);
+    world.difficulty = Difficulty::Hard;
+    world.dimension.gravity_share = share;
+    let player = Vec3::new(11.5, 63.0, 8.5);
+    let shots = shots_over(&mut world, SKELETON_AT, &|_| player, 200);
+    let middle = Vec3::new(0.0, 0.5 * ARROW_SIZE, 0.0);
+    let height = |shot: &MobShot| {
+      let mut arrow = Body::new(shot.from - middle, Arrow::body_params());
+      arrow.velocity = shot.velocity;
+      while arrow.pos.x < player.x {
+        let step = fly(&mut arrow, &world, &SHOT_RULES, None, &[]);
+        assert_eq!(step, FlightStep::Flying);
+      }
+      let (was, now) = (arrow.prev_pos, arrow.pos);
+      let part = (player.x - was.x) / (now.x - was.x);
+      (was.lerp(now, part) + middle).y - player.y
+    };
+    shots.iter().map(|(_, shot)| height(shot)).collect()
+  }
+
+  #[test]
+  fn r626_a_skeleton_aims_by_the_gravity_that_its_arrow_has() {
+    // The same skeleton with the same luck. The bow document knows one
+    // gravity only (R690). At 10 blocks its shot passes 1.73 blocks over the
+    // feet, and with the lift that the End leaves 1.51 there. With the whole
+    // lift it would be 1.90, over the head of a player.
+    let home = r626_heights(1.0);
+    let end = r626_heights(haiku_core::DimensionType::END.gravity_share);
+    assert_eq!((home.len(), end.len()), (5, 5));
+    for (home, end) in home.into_iter().zip(end) {
+      // His body counts as 0.3 blocks larger.
+      assert!((0.0..2.1).contains(&home), "{home} at home");
+      assert!((0.0..2.1).contains(&end), "{end} in the End");
+      assert!((home - end - 0.22).abs() < 0.05, "{end}, not {home}");
+    }
   }
 
   #[test]
@@ -4252,26 +4185,31 @@ mod tests {
   }
 
   #[test]
-  fn spec_6_3_arrow_damage_stays_in_the_range_of_each_difficulty() {
-    let cases = [
-      (Difficulty::Easy, 2, 4),
-      (Difficulty::Normal, 3, 5),
-      (Difficulty::Hard, 4, 8),
-    ];
-    for (difficulty, lo, hi) in cases {
-      let mut world = room(false);
-      world.difficulty = difficulty;
-      let shots = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 4000);
-      assert!(shots.len() >= 90, "{difficulty:?} shoots often enough");
-      for (_, _, damage) in &shots {
-        let points = i32::from(*damage);
-        assert!((lo..=hi).contains(&points), "{difficulty:?}: {points}");
-      }
-      for points in lo..=hi {
-        let rolled = shots.iter().any(|s| i32::from(s.2) == points);
-        assert!(rolled, "{difficulty:?} rolls {points} over many shots");
-      }
+  fn r690_a_shot_carries_the_number_and_the_enchantments_of_its_bow() {
+    // Bow document, 8 and 9. The points come at the hit, by the speed.
+    let content = Content::get();
+    let mut world = room(false);
+    let plain = shots_over(&mut world, SKELETON_AT, &|_| PLAYER_AT, 1_000);
+    assert!(plain.len() > 10);
+    for (_, shot) in &plain {
+      assert!((shot.base - 2.22).abs() <= 0.57425, "{shot:?}");
+      assert_eq!((shot.power, shot.punch, shot.flame), (0, 0, false));
+      assert_eq!(shot.tip, None, "a skeleton shoots plain arrows");
     }
+    let mut skeleton = sample(MobKind::Skeleton, 21);
+    let enchants = vec![
+      (haiku_content::Enchantment::Power, 2),
+      (haiku_content::Enchantment::Punch, 1),
+      (haiku_content::Enchantment::Flame, 1),
+    ];
+    let bow = piece(ItemKind::Bow).with_enchants(enchants, content);
+    skeleton.equip(EquipmentSlot::Mainhand, Some(bow), content);
+    let at = |_: u32| PLAYER_AT;
+    let shots = shots_by(skeleton, &mut world, SKELETON_AT, &at, 60);
+    let (_, shot) = shots.first().expect("it shoots");
+    assert_eq!((shot.power, shot.punch, shot.flame), (2, 1, true));
+    // Rolled as for a plain bow: the arrow adds what Power gives.
+    assert!((shot.base - 2.22).abs() <= 0.57425, "{shot:?}");
   }
 
   /// Whether a `kind` mob at x 1.5 notices a player `dist` blocks east of
@@ -4325,11 +4263,16 @@ mod tests {
   #[test]
   fn spec_6_3_a_draw_is_not_saved() {
     let mut drawn = sample(MobKind::Skeleton, 50);
-    drawn.draw_ticks = 7;
+    for _ in 0..7 {
+      drawn.archer.watch(EntityId::PLAYER, true);
+      drawn.archer.work(true);
+    }
+    assert_ne!(drawn.archer, Archer::default());
     let fresh = sample(MobKind::Skeleton, 50);
     assert_eq!(state_bytes(&drawn), state_bytes(&fresh), "no draw bytes");
     let loaded = read_state(&state_bytes(&drawn)).expect("decodes");
-    assert_eq!(loaded.draw_ticks, 0, "a loaded skeleton draws from zero");
+    let new = Archer::default();
+    assert_eq!(loaded.archer, new, "a loaded skeleton draws from zero");
   }
 
   #[test]
@@ -4366,7 +4309,7 @@ mod tests {
     let c = Content::get();
     let hurt = |kind: MobKind, fall: f64| {
       let mut mob = sample(kind, 4);
-      mob.land(fall, None, c);
+      mob.land(fall, None, true, c);
       !mob.take_harm().is_empty()
     };
     let three = 3.000_000_000_000_001;
@@ -5184,6 +5127,41 @@ mod tests {
   }
 
   #[test]
+  fn r670_a_piece_with_the_curse_of_vanishing_never_drops() {
+    let content = Content::get();
+    let mut zombie = adult_zombie(4);
+    let iron = helmet_of(haiku_content::ArmorMaterial::Iron);
+    let cursed = piece(iron).with_vanishing(content);
+    let helmet = cursed.item;
+    zombie.equip(EquipmentSlot::Head, Some(cursed), content);
+    let mut rng = Rng::new(670);
+    for _ in 0..2_000 {
+      let drops = zombie.loot(kill(true, false), content, &mut rng);
+      assert!(drops.iter().all(|stack| stack.item != helmet));
+    }
+  }
+
+  #[test]
+  fn r670_protection_on_worn_armour_counts_for_a_creature() {
+    let content = Content::get();
+    let hit = DamageSource::new(DamageType::MobAttack);
+    let taken = |level: Option<u8>| {
+      let mut mob = adult_zombie(4);
+      let iron = helmet_of(haiku_content::ArmorMaterial::Iron);
+      let enchants = level
+        .map(|n| (haiku_content::Enchantment::Protection, n))
+        .into_iter()
+        .collect();
+      let helmet = piece(iron).with_enchants(enchants, content);
+      mob.equip(EquipmentSlot::Head, Some(helmet), content);
+      mob.hurt(&hit, 4.0, content).expect("a hit").dealt
+    };
+    // [L4682]: each point takes a twenty-fifth.
+    let (bare, guarded) = (taken(None), taken(Some(4)));
+    assert!((guarded - bare * 21.0 / 25.0).abs() < 1e-5, "{guarded}");
+  }
+
+  #[test]
   fn r527_a_skeleton_drops_its_bow_and_a_wither_its_sword() {
     let content = Content::get();
     let cases = [
@@ -5216,6 +5194,23 @@ mod tests {
       assert!((1_550..=1_850).contains(&player_kills), "{kind:?}");
       assert_eq!(other_kills, 0, "{kind:?}: not on another death");
     }
+  }
+
+  #[test]
+  fn r691_looting_raises_the_chance_of_the_bow_by_a_point_a_level() {
+    // Bow document, 10: 8.5 percent, and 11.5 with Looting III (L4848).
+    let content = Content::get();
+    let bow = content.items.id(ItemKind::Bow);
+    let mob = sample(MobKind::Skeleton, 9);
+    let mut rng = Rng::new(87);
+    let looter = kill(true, false).with_looting(3);
+    let mut found = 0_u32;
+    for _ in 0..20_000 {
+      let drops = mob.loot(looter, content, &mut rng);
+      found += drops.iter().filter(|s| s.item == bow).count() as u32;
+    }
+    // 11.5 percent of 20,000 is 2,300, with a deviation of 45.
+    assert!((2_120..=2_480).contains(&found), "{found} bows");
   }
 
   #[test]
@@ -5443,7 +5438,7 @@ mod tests {
   fn hisses_in(events: &[EntityEvent]) -> usize {
     events
       .iter()
-      .filter(|event| matches!(event, EntityEvent::Hissed(_)))
+      .filter(|event| matches!(event, EntityEvent::Hissed { .. }))
       .count()
   }
 
@@ -5474,7 +5469,7 @@ mod tests {
     let again = tick_events(&mut creeper, &mut world, near);
     assert_eq!(hisses_in(&again), 1, "a restarted fuse hisses again");
     let at = again.iter().find_map(|event| match event {
-      EntityEvent::Hissed(at) => Some(*at),
+      EntityEvent::Hissed { at, .. } => Some(*at),
       _ => None,
     });
     assert_eq!(at.map(|p| (p.x, p.z)), Some((0.5, 0.5)), "at the creeper");
@@ -5842,6 +5837,79 @@ mod tests {
     let mut walled = room(true);
     let hidden = brain_against_a_sneaker(&mut walled, 14.25, true);
     assert!(!matches!(hidden, MobBrain::Hunt { .. }), "{hidden:?}");
+  }
+
+  // ------------------------------------------------------------------
+  // R618: one who is on his way home from a dream, or still waking there.
+  // ------------------------------------------------------------------
+
+  #[test]
+  fn r618_no_creature_notices_one_who_is_sheltered() {
+    let content = Content::get();
+    let mut world = room(false);
+    let feet = Vec3::new(8.5, 63.0, 8.5);
+    let near = feet + Vec3::new(2.0, 0.0, 0.0);
+    let mut player = Player::new(near, GameMode::Survival, content);
+    let mut rng = Rng::new(618);
+    for kind in [
+      MobKind::Zombie,
+      MobKind::Skeleton,
+      MobKind::WitherSkeleton,
+      MobKind::Creeper,
+      MobKind::Vex,
+      MobKind::IronGolem,
+    ] {
+      let body = body_of(kind, feet, content);
+      let mut mob = sample(kind, 618);
+      // Not even one that he has just hit.
+      mob.last_player_hit = PLAYER_CREDIT_TICKS;
+      for sheltered in [true, false] {
+        player.sheltered = sheltered;
+        let ctx = MobTickContext {
+          world: &mut world,
+          player: &mut player,
+          ticking: &[],
+          live: &[],
+          rng: &mut rng,
+        };
+        let noticed = mob.notices_player(&body, &ctx);
+        assert_eq!(noticed, !sheltered, "{kind:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn r618_a_creeper_spares_the_bed_of_one_who_is_still_waking() {
+    // It stands 2 blocks from him, and its fuse runs already.
+    let content = Content::get();
+    let mut world = room(false);
+    let feet = Vec3::new(8.5, 63.0, 8.5);
+    let near = feet + Vec3::new(2.0, 0.0, 0.0);
+    let mut player = Player::new(near, GameMode::Survival, content);
+    let mut rng = Rng::new(618);
+    let mut creeper = sample(MobKind::Creeper, 618);
+    creeper.swell = 20;
+    creeper.lit = true;
+    let mut blasts_over = |sheltered: bool, ticks: u32| {
+      player.sheltered = sheltered;
+      let mut blasts = 0;
+      for _ in 0..ticks {
+        let mut body = body_of(MobKind::Creeper, feet, content);
+        let mut ctx = MobTickContext {
+          world: &mut world,
+          player: &mut player,
+          ticking: &[],
+          live: &[],
+          rng: &mut rng,
+        };
+        let events = creeper.tick(EntityId(1), &mut body, &mut ctx, None);
+        blasts += blasts_in(&events);
+      }
+      blasts
+    };
+    assert_eq!(blasts_over(true, 100), 0, "his eyes are not open yet");
+    assert_eq!(blasts_over(false, 29), 0, "a whole fuse from then on");
+    assert_eq!(blasts_over(false, 1), 1, "he sees, and it is a creeper");
   }
 
   #[test]

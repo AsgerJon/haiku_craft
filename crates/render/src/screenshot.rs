@@ -38,23 +38,33 @@ pub fn write_png(
   fb: &Framebuffer,
   path: &Path,
 ) -> Result<(), ScreenshotError> {
-  let mut bytes: Vec<u8> = Vec::new();
-  {
-    let mut encoder = Encoder::new(&mut bytes, fb.width, fb.height);
-    encoder.set_color(ColorType::Rgb);
-    encoder.set_depth(BitDepth::Eight);
-    let mut writer = encoder
-      .write_header()
-      .map_err(|err| encode_error(path, err))?;
-    writer
-      .write_image_data(&fb.rgb8())
-      .map_err(|err| encode_error(path, err))?;
-    writer.finish().map_err(|err| encode_error(path, err))?;
-  }
+  let bytes = encode_rgb(fb.width, fb.height, &fb.rgb8())
+    .map_err(|err| encode_error(path, err))?;
   fs::write(path, &bytes).map_err(|source| ScreenshotError::Io {
     path: path.to_path_buf(),
     source,
   })
+}
+
+/// The bytes of an RGB PNG of `width` by `height` pixels with the colours
+/// `rgb`, red, green and blue row by row from the top.
+///
+/// # Errors
+///
+/// The error of the encoder when it rejects the image.
+pub(crate) fn encode_rgb(
+  width: u32,
+  height: u32,
+  rgb: &[u8],
+) -> Result<Vec<u8>, EncodingError> {
+  let mut bytes: Vec<u8> = Vec::new();
+  let mut encoder = Encoder::new(&mut bytes, width, height);
+  encoder.set_color(ColorType::Rgb);
+  encoder.set_depth(BitDepth::Eight);
+  let mut writer = encoder.write_header()?;
+  writer.write_image_data(rgb)?;
+  writer.finish()?;
+  Ok(bytes)
 }
 
 /// Maps a PNG encoder error, keeping I/O failures as I/O errors.

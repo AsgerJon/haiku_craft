@@ -9,7 +9,7 @@
 use haiku_content::{ItemKind, ItemUse};
 use haiku_items::{Hand, ItemStack, PlayerInventory};
 
-use crate::player::{Player, PEARL_LAUNCH_SPEED};
+use crate::player::Player;
 use crate::player_event::PlayerEvent;
 
 // --------------------------------------------------------------------------
@@ -56,7 +56,7 @@ impl Player {
       kind,
       stack,
       pos: self.eye_pos(),
-      velocity: self.look() * PEARL_LAUNCH_SPEED,
+      velocity: self.throw_velocity(),
     });
     if !self.abilities.infinite_materials {
       take_one(self.inventory.hand_mut(Hand::Main));
@@ -134,7 +134,7 @@ mod tests {
 
   use super::*;
   use crate::game_mode::GameMode;
-  use crate::{PlayerInput, PlayerTickContext};
+  use crate::{PlayerInput, PlayerTickContext, PEARL_LAUNCH_SPEED};
 
   /// A potion type of the spec's table.
   fn potion(base: PotionBase, tier: PotionTier) -> PotionType {

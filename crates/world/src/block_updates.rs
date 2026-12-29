@@ -6,9 +6,10 @@
 // --------------------------------------------------------------------------
 
 use crate::{
-  consumers, coral, diode, fire_spread, fluid_flow, gravity_blocks,
-  nether_portal, piston, rail, random_ticks, redstone, redstone_torch, sign,
-  switch,
+  consumers, coral, diode, fence_gate, fire_spread, fluid_flow,
+  gravity_blocks,
+  nether_portal, piston, rail, random_ticks, redstone, redstone_torch,
+  sculk, sign, switch,
   triggered, tripwire, BreakContext, BrokenBlock, PlaceContext, PlaceError,
   World, WorldError,
 };
@@ -112,7 +113,7 @@ pub(crate) fn update(w: &mut World, pos: BlockPos) {
     piston::update_head(w, pos, s);
     return;
   }
-  if !support_ok(w, s, pos) {
+  if !support_ok(w, s, pos) && !is_snow_on_ice(w, kind, pos) {
     if kind == BlockKind::Fire {
       w.put(pos, BlockStateId::AIR);
     } else {
@@ -191,6 +192,8 @@ pub(crate) fn update(w: &mut World, pos: BlockPos) {
     BlockKind::FrostedIce => random_ticks::schedule_frosted_ice(w, pos, s),
     // R376: live coral without water beside it is due to die (L1753).
     _ if kind.is_live_coral() => coral::schedule(w, pos, s),
+    // R679: a catalyst that a piston moved in its bloom ends it here.
+    BlockKind::SculkCatalyst => sculk::schedule_end(w, pos, s),
     _ => {}
   }
 }
@@ -208,11 +211,18 @@ pub(crate) fn place(
   }
   if let Some((cell, merged)) = merge(w, ctx) {
     check_blockers(w, merged, cell, &ctx.blockers)?;
+    if w.is_warded(cell) {
+      return Err(PlaceError::Warded);
+    }
     w.put(cell, merged);
     return Ok(merged);
   }
   let current = w.block(ctx.pos).expect("loaded");
-  if !replaceable(w, current) {
+  // R680: a vein takes one face after the other (`merge`). One that has the
+  // face already stays as it is, and the item in the hand.
+  let same_vein = w.kind_of(current) == ctx.block
+    && model_of(w, current) == BlockModel::Multiface;
+  if same_vein || !replaceable(w, current) {
     return Err(PlaceError::NotReplaceable);
   }
   let parts = placement(w, ctx)?;
@@ -236,16 +246,23 @@ pub(crate) fn place(
       return Err(PlaceError::CannotSurvive);
     }
     check_blockers(w, st, p, &ctx.blockers)?;
+    // R602: no part of the block may come to lie in a ward.
+    if w.is_warded(p) {
+      return Err(PlaceError::Warded);
+    }
   }
   let cells: Vec<BlockPos> = parts.iter().map(|&(p, _)| p).collect();
   for (p, st) in parts {
     w.put_quiet(p, st);
   }
-  w.notify(&cells);
+  w.notify_placed(&cells);
   Ok(main)
 }
 
 /// Breaks the block at `pos` for a player (Spec 4.1.1, 4.1.3).
+///
+/// Ice leaves water, except where Silk Touch lifts it whole (L1612, L2316;
+/// R675).
 pub(crate) fn break_block(
   w: &mut World,
   pos: BlockPos,
@@ -259,7 +276,7 @@ pub(crate) fn break_block(
     .ok_or(WorldError::ChunkNotLoaded(pos.chunk()))?;
   let content = w.content();
   let def = content.blocks.def(content.blocks.block_of(s));
-  if def.hardness < 0.0 {
+  if def.hardness < 0.0 || w.is_warded(pos) {
     return Err(WorldError::Unbreakable(pos));
   }
   // R311: shears disarm an armed tripwire string and leave it in place, so
@@ -277,23 +294,28 @@ pub(crate) fn break_block(
   let loot = loot_state(w, s, pos);
   let earns = ctx.drop_items && w.rules.block_drops;
   let (drops, xp) = if earns {
-    let dc = DropContext::mined(ctx.tool_correct, ctx.shears);
-    let drops = content.block_drops(loot, dc, w.rng());
-    let xp = if ctx.tool_correct || !def.requires_tool {
-      content.block_xp(s, w.rng())
-    } else {
-      0
+    let how = DropContext {
+      tool_correct: ctx.tool_correct,
+      shears: ctx.shears,
+      tool: ctx.tool,
+      silk_touch: ctx.silk_touch,
+      fortune: ctx.fortune,
+      explosion_radius: None,
     };
+    let drops = content.block_drops(loot, how, w.rng());
+    let xp = content.block_xp(s, how, w.rng());
     (drops, xp)
   } else {
     (Vec::new(), 0)
   };
-  let rest =
-    if w.kind_of(s) == BlockKind::Ice && water_stays_under_ice(w, pos) {
-      w.state_of(BlockKind::Water)
-    } else {
-      w.remains_of(s)
-    };
+  let melts = w.kind_of(s) == BlockKind::Ice
+    && !ctx.silk_touch
+    && water_stays_under_ice(w, pos);
+  let rest = if melts {
+    w.state_of(BlockKind::Water)
+  } else {
+    w.remains_of(s)
+  };
   w.put_keeping_entity(pos, rest);
   Ok(BrokenBlock { old: s, drops, xp })
 }
@@ -464,10 +486,10 @@ fn support_ok(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
           | Some(BlockKind::Wood(WoodType::Jungle))
       )
     }
-    BlockKind::Vine
-    | BlockKind::GlowLichen
-    | BlockKind::ResinClump
-    | BlockKind::SculkVein => vine_attached(w, s, pos),
+    BlockKind::Vine | BlockKind::GlowLichen | BlockKind::ResinClump => {
+      vine_attached(w, s, pos)
+    }
+    BlockKind::SculkVein => faces_attached(w, s, pos, &VEIN_FACES),
     BlockKind::ShelfMushroom => shelf_mushroom_attached(w, s, pos),
     // Nether Wart stands on Soul Sand only (L1793), not farmland (R256).
     BlockKind::Crop(CropKind::NetherWart) => {
@@ -830,6 +852,18 @@ fn snow_can_survive(w: &World, pos: BlockPos) -> bool {
     || matches!(w.kind_of(s), BlockKind::SoulSand | BlockKind::Mud)
 }
 
+/// Whether a block of `kind` at `pos` is snow that lies on ice (R581).
+///
+/// The world lays snow on the water that it freezes (L614), while snow
+/// may not be put on ice (L1611). So nobody can place it there, and what
+/// the world has laid stays until the ice under it goes. Before, the first
+/// change beside such a layer popped it, that change popped the layers
+/// beside it, and a whole frozen sea dropped its snow at once.
+fn is_snow_on_ice(w: &World, kind: BlockKind, pos: BlockPos) -> bool {
+  let below = pos.offset(Direction::Down);
+  kind == BlockKind::SnowLayer && w.kind_at(below) == Some(BlockKind::Ice)
+}
+
 /// The covered faces of a vine, each with the direction of its face.
 const VINE_FACES: [(PropertyKey, Direction); 5] = [
   (PropertyKey::Up, Direction::Up),
@@ -839,6 +873,16 @@ const VINE_FACES: [(PropertyKey, Direction); 5] = [
   (PropertyKey::West, Direction::West),
 ];
 
+/// The faces of a sculk vein, each with its direction (R680).
+const VEIN_FACES: [(PropertyKey, Direction); 6] = [
+  (PropertyKey::Up, Direction::Up),
+  (PropertyKey::North, Direction::North),
+  (PropertyKey::East, Direction::East),
+  (PropertyKey::South, Direction::South),
+  (PropertyKey::West, Direction::West),
+  (PropertyKey::Down, Direction::Down),
+];
+
 /// The four side faces of a shelf mushroom, each with its direction (R226).
 const SHELF_SIDE_FACES: [(PropertyKey, Direction); 4] = [
   (PropertyKey::North, Direction::North),
@@ -846,6 +890,30 @@ const SHELF_SIDE_FACES: [(PropertyKey, Direction); 4] = [
   (PropertyKey::South, Direction::South),
   (PropertyKey::West, Direction::West),
 ];
+
+/// The key of the face of a sculk vein toward `side` (R680).
+pub(crate) fn vein_key(side: Direction) -> PropertyKey {
+  match side {
+    Direction::Up => PropertyKey::Up,
+    Direction::North => PropertyKey::North,
+    Direction::East => PropertyKey::East,
+    Direction::South => PropertyKey::South,
+    Direction::West => PropertyKey::West,
+    Direction::Down => PropertyKey::Down,
+  }
+}
+
+/// The sculk vein `s` without the faces that have nothing behind them
+/// (R680).
+fn vein_shape(w: &World, s: BlockStateId, pos: BlockPos) -> BlockStateId {
+  VEIN_FACES.iter().fold(s, |left, &(key, d)| {
+    if solid_face(w, pos.offset(d), d.opposite()) {
+      left
+    } else {
+      w.with(left, key, 0)
+    }
+  })
+}
 
 /// A vine needs a solid block behind one of its covered faces.
 fn vine_attached(w: &World, s: BlockStateId, pos: BlockPos) -> bool {
@@ -945,8 +1013,9 @@ fn cactus_ok(w: &World, pos: BlockPos) -> bool {
 }
 
 /// The shape a block takes from its neighbours: fence, pane, and wall
-/// connections, stairs corners, snowy grass, chest pairs, and farmland
-/// under a solid block (Spec 4.3, 4.4.3).
+/// connections, a gate lowered beside a wall, stairs corners, the faces of a
+/// sculk vein (R680), snowy grass, chest pairs, and farmland under a solid
+/// block (Spec 4.3, 4.4.3).
 fn shape(w: &World, s: BlockStateId, pos: BlockPos) -> BlockStateId {
   let kind = w.kind_of(s);
   match model_of(w, s) {
@@ -959,10 +1028,13 @@ fn shape(w: &World, s: BlockStateId, pos: BlockPos) -> BlockStateId {
       return out;
     }
     BlockModel::Wall => return wall_shape(w, s, pos),
+    // R625: a gate is lowered beside a wall (L1659).
+    BlockModel::FenceGate => return fence_gate::shape(w, s, pos),
     BlockModel::Stairs => {
       let shape = stairs_shape(w, s, pos);
       return w.with(s, PropertyKey::StairsShape, shape.index());
     }
+    BlockModel::Multiface => return vein_shape(w, s, pos),
     _ => {}
   }
   match kind {
@@ -1130,6 +1202,45 @@ fn facing_value(d: Direction) -> u8 {
     .unwrap_or_else(|| panic!("{d:?} is not horizontal")) as u8
 }
 
+/// The way a block with six facings looks when `ctx` places it.
+///
+/// Most look away from the face they are set against: a rod, a piston, and a
+/// shulker box, whose lid opens that way (the owner, R681). A container with
+/// a front turns it to the one who places it, up or down too when he looks
+/// more steeply than along the ground (R682): a barrel, a dispenser, a
+/// dropper and a crafter. APPROX: the documents say that they face six ways
+/// and not how. They do as a chest and a furnace do, whose front looks at
+/// him. Before, the front of one on the floor always looked up.
+fn way_of(kind: BlockKind, ctx: &PlaceContext) -> Direction {
+  if kind != BlockKind::Barrel && !kind.is_triggered_block() {
+    return ctx.face;
+  }
+  let look = Vec3::from_angles(ctx.yaw, ctx.pitch);
+  let level = look.x.abs().max(look.z.abs());
+  if look.y.abs() <= level {
+    Direction::from_yaw(ctx.yaw).opposite()
+  } else if look.y < 0.0 {
+    Direction::Up
+  } else {
+    Direction::Down
+  }
+}
+
+/// The `HopperFacing` value of a hopper that is set against the face `face`
+/// of a block: its spout leads into that block from the side, and else down
+/// (R682). APPROX: the spec gives the facings only (L2282). Before, every
+/// hopper that was placed led down.
+fn spout_of(face: Direction) -> u8 {
+  // The values are down, north, south, west and east (R246).
+  match face.opposite() {
+    Direction::Down | Direction::Up => 0,
+    Direction::North => 1,
+    Direction::South => 2,
+    Direction::West => 3,
+    Direction::East => 4,
+  }
+}
+
 /// Whether the block `ctx` places takes the top half of its cell: a
 /// Down face gives top, an Up face bottom, and a horizontal face top
 /// when the hit lies above the middle of the cell (Spec 4.4.2 (L1598)).
@@ -1143,7 +1254,8 @@ fn takes_top_half(ctx: &PlaceContext) -> bool {
 
 /// A slab merging into a single slab of its kind, a snow layer added to
 /// a stack (Spec 4.4.2 (L1598), 4.4.3 (L1611)), or a pottable plant put
-/// into an empty flower pot (L1754; R377) in either cell.
+/// into an empty flower pot (L1754; R377) in either cell. A sculk vein in
+/// the target cell gets one more face (R680).
 ///
 /// A slab merges only when its half equals the half of the slab it
 /// meets (Spec 4.4.2 (L1598)). A slab in the target cell merges on any
@@ -1192,6 +1304,13 @@ fn merge(w: &World, ctx: &PlaceContext) -> Option<(BlockPos, BlockStateId)> {
       let opens = clicked_into || ctx.face == Direction::Up;
       if opens && layers < MAX_SNOW_LAYERS {
         return Some((cell, w.with(s, PropertyKey::Layers, layers + 1)));
+      }
+    }
+    if clicked_into && model_of(w, s) == BlockModel::Multiface {
+      let side = ctx.face.opposite();
+      let key = vein_key(side);
+      if w.value(s, key) == 0 && solid_face(w, cell.offset(side), ctx.face) {
+        return Some((cell, w.with(s, key, 1)));
       }
     }
   }
@@ -1303,7 +1422,8 @@ fn placement(
         };
         facing_value(d)
       }
-      PropertyKey::Facing => ctx.face.index() as u8,
+      PropertyKey::Facing => way_of(kind, ctx).index() as u8,
+      PropertyKey::HopperFacing => spout_of(ctx.face),
       // R374: a standing sign takes its rotation from the placer's yaw, and
       // a ceiling hanging sign is attached when a side neighbour is solid.
       PropertyKey::Rotation => sign::rotation_for_yaw(ctx.yaw),
@@ -1337,6 +1457,16 @@ fn placement(
       }
       PropertyKey::Persistent => 1,
       PropertyKey::Hanging => u8::from(ctx.face == Direction::Down),
+      PropertyKey::Up
+      | PropertyKey::North
+      | PropertyKey::East
+      | PropertyKey::South
+      | PropertyKey::West
+      | PropertyKey::Down
+        if def.model == BlockModel::Multiface =>
+      {
+        u8::from(spec.key == vein_key(ctx.face.opposite()))
+      }
       PropertyKey::Up
       | PropertyKey::North
       | PropertyKey::East
@@ -1481,11 +1611,11 @@ fn water_stays_under_ice(w: &World, pos: BlockPos) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::world::tests::{flat_world, put_kind, SURFACE};
+  use crate::world::tests::{flat_world, moved, put_kind, SURFACE};
   use crate::{SetBlockFlags, WorldEvent};
   use haiku_content::{
-    CopperStage, CoralKind, CropKind, DyeColor, RockKind, SmallFlower,
-    TallFlower,
+    CopperStage, CoralKind, CropKind, DyeColor, ItemKind, MineralKind,
+    RockKind, SmallFlower, TallFlower,
   };
 
   fn ctx(
@@ -1984,6 +2114,71 @@ mod tests {
     );
   }
 
+  /// A flat world with a field of 7 by 7 cells of ice over the ground,
+  /// each with the layer of snow that the generator lays on it (L614).
+  /// Returns the cell of the ice in the middle.
+  fn frozen_field(w: &mut World) -> BlockPos {
+    let middle = ground().offset(Direction::Up);
+    let snow = w.state_of(BlockKind::SnowLayer);
+    for x in -3..=3 {
+      for z in -3..=3 {
+        let ice = middle.add(x, 0, z);
+        put_kind(w, ice, BlockKind::Ice);
+        w.set_block(ice.offset(Direction::Up), snow, SetBlockFlags::RAW)
+          .expect("loaded");
+      }
+    }
+    w.drain_events();
+    middle
+  }
+
+  /// The number of cells of the field round `middle` that keep their snow.
+  fn snow_left(w: &World, middle: BlockPos) -> usize {
+    let cells = (-3..=3).flat_map(|x| (-3..=3).map(move |z| (x, z)));
+    cells
+      .filter(|&(x, z)| {
+        w.kind_at(middle.add(x, 1, z)) == Some(BlockKind::SnowLayer)
+      })
+      .count()
+  }
+
+  /// How many times something was dropped since the last look.
+  fn drops(w: &mut World) -> usize {
+    let events = w.drain_events();
+    let dropped =
+      |e: &&WorldEvent| matches!(e, WorldEvent::DropItems { .. });
+    events.iter().filter(dropped).count()
+  }
+
+  #[test]
+  fn r581_the_snow_on_a_frozen_sea_does_not_fall_in_a_chain() {
+    let mut w = flat_world();
+    let middle = frozen_field(&mut w);
+    assert_eq!(snow_left(&w, middle), 49);
+    // One layer is taken away, which updates the four beside it.
+    w.put(middle.offset(Direction::Up), BlockStateId::AIR);
+    assert_eq!(snow_left(&w, middle), 48, "only the one that was taken");
+    assert_eq!(drops(&mut w), 0, "nothing falls");
+  }
+
+  #[test]
+  fn r581_snow_goes_with_the_ice_under_it_and_no_other_does() {
+    let mut w = flat_world();
+    let middle = frozen_field(&mut w);
+    w.put(middle, BlockStateId::AIR);
+    assert_eq!(snow_left(&w, middle), 48);
+    assert_eq!(drops(&mut w), 1, "the layer over the hole");
+  }
+
+  #[test]
+  fn r581_nobody_can_put_snow_on_ice() {
+    let mut w = flat_world();
+    let ice = ground().offset(Direction::Up);
+    put_kind(&mut w, ice, BlockKind::Ice);
+    let put = w.place_block(&ctx(BlockKind::SnowLayer, ice, Direction::Up));
+    assert!(put.is_err(), "L1611 forbids it");
+  }
+
   #[test]
   fn spec_4_1_9_placing_into_water_waterlogs() {
     let mut w = flat_world();
@@ -2008,14 +2203,7 @@ mod tests {
     assert_eq!(w.kind_at(low.offset(Direction::Up)), Some(k));
     w.drain_events();
     let b = w
-      .break_block(
-        low.offset(Direction::Up),
-        BreakContext {
-          tool_correct: true,
-          shears: false,
-          drop_items: true,
-        },
-      )
+      .break_block(low.offset(Direction::Up), BreakContext::BARE)
       .expect("broken");
     assert_eq!(b.drops.len(), 1);
     assert_eq!(w.kind_at(low), Some(BlockKind::Air));
@@ -2075,6 +2263,53 @@ mod tests {
     put_kind(&mut w, wall, BlockKind::Rock(RockKind::Stone));
     assert!(w.can_survive(grown, above), "a wall on the grown face");
     assert!(!w.can_survive(lichen, above), "nothing grown");
+  }
+
+  #[test]
+  fn r680_a_sculk_vein_lies_on_each_side_of_a_block() {
+    let mut w = flat_world();
+    let block = ground().add(0, 5, 0);
+    put_kind(&mut w, block, BlockKind::Rock(RockKind::Stone));
+    for face in Direction::ALL {
+      let placed = w
+        .place_block(&ctx(BlockKind::SculkVein, block, face))
+        .unwrap_or_else(|e| panic!("on the {face:?} side: {e}"));
+      for side in Direction::ALL {
+        let on = w.value(placed, vein_key(side)) == 1;
+        assert_eq!(on, side == face.opposite(), "{face:?}, {side:?}");
+      }
+      assert_eq!(w.block(block.offset(face)), Some(placed));
+    }
+    // Without the block all six of them fall off.
+    put_kind(&mut w, block, BlockKind::Air);
+    for face in Direction::ALL {
+      assert_eq!(w.kind_at(block.offset(face)), Some(BlockKind::Air));
+    }
+  }
+
+  #[test]
+  fn r680_a_vein_takes_face_after_face_and_lets_go_of_one_alone() {
+    let mut w = flat_world();
+    let vein = BlockKind::SculkVein;
+    let cell = ground().offset(Direction::Up);
+    let wall = cell.offset(Direction::North);
+    put_kind(&mut w, wall, BlockKind::Rock(RockKind::Stone));
+    let on_floor = ctx(vein, ground(), Direction::Up);
+    let on_wall = ctx(vein, wall, Direction::South);
+    assert_eq!(on_floor.pos, on_wall.pos, "both go into one cell");
+    assert!(w.place_block(&on_floor).is_ok());
+    let both = w.place_block(&on_wall).expect("one more face");
+    assert_eq!(w.value(both, PropertyKey::Down), 1);
+    assert_eq!(w.value(both, PropertyKey::North), 1);
+    let again = w.place_block(&on_wall);
+    assert_eq!(again, Err(PlaceError::NotReplaceable), "it is there");
+    put_kind(&mut w, wall, BlockKind::Air);
+    let left = w.with(both, PropertyKey::North, 0);
+    assert_eq!(w.block(cell), Some(left), "the floor holds the rest");
+    // It gives way to a block, as glow lichen does.
+    let dirt = ctx(BlockKind::Dirt, ground(), Direction::Up);
+    assert!(w.place_block(&dirt).is_ok());
+    assert_eq!(w.kind_at(cell), Some(BlockKind::Dirt));
   }
 
   #[test]
@@ -2282,6 +2517,88 @@ mod tests {
       let state = w.state_of(kind);
       assert_eq!(w.kind_of(state), kind);
       assert!(w.can_survive(state, high), "{kind:?}: no rule given");
+    }
+  }
+
+  #[test]
+  fn r681_a_lid_opens_away_from_what_the_box_was_set_against() {
+    let mut w = flat_world();
+    let held = BlockPos::new(3, SURFACE + 5, 3);
+    put_kind(&mut w, held, BlockKind::Rock(RockKind::Stone));
+    for kind in [
+      BlockKind::ShulkerBox,
+      BlockKind::DyedShulkerBox(DyeColor::Cyan),
+    ] {
+      for face in Direction::ALL {
+        let mut c = ctx(kind, held, face);
+        // Where the player looks has no part in it.
+        c.yaw = 45.0;
+        c.pitch = -80.0;
+        let s = w.place_block(&c).expect("the box stands in the air");
+        assert_eq!(w.block(held.offset(face)), Some(s));
+        let way = w.value(s, PropertyKey::Facing);
+        assert_eq!(way, face.index() as u8, "{kind:?} on {face:?}");
+        put_kind(&mut w, held.offset(face), BlockKind::Air);
+      }
+    }
+  }
+
+  #[test]
+  fn r682_a_container_with_a_front_turns_it_to_the_player() {
+    let looks = [
+      (180.0, 0.0, Direction::South),
+      (180.0, 40.0, Direction::South),
+      (90.0, -40.0, Direction::East),
+      (0.0, 80.0, Direction::Up),
+      (0.0, -80.0, Direction::Down),
+    ];
+    let mut w = flat_world();
+    let cell = ground().offset(Direction::Up);
+    for kind in [
+      BlockKind::Barrel,
+      BlockKind::Dispenser,
+      BlockKind::Dropper,
+      BlockKind::Crafter,
+    ] {
+      for (yaw, pitch, front) in looks {
+        let mut c = ctx(kind, ground(), Direction::Up);
+        c.yaw = yaw;
+        c.pitch = pitch;
+        let s = w.place_block(&c).expect("it stands on the ground");
+        let way = w.value(s, PropertyKey::Facing);
+        assert_eq!(way, front.index() as u8, "{kind:?} at {yaw}, {pitch}");
+        put_kind(&mut w, cell, BlockKind::Air);
+      }
+    }
+    // A piston and a rod still go by the face.
+    for kind in [BlockKind::Piston, BlockKind::EndRod] {
+      let mut c = ctx(kind, ground(), Direction::Up);
+      c.yaw = 180.0;
+      let s = w.place_block(&c).expect("it stands on the ground");
+      let way = w.value(s, PropertyKey::Facing);
+      assert_eq!(way, Direction::Up.index() as u8, "{kind:?}");
+      put_kind(&mut w, cell, BlockKind::Air);
+    }
+  }
+
+  #[test]
+  fn r682_a_hopper_leads_into_the_block_it_was_set_against() {
+    let names = [
+      (Direction::Up, "down"),
+      (Direction::Down, "down"),
+      (Direction::North, "south"),
+      (Direction::South, "north"),
+      (Direction::West, "east"),
+      (Direction::East, "west"),
+    ];
+    let mut w = flat_world();
+    let held = BlockPos::new(3, SURFACE + 5, 3);
+    put_kind(&mut w, held, BlockKind::Barrel);
+    for (face, name) in names {
+      let c = ctx(BlockKind::Hopper, held, face);
+      let s = w.place_block(&c).expect("a hopper stands anywhere");
+      let key = PropertyKey::HopperFacing;
+      assert_eq!(key.value_text(w.value(s, key)), name, "on {face:?}");
     }
   }
 
@@ -2627,27 +2944,13 @@ mod tests {
   fn break_block_drops_and_refuses_bedrock() {
     let mut w = flat_world();
     let b = w
-      .break_block(
-        ground(),
-        BreakContext {
-          tool_correct: true,
-          shears: false,
-          drop_items: true,
-        },
-      )
+      .break_block(ground(), BreakContext::BARE)
       .expect("broken");
     assert_eq!(b.old, w.state_of(BlockKind::GrassBlock));
     assert_eq!(b.drops.len(), 1);
     let bedrock = BlockPos::new(0, -64, 0);
     assert_eq!(
-      w.break_block(
-        bedrock,
-        BreakContext {
-          tool_correct: true,
-          shears: false,
-          drop_items: true,
-        }
-      ),
+      w.break_block(bedrock, BreakContext::BARE),
       Err(WorldError::Unbreakable(bedrock))
     );
   }
@@ -2661,12 +2964,75 @@ mod tests {
       at,
       BreakContext {
         tool_correct: false,
-        shears: false,
-        drop_items: true,
+        ..BreakContext::BARE
       },
     )
     .expect("broken");
     assert_eq!(w.kind_at(at), Some(BlockKind::Water));
+  }
+
+  #[test]
+  fn r675_silk_touch_lifts_ice_and_leaves_no_water() {
+    let mut w = flat_world();
+    let at = ground().offset(Direction::Up);
+    let silk = BreakContext {
+      silk_touch: true,
+      ..BreakContext::BARE
+    };
+    for kind in [BlockKind::Ice, BlockKind::PackedIce, BlockKind::BlueIce] {
+      put_kind(&mut w, at, kind);
+      let broken = w.break_block(at, silk).expect("broken");
+      let own = w.content().items.id(ItemKind::Block(kind));
+      let got: Vec<_> =
+        broken.drops.iter().map(|d| (d.item, d.count)).collect();
+      assert_eq!(got, [(own, 1)], "{kind:?} (L1612)");
+      assert_eq!(w.kind_at(at), Some(BlockKind::Air), "{kind:?} (L2316)");
+    }
+  }
+
+  #[test]
+  fn r675_sculk_gives_its_experience_and_silk_touch_the_block() {
+    let mut w = flat_world();
+    let at = ground().offset(Direction::Up);
+    let silk = BreakContext {
+      silk_touch: true,
+      ..BreakContext::BARE
+    };
+    let rich = BreakContext {
+      fortune: 3,
+      ..BreakContext::BARE
+    };
+    for (kind, xp) in [
+      (BlockKind::Sculk, 1),
+      (BlockKind::SculkCatalyst, 5),
+      (BlockKind::SculkShrieker, 5),
+      (BlockKind::SculkSensor, 5),
+      (BlockKind::CalibratedSculkSensor, 5),
+    ] {
+      for how in [BreakContext::BARE, rich] {
+        put_kind(&mut w, at, kind);
+        let broken = w.break_block(at, how).expect("broken");
+        assert!(broken.drops.is_empty(), "{kind:?} drops nothing");
+        assert_eq!(broken.xp, xp, "{kind:?}: the owner's figure");
+      }
+      put_kind(&mut w, at, kind);
+      let broken = w.break_block(at, silk).expect("broken");
+      assert_eq!(broken.drops.len(), 1, "{kind:?} itself");
+      assert_eq!(broken.xp, 0, "{kind:?}: no experience (L4852)");
+    }
+  }
+
+  #[test]
+  fn r675_no_drops_mean_no_experience_either() {
+    let mut w = flat_world();
+    let at = ground().offset(Direction::Up);
+    put_kind(&mut w, at, BlockKind::SculkCatalyst);
+    let creative = BreakContext {
+      drop_items: false,
+      ..BreakContext::BARE
+    };
+    let broken = w.break_block(at, creative).expect("broken");
+    assert_eq!((broken.drops.len(), broken.xp), (0, 0));
   }
 
   #[test]
@@ -2881,5 +3247,63 @@ mod tests {
       Err(PlaceError::NotReplaceable)
     );
     assert_eq!((w.block(foot), w.block(head)), before, "it is whole");
+  }
+
+  #[test]
+  fn r602_nothing_is_placed_in_a_ward_nor_broken_there() {
+    let mut w = flat_world();
+    let cell = ground().offset(Direction::Up);
+    let slab = BlockKind::RockSlab(RockKind::Stone);
+    w.set_wards(vec![(ground(), cell)]);
+    let warded = Err(PlaceError::Warded);
+    let dirt = ctx(BlockKind::Dirt, ground(), Direction::Up);
+    assert_eq!(w.place_block(&dirt), warded);
+    // A bed whose foot lies outside and whose head would lie in the ward:
+    // the yaw of 0 looks south.
+    let bed = BlockKind::Bed(DyeColor::Red);
+    let beside = ctx(bed, ground().add(0, 0, -1), Direction::Up);
+    assert_eq!(w.place_block(&beside), warded);
+    assert_eq!(w.block(cell), Some(BlockStateId::AIR));
+    assert_eq!(w.block(cell.add(0, 0, -1)), Some(BlockStateId::AIR));
+    // A second slab on one that stands in the ward.
+    put_kind(&mut w, cell, slab);
+    let half = w.block(cell);
+    let again = ctx(slab, cell, Direction::Up);
+    assert_eq!(w.place_block(&again), warded);
+    assert_eq!(w.block(cell), half);
+    let how = BreakContext::BARE;
+    let kept = Err(WorldError::Unbreakable(cell));
+    assert_eq!(w.break_block(cell, how), kept);
+    assert_eq!(w.block(cell), half);
+    // On free ground all of it goes.
+    w.set_wards(Vec::new());
+    assert!(w.place_block(&beside).is_err(), "the slab is in the way");
+    assert!(w.place_block(&again).is_ok());
+    assert!(w.break_block(cell, how).is_ok());
+    assert!(w.place_block(&beside).is_ok());
+  }
+
+  #[test]
+  fn r612_a_door_that_is_put_down_open_or_broken_is_silent() {
+    let mut w = flat_world();
+    let lower = ground().offset(Direction::Up);
+    let source = lower.offset(Direction::East);
+    let redstone = BlockKind::MineralBlock(MineralKind::Redstone);
+    put_kind(&mut w, source, redstone);
+    let door = BlockKind::IronDoor;
+    w.place_block(&ctx(door, ground(), Direction::Up)).expect("placed");
+    let s = w.block(lower).expect("loaded");
+    assert_eq!(w.value(s, PropertyKey::Open), 1, "the power opens it");
+    assert!(moved(&mut w).is_empty(), "it stood open from the start");
+    put_kind(&mut w, source, BlockKind::Air);
+    assert_eq!(moved(&mut w), [(door, false)], "now it moves");
+    let broken = BreakContext::BARE;
+    w.break_block(lower, broken).expect("broken");
+    assert!(moved(&mut w).is_empty());
+    // A source that is put down beside a door opens it, and is heard.
+    w.place_block(&ctx(door, ground(), Direction::Up)).expect("placed");
+    let under = source.offset(Direction::Down);
+    w.place_block(&ctx(redstone, under, Direction::Up)).expect("placed");
+    assert_eq!(moved(&mut w), [(door, true)]);
   }
 }

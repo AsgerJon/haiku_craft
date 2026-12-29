@@ -8,7 +8,7 @@ use crate::{
   ArmorMaterial, ArmorPiece, BlockKind, DyeColor, FoodKind, HeadKind,
   MobKind, SeedKind, ToolKind, ToolMaterial, WoodType,
 };
-use crate::TrimPattern;
+use crate::{PatternItem, TrimPattern};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -17,8 +17,8 @@ use crate::TrimPattern;
 /// The plain items, in catalog file order (89 with the Saddle of R433,
 /// the Netherite Upgrade Smithing Template of R401, the three potion items
 /// of R402, the Empty Map and Filled Map of R403, and the Ender Compass of
-/// R528, and the Tipped Arrow of R547).
-const PLAIN: [ItemKind; 90] = [
+/// R528, and the Tipped Arrow of R547; 91 with the Ship Book of R600).
+const PLAIN: [ItemKind; 91] = [
   ItemKind::Stick,
   ItemKind::Coal,
   ItemKind::Charcoal,
@@ -109,6 +109,7 @@ const PLAIN: [ItemKind; 90] = [
   ItemKind::LingeringPotion,
   ItemKind::EnderCompass,
   ItemKind::TippedArrow,
+  ItemKind::ShipBook,
 ];
 
 // --------------------------------------------------------------------------
@@ -355,6 +356,10 @@ pub enum ItemKind {
   /// carries on the stack (potion spec, Overview and Forms; R547). It
   /// stacks to 64, and a bow shoots it as it shoots an Arrow (R548).
   TippedArrow,
+  /// The Ship Book, "To Steer Her" (end ship design 7.1; R600, APPROX):
+  /// the book in the master's cabin of a great End ship, which belongs on
+  /// the bare stand of the house. Stack 1. Its text and its use are R601.
+  ShipBook,
   /// A spawn egg (Spec 8.2.10, R9).
   SpawnEgg(MobKind),
   /// The head of a hostile creature, worn in the head slot (four
@@ -382,6 +387,15 @@ pub enum ItemKind {
   /// (L2620), 7.4.3 (L2936); R566). Its smelting from a Resin Clump is a
   /// gap.
   ResinBrick,
+  // catalog/items/patterns.rs (6.10.1; R652)
+  /// The item that shows the Loom one of the ten patterns it does not know
+  /// by itself (Spec 6.10.1 (L2742); R652). Stack 1 (L2367).
+  BannerPattern(PatternItem),
+  // catalog/items/super_pearl.rs (R693)
+  /// The Super Ender Pearl (the owner, 28 December 2026; R693): a pearl
+  /// that is thrown and never used up. One who comes into the End is given
+  /// it, there is one for a player, and it cannot leave him. Stack 1.
+  SuperEnderPearl,
 }
 
 // --------------------------------------------------------------------------
@@ -417,6 +431,8 @@ impl ItemKind {
     out.extend(WoodType::WITH_BOAT.map(ItemKind::ChestBoat));
     out.extend(TrimPattern::ALL.map(ItemKind::TrimTemplate));
     out.push(ItemKind::ResinBrick);
+    out.extend(PatternItem::ALL.map(ItemKind::BannerPattern));
+    out.push(ItemKind::SuperEnderPearl);
     out
   }
 }
@@ -437,7 +453,7 @@ mod tests {
     assert_eq!(wart, 1, "one Nether Wart item (L1687)");
     assert_eq!(
       all.len(),
-      286,
+      299,
       "204 before R256, plus the Nether Wart and the six of R257, plus \
        the Enchanted Book of R331, plus the three throwables of R367, plus \
        the Netherite Upgrade Smithing Template of R401, plus the three \
@@ -454,7 +470,10 @@ mod tests {
        R554, plus the Elytra and the three rockets of R558 (253), plus \
        the eleven boats with chests of R568 (264), plus the eighteen \
        trim templates and the Resin Brick of R566 (283), plus the \
-       Iron Golem, Zombie Villager and Witch Spawn Eggs of R576"
+       Iron Golem, Zombie Villager and Witch Spawn Eggs of R576 (286), \
+       plus the Mooshroom Spawn Egg of R596 and the Ship Book of R600 \
+       (288), plus the ten banner patterns of R652 (298), plus the \
+       Super Ender Pearl of R693"
     );
   }
 
@@ -463,6 +482,13 @@ mod tests {
     let all = ItemKind::all_without_blocks();
     let count = all.iter().filter(|k| **k == ItemKind::EnderCompass).count();
     assert_eq!(count, 1, "one Ender Compass (stronghold spec 6.4)");
+  }
+
+  #[test]
+  fn r600_the_ship_book_is_listed_once_among_the_plain_items() {
+    let all = ItemKind::all_without_blocks();
+    let count = all.iter().filter(|k| **k == ItemKind::ShipBook).count();
+    assert_eq!(count, 1, "one Ship Book (end ship design 7.1)");
   }
 
   #[test]
@@ -587,6 +613,25 @@ mod tests {
     assert_eq!(armor, 29);
     let unique: HashSet<ItemKind> = all.iter().copied().collect();
     assert_eq!(unique.len(), all.len());
+  }
+
+  #[test]
+  fn r652_the_ten_banner_patterns_come_after_all_the_others() {
+    let all = ItemKind::all_without_blocks();
+    let patterns = PatternItem::ALL.map(ItemKind::BannerPattern);
+    assert_eq!(all[288..298], patterns, "the older items keep their places");
+    assert_eq!(all[287], ItemKind::ResinBrick);
+  }
+
+  #[test]
+  fn r693_the_super_ender_pearl_is_the_last_item_and_listed_once() {
+    let all = ItemKind::all_without_blocks();
+    assert_eq!(all.last(), Some(&ItemKind::SuperEnderPearl));
+    let count = all
+      .iter()
+      .filter(|k| **k == ItemKind::SuperEnderPearl)
+      .count();
+    assert_eq!(count, 1);
   }
 
   #[test]

@@ -12,7 +12,7 @@
 // Types
 // --------------------------------------------------------------------------
 
-/// One of the twenty-one creatures of the v1 scope (Spec 8.3). The first
+/// One of the twenty-two creatures of the v1 scope (Spec 8.3). The first
 /// seven are the MUST creatures. The Spider was removed at the owner's
 /// request (Cleanroom spec four hostile creatures, section 1), and its
 /// save slot is retired (see `SAVE_SLOTS`). Villager was added by R430
@@ -21,8 +21,8 @@
 /// 8.3.1), Llama by R444 (Spec 8.3.1), and Camel by R445 (Spec 8.3.1).
 /// The Wither Skeleton came from the four-creatures spec section 8, and
 /// the Vex from R540. The Iron Golem, the Zombie Villager and the Witch
-/// are the last kinds, with the last save slots (villager document,
-/// section 13; R576).
+/// came from the villager document, section 13 (R576). The Mooshroom is
+/// the last kind, with the last save slot (stew document, 6.2; R596).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MobKind {
   /// Pig, a passive animal (Spec 8.3.1).
@@ -78,6 +78,10 @@ pub enum MobKind {
   /// Witch, what lightning makes of a villager (Spec 8.3.3 (L3541);
   /// villager document, 13.6; R576). The potions it throws are a gap.
   Witch,
+  /// Mooshroom, the red or brown cow of the Mushroom Fields that fills a
+  /// bowl with stew (Spec 8.3.1 (L3478), 8.4 (L3603); stew document, 6.2;
+  /// R596).
+  Mooshroom,
 }
 
 // --------------------------------------------------------------------------
@@ -87,7 +91,7 @@ pub enum MobKind {
 impl MobKind {
   /// Every live member in declaration order. Saves do not index this
   /// table: they index `SAVE_SLOTS`, which keeps the old positions.
-  pub const ALL: [MobKind; 21] = [
+  pub const ALL: [MobKind; 22] = [
     MobKind::Pig,
     MobKind::Cow,
     MobKind::Sheep,
@@ -109,6 +113,7 @@ impl MobKind {
     MobKind::IronGolem,
     MobKind::ZombieVillager,
     MobKind::Witch,
+    MobKind::Mooshroom,
   ];
 
   /// The save slot of each kind: a chunk blob writes a mob as its index
@@ -118,7 +123,7 @@ impl MobKind {
   /// Slot 7 held the Spider until it was removed (Cleanroom spec four
   /// hostile creatures, section 1). A saved mob in that slot is dropped
   /// when its chunk loads (see `Mob::decode`).
-  pub const SAVE_SLOTS: [Option<MobKind>; 22] = [
+  pub const SAVE_SLOTS: [Option<MobKind>; 23] = [
     Some(MobKind::Pig),
     Some(MobKind::Cow),
     Some(MobKind::Sheep),
@@ -141,10 +146,12 @@ impl MobKind {
     Some(MobKind::WitherSkeleton),
     // Added by R540.
     Some(MobKind::Vex),
-    // Added by R576: the last three slots.
+    // Added by R576.
     Some(MobKind::IronGolem),
     Some(MobKind::ZombieVillager),
     Some(MobKind::Witch),
+    // Added by R596: the last slot.
+    Some(MobKind::Mooshroom),
   ];
 
   /// The snake_case name used in block and item names.
@@ -171,6 +178,7 @@ impl MobKind {
       MobKind::IronGolem => "iron_golem",
       MobKind::ZombieVillager => "zombie_villager",
       MobKind::Witch => "witch",
+      MobKind::Mooshroom => "mooshroom",
     }
   }
 
@@ -193,7 +201,8 @@ impl MobKind {
       // value for the land animals of a similar build (Fox, Camel).
       MobKind::Pig => 0.6,
       // APPROX: the spec gives no baby size for a cow, so as for the pig.
-      MobKind::Cow => 0.6,
+      // The mooshroom has the build of the cow (R596).
+      MobKind::Cow | MobKind::Mooshroom => 0.6,
       // APPROX: the spec gives no baby size for a sheep. 0.55 is the
       // spec's value for the Goat, a hoofed animal of a similar build.
       MobKind::Sheep => 0.55,
@@ -310,11 +319,9 @@ mod tests {
   }
 
   #[test]
-  fn r576_golem_zombie_villager_and_witch_take_the_last_three_slots() {
+  fn r576_golem_zombie_villager_and_witch_follow_the_vex() {
     // Saves index `SAVE_SLOTS`, so the new kinds go after the vex and no
-    // older slot moves.
-    assert_eq!(MobKind::SAVE_SLOTS.len(), 22, "the twenty-two slots");
-    assert_eq!(MobKind::ALL.len(), 21, "the twenty-one live kinds");
+    // older slot moves. R596 added the mooshroom after them.
     let new = [
       (MobKind::IronGolem, "iron_golem"),
       (MobKind::ZombieVillager, "zombie_villager"),
@@ -325,6 +332,19 @@ mod tests {
       assert_eq!(MobKind::ALL[18 + i], kind);
       assert_eq!(kind.name(), name);
     }
+  }
+
+  #[test]
+  fn r596_the_mooshroom_takes_the_last_slot_and_is_built_as_a_cow() {
+    // Saves index `SAVE_SLOTS`, so the mooshroom goes after the witch and
+    // no older slot moves.
+    assert_eq!(MobKind::SAVE_SLOTS.len(), 23, "the twenty-three slots");
+    assert_eq!(MobKind::ALL.len(), 22, "the twenty-two live kinds");
+    assert_eq!(MobKind::SAVE_SLOTS[22], Some(MobKind::Mooshroom));
+    assert_eq!(MobKind::ALL[21], MobKind::Mooshroom);
+    assert_eq!(MobKind::Mooshroom.name(), "mooshroom");
+    let calf = MobKind::Mooshroom.baby_scale();
+    assert_eq!(calf, MobKind::Cow.baby_scale());
   }
 
   #[test]

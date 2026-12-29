@@ -66,6 +66,7 @@ pub(crate) fn baby_sheet(kind: MobKind) -> Option<(u32, u32)> {
     | MobKind::Fox => Some((32, 32)),
     MobKind::Sheep => Some((64, 32)),
     MobKind::Cow
+    | MobKind::Mooshroom
     | MobKind::Villager
     | MobKind::Horse
     | MobKind::Armadillo
@@ -95,7 +96,8 @@ pub(crate) fn baby_boxes(kind: MobKind) -> Option<Vec<ModelBox>> {
       model.push(ModelBox::on((0, 15), [7, 6, 6], 0.0, 3.0, 6.5));
       model.push(ModelBox::on((6, 27), [3, 2, 1], 0.0, 4.0, 10.0));
     }
-    MobKind::Cow => {
+    // The baby sheets of a mooshroom are laid out as the calf's (R596).
+    MobKind::Cow | MobKind::Mooshroom => {
       let nets = [(22, 18), (34, 18), (22, 27), (34, 27)];
       model.extend(four_legs(nets, [3, 6, 3], 2.5, 4.5));
       model.push(ModelBox::on((0, 0), [8, 6, 12], 0.0, 6.0, 0.0));

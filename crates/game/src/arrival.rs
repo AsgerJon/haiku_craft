@@ -1,13 +1,17 @@
 //! Arrival: a portal trip waiting for its destination chunks (Spec 1.3.5,
-//! 1.3.6, R249, R392).
+//! 1.3.6, R249, R392), the way into the dream of the Aether and home from
+//! it (R616, R618), and the ways to the stage of the dragon and to the
+//! harbour under it (R640).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
 use haiku_core::{Axis, BlockPos};
+use haiku_gen::AetherPlan;
 
 use crate::portal_link::PortalLink;
+use crate::wake_at::WakeAt;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -35,6 +39,21 @@ pub(crate) enum Landing {
   /// the portal, whatever lies near; no portal is searched or built
   /// (stronghold design 13.3, R538).
   Paired(PortalLink),
+  /// The way into the dream: he wakes in the bed of its house
+  /// (docs/aether_design.md, 8.2; R616). A death and a change of dimension
+  /// drop it.
+  Dream,
+  /// The way home from the dream: he wakes at this place. The flag says
+  /// that the dream began aboard an End ship (docs/aether_design.md, 8.4;
+  /// R618). A death drops it. A change of dimension keeps it: only a
+  /// landing whose place is gone makes one with it, on the way to the next.
+  Wake(WakeAt, bool),
+  /// An End Portal into the End while the dragon lives: the arrival on the
+  /// stage, high over the harbour (docs/dragon_design.md, 4.4; R640).
+  Stage,
+  /// An End Portal into the End once she is gone, and the gate of the stage
+  /// that leads down: the harbour, before its gate (4.4; R640).
+  Quay,
 }
 
 /// A portal trip after the dimension changed and before the player stands
@@ -47,7 +66,8 @@ pub(crate) enum Landing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Arrival {
   /// The scaled position in the new dimension (Spec 1.3.5 (L156)), or the
-  /// fixed point or spawn point of an End trip.
+  /// fixed point or spawn point of an End trip, or the place beside the bed
+  /// in the house of the dream, or the one where he wakes at home (R618).
   pub(crate) target: BlockPos,
   /// The axis of the portal the player left, for a new portal.
   pub(crate) axis: Axis,
@@ -63,6 +83,37 @@ pub(crate) struct Arrival {
 // --------------------------------------------------------------------------
 
 impl Arrival {
+  /// The way into the dream, which ends beside the bed of its house
+  /// (docs/aether_design.md, 8.2 and 9.2; R618).
+  pub(crate) fn into_the_dream() -> Arrival {
+    Arrival {
+      target: AetherPlan.bedside(),
+      axis: Axis::X,
+      candidates: Vec::new(),
+      landing: Landing::Dream,
+    }
+  }
+
+  /// The way home from the dream to `at`, in a world whose spawn is
+  /// `spawn`. The dream began aboard an End ship when `by_ship` says so
+  /// (docs/aether_design.md, 8.4 and 8.5; R618).
+  pub(crate) fn home(
+    at: WakeAt,
+    spawn: BlockPos,
+    by_ship: bool,
+  ) -> Arrival {
+    let target = match at {
+      WakeAt::Home(_, pos) => pos,
+      WakeAt::WorldSpawn => spawn,
+    };
+    Arrival {
+      target,
+      axis: Axis::X,
+      candidates: Vec::new(),
+      landing: Landing::Wake(at, by_ship),
+    }
+  }
+
   /// Where the player waits and the chunks load around: the nearest
   /// known portal, or the target when none is left.
   pub(crate) fn focus(&self) -> BlockPos {
@@ -111,6 +162,19 @@ mod tests {
     };
     assert_eq!(a.focus(), BlockPos::new(40, 130, 90));
     assert_ne!(a.landing, Landing::NetherPortal, "no portal is searched");
+  }
+
+  #[test]
+  fn r618_the_way_home_waits_at_the_place_where_he_wakes() {
+    use haiku_core::DimensionId;
+    let (bed, spawn) = (BlockPos::new(40, 70, 9), BlockPos::new(0, 64, 0));
+    let at = WakeAt::Home(DimensionId::Overworld, bed);
+    let way = Arrival::home(at, spawn, true);
+    assert_eq!(way.focus(), bed);
+    assert_eq!(way.landing, Landing::Wake(at, true));
+    let way = Arrival::home(WakeAt::WorldSpawn, spawn, false);
+    assert_eq!(way.focus(), spawn);
+    assert_eq!(way.landing, Landing::Wake(WakeAt::WorldSpawn, false));
   }
 
   #[test]

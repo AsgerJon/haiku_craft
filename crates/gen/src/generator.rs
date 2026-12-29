@@ -10,13 +10,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use haiku_content::{
-  Biome, BlockKind, Content, FluidKind, RockKind, WoodType,
+  Biome, BlockKind, BlockStateId, Content, FluidKind, RockKind, WoodType,
 };
 use haiku_core::{
   BlockPos, ChunkPos, DimensionHeights, DimensionId, Rng, CHUNK_WIDTH,
+  DOCKS_FROM_CHUNK,
 };
-use haiku_world::{Chunk, ChunkRegion, ChunkStatus, World};
+use haiku_world::{
+  Chunk, ChunkRegion, ChunkStatus, World, WorldType,
+};
 
+use crate::aether_plan::AetherPlan;
 use crate::aquifer::Aquifer;
 use crate::biome_source::BiomeSource;
 use crate::cell_box::CellBox;
@@ -24,12 +28,24 @@ use crate::climate_sample::ClimateSample;
 use crate::end_ship::EndShip;
 use crate::end_terrain::EndTerrain;
 use crate::feature_step::FeatureStep;
+use crate::flat_land::FlatLand;
+use crate::great_ship::{GreatShip, HARBOUR_SHIP};
+use crate::harbour::Harbour;
+use crate::harbour_plan::HarbourPlan;
+use crate::harbour_town::HarbourTown;
+use crate::lake::lakes_near;
+use crate::monster_room::MonsterRoom;
 use crate::nether_features::decorate_nether;
 use crate::nether_terrain::NetherTerrain;
 use crate::noise_router::NoiseRouter;
+use crate::old_tower::OldTower;
 use crate::plant_patch::decorate_plants;
+use crate::ship_route::ShipRoute;
 use crate::site_book::SiteBook;
 use crate::site_fit::PLAZA_HALF;
+use crate::site_lookup::SiteLookup;
+use crate::stage_piece::{is_yard, StagePiece};
+use crate::stage_plan::StagePlan;
 use crate::stronghold_plan::StrongholdPlan;
 use crate::stronghold_site::StrongholdSite;
 use crate::stronghold_writer::StrongholdWriter;
@@ -61,6 +77,14 @@ const VEGETAL_SALT: u64 = 10_200;
 /// within 256 blocks, so the bound is 1,024. It stops a search in a world
 /// with no dry land from running forever.
 const SPAWN_SEARCH_RADIUS: i32 = 1024;
+
+/// The biome of all of the dream, for the green of its grass and its name
+/// on the debug screen (APPROX, R616). Its animals do not come there.
+const DREAM_BIOME: Biome = Biome::CherryGrove;
+
+/// Reason given to whoever asks a superflat world for its strongholds
+/// (R665).
+const NO_STRONGHOLDS: &str = "a superflat world has no stronghold (R665)";
 
 /// Reason given when no dry column lies within `SPAWN_SEARCH_RADIUS`
 /// (R117).
@@ -94,6 +118,9 @@ pub struct Generator {
   surface: SurfaceBuilder,
   /// The dimension this generator fills (R249).
   dimension: DimensionId,
+  /// The type of the world, which decides the land of its Overworld and
+  /// whether it has strongholds (R665).
+  world_type: WorldType,
   /// The Nether's caverns and biomes, used when `dimension` is the
   /// Nether (Spec 2.13, R249).
   nether: NetherTerrain,
@@ -106,6 +133,9 @@ pub struct Generator {
   /// The blocks that the stronghold and the sanctuary are written with
   /// (R531).
   writer: StrongholdWriter,
+  /// The harbour of the great End ships, found with the generator of the
+  /// End, whose ships need it; `None` in the other dimensions (R600).
+  harbour: Option<Harbour>,
 }
 
 // --------------------------------------------------------------------------
@@ -113,14 +143,29 @@ pub struct Generator {
 // --------------------------------------------------------------------------
 
 impl Generator {
-  /// The Overworld generator of the world with `seed`, reading blocks
-  /// from `content`.
+  /// The Overworld generator of the normal world with `seed`, reading
+  /// blocks from `content`.
   pub fn new(seed: i64, content: &'static Content) -> Generator {
     Generator::for_dimension(DimensionId::Overworld, seed, content)
   }
 
-  /// The generator of `dimension` in the world with `seed` (R249, R391).
+  /// The generator of `dimension` in the normal world with `seed` (R249,
+  /// R391).
   pub fn for_dimension(
+    dimension: DimensionId,
+    seed: i64,
+    content: &'static Content,
+  ) -> Generator {
+    Generator::for_world(WorldType::Normal, dimension, seed, content)
+  }
+
+  /// The generator of `dimension` in the world of `world_type` with `seed`
+  /// (R665).
+  ///
+  /// The type changes the Overworld, and in the Nether only that a
+  /// superflat world has no sanctuaries, as it has no strongholds.
+  pub fn for_world(
+    world_type: WorldType,
     dimension: DimensionId,
     seed: i64,
     content: &'static Content,
@@ -134,10 +179,12 @@ impl Generator {
       aquifer: Aquifer::new(seed),
       surface: SurfaceBuilder::new(seed),
       dimension,
+      world_type,
       nether: NetherTerrain::new(seed),
       end: EndTerrain::new(seed),
       sites: SiteBook::new(seed),
       writer: StrongholdWriter::new(content),
+      harbour: (dimension == DimensionId::End).then(|| Harbour::of(seed)),
     }
   }
 
@@ -146,43 +193,101 @@ impl Generator {
     self.dimension
   }
 
+  /// The flat land that this generator fills the Overworld with, or `None`
+  /// in a normal world and in every other dimension (R665).
+  fn flat_land(&self) -> Option<FlatLand> {
+    match self.dimension {
+      DimensionId::Overworld => self.world_type.flat().map(FlatLand::new),
+      DimensionId::Nether | DimensionId::End | DimensionId::Aether => None,
+    }
+  }
+
+  /// Whether the world has strongholds, with their sanctuaries in the
+  /// Nether. A superflat world has neither, since nothing is built on its
+  /// land or in it (R665).
+  ///
+  /// Where it is false, no chunk meets a site and none is within reach, and
+  /// nobody may ask for the nearest one.
+  pub fn has_strongholds(&self) -> bool {
+    self.world_type.flat().is_none()
+  }
+
+  /// The catalog the generated states resolve against, for the workers
+  /// that read saved chunks beside making new ones (R584).
+  pub fn content(&self) -> &'static Content {
+    self.content
+  }
+
   /// The world seed, for the queries that derive structures from it
   /// without a region (R526).
   pub(crate) fn seed(&self) -> i64 {
     self.seed
   }
 
-  /// Panics when this generator fills the End, for a read that the End
-  /// does not have yet (Spec 2.13, R391).
+  /// Panics when this generator fills the End or the dream, for a read that
+  /// the End does not have yet (Spec 2.13, R391) and the dream never will
+  /// (R616).
   ///
   /// # Panics
   ///
-  /// When `dimension` is the End.
+  /// When `dimension` is the End or the Aether.
   fn refuse_end(&self, what: &str) {
     assert!(
       self.dimension != DimensionId::End,
       "{what} is not built for the End (Spec 2.13, R391)"
     );
+    assert!(
+      self.dimension != DimensionId::Aether,
+      "{what} is not built for the Aether (R616)"
+    );
   }
 
   /// The terrain of chunk `pos`, with status `Terrain` (Spec 2.12).
-  ///
-  /// Density decides solid and empty blocks, the aquifers fill the empty
-  /// ones with water, lava, or air, and the surface rules then rewrite
-  /// the stone of each column. Biome cells are set first, since the
-  /// surface rules read them.
   ///
   /// # Panics
   ///
   /// When the catalog lacks a block state this stage writes, which
   /// `Content::build` rules out.
   pub fn generate_terrain(&self, pos: ChunkPos) -> Chunk {
-    if self.dimension == DimensionId::Nether {
-      return self.nether.generate(pos, self.content);
+    if let Some(land) = self.flat_land() {
+      return land.chunk(pos, self.content);
     }
-    if self.dimension == DimensionId::End {
-      return self.end.generate(pos, self.content);
+    match self.dimension {
+      DimensionId::Overworld => self.overworld_terrain(pos),
+      DimensionId::Nether => self.nether.generate(pos, self.content),
+      DimensionId::End => {
+        let mut chunk = self.end.generate(pos, self.content);
+        // The harbour of the great End ships and its house (R604).
+        self.harbour_plan().write(&mut chunk, self.content);
+        // The town round it (R642).
+        self.harbour_town().write(&mut chunk, self.content);
+        chunk
+      }
+      DimensionId::Aether => self.dream_terrain(pos),
     }
+  }
+
+  /// The terrain of a chunk of the dream: what the plan of its island has
+  /// there, and else nothing (R616).
+  fn dream_terrain(&self, pos: ChunkPos) -> Chunk {
+    let heights = self.dimension.dimension_type().heights;
+    let mut chunk = Chunk::new(pos, heights);
+    for cz in 0..CELLS_PER_SIDE {
+      for cx in 0..CELLS_PER_SIDE {
+        chunk.set_biome(cx, cz, DREAM_BIOME);
+      }
+    }
+    AetherPlan.write(&mut chunk, self.content);
+    chunk
+  }
+
+  /// The terrain of a chunk of the Overworld.
+  ///
+  /// Density decides solid and empty blocks, the aquifers fill the empty
+  /// ones with water, lava, or air, and the surface rules then rewrite
+  /// the stone of each column. Biome cells are set first, since the
+  /// surface rules read them.
+  fn overworld_terrain(&self, pos: ChunkPos) -> Chunk {
     let mut chunk = Chunk::new(pos, DimensionHeights::OVERWORLD);
     for cz in 0..CELLS_PER_SIDE {
       for cx in 0..CELLS_PER_SIDE {
@@ -203,56 +308,90 @@ impl Generator {
 
   /// Places the decoration steps of Spec 2.12 into the centre of `region`.
   ///
-  /// The steps run in spec order, and the centre chunk ends with status
-  /// `Decorated`. Writes stay inside the region.
+  /// The centre chunk ends with status `Decorated`. Writes stay inside the
+  /// region.
   ///
   /// # Panics
   ///
   /// When the region does not hold the centre chunk's columns, which a
   /// region taken from the world always does.
   pub fn decorate(&self, region: &mut ChunkRegion) {
+    match self.dimension {
+      // Nothing lies on flat land or in it (R665).
+      DimensionId::Overworld if self.flat_land().is_some() => {}
+      DimensionId::Overworld => self.decorate_overworld(region),
+      DimensionId::Nether => self.decorate_the_nether(region),
+      DimensionId::End => self.decorate_the_end(region),
+      // What the house of the dream holds (R616). No step of the land may
+      // run there, and nothing here may stop the game, whatever a player
+      // has done to the place.
+      // The ship that passes far out lies in its docks (R617).
+      DimensionId::Aether if region.center().x >= DOCKS_FROM_CHUNK => {
+        GreatShip::dreamt().write_awake(region);
+      }
+      DimensionId::Aether => AetherPlan.record_stocks(region),
+    }
+    region.center_chunk_mut().status = ChunkStatus::Decorated;
+  }
+
+  /// The decoration of a chunk of the Nether.
+  fn decorate_the_nether(&self, region: &mut ChunkRegion) {
+    let biome = |at: BlockPos| Some(self.biome_at(at.x, at.y, at.z));
+    // The Nether structures (R356) are placed from their own floors, so
+    // their starts never read the overworld ground: this closure panics
+    // if one does. The surface and the underground decoration steps write
+    // them before the Nether features, as the overworld order does.
+    let no_ground = |x: i32, z: i32| -> i32 {
+      panic!("the Nether has no raw ground at ({x}, {z}) (R356)")
+    };
+    let starts =
+      structure_starts::collect(region, self.seed, &no_ground, &biome);
+    structure_starts::write_step(
+      region,
+      &starts,
+      FeatureStep::SurfaceStructures,
+      &no_ground,
+    );
+    structure_starts::write_step(
+      region,
+      &starts,
+      FeatureStep::UndergroundDecoration,
+      &no_ground,
+    );
+    decorate_nether(region, self.seed);
+    // The sanctuary is built last, over whatever the Nether put there
+    // (R531, design 14.3).
+    self.build_sanctuaries(region);
+  }
+
+  /// The decoration of a chunk of the End.
+  ///
+  /// The End's features are not built (R391 gap: chorus, End City,
+  /// gateways). The overworld steps must not run on End Stone, so the
+  /// centre chunk is marked decorated with nothing placed. New land has
+  /// none of the small ships of R567: the great End ships have taken
+  /// their place, which lie in the docks, where no land is made (R600,
+  /// R605). East of all docks lies the yard with the pieces of the stage of
+  /// the dragon, so it is asked for first (R643).
+  fn decorate_the_end(&self, region: &mut ChunkRegion) {
+    if is_yard(region.center()) {
+      StagePiece::decorate(region);
+    } else if region.center().x >= DOCKS_FROM_CHUNK {
+      GreatShip::decorate(region, self.seed, &self.harbour());
+    } else {
+      // What the house at the harbour holds (R604), and the town (R642).
+      self.harbour_plan().record_stocks(region);
+      self.harbour_town().record_stocks(region);
+    }
+  }
+
+  /// The decoration of a chunk of the Overworld: the steps in the order of
+  /// the spec.
+  fn decorate_overworld(&self, region: &mut ChunkRegion) {
     // The biome of any column, for the candidates of the start stage. The
     // chunks hold the same biome, so a candidate beyond the region is read
     // as the world reads it (R357).
     let biome = |at: BlockPos| Some(self.biome_at(at.x, at.y, at.z));
-    if self.dimension == DimensionId::Nether {
-      // The Nether structures (R356) are placed from their own floors, so
-      // their starts never read the overworld ground: this closure panics
-      // if one does. The surface and the underground decoration steps write
-      // them before the Nether features, as the overworld order does.
-      let no_ground = |x: i32, z: i32| -> i32 {
-        panic!("the Nether has no raw ground at ({x}, {z}) (R356)")
-      };
-      let starts =
-        structure_starts::collect(region, self.seed, &no_ground, &biome);
-      structure_starts::write_step(
-        region,
-        &starts,
-        FeatureStep::SurfaceStructures,
-        &no_ground,
-      );
-      structure_starts::write_step(
-        region,
-        &starts,
-        FeatureStep::UndergroundDecoration,
-        &no_ground,
-      );
-      decorate_nether(region, self.seed);
-      // The sanctuary is built last, over whatever the Nether put there
-      // (R531, design 14.3).
-      self.build_sanctuaries(region);
-      region.center_chunk_mut().status = ChunkStatus::Decorated;
-      return;
-    }
-    if self.dimension == DimensionId::End {
-      // The End's features are not built (R391 gap: chorus, End City,
-      // gateways). The overworld steps must not run on End Stone, so the
-      // centre chunk is marked decorated with nothing placed but the End
-      // ships of the outer islands (R567).
-      EndShip::decorate(region, self.seed);
-      region.center_chunk_mut().status = ChunkStatus::Decorated;
-      return;
-    }
     let centre = region.center();
     let (x0, z0) = (centre.min_block_x(), centre.min_block_z());
     let mut biomes = Vec::new();
@@ -271,6 +410,13 @@ impl Generator {
       let frozen = self.router.frozen(at.x, at.z);
       f64::from(self.biomes.temperature(biome, at, frozen))
     };
+    let ground =
+      |x: i32, z: i32| self.shaper.preliminary_surface(&self.router, x, z);
+    // The lava lakes are drawn before any step writes too, from the land as
+    // the terrain makes it: the steps write them, and what grows here keeps
+    // out of what they change in the chunks beside this one (R657).
+    let land = |x: i32, z: i32| self.shaper.land_surface(&self.router, x, z);
+    let lakes = lakes_near(self.seed, centre, &ground, &land);
     let vegetal = |region: &mut ChunkRegion, seed: i64| {
       let centre = region.center();
       let mut rng = Rng::for_chunk(seed, VEGETAL_SALT, centre);
@@ -280,14 +426,15 @@ impl Generator {
       );
       // Nothing grows on a stronghold's plaza, and no canopy overhangs
       // it, whichever chunk the tree or plant comes from (R531).
-      let keep = self.plaza_columns_near(region.center());
+      let mut keep = self.plaza_columns_near(region.center());
+      for lake in &lakes {
+        keep.extend(lake.columns_beside(region.center()));
+      }
       decorate_trees(region, &mut rng, &keep);
       decorate_plants(region, grass, &mut rng, &keep);
     };
     // The starts are fixed from the raw ground before any step writes, so
     // every chunk a footprint reaches derives the same start (R351).
-    let ground =
-      |x: i32, z: i32| self.shaper.preliminary_surface(&self.router, x, z);
     let starts =
       structure_starts::collect(region, self.seed, &ground, &biome);
     // The carvers ask for the aquifer fluid of each centre block (Spec 2.4,
@@ -315,13 +462,13 @@ impl Generator {
         &vegetal,
         &starts,
         &ground,
+        &lakes,
         &fluid,
       );
     }
     // The stronghold is built last, over caves, lakes, ores and every
     // other structure (R531, design 14.3).
     self.build_strongholds(region);
-    region.center_chunk_mut().status = ChunkStatus::Decorated;
   }
 
   /// The biome at column (`x`, `z`), the same at every height (Spec 2.5).
@@ -337,7 +484,13 @@ impl Generator {
     if self.dimension == DimensionId::Nether {
       return self.nether.biome(x, z);
     }
+    if self.dimension == DimensionId::Aether {
+      return DREAM_BIOME;
+    }
     self.refuse_end("biome_at");
+    if let Some(preset) = self.world_type.flat() {
+      return preset.biome;
+    }
     self.biome_of_column(x, z)
   }
 
@@ -345,9 +498,14 @@ impl Generator {
   ///
   /// # Panics
   ///
-  /// When this generator fills the End, whose climate is not built (R391).
+  /// When this generator fills the End, whose climate is not built (R391),
+  /// or the dream (R616) or flat land (R665), which have none.
   pub fn climate_at(&self, x: i32, y: i32, z: i32) -> ClimateSample {
     self.refuse_end("climate_at");
+    assert!(
+      self.flat_land().is_none(),
+      "climate_at is not built for a superflat world (R665)"
+    );
     self.router.climate(BlockPos::new(x, y, z))
   }
 
@@ -355,14 +513,17 @@ impl Generator {
   ///
   /// The search walks outward in square rings and takes the first column
   /// whose surface lies above sea level. The result is the air block
-  /// over that surface.
+  /// over that surface. On flat land it is the one over the origin (R665).
   ///
   /// # Panics
   ///
   /// When no dry column lies within `SPAWN_SEARCH_RADIUS` of the origin,
-  /// or when this generator fills the End (R391).
+  /// or when this generator fills the End (R391) or the dream (R616).
   pub fn find_spawn(&self) -> BlockPos {
     self.refuse_end("find_spawn");
+    if let Some(land) = self.flat_land() {
+      return land.spawn();
+    }
     self
       .spawn_within(SPAWN_SEARCH_RADIUS)
       .expect(SPAWN_NOT_FOUND)
@@ -479,19 +640,24 @@ impl Generator {
   /// columns, and the aquifers left the positions between the two as a
   /// layer of air under the sea, dark enough for hostile mobs to appear
   /// in.
+  ///
+  /// What is the same at every height, the warped position and the terms of
+  /// the climate, is worked out once for the column and not for each block
+  /// (R657): the land is the same to the bit.
   fn shape_column(&self, chunk: &mut Chunk, lx: u8, lz: u8) {
     let heights = DimensionHeights::OVERWORLD;
     let x = chunk.pos.min_block_x() + i32::from(lx);
     let z = chunk.pos.min_block_z() + i32::from(lz);
     let column = self.router.column_climate(x, z);
     let jagged = self.router.jagged(x, z);
+    let terms = self.shaper.column_terms(&column, jagged);
+    let warped = self.router.warped(x, z);
     let surface = self.shaper.preliminary_surface(&self.router, x, z);
     let mut open_to_sky = true;
     for y in (heights.min_y..=heights.max_y()).rev() {
       let at = BlockPos::new(x, y, z);
-      let here = column.clone().with_height(y);
-      let base = self.router.base_noise(at);
-      let density = self.shaper.density(y, &here, jagged, base);
+      let base = self.router.base_noise_in(warped, y);
+      let density = self.shaper.density_in(y, terms, base);
       let kind = if self.bedrock_at(at) {
         Some(BlockKind::Bedrock)
       } else if density > 0.0 {
@@ -499,7 +665,7 @@ impl Generator {
       } else if open_to_sky {
         fluid_block(Aquifer::global_fluid(y))
       } else {
-        self.empty_kind(at, &here, surface)
+        self.empty_kind(at, &column.clone().with_height(y), surface)
       };
       if density > 0.0 || kind == Some(BlockKind::Bedrock) {
         open_to_sky = false;
@@ -568,10 +734,37 @@ impl Generator {
   /// One fit reads at most about 1,000 columns of the preliminary
   /// surface, each up to 360 density evaluations; measured on the build
   /// machine it takes about 4 ms.
+  ///
+  /// # Panics
+  ///
+  /// When the world has no strongholds (`has_strongholds`; R665).
   pub fn stronghold_site_nearest(&self, x: i32, z: i32) -> StrongholdSite {
+    assert!(self.has_strongholds(), "{NO_STRONGHOLDS}");
     self
       .sites
       .nearest((x, z), false, &|a, b| self.fit_surface(a, b))
+  }
+
+  /// The stronghold site nearest to the column `(x, z)` when its plan may
+  /// lie within `reach` cells of it, without a wait for a fit (R611). With
+  /// `nether` the column is one of the Nether and the plan is the
+  /// sanctuary.
+  ///
+  /// Whoever gets `Unfitted` calls `stronghold_site_nearest`, or
+  /// `sanctuary_site_nearest` in the Nether, on another thread and asks
+  /// again.
+  pub fn stronghold_site_within(
+    &self,
+    (x, z): (i32, i32),
+    nether: bool,
+    reach: i32,
+  ) -> SiteLookup {
+    if !self.has_strongholds() {
+      return SiteLookup::Nothing;
+    }
+    self
+      .sites
+      .within((x, z), nether, reach, &|a, b| self.fit_surface(a, b))
   }
 
   /// The stronghold sites whose plan boxes meet the columns of `chunk`.
@@ -579,9 +772,23 @@ impl Generator {
     &self,
     chunk: ChunkPos,
   ) -> Vec<StrongholdSite> {
+    if !self.has_strongholds() {
+      return Vec::new();
+    }
     self
       .sites
       .meeting(chunk, false, &|a, b| self.fit_surface(a, b))
+  }
+
+  /// The plan of the stronghold at `site`, or of its sanctuary with
+  /// `nether`, when it was built already. A plan takes some 90 ms, which no
+  /// tick has (R611).
+  pub fn kept_plan(
+    &self,
+    site: &StrongholdSite,
+    nether: bool,
+  ) -> Option<Arc<StrongholdPlan>> {
+    self.sites.kept_plan(site, nether)
   }
 
   /// The plan of the stronghold at `site`, built once and kept.
@@ -594,7 +801,12 @@ impl Generator {
 
   /// The site whose sanctuary lies nearest to the Nether column
   /// `(x, z)`.
+  ///
+  /// # Panics
+  ///
+  /// When the world has no strongholds (`has_strongholds`; R665).
   pub fn sanctuary_site_nearest(&self, x: i32, z: i32) -> StrongholdSite {
+    assert!(self.has_strongholds(), "{NO_STRONGHOLDS}");
     self
       .sites
       .nearest((x, z), true, &|a, b| self.fit_surface(a, b))
@@ -603,6 +815,9 @@ impl Generator {
   /// The sites whose sanctuary plan boxes meet the Nether columns of
   /// `chunk`.
   pub fn sanctuaries_meeting(&self, chunk: ChunkPos) -> Vec<StrongholdSite> {
+    if !self.has_strongholds() {
+      return Vec::new();
+    }
     self
       .sites
       .meeting(chunk, true, &|a, b| self.fit_surface(a, b))
@@ -626,6 +841,46 @@ impl Generator {
         .writer
         .write(region, &plan, DimensionHeights::OVERWORLD);
     }
+  }
+
+  /// Whether the tower of a stronghold stands in `chunk` as it was before
+  /// R627, so that it is to be raised: `old_tower.rs` says how the cells
+  /// tell. The chunk is one of the Overworld that was read from the save.
+  /// Bare terrain has no tower yet and gets the tall one.
+  pub fn has_old_tower(&self, chunk: &Chunk) -> bool {
+    chunk.status != ChunkStatus::Terrain
+      && self
+        .stronghold_sites_meeting(chunk.pos)
+        .iter()
+        .any(|site| {
+          let plan = self.stronghold_plan(site);
+          let old = self.old_tower(&plan);
+          old.stands_in(chunk)
+        })
+  }
+
+  /// The cells of `chunk`, or of the part of it in `within`, that change
+  /// when its part of an old tower is raised, each with its new block
+  /// (R627). To be asked for a chunk that `has_old_tower` names.
+  pub fn raised_tower(
+    &self,
+    chunk: &Chunk,
+    within: Option<&CellBox>,
+  ) -> Vec<(BlockPos, BlockStateId)> {
+    self
+      .stronghold_sites_meeting(chunk.pos)
+      .iter()
+      .flat_map(|site| {
+        let plan = self.stronghold_plan(site);
+        let old = self.old_tower(&plan);
+        old.raised(chunk, within)
+      })
+      .collect()
+  }
+
+  /// The tower that the stronghold of `plan` had before R627.
+  fn old_tower<'a>(&'a self, plan: &'a StrongholdPlan) -> OldTower<'a> {
+    OldTower::of(plan, self.writer.blocks(), self.content)
   }
 
   /// Writes the cells of every sanctuary that reaches the centre chunk
@@ -664,10 +919,10 @@ impl Generator {
 
 // End ships (R567).
 impl Generator {
-  /// The End ship whose mooring lies nearest to column (`x`, `z`), for
-  /// the locate command (R567). `None` when this generator does not
-  /// fill the End, which alone has ships, or when no ship lies within
-  /// the reach of the search (see `EndShip::nearest`).
+  /// The small End ship whose mooring lies nearest to column (`x`, `z`)
+  /// (R567). It stands only in land that was made before R605. `None` when
+  /// this generator does not fill the End, which alone has ships, or when
+  /// no ship lies within the reach of the search (see `EndShip::nearest`).
   pub fn end_ship_nearest(&self, x: i32, z: i32) -> Option<EndShip> {
     if self.dimension != DimensionId::End {
       return None;
@@ -675,13 +930,113 @@ impl Generator {
     EndShip::nearest(self.seed, x, z)
   }
 
-  /// The End ships whose boxes have a column in `chunk` (R567). Empty
-  /// when this generator does not fill the End, which alone has ships.
+  /// The small End ships whose boxes have a column in `chunk` (R567). They
+  /// stand only in land that was made before R605. Empty when this
+  /// generator does not fill the End, which alone has ships.
   pub fn end_ships_meeting(&self, chunk: ChunkPos) -> Vec<EndShip> {
     if self.dimension != DimensionId::End {
       return Vec::new();
     }
     EndShip::meeting(self.seed, chunk)
+  }
+}
+
+// The great End ships and their harbour (R600). All of these find nothing
+// when this generator does not fill the End, but for the harbour and the
+// stage over it, which are functions of the seed.
+impl Generator {
+  /// The site of the harbour to which every great End ship sails.
+  pub fn harbour(&self) -> Harbour {
+    self.harbour.unwrap_or_else(|| Harbour::of(self.seed))
+  }
+
+  /// The stage of the dragon, which hangs over the harbour (R643).
+  pub fn stage_plan(&self) -> StagePlan {
+    StagePlan::over(&self.harbour())
+  }
+
+  /// The great End ship of the group `id`, or `None` when that group holds
+  /// none. `HARBOUR_SHIP` is that of the harbour itself (R642).
+  pub fn great_ship(&self, id: ChunkPos) -> Option<GreatShip> {
+    if self.dimension != DimensionId::End {
+      return None;
+    }
+    if id == HARBOUR_SHIP {
+      return Some(GreatShip::of_harbour(&self.harbour()));
+    }
+    GreatShip::in_group(self.seed, &self.harbour(), id)
+  }
+
+  /// The great End ships whose hull or pier, as seen at the pier, lies
+  /// within `reach` chunks of the land chunk `land`, by id.
+  pub fn great_ships_near(
+    &self,
+    land: ChunkPos,
+    reach: i32,
+  ) -> Vec<GreatShip> {
+    if self.dimension != DimensionId::End {
+      return Vec::new();
+    }
+    GreatShip::near(self.seed, &self.harbour(), land, reach)
+  }
+
+  /// The great End ship whose mooring lies nearest to column (`x`, `z`)
+  /// and whose id `skip` does not name, among the groups within 6 of the
+  /// column's own.
+  pub fn great_ship_nearest(
+    &self,
+    x: i32,
+    z: i32,
+    skip: &[ChunkPos],
+  ) -> Option<GreatShip> {
+    if self.dimension != DimensionId::End {
+      return None;
+    }
+    GreatShip::nearest(self.seed, &self.harbour(), (x, z), skip)
+  }
+}
+
+// The harbour with its house, and the road to it (R604).
+impl Generator {
+  /// The harbour to which every great End ship sails, block by block: a
+  /// function of the seed, as its site is.
+  pub fn harbour_plan(&self) -> HarbourPlan {
+    HarbourPlan::of(self.harbour())
+  }
+
+  /// The town round the harbour, block by block (R642). What it draws is not
+  /// among the cells of `harbour_plan`.
+  pub fn harbour_town(&self) -> HarbourTown {
+    HarbourTown::of(self.harbour())
+  }
+
+  /// The way of `ship` from her pier to the harbour, and that of the ship of
+  /// the harbour out of it (R642). It takes some milliseconds to find, so
+  /// the caller asks once and keeps it.
+  pub fn ship_route(&self, ship: &GreatShip) -> ShipRoute {
+    if ship.is_of_harbour() {
+      ShipRoute::outward(self.seed, &self.harbour(), ship)
+    } else {
+      ShipRoute::of(self.seed, &self.harbour(), ship)
+    }
+  }
+}
+
+// Monster rooms (R578).
+impl Generator {
+  /// The attempts at monster rooms of `chunk` (Spec 2.11, L884; R578).
+  ///
+  /// These are places to look at, not rooms: a room stands only where the
+  /// cell of its spawner holds a Spawner block. Empty when this generator
+  /// does not fill the Overworld, which alone has such rooms, and on flat
+  /// land, which has none (R665). It reads no block and no noise, only
+  /// three random numbers for each attempt.
+  pub fn monster_rooms_tried(&self, chunk: ChunkPos) -> Vec<MonsterRoom> {
+    let rooms = self.dimension == DimensionId::Overworld;
+    if !rooms || self.flat_land().is_some() {
+      return Vec::new();
+    }
+    MonsterRoom::attempts(self.seed, chunk)
   }
 }
 
@@ -730,15 +1085,98 @@ fn ring(radius: i32) -> Vec<(i32, i32)> {
 #[cfg(test)]
 mod tests {
   use haiku_content::{BlockKind, BlockStateId, Content, RockKind};
-  use haiku_core::{ChunkPos, DimensionId, Rng};
-  use haiku_world::{ChunkStatus, World};
+  use haiku_core::{BlockPos, ChunkPos, DimensionId, Rng};
+  use haiku_world::{ChunkStatus, FlatPreset, World, WorldType};
 
   use super::{ring, Generator};
+  use crate::monster_room::MonsterRoom;
+  use crate::site_lookup::SiteLookup;
   use crate::terrain_shaper::SEA_LEVEL;
 
   /// A generator for `seed` over the shared catalog.
   fn generator(seed: i64) -> Generator {
     Generator::new(seed, Content::get())
+  }
+
+  /// The generator of `dimension` in the superflat world of `preset`.
+  fn flat(preset: FlatPreset, dimension: DimensionId) -> Generator {
+    let world_type = WorldType::Flat(preset);
+    Generator::for_world(world_type, dimension, 7, Content::get())
+  }
+
+  #[test]
+  fn r665_nothing_is_added_to_flat_land() {
+    for preset in FlatPreset::ALL {
+      let g = flat(preset, DimensionId::Overworld);
+      let mut world = World::new(7, Rng::new(7), Content::get());
+      for dx in -1..=1 {
+        for dz in -1..=1 {
+          world.insert_chunk(g.generate_terrain(ChunkPos::new(dx, dz)));
+        }
+      }
+      let centre = ChunkPos::new(0, 0);
+      let mut region = world.take_region(centre).expect("nine chunks");
+      let mut want = region.clone();
+      want.center_chunk_mut().status = ChunkStatus::Decorated;
+      g.decorate(&mut region);
+      assert!(region == want, "{} was decorated", preset.name);
+      assert_eq!(g.biome_at(900, 70, -4_000), preset.biome);
+      assert!(g.monster_rooms_tried(centre).is_empty());
+    }
+  }
+
+  #[test]
+  fn r665_a_new_player_stands_on_the_top_layer() {
+    for (preset, y) in
+      [(FlatPreset::CLASSIC, -60), (FlatPreset::REDSTONE_READY, 56)]
+    {
+      let spawn = flat(preset, DimensionId::Overworld).find_spawn();
+      assert_eq!(spawn, BlockPos::new(0, y, 0), "{}", preset.name);
+    }
+  }
+
+  #[test]
+  fn r665_a_flat_world_has_no_stronghold_and_no_sanctuary() {
+    // The places are those of the normal world with the same seed.
+    let normal = generator(7);
+    assert!(normal.has_strongholds());
+    let site = normal.stronghold_site_nearest(0, 0);
+    let door = site.door();
+    let (sx, sz) = site.sanctuary_axis();
+    let there = BlockPos::new(sx, 0, sz).chunk();
+    assert!(!normal.stronghold_sites_meeting(door.chunk()).is_empty());
+    let over = flat(FlatPreset::CLASSIC, DimensionId::Overworld);
+    assert!(!over.has_strongholds());
+    assert!(over.stronghold_sites_meeting(door.chunk()).is_empty());
+    let near = over.stronghold_site_within((door.x, door.z), false, 256);
+    assert_eq!(near, SiteLookup::Nothing);
+    let nether = flat(FlatPreset::CLASSIC, DimensionId::Nether);
+    assert!(nether.sanctuaries_meeting(there).is_empty());
+    let near = nether.stronghold_site_within((sx, sz), true, 256);
+    assert_eq!(near, SiteLookup::Nothing);
+  }
+
+  #[test]
+  #[should_panic(expected = "a superflat world has no stronghold")]
+  fn r665_nobody_may_ask_a_flat_world_for_its_nearest_stronghold() {
+    flat(FlatPreset::CLASSIC, DimensionId::Overworld)
+      .stronghold_site_nearest(0, 0);
+  }
+
+  #[test]
+  fn r665_the_other_dimensions_of_a_flat_world_have_their_own_land() {
+    let c = Content::get();
+    for dimension in
+      [DimensionId::Nether, DimensionId::End, DimensionId::Aether]
+    {
+      let normal = Generator::for_dimension(dimension, 7, c);
+      let flat = flat(FlatPreset::CLASSIC, dimension);
+      for pos in [ChunkPos::new(0, 0), ChunkPos::new(-5, 3)] {
+        let same =
+          flat.generate_terrain(pos) == normal.generate_terrain(pos);
+        assert!(same, "{dimension:?} at {pos:?}");
+      }
+    }
   }
 
   #[test]
@@ -748,6 +1186,22 @@ mod tests {
     let first = g.generate_terrain(pos);
     assert_eq!(first.status, ChunkStatus::Terrain);
     assert_eq!(first, g.generate_terrain(pos));
+  }
+
+  #[test]
+  fn r578_only_the_overworld_tries_monster_rooms() {
+    let c = Content::get();
+    let chunk = ChunkPos::new(4, -9);
+    let over = generator(7).monster_rooms_tried(chunk);
+    assert_eq!(over, MonsterRoom::attempts(7, chunk));
+    for dimension in [
+      DimensionId::Nether,
+      DimensionId::End,
+      DimensionId::Aether,
+    ] {
+      let g = Generator::for_dimension(dimension, 7, c);
+      assert!(g.monster_rooms_tried(chunk).is_empty(), "{dimension:?}");
+    }
   }
 
   #[test]
@@ -876,5 +1330,30 @@ mod tests {
     let cells = ring(2);
     assert_eq!(cells.len(), 16);
     assert!(cells.iter().all(|&(x, z)| x.abs().max(z.abs()) == 2));
+  }
+
+  /// The generator of the dream.
+  fn dream() -> Generator {
+    Generator::for_dimension(DimensionId::Aether, 7, Content::get())
+  }
+
+  #[test]
+  fn r616_the_dream_has_one_biome_and_the_lawn_in_its_middle() {
+    let g = dream();
+    assert_eq!(g.dimension(), DimensionId::Aether);
+    assert_eq!(g.biome_at(-900, 0, 77), g.biome_at(0, 212, 0));
+    let chunk = g.generate_terrain(ChunkPos::new(0, 1));
+    let kinds = &Content::get().blocks;
+    let path = kinds.kind_of(chunk.block(0, 212, 0));
+    assert_eq!(path, BlockKind::DirtPath, "before the stairs");
+    let feet = chunk.block(0, 213, 0);
+    assert_eq!(feet, BlockStateId::AIR);
+    assert_eq!(chunk.status, ChunkStatus::Terrain);
+  }
+
+  #[test]
+  #[should_panic(expected = "find_spawn is not built for the Aether")]
+  fn r616_nobody_looks_for_a_spawn_in_the_dream() {
+    dream().find_spawn();
   }
 }

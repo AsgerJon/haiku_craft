@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | `Air`, `Gate`, `EndOpening` | air (a gate is open at generation) |
 //! | `Warded { dark }` | a warded brick, see below |
-//! | `Brick` (the tower) | Stone Bricks 70, Mossy 15, Cracked 15 percent |
+//! | `Brick` (the tower) | Stone Bricks, Mossy or Cracked, see below |
 //! | `Bedrock` | Bedrock |
 //! | `Fill` | Bedrock (unbreakable, hidden behind the masonry) |
 //! | `Grate` | Warded Grate |
@@ -19,7 +19,7 @@
 //! | `BedHead`, `BedFoot` | a red Bed, head and foot, with facing |
 //! | `ProvisionChest` | Provision Chest |
 //! | `Vault` | Vault |
-//! | `Lore` | Chiseled Stone Bricks (a placeholder) |
+//! | `Lore` | a Dark Oak wall sign to the north, without text (R668) |
 //! | `PortalFrame` | Warded Obsidian |
 //! | `Portal { axis }` | Nether Portal, lit, with the axis |
 //! | `ShrineWall` | Warded Deepslate Bricks |
@@ -33,6 +33,8 @@
 //! | `Dress { theme, tone }` | the block of `ArenaTheme` (R541) |
 //! | `Water` | Water, a source (R541) |
 //! | `BrazierUnlit` | Brazier, not lit (R541) |
+//! | `Trim { facing, hanging }` | Stone Brick Stairs, or hanging (R627) |
+//! | `Ember` | Shroomlight, the glow of a lit Brazier (R627) |
 //!
 //! A warded brick is chosen for each cell by a hash of the cell and the
 //! seed: the cell is deepslate with the probability `dark` percent, else
@@ -41,13 +43,19 @@
 //! `dark` is 100. A stone brick that decays is mossy or cracked by one
 //! more draw; a deepslate brick that decays is cracked (there is no mossy
 //! deepslate).
+//!
+//! The bricks of the tower are ordinary stone bricks and breakable. The
+//! share of them that is worn, half mossy and half cracked, falls with the
+//! height over the plaza (`GatehouseTower::worn_at`, R627; it was 30 percent
+//! throughout while the tower was 24 high).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockKind, BlockStateId, Content, DyeColor, PropertyKey, RockKind,
+  BlockKind, BlockStateId, Content, DyeColor, Half, PropertyKey, RockKind,
+  WoodType,
 };
 use haiku_core::{hash_block, Axis, BlockPos, Direction};
 
@@ -74,12 +82,6 @@ const SALT_KIND: u64 = 0x5348_4441_524B_0003;
 
 /// Salt of the choice among the tower's bricks (R531).
 const SALT_TOWER: u64 = 0x5348_4441_524B_0004;
-
-/// The share of the tower's bricks that are mossy, in percent (APPROX).
-const TOWER_MOSSY: u64 = 15;
-
-/// The share of the tower's bricks that are cracked, in percent (APPROX).
-const TOWER_CRACKED: u64 = 15;
 
 /// The charges of a respawn anchor of the sanctuary: full (design 13.4).
 const ANCHOR_CHARGES: u8 = 4;
@@ -134,7 +136,7 @@ pub(crate) struct StrongholdBlocks {
   chest: BlockStateId,
   /// The Vault.
   vault: BlockStateId,
-  /// The lore placeholder.
+  /// The sign of the lore, whose text the session writes (R668).
   lore: BlockStateId,
   /// The Respawn Anchor, charged.
   anchor: BlockStateId,
@@ -150,6 +152,10 @@ pub(crate) struct StrongholdBlocks {
   brazier_out: BlockStateId,
   /// The blocks of the arena themes, by theme and tone (R541).
   dress: [[BlockStateId; TONES as usize]; THEMES as usize],
+  /// Stone brick stairs as trim, upright and upside down, by facing (R627).
+  trim: [[BlockStateId; 4]; 2],
+  /// The glow of the great fire (R627).
+  ember: BlockStateId,
 }
 
 // --------------------------------------------------------------------------
@@ -161,6 +167,15 @@ impl StrongholdBlocks {
   /// generation or in the recipes uses it (design 14.1; R531).
   pub(crate) const ACCENT: BlockKind =
     BlockKind::Rock(RockKind::ChiseledCinnabar);
+
+  /// The kind of the signs of the lore (APPROX: the design names no wood;
+  /// dark oak suits the dark masonry).
+  pub(crate) const LORE_SIGN: BlockKind =
+    BlockKind::WoodWallSign(WoodType::DarkOak);
+
+  /// The side that the signs of the lore face: they hang on the south wall
+  /// of their room, before him who comes in (R668).
+  pub(crate) const LORE_FACING: Direction = Direction::North;
 
   /// The states of `content` that the roles are written as.
   ///
@@ -198,6 +213,10 @@ impl StrongholdBlocks {
         PropertyKey::HorizontalAxis,
         axis,
       )
+    };
+    let trim = |half: Half| {
+      facings(BlockKind::RockStairs(RockKind::StoneBricks))
+        .map(|s| b.with_value(s, PropertyKey::Half, half.index()))
     };
     let lamp = plain(BlockKind::WardedLamp);
     let mut dress = [[BlockStateId::AIR; TONES as usize]; THEMES as usize];
@@ -239,7 +258,11 @@ impl StrongholdBlocks {
       lamps: [b.with_value(lamp, PropertyKey::Lit, 1), lamp],
       chest: plain(BlockKind::ProvisionChest),
       vault: plain(BlockKind::Vault),
-      lore: rock(RockKind::ChiseledStoneBricks),
+      lore: b.with_value(
+        plain(StrongholdBlocks::LORE_SIGN),
+        PropertyKey::HorizontalFacing,
+        facing_index(StrongholdBlocks::LORE_FACING),
+      ),
       anchor: b.with_value(
         plain(BlockKind::RespawnAnchor),
         PropertyKey::Charges,
@@ -251,26 +274,29 @@ impl StrongholdBlocks {
       water: plain(BlockKind::Water),
       brazier_out: plain(BlockKind::Brazier),
       dress,
+      trim: [trim(Half::Bottom), trim(Half::Top)],
+      ember: plain(BlockKind::Shroomlight),
     }
   }
 
   /// The state that the cell `p` is written as, for `role`.
   ///
   /// `seed` is the world seed, which with the cell fixes every choice
-  /// among bricks. `dark_at` is the share of dark brick at the height of
-  /// a stair, in percent, since a stair belongs to no masonry cell.
+  /// among bricks. `share` is what the height adds to a role that has no
+  /// share of its own, in percent: of dark brick for a stair, which belongs
+  /// to no masonry cell, and of worn brick for the tower (R627).
   pub(crate) fn state(
     &self,
     role: StrongholdRole,
     p: BlockPos,
     seed: i64,
-    dark_at: u8,
+    share: u8,
   ) -> BlockStateId {
     use StrongholdRole as R;
     match role {
       R::Air | R::Gate { .. } | R::EndOpening => self.air,
       R::Warded { dark } => self.warded(dark, p, seed),
-      R::Brick => self.tower[tower_pick(seed, p)],
+      R::Brick => self.tower[tower_pick(seed, p, share)],
       R::Bedrock | R::Fill => self.bedrock,
       R::Grate => self.grate,
       R::Ward { .. } => self.ward,
@@ -278,7 +304,7 @@ impl StrongholdBlocks {
         // A walker goes down toward `facing`, so the step rises on the
         // other side, and a stair block faces the side it rises on.
         let rising = facing_index(facing.opposite());
-        if dark_at >= DEEP_STAIRS_FROM {
+        if share >= DEEP_STAIRS_FROM {
           self.deep_stairs[usize::from(rising)]
         } else {
           self.stone_stairs[usize::from(rising)]
@@ -311,6 +337,10 @@ impl StrongholdBlocks {
       }
       R::Water => self.water,
       R::BrazierUnlit { .. } => self.brazier_out,
+      R::Trim { facing, hanging } => {
+        self.trim[usize::from(hanging)][head_slot(facing)]
+      }
+      R::Ember => self.ember,
     }
   }
 
@@ -364,15 +394,15 @@ fn portal_slot(axis: Axis) -> usize {
   }
 }
 
-/// The tower brick of the cell `p`: 0 plain, 1 mossy, 2 cracked.
-fn tower_pick(seed: i64, p: BlockPos) -> usize {
-  let roll = hash_block(seed, SALT_TOWER, p) % 100;
-  if roll < TOWER_MOSSY {
-    1
-  } else if roll < TOWER_MOSSY + TOWER_CRACKED {
-    2
-  } else {
+/// The tower brick of the cell `p`, of which `worn` percent are not whole: 0
+/// plain, 1 mossy, 2 cracked.
+fn tower_pick(seed: i64, p: BlockPos, worn: u8) -> usize {
+  if hash_block(seed, SALT_TOWER, p) % 100 >= u64::from(worn) {
     0
+  } else if hash_block(seed, SALT_KIND, p).is_multiple_of(2) {
+    1
+  } else {
+    2
   }
 }
 
@@ -384,7 +414,9 @@ fn tower_pick(seed: i64, p: BlockPos) -> usize {
 mod tests {
   use super::StrongholdBlocks;
   use crate::stronghold_role::StrongholdRole;
-  use haiku_content::{BlockKind, Content, PropertyKey};
+  use haiku_content::{
+    BlockKind, Content, PropertyKey, RockKind, WoodType,
+  };
   use haiku_core::{BlockPos, Direction};
 
   fn table() -> (StrongholdBlocks, &'static Content) {
@@ -465,6 +497,67 @@ mod tests {
         .map(|i| i as u8);
       assert_eq!(value, rises, "going down {d:?}");
     }
+  }
+
+  #[test]
+  fn r627_the_bricks_of_the_tower_wear_by_the_share_they_are_given() {
+    let (t, c) = table();
+    let count = |worn: u8, kind: RockKind| {
+      let mut n = 0;
+      for x in 0..40 {
+        for z in 0..40 {
+          let at = BlockPos::new(x, 5, z);
+          let s = t.state(StrongholdRole::Brick, at, 9, worn);
+          n += u32::from(c.blocks.kind_of(s) == BlockKind::Rock(kind));
+        }
+      }
+      n
+    };
+    assert_eq!(count(0, RockKind::StoneBricks), 1600, "whole higher up");
+    let whole = count(40, RockKind::StoneBricks);
+    assert!((880..=1040).contains(&whole), "{whole} whole of 1600");
+    let mossy = count(40, RockKind::MossyStoneBricks);
+    let cracked = count(40, RockKind::CrackedStoneBricks);
+    assert_eq!(whole + mossy + cracked, 1600);
+    assert!(mossy > 240 && cracked > 240, "{mossy} and {cracked}");
+  }
+
+  #[test]
+  fn r627_a_trim_is_a_stair_block_with_its_high_side_where_it_faces() {
+    let (t, c) = table();
+    let at = BlockPos::new(0, 0, 0);
+    for (i, facing) in Direction::HORIZONTAL.into_iter().enumerate() {
+      for hanging in [false, true] {
+        let role = StrongholdRole::Trim { facing, hanging };
+        let s = t.state(role, at, 1, 0);
+        let stairs = BlockKind::RockStairs(RockKind::StoneBricks);
+        assert_eq!(c.blocks.kind_of(s), stairs);
+        let side = c.blocks.value(s, PropertyKey::HorizontalFacing);
+        assert_eq!(side, Some(i as u8), "{facing:?}");
+        let half = c.blocks.value(s, PropertyKey::Half);
+        assert_eq!(half, Some(u8::from(hanging)), "{facing:?}");
+      }
+    }
+    let ember = t.state(StrongholdRole::Ember, at, 1, 0);
+    assert_eq!(c.blocks.info(ember).emission, 15);
+  }
+
+  #[test]
+  fn r668_the_lore_is_a_dark_oak_sign_that_faces_north() {
+    let (t, c) = table();
+    let role = StrongholdRole::Lore { level: 3 };
+    let s = t.state(role, BlockPos::new(1, 2, 3), 1, 0);
+    let kind = BlockKind::WoodWallSign(WoodType::DarkOak);
+    assert_eq!(c.blocks.kind_of(s), kind);
+    let side = c.blocks.value(s, PropertyKey::HorizontalFacing);
+    let north = Direction::HORIZONTAL
+      .iter()
+      .position(|&d| d == Direction::North);
+    assert_eq!(side.map(usize::from), north);
+    let info = c.blocks.info(s);
+    assert_eq!(info.opacity, 0, "the light passes it, as the plan has it");
+    let collision = c.blocks.shape(info.collision);
+    assert!(collision.is_empty(), "and so does a body");
   }
 
   #[test]

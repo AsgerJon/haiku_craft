@@ -19,6 +19,7 @@ use crate::catalog::blocks::corals::CORAL_ROWS;
 use crate::catalog::blocks::decorative_and_misc::DECORATIVE_AND_MISC;
 use crate::catalog::blocks::dyed_blocks::DYED_BLOCKS;
 use crate::catalog::blocks::glass::GLASS;
+use crate::catalog::blocks::great_ship::GREAT_SHIP;
 use crate::catalog::blocks::leaves_and_saplings::LEAVES_AND_SAPLINGS;
 use crate::catalog::blocks::lighting::LIGHTING;
 use crate::catalog::blocks::metal_and_copper::METAL_AND_COPPER;
@@ -30,6 +31,7 @@ use crate::catalog::blocks::soil_sand_snow_ice::SOIL_SAND_SNOW_ICE;
 use crate::catalog::blocks::stairs_slabs_walls::STAIRS_SLABS_WALLS;
 use crate::catalog::blocks::stone_and_rock::STONE_AND_ROCK;
 use crate::catalog::blocks::stronghold::STRONGHOLD;
+use crate::catalog::blocks::tally_gate::TALLY_GATES;
 use crate::catalog::blocks::technical_and_fluids::TECHNICAL_AND_FLUIDS;
 use crate::catalog::blocks::tool_conversions::TOOL_CONVERSIONS;
 use crate::catalog::blocks::wood_families::WOOD_FAMILIES;
@@ -46,6 +48,8 @@ use crate::catalog::items::shield_and_bow::SHIELD_AND_BOW;
 use crate::catalog::items::tool_materials::TOOL_MATERIALS;
 use crate::catalog::items::tools::TOOLS;
 use crate::catalog::items::utility::UTILITY;
+use crate::catalog::items::patterns::PATTERNS;
+use crate::catalog::items::super_pearl::SUPER_PEARL;
 use crate::catalog::items::trims::TRIMS;
 use crate::catalog::mobs::roster::ROSTER;
 use crate::catalog::recipes::blasting_and_smoking::BLASTING_AND_SMOKING;
@@ -58,6 +62,7 @@ use crate::catalog::recipes::fuels::FUELS;
 use crate::catalog::recipes::smelting::SMELTING;
 use crate::catalog::recipes::stonecutting_recipes::STONECUTTING_RECIPES;
 use crate::catalog::recipes::tool_and_armor_recipes::TOOL_AND_ARMOR_RECIPES;
+use crate::catalog::recipes::arms_recipes::ARMS_RECIPES;
 use crate::catalog::recipes::dye_recipes::DYE_RECIPES;
 use crate::catalog::tags::block_tags::BLOCK_TAGS;
 use crate::catalog::tags::item_tags::ITEM_TAGS;
@@ -68,8 +73,8 @@ use crate::{
   CookingKind,
   DamageType, DropContext, FoodKind, HarvestTier, ItemDrop, ItemId, ItemKind,
   ItemRegistry, MiningSpeed, MobDef, MobKind, PropertyKey, RecipeBook,
-  SlabType, StatusEffect, StonecuttingBook, StonecuttingRecipe, TagRegistry,
-  ToolKind, ToolMaterial,
+  SilkRule, SlabType, StatusEffect, StonecuttingBook, StonecuttingRecipe,
+  TagRegistry, ToolKind, ToolMaterial,
 };
 
 // --------------------------------------------------------------------------
@@ -131,6 +136,8 @@ const BLOCK_TABLES: &[&[BlockRow]] = &[
   CORAL_ROWS,
   POTTED_ROWS,
   STRONGHOLD,
+  GREAT_SHIP,
+  TALLY_GATES,
 ];
 
 /// The non-block item tables; block items come from the block rows.
@@ -139,6 +146,8 @@ const ITEM_TABLES: &[&[ItemRow]] =
     TOOLS, ARMOR, SHIELD_AND_BOW, FOOD, MATERIALS, UTILITY, BOATS, FLIGHT,
     CHEST_BOATS,
     TRIMS,
+    PATTERNS,
+    SUPER_PEARL,
   ];
 
 // --------------------------------------------------------------------------
@@ -217,6 +226,7 @@ impl Content {
         FLIGHT_RECIPES,
         CHEST_BOAT_RECIPES,
         DYE_RECIPES,
+        ARMS_RECIPES,
       ],
     );
     let cooking =
@@ -353,7 +363,8 @@ impl Content {
   /// The items breaking `state` drops (Spec 4.1.3).
   ///
   /// Never returns a zero count (R73). Under an explosion each drop is
-  /// lost with chance 1 / radius (L1465).
+  /// lost with chance 1 / radius (L1465). A block that needs a tool gives
+  /// nothing without it, with Silk Touch neither (L1444, R675).
   ///
   /// # Panics
   ///
@@ -370,7 +381,15 @@ impl Content {
     if def.requires_tool && !ctx.tool_correct {
       return Vec::new();
     }
-    let mut out = self.loot(id, def, state, ctx, rng);
+    let silk = if ctx.silk_touch {
+      self.silk_drop(id, def, state)
+    } else {
+      None
+    };
+    let mut out = match silk {
+      Some(whole) => vec![whole],
+      None => self.loot(id, def, state, ctx, rng),
+    };
     if let Some(radius) = ctx.explosion_radius {
       assert!(radius > 0.0, "explosion radius {radius} is not positive");
       let lose = 1.0 / f64::from(radius);
@@ -383,7 +402,58 @@ impl Content {
       .collect()
   }
 
-  /// The raw (item, count) rolls of a block's loot rule.
+  /// What Silk Touch takes in place of the loot: the block's own item, and
+  /// how many of it. `None` where Silk Touch makes no difference, so the
+  /// loot rule holds (`SilkRule`; L1466, R675).
+  ///
+  /// # Panics
+  ///
+  /// When `state` is not registered.
+  fn silk_drop(
+    &self,
+    id: BlockId,
+    def: &BlockDef,
+    state: BlockStateId,
+  ) -> Option<(ItemId, u8)> {
+    let own = self.items.block_item(id)?;
+    match def.silk {
+      SilkRule::NoDifference => return None,
+      SilkRule::Itself => return Some((own, 1)),
+      SilkRule::ByLoot => {}
+    }
+    match def.loot {
+      BlockLoot::Itself
+      | BlockLoot::Nothing
+      | BlockLoot::Item { .. }
+      | BlockLoot::ItemChance { .. }
+      | BlockLoot::Chance { .. }
+      | BlockLoot::ToolOr { .. }
+      | BlockLoot::Leaves { .. } => Some((own, 1)),
+      // The layer item, one for each layer (L1611; the count is APPROX,
+      // as the snowballs of the same line are one for each layer).
+      BlockLoot::SnowLayers { .. } => {
+        let layers = self
+          .blocks
+          .value(state, PropertyKey::Layers)
+          .expect("SnowLayers needs Layers (validated)");
+        Some((own, layers))
+      }
+      // These give the block itself already: as often as it is there, and
+      // a block of two halves from one of them only.
+      BlockLoot::Slab
+      | BlockLoot::LowerHalf
+      | BlockLoot::BedHead
+      | BlockLoot::Amount { .. } => None,
+      // Plants that shears take, and what grows from a seed (`SilkRule`).
+      BlockLoot::ShearsOr { .. }
+      | BlockLoot::Crop { .. }
+      | BlockLoot::Stem { .. }
+      | BlockLoot::Potted { .. } => None,
+    }
+  }
+
+  /// The raw (item, count) rolls of a block's loot rule, with what
+  /// Fortune changes about them (`FortuneRule`, R675).
   fn loot(
     &self,
     id: BlockId,
@@ -409,7 +479,8 @@ impl Content {
       BlockLoot::Itself => out.push((own(), 1)),
       BlockLoot::Nothing => {}
       BlockLoot::Item { item: k, min, max } => {
-        out.push((item(k), roll(rng, min, max)));
+        let n = roll(rng, min, max);
+        out.push((item(k), def.fortune.count(n, ctx.fortune, rng)));
       }
       BlockLoot::ItemChance {
         item: k,
@@ -417,8 +488,11 @@ impl Content {
         max,
         chance,
       } => {
+        let chance = def.fortune.chance(chance, ctx.fortune);
         if rng.chance(f64::from(chance)) {
           out.push((item(k), roll(rng, min, max)));
+        } else {
+          out.push((own(), 1));
         }
       }
       BlockLoot::Chance {
@@ -426,6 +500,7 @@ impl Content {
         chance,
         otherwise,
       } => {
+        let chance = def.fortune.chance(chance, ctx.fortune);
         let pick = if rng.chance(f64::from(chance)) {
           k
         } else {
@@ -444,7 +519,23 @@ impl Content {
         if ctx.shears {
           out.push((item(sheared), sheared_count));
         } else if rng.chance(f64::from(chance)) {
-          out.push((item(otherwise), roll(rng, min, max)));
+          let n = roll(rng, min, max);
+          let n = def.fortune.count(n, ctx.fortune, rng);
+          out.push((item(otherwise), n));
+        }
+      }
+      BlockLoot::ToolOr {
+        tools,
+        item: k,
+        count,
+        otherwise,
+        otherwise_count,
+      } => {
+        if ctx.tool.is_some_and(|t| tools.contains(&t)) {
+          let n = def.fortune.count(count, ctx.fortune, rng);
+          out.push((item(k), n));
+        } else {
+          out.push((item(otherwise), otherwise_count));
         }
       }
       BlockLoot::Leaves {
@@ -457,6 +548,11 @@ impl Content {
           out.push((own(), 1));
           return out;
         }
+        let [sapling_chance, stick_chance, apple_chance] =
+          def.fortune.leaf_chances(
+            [sapling_chance, stick_chance, apple_chance],
+            ctx.fortune,
+          );
         if let Some(s) = sapling {
           if rng.chance(f64::from(sapling_chance)) {
             out.push((item(s), 1));
@@ -506,9 +602,22 @@ impl Content {
           out.push((item(young), 1));
           return out;
         }
-        out.push((item(crop), roll(rng, ripe_min, ripe_max)));
-        if let Some(s) = seed {
-          out.push((item(s), roll(rng, seed_min, seed_max)));
+        // Fortune adds to the seeds of a crop that has seeds, and to the
+        // crop itself where the crop is its own seed (L1689, L1690).
+        // APPROX for the seeds: L1467 names crops and not which part.
+        // APPROX: none for a young crop, or planting one and breaking it
+        // at once would multiply it.
+        let grown = roll(rng, ripe_min, ripe_max);
+        match seed {
+          Some(s) => {
+            out.push((item(crop), grown));
+            let n = roll(rng, seed_min, seed_max);
+            out.push((item(s), def.fortune.count(n, ctx.fortune, rng)));
+          }
+          None => {
+            let n = def.fortune.count(grown, ctx.fortune, rng);
+            out.push((item(crop), n));
+          }
         }
         if let Some((k, chance)) = rare {
           if rng.chance(f64::from(chance)) {
@@ -534,14 +643,26 @@ impl Content {
 
   /// Experience from mining `state` (Spec 4.4.4).
   ///
+  /// None without the tool the block needs, and none with Silk Touch,
+  /// whatever the block gives (L1616, L4852; R675). Fortune changes
+  /// nothing about it.
+  ///
   /// # Panics
   ///
   /// When `state` is not registered.
-  pub fn block_xp(&self, state: BlockStateId, rng: &mut Rng) -> u32 {
+  pub fn block_xp(
+    &self,
+    state: BlockStateId,
+    ctx: DropContext,
+    rng: &mut Rng,
+  ) -> u32 {
     let def = self.blocks.def(self.blocks.block_of(state));
+    let harvested = ctx.tool_correct || !def.requires_tool;
     match def.xp {
-      Some((lo, hi)) => u32::from(roll(rng, lo, hi)),
-      None => 0,
+      Some((lo, hi)) if harvested && !ctx.silk_touch => {
+        u32::from(roll(rng, lo, hi))
+      }
+      _ => 0,
     }
   }
 
@@ -800,7 +921,10 @@ mod tests {
     // Waxed Copper Trapdoors (metal table, after them): 1173. R528 adds
     // the 14 stronghold blocks (stronghold table, after the potted table):
     // 1187. R531 adds the Warded Lamp to the stronghold table: 1188.
-    assert_eq!(rows.len(), 1188);
+    // R600 adds the four blocks of the great End ship (great ship table,
+    // after the stronghold table): 1192. R632 adds the Wing Gate to it:
+    // 1193. R695 adds the Tally Gate (tally gate table, the last one): 1194.
+    assert_eq!(rows.len(), 1194);
   }
 
   #[test]
@@ -835,8 +959,10 @@ mod tests {
     // rockets of R558: 253. The eleven rows of the boats with a chest of
     // R568: 264. The eighteen trim template rows and the Resin Brick row
     // of R566: 283. The Iron Golem, Zombie Villager and Witch Spawn Egg
-    // rows of R576: 286.
-    assert_eq!(rows.len(), 286);
+    // rows of R576: 286. The Mooshroom Spawn Egg row of R596 and the Ship
+    // Book row of R600 (stack 1): 288. The ten banner pattern rows of R652
+    // (stack 1): 298. The Super Ender Pearl row of R693 (stack 1): 299.
+    assert_eq!(rows.len(), 299);
   }
 
   #[test]
@@ -848,8 +974,9 @@ mod tests {
     // the Rabbit of R440, the Fox of R441, the Armadillo of R442, the
     // Llama of R444, the Camel of R445, and the Wither Skeleton of the
     // four-creatures spec (section 8): 17. The Vex of R540: 18. The Iron
-    // Golem, the Zombie Villager and the Witch of R576: 21.
-    assert_eq!(mobs.len(), 21);
+    // Golem, the Zombie Villager and the Witch of R576: 21. The Mooshroom
+    // of R596: 22.
+    assert_eq!(mobs.len(), 22);
     let biomes: Vec<Biome> = OVERWORLD_BIOMES
       .iter()
       .chain(NETHER_BIOMES)
@@ -941,6 +1068,7 @@ mod tests {
         RecipeRow::Shaped { result, .. } => result,
         RecipeRow::Shapeless { result, .. } => result,
         RecipeRow::Dye { target, .. } => target,
+        RecipeRow::Arms { target, .. } => target,
       })
       .collect();
     let mut want = Vec::new();
@@ -1216,6 +1344,22 @@ mod tests {
   }
 
   #[test]
+  fn r674_glowstone_gives_two_to_four_dust() {
+    let c = Content::get();
+    let mut rng = Rng::new(674);
+    let state = c.blocks.default_state(BlockKind::Glowstone);
+    let mut seen = [false; 5];
+    for _ in 0..200 {
+      let ctx = DropContext::mined(false, false);
+      let drops = c.block_drops(state, ctx, &mut rng);
+      assert_eq!(drops.len(), 1, "one stack of dust");
+      assert_eq!(drops[0].item, c.items.id(ItemKind::GlowstoneDust));
+      seen[usize::from(drops[0].count)] = true;
+    }
+    assert_eq!(seen, [false, false, true, true, true]);
+  }
+
+  #[test]
   fn spec_4_4_11_glowstone_sea_lantern_and_froglight_light() {
     // Glowstone, Sea Lantern, and the three Froglights emit 15 (L1725).
     let c = Content::get();
@@ -1298,8 +1442,9 @@ mod tests {
   }
 
   #[test]
-  fn item_chance_at_one_always_drops_and_at_zero_never() {
-    // The chance is rolled first, then the count, as ShearsOr does.
+  fn item_chance_at_one_always_drops_and_at_zero_gives_the_block() {
+    // The chance is rolled first, then the count, as ShearsOr does. The
+    // block is what is left "otherwise" (L1581, R675).
     let c = Content::get();
     let kind = BlockKind::Rock(RockKind::GildedBlackstone);
     let id = c.blocks.id(kind);
@@ -1326,8 +1471,9 @@ mod tests {
       max: 5,
       chance: 0.0,
     };
+    let own = c.items.id(ItemKind::Block(kind));
     for _ in 0..200 {
-      assert!(c.loot(id, &def, state, ctx, &mut rng).is_empty());
+      assert_eq!(c.loot(id, &def, state, ctx, &mut rng), [(own, 1)]);
     }
   }
 
@@ -1461,9 +1607,22 @@ mod tests {
     let c = Content::get();
     let info = c.blocks.info(c.blocks.default_state(BlockKind::Chest));
     let collision = c.blocks.shape(info.collision);
-    let outline = c.blocks.shape(info.outline);
+    let drawn = c.blocks.shape(info.drawn);
     assert!((collision[0].max.y - 14.0 / 16.0).abs() < 1e-6);
-    assert!((outline[0].max.y - 10.0 / 16.0).abs() < 1e-6);
+    assert!((drawn[0].max.y - 10.0 / 16.0).abs() < 1e-6);
+    assert_eq!(info.outline, info.collision, "the lid is met too (R682)");
+  }
+
+  #[test]
+  fn r681_only_what_has_a_lid_is_drawn_other_than_it_is_met() {
+    let c = Content::get();
+    for def in c.blocks.defs() {
+      let lid = def.kind.is_chest() || def.kind.is_shulker_box();
+      for n in 0..def.state_count {
+        let info = c.blocks.info(BlockStateId(def.first_state.0 + n));
+        assert_eq!(info.drawn != info.outline, lid, "{}", def.name);
+      }
+    }
   }
 
   #[test]
@@ -1571,12 +1730,44 @@ mod tests {
       assert_eq!(def.resistance, 3.0, "{kind:?} (L1752)");
       assert_eq!(def.mineable, Some(ToolKind::Hoe), "{kind:?} (L1780)");
       assert!(!def.requires_tool, "{kind:?}: the hoe is not a drop gate");
-      assert_eq!(def.loot, BlockLoot::Itself, "{kind:?} (APPROX)");
+      assert_eq!(def.loot, BlockLoot::Nothing, "{kind:?} (R675)");
     }
     let catalyst = c.blocks.default_state(BlockKind::SculkCatalyst);
     assert_eq!(c.blocks.info(catalyst).emission, 6, "light 6 (L1734)");
     let shrieker = c.blocks.default_state(BlockKind::SculkShrieker);
     assert_eq!(c.blocks.info(shrieker).emission, 0, "no light listed");
+  }
+
+  #[test]
+  fn r679_a_catalyst_is_saved_at_rest_and_gives_light_6_in_bloom_too() {
+    let blocks = &Content::get().blocks;
+    let bloom = crate::PropertyKey::Bloom;
+    let rest = blocks.default_state(BlockKind::SculkCatalyst);
+    assert_eq!(blocks.value(rest, bloom), Some(0));
+    // A world from before R679 has the bare name.
+    assert_eq!(blocks.parse_state("sculk_catalyst"), Ok(rest));
+    let open = blocks.with_value(rest, bloom, 1);
+    assert_eq!(blocks.describe(open), "sculk_catalyst[bloom=true]");
+    assert_eq!(blocks.info(open).emission, 6, "L1734 has one figure");
+  }
+
+  #[test]
+  fn r680_a_vein_of_an_older_world_keeps_its_faces_and_has_no_floor() {
+    let blocks = &Content::get().blocks;
+    let def = def_of(BlockKind::SculkVein);
+    assert_eq!(def.model, BlockModel::Multiface);
+    assert_eq!(def.state_count, 64, "six flags");
+    let old = "sculk_vein[up=true,north=false,east=true,south=false,\
+      west=false]";
+    let state = blocks.parse_state(old).expect("it is still known");
+    let on = |key| blocks.value(state, key);
+    assert_eq!(on(crate::PropertyKey::Up), Some(1));
+    assert_eq!(on(crate::PropertyKey::East), Some(1));
+    assert_eq!(on(crate::PropertyKey::North), Some(0));
+    assert_eq!(on(crate::PropertyKey::Down), Some(0));
+    let flags = blocks.info(state).flags;
+    assert!(flags.contains(StateFlags::REPLACEABLE), "APPROX, R680");
+    assert!(!flags.contains(StateFlags::MOTION_BLOCKING));
   }
 
   #[test]
@@ -1770,11 +1961,14 @@ mod tests {
     assert_eq!(light(BlockKind::SmallAmethystBud), 1);
     assert_eq!(
       def_of(BlockKind::AmethystCluster).loot,
-      BlockLoot::Item {
+      BlockLoot::ToolOr {
+        tools: &[ToolKind::Pickaxe],
         item: ItemKind::AmethystShard,
-        min: 2,
-        max: 2,
-      }
+        count: 4,
+        otherwise: ItemKind::AmethystShard,
+        otherwise_count: 2,
+      },
+      "(L1590; R675)"
     );
     assert_eq!(def_of(BlockKind::LargeAmethystBud).loot, BlockLoot::Nothing);
   }
@@ -1789,9 +1983,9 @@ mod tests {
   }
 
   #[test]
-  fn r222_sculk_drops_itself_and_pale_moss_carpet_is_a_carpet() {
+  fn r222_sculk_drops_nothing_and_pale_moss_carpet_is_a_carpet() {
     let sculk = def_of(BlockKind::Sculk);
-    assert_eq!(sculk.loot, BlockLoot::Itself);
+    assert_eq!(sculk.loot, BlockLoot::Nothing, "(R675)");
     let carpet = def_of(BlockKind::PaleMossCarpet);
     assert_eq!(carpet.model, BlockModel::Carpet);
     assert_eq!(carpet.loot, BlockLoot::Itself);
@@ -1828,15 +2022,19 @@ mod tests {
     assert_eq!(c.blocks.info(candle).emission, 0, "unlit gives no light");
     assert!(c.blocks.info(candle).flags.contains(StateFlags::WASHABLE));
     assert_eq!(c.blocks.value(candle, PropertyKey::Candles), Some(1));
+    // As many as stand there (R675).
+    let every = BlockLoot::Amount {
+      key: PropertyKey::Candles,
+    };
     for color in DyeColor::ALL {
       let state = c.blocks.default_state(BlockKind::DyedCandle(color));
       assert_eq!(c.blocks.value(state, PropertyKey::Lit), Some(0));
       assert_eq!(c.blocks.value(state, PropertyKey::Candles), Some(1));
       let def = c.blocks.def(c.blocks.id(BlockKind::DyedCandle(color)));
-      assert!(matches!(def.loot, BlockLoot::Itself), "{color:?} candle");
+      assert_eq!(def.loot, every, "{color:?} candle");
     }
     let def = c.blocks.def(c.blocks.id(BlockKind::Candle));
-    assert!(matches!(def.loot, BlockLoot::Itself));
+    assert_eq!(def.loot, every);
   }
 
   #[test]
@@ -2207,11 +2405,11 @@ mod tests {
   }
 
   #[test]
-  fn r252_a_chorus_flower_is_age_0_to_5_and_drops_nothing() {
+  fn r252_a_chorus_flower_is_age_0_to_5_and_drops_itself() {
     let c = Content::get();
     let def = def_of(BlockKind::ChorusFlower);
     assert_eq!(def.hardness, 0.4, "(L1687)");
-    assert_eq!(def.loot, BlockLoot::Nothing, "APPROX: no drop named");
+    assert_eq!(def.loot, BlockLoot::Itself, "no rule named (L1465; R675)");
     let dry = c.blocks.default_state(BlockKind::ChorusFlower);
     assert_eq!(c.blocks.value(dry, PropertyKey::Age), Some(0));
     let grown = c.blocks.with_value(dry, PropertyKey::Age, 5);

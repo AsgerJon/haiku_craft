@@ -272,6 +272,7 @@ impl ItemModel {
         sky_light: 0.0,
         shade,
         tint: UNIT_TINT,
+        shimmers: false,
       });
     }
   }
@@ -292,6 +293,7 @@ mod tests {
   use super::*;
   use crate::camera::Camera;
   use crate::framebuffer::Framebuffer;
+  use crate::glint_art::GlintArt;
   use crate::light_map::LightMap;
   use crate::renderer::CUTOUT_ALPHA;
   use crate::texture_atlas::TextureAtlas;
@@ -299,6 +301,7 @@ mod tests {
   use crate::texture_pack_image::encode_png;
   use crate::textured_batch::TexturedBatch;
   use crate::textured_draw::draw_textured;
+  use crate::world_glint::WorldGlint;
   use haiku_content::{Content, ItemKind};
   use haiku_core::Rgb;
 
@@ -616,7 +619,17 @@ mod tests {
     let light = LightMap::build(1.0, Rgb::from_hex(0xFF_FF_FF), 0.5);
     let mut frame = Framebuffer::new(FRAME_SIDE, FRAME_SIDE);
     let fog = Rgb::from_hex(0);
-    draw_textured(&mut frame, &camera(), atlas, &light, fog, &batch);
+    let art = GlintArt::default();
+    let glint = WorldGlint::at(&art, 0.0);
+    draw_textured(
+      &mut frame,
+      &camera(),
+      atlas,
+      &light,
+      fog,
+      &batch,
+      &glint,
+    );
     frame
   }
 

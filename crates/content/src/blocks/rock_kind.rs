@@ -108,7 +108,7 @@ pub enum RockKind {
   CrackedPolishedBlackstoneBricks,
   /// Chiseled Polished Blackstone (L1581).
   ChiseledPolishedBlackstone,
-  /// Gilded Blackstone (L1581); gold nugget drop, fortune not built.
+  /// Gilded Blackstone (L1581); a rare drop of gold nuggets, else itself.
   GildedBlackstone,
   /// Basalt (L1582).
   Basalt,

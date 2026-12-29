@@ -115,6 +115,55 @@ fn holds_eye(c: &Content, blocks: &BlockEntities, p: BlockPos) -> bool {
   )
 }
 
+/// The twelve cells around the keystone at `keystone` when a ritual could
+/// start there with an eye on each of them: the figure is valid, and the
+/// keystone is empty and idle (design 6.3). `None` when one of these fails,
+/// and out of the Overworld (see `start_ritual_after_set`).
+fn waiting_ring(
+  world: &World,
+  blocks: &BlockEntities,
+  keystone: BlockPos,
+) -> Option<[BlockPos; 12]> {
+  let kind_at = |p: BlockPos| pedestal_kind_at(world, p);
+  let idle_and_empty = match blocks.get(keystone) {
+    None => true,
+    Some(BlockEntity::Pedestal(e)) => {
+      e.item().is_none() && !e.is_running()
+    }
+    Some(_) => false,
+  };
+  if world.dimension != DimensionType::OVERWORLD
+    || kind_at(keystone) != Some(PedestalKind::Keystone)
+    || !idle_and_empty
+  {
+    return None;
+  }
+  check_figure(keystone, &kind_at).ok()
+}
+
+/// How many of the other pedestals hold an eye in the figure that the
+/// pedestal at `p` belongs to, 0 to 11 (R610). It is 0 where no ritual can
+/// start (`waiting_ring`), and on a keystone that holds an item. Between
+/// two figures the fuller one counts.
+pub(crate) fn eyes_beside(
+  world: &World,
+  blocks: &BlockEntities,
+  p: BlockPos,
+) -> usize {
+  let c = world.content();
+  keystones_around(world, p)
+    .into_iter()
+    .filter_map(|keystone| waiting_ring(world, blocks, keystone))
+    .map(|ring| {
+      ring
+        .iter()
+        .filter(|&&q| q != p && holds_eye(c, blocks, q))
+        .count()
+    })
+    .max()
+    .unwrap_or(0)
+}
+
 /// Starts the ritual when the figure around the pedestal at `set_at` is
 /// valid, an eye lies on each of the twelve, and the keystone is empty
 /// (design 6.3). Call it after an eye was set. Returns true when a ritual
@@ -128,26 +177,9 @@ pub fn start_ritual_after_set(
   blocks: &mut BlockEntities,
   set_at: BlockPos,
 ) -> bool {
-  if world.dimension != DimensionType::OVERWORLD {
-    return false;
-  }
   let c = world.content();
   for keystone in keystones_around(world, set_at) {
-    if pedestal_kind_at(world, keystone) != Some(PedestalKind::Keystone) {
-      continue;
-    }
-    let idle_and_empty = match blocks.get(keystone) {
-      None => true,
-      Some(BlockEntity::Pedestal(e)) => {
-        e.item().is_none() && !e.is_running()
-      }
-      Some(_) => false,
-    };
-    if !idle_and_empty {
-      continue;
-    }
-    let kind_at = |p: BlockPos| pedestal_kind_at(world, p);
-    let Ok(ring) = check_figure(keystone, &kind_at) else {
+    let Some(ring) = waiting_ring(world, blocks, keystone) else {
       continue;
     };
     if !ring.iter().all(|&p| holds_eye(c, blocks, p)) {
@@ -167,16 +199,9 @@ pub fn start_ritual_after_set(
 
 /// Every position whose block entity is a pedestal with a running ritual.
 pub fn running_keystones(blocks: &BlockEntities) -> Vec<BlockPos> {
-  blocks
-    .positions()
-    .into_iter()
-    .filter(|&p| {
-      matches!(
-        blocks.get(p),
-        Some(BlockEntity::Pedestal(e)) if e.is_running()
-      )
-    })
-    .collect()
+  blocks.positions_where(
+    |e| matches!(e, BlockEntity::Pedestal(p) if p.is_running()),
+  )
 }
 
 /// Counts the ritual of the keystone at `keystone` down one tick, after
@@ -267,7 +292,8 @@ mod tests {
   use super::*;
   use crate::body::Body;
   use crate::body_params::BodyParams;
-  use crate::interaction::use_on_block;
+  use crate::interaction::{use_on_block, Interaction};
+  use crate::player_event::PlayerEvent;
   use crate::player_tick_context::PlayerTickContext;
   use haiku_content::{BlockKind, BlockStateId};
   use haiku_core::{
@@ -280,6 +306,12 @@ mod tests {
 
   /// The keystone of the test figure, inside chunk (0, 0).
   const KEY: BlockPos = BlockPos::new(8, 11, 8);
+
+  /// The block of the twelve.
+  const PEDESTAL: BlockKind = BlockKind::Pedestal;
+
+  /// A change to the test figure that keeps a ritual from starting.
+  type Spoil = fn(&mut World, &mut BlockEntities);
 
   fn c() -> &'static Content {
     Content::get()
@@ -319,7 +351,20 @@ mod tests {
     p: BlockPos,
     sneaking: bool,
   ) -> bool {
-    *inv.hand_mut(Hand::Main) = held;
+    use_hand(w, blocks, inv, (Hand::Main, held), p, sneaking).applied
+  }
+
+  /// A player's use of `hand`, which holds `held`, on the pedestal at `p`,
+  /// with all that came of it.
+  fn use_hand(
+    w: &mut World,
+    blocks: &mut BlockEntities,
+    inv: &mut PlayerInventory,
+    (hand, held): (Hand, Option<ItemStack>),
+    p: BlockPos,
+    sneaking: bool,
+  ) -> Interaction {
+    *inv.hand_mut(hand) = held;
     let feet = Vec3::new(2.5, 11.0, 2.5);
     let mut body = Body::new(feet, BodyParams::player());
     body.set_movement(false, sneaking);
@@ -337,7 +382,24 @@ mod tests {
       rng: &mut rng,
       enchant_seed: 0,
     };
-    use_on_block(hit, Hand::Main, inv, &mut ctx, &body, false, true).applied
+    use_on_block(hit, hand, inv, &mut ctx, &body, false, true)
+  }
+
+  /// The events of a use of the main hand on the pedestal at `p` without
+  /// sneaking.
+  fn told(
+    w: &mut World,
+    b: &mut BlockEntities,
+    inv: &mut PlayerInventory,
+    held: Option<ItemStack>,
+    p: BlockPos,
+  ) -> Vec<PlayerEvent> {
+    use_hand(w, b, inv, (Hand::Main, held), p, false).events
+  }
+
+  /// The event of an item set on the pedestal at `pos`.
+  fn set_event(pos: BlockPos, eyes: Option<usize>) -> Vec<PlayerEvent> {
+    vec![PlayerEvent::PedestalSet { pos, eyes }]
   }
 
   fn eye() -> ItemStack {
@@ -656,6 +718,108 @@ mod tests {
     let plain = use_with(&mut w, &mut b, &mut inv, Some(ped), cell, false);
     assert!(plain, "an item is set on it without sneaking");
     assert!(item_at(&b, cell).is_some());
+  }
+
+  #[test]
+  fn r610_each_eye_on_the_ring_tells_how_many_lay_there_before() {
+    let mut w = figure_world();
+    let mut b = BlockEntities::new();
+    let mut inv = PlayerInventory::new();
+    let cells = figure_cells(KEY);
+    for (n, cell) in cells.into_iter().enumerate() {
+      let events = told(&mut w, &mut b, &mut inv, Some(eye()), cell);
+      assert_eq!(events, set_event(cell, Some(n)), "{cell:?}");
+      // Taken back and set again it is the same eye, not one more.
+      if n < 11 {
+        let events = told(&mut w, &mut b, &mut inv, None, cell);
+        assert_eq!(events, [PlayerEvent::PedestalTaken { pos: cell }]);
+        inv.take_all();
+        let events = told(&mut w, &mut b, &mut inv, Some(eye()), cell);
+        assert_eq!(events, set_event(cell, Some(n)), "{cell:?} again");
+      }
+    }
+    assert!(running(&b), "the twelfth has started the ritual");
+  }
+
+  #[test]
+  fn r610_where_no_ritual_can_start_every_eye_counts_as_the_first() {
+    const CORNER: BlockPos = BlockPos::new(KEY.x + 2, KEY.y, KEY.z + 2);
+    let spoil: [(&str, Spoil); 3] = [
+      ("no keystone", |w, _| clear(w, KEY)),
+      ("a pedestal in a corner", |w, _| put(w, CORNER, PEDESTAL)),
+      ("an item on the keystone", |_, b| {
+        let mut full = haiku_items::Pedestal::new();
+        full.set(ItemStack::of(ItemKind::Stick, 1, c()));
+        b.insert(KEY, BlockEntity::Pedestal(Box::new(full)));
+      }),
+    ];
+    for (why, change) in spoil {
+      let mut w = figure_world();
+      let mut b = BlockEntities::new();
+      let mut inv = PlayerInventory::new();
+      change(&mut w, &mut b);
+      for cell in figure_cells(KEY) {
+        let events = told(&mut w, &mut b, &mut inv, Some(eye()), cell);
+        assert_eq!(events, set_event(cell, Some(0)), "{why}: {cell:?}");
+      }
+    }
+    // An eye in the corner belongs to no figure, and one on the keystone
+    // itself stands in the way of the eleven around it.
+    let mut w = figure_world();
+    put(&mut w, CORNER, PEDESTAL);
+    let mut b = BlockEntities::new();
+    let mut inv = PlayerInventory::new();
+    let events = told(&mut w, &mut b, &mut inv, Some(eye()), CORNER);
+    assert_eq!(events, set_event(CORNER, Some(0)));
+    let mut w = figure_world();
+    let mut b = BlockEntities::new();
+    for cell in figure_cells(KEY).into_iter().skip(1) {
+      assert!(set_eye(&mut w, &mut b, &mut inv, cell));
+    }
+    let events = told(&mut w, &mut b, &mut inv, Some(eye()), KEY);
+    assert_eq!(events, set_event(KEY, Some(0)));
+  }
+
+  #[test]
+  fn r610_either_hand_is_told_and_a_use_that_moves_nothing_is_not() {
+    let mut w = figure_world();
+    let mut b = BlockEntities::new();
+    let mut inv = PlayerInventory::new();
+    let stick = || Some(ItemStack::of(ItemKind::Stick, 1, c()));
+    let cells = figure_cells(KEY);
+    let events = told(&mut w, &mut b, &mut inv, stick(), cells[0]);
+    assert_eq!(events, set_event(cells[0], None), "no eye");
+    // The pedestal is full, so the use is taken and changes nothing.
+    let full = told(&mut w, &mut b, &mut inv, stick(), cells[0]);
+    assert!(full.is_empty(), "{full:?}");
+    inv.take_all();
+    let used = use_hand(
+      &mut w,
+      &mut b,
+      &mut inv,
+      (Hand::Off, Some(eye())),
+      cells[1],
+      false,
+    );
+    assert_eq!(used.events, set_event(cells[1], Some(0)), "the off hand");
+    assert!(used.applied);
+    assert_eq!(item_at(&b, cells[1]), Some(eye()));
+  }
+
+  #[test]
+  fn r610_a_locked_pedestal_tells_nothing() {
+    let mut w = figure_world();
+    let mut b = BlockEntities::new();
+    let mut inv = PlayerInventory::new();
+    eye_all(&mut w, &mut b, &mut inv);
+    assert!(running(&b));
+    for p in figure_cells(KEY).into_iter().chain([KEY]) {
+      for held in [None, Some(eye())] {
+        let events = told(&mut w, &mut b, &mut inv, held, p);
+        assert!(events.is_empty(), "{p:?}: {events:?}");
+        inv.take_all();
+      }
+    }
   }
 
   #[test]

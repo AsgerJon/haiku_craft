@@ -18,6 +18,11 @@
 //!   of furniture, and when the wall behind it, and behind the two
 //!   columns on each side of it, is plain masonry from floor to head
 //!   height, so that no door, gate, window or line of sight is touched.
+//! * On the steps of a flight and in the space at its two ends no
+//!   pilaster stands (R629, `builder_flights.rs`): there the wall takes a
+//!   corbel, four cells over the floor.
+//! * Over a gate of an arena a corbel hangs only until the lamps are put:
+//!   the crown of the gate takes its place (R698, `builder_gate.rs`).
 //! * The rule between niche and pilaster: a niche is cut into a wall
 //!   only where the wall is thick enough to keep a cell of unbreakable
 //!   masonry behind it and nothing else lies behind that cell. In this
@@ -27,11 +32,8 @@
 //!   first stair floor up to three cells under the plaza. Every other
 //!   wall of the plan is one shared cell between two rooms, or the last
 //!   layer of the perimeter, and takes pilasters.
-//! * The tower of the Gatehouse is a single wall of 21 by 21 on the
-//!   outside (design 7.1). Its relief is a jog: at every fourth cell the
-//!   wall steps one cell inward, so that the outside shows a recess and
-//!   the inside a pilaster, with the wall one cell thick throughout. The
-//!   crown has merlons.
+//! * The tower of the Gatehouse has relief of its own, inside and outside
+//!   (R627, `gatehouse_tower.rs`), and this pass leaves it alone.
 //! * The ceilings of the arenas (see `builder_arena.rs`), the deep hall
 //!   and the sanctuary step: the outer ring of the ceiling is lowered by
 //!   two cells and the ring inside it by one.
@@ -87,20 +89,6 @@ const MIN_GROOVE: i32 = 2;
 /// The cells of the Well's outer wall, from the axis, along each side
 /// where a groove may be cut (the corners are left whole).
 const GROOVE_SPAN: i32 = 8;
-
-/// The tangent positions of the jogs in the tower's wall.
-const JOGS: [i32; 5] = [-8, -4, 0, 4, 8];
-
-/// The jog of the door side that lies over the first flight of the Well
-/// stair (R544).
-const FIRST_FLIGHT_JOG: i32 = -4;
-
-/// The rows that the jog over the first flight starts higher: the head of
-/// a body on the stair next to it reaches the first row (R544).
-const JOG_LIFT: i32 = 2;
-
-/// The rows of the tower walls above the plaza: 24 (design 7.1).
-const TOWER_ROWS: i32 = 24;
 
 /// The tone of the stepped ceiling of an arena, in every theme.
 const VAULT_TONE: u8 = 2;
@@ -159,8 +147,9 @@ fn plain(role: Option<StrongholdRole>) -> bool {
 
 impl PlanBuilder {
   /// Runs the relief pass over the stronghold: the rooms, the grooves of
-  /// the Well, the jogs of the tower and the ceiling of the deep hall.
+  /// the Well and the ceiling of the deep hall.
   pub(crate) fn relief(&mut self) {
+    self.flights = self.flight_space();
     for b in self.boxes.clone() {
       let room = matches!(
         b.part,
@@ -180,7 +169,6 @@ impl PlanBuilder {
     }
     self.well_grooves();
     self.ring_bosses();
-    self.tower_jogs();
     for b in self.boxes.clone() {
       if b.part == PlanPart::DeepHall {
         self.step_ceiling(b.area, None);
@@ -246,8 +234,9 @@ impl PlanBuilder {
   /// `None`, see the module's rule. A column with a plain wall behind
   /// it from the floor up takes a pilaster from the floor; a column with
   /// a door, a gate or a window behind it, or a piece of furniture
-  /// before it, takes a corbel, an arch over the opening, from the probe
-  /// row up (design 14.2: "pilasters, niches or arches").
+  /// before it, or on a flight or at its end (R629), takes a corbel, an
+  /// arch over the opening, from the probe row up (design 14.2:
+  /// "pilasters, niches or arches").
   fn pilaster_rows(
     &self,
     wall: &Wall,
@@ -261,6 +250,7 @@ impl PlanBuilder {
     }
     let standing = floor.is_some_and(|r| r.is_floor())
       && top - low + 1 >= MIN_COLUMN
+      && !self.flights.contains(&cell_at(wall.axis, wall.edge, t, low))
       && self.plain_behind(wall, t, low, top);
     let from = if standing {
       low
@@ -448,6 +438,17 @@ impl PlanBuilder {
     })
   }
 
+  /// Whether a stair lies in the four cells under `p`: that much is free
+  /// over every step, so no relief hangs there (R629).
+  fn over_step(&self, p: BlockPos) -> bool {
+    (1..=PROBE).any(|under| {
+      matches!(
+        self.grid.get(p.add(0, -under, 0)),
+        Some(StrongholdRole::Stair { .. })
+      )
+    })
+  }
+
   /// Breaks the rows of the Well's outer wall that the grooves leave
   /// flat, with single cells of relief in the stair's channel: a boss
   /// stands where five cells of face have gone by in a row, in a cell
@@ -479,6 +480,7 @@ impl PlanBuilder {
             && !floor(self, -1)
             && !floor(self, -2)
             && !self.stair_beside(p)
+            && !self.over_step(p)
             && !self.lines.contains(&p);
           if run > PLAIN_RUN + 1 && safe {
             let one = CellBox::new([p.x, p.y, p.z], [p.x, p.y, p.z]);
@@ -508,6 +510,7 @@ impl PlanBuilder {
         && !floor(self, y - 1)
         && !floor(self, y - 2)
         && !self.stair_beside(cell(y))
+        && !self.over_step(cell(y))
     });
     if free {
       let (a, b) = (cell(rows[0]), cell(rows[1]));
@@ -522,55 +525,6 @@ impl PlanBuilder {
       self.ax
     } else {
       self.az
-    }
-  }
-
-  /// Steps the wall of the tower at the jogs, and crowns it with
-  /// merlons (design 7.1, 14.2).
-  fn tower_jogs(&mut self) {
-    let g = self.g;
-    for (axis, out) in [(2, 1), (2, -1), (0, 1), (0, -1)] {
-      let (ca, ct) = (self.axis_of(axis), self.axis_of(2 - axis));
-      let door_side = axis == 2 && out == 1;
-      for t in JOGS {
-        if door_side && t.abs() <= 2 {
-          continue;
-        }
-        let wall = |n: i32, y: i32| cell_at(axis, ca + n, ct + t, y);
-        // R544: the stairs of the Well's first flight lie one block
-        // higher, and a body on the stair before the jog at `u` -4 of the
-        // door side has its head in the first row of the tower; the jog
-        // there starts two rows higher.
-        let low = if door_side && t == FIRST_FLIGHT_JOG {
-          g + JOG_LIFT
-        } else {
-          g
-        };
-        let rows = (low, g + TOWER_ROWS - 1);
-        let whole = (rows.0..=rows.1).all(|y| {
-          self.grid.get(wall(10 * out, y)) == Some(StrongholdRole::Brick)
-            && self.grid.get(wall(9 * out, y)) == Some(StrongholdRole::Air)
-        });
-        assert!(whole, "the tower wall is not whole at jog {t}");
-        let (a, b) = (wall(10 * out, rows.0), wall(10 * out, rows.1));
-        self.fill(
-          CellBox::new([a.x, a.y, a.z], [b.x, b.y, b.z]),
-          StrongholdRole::Air,
-        );
-        let (a, b) = (wall(9 * out, rows.0), wall(9 * out, rows.1));
-        self.fill(
-          CellBox::new([a.x, a.y, a.z], [b.x, b.y, b.z]),
-          StrongholdRole::Brick,
-        );
-      }
-      // Merlons on every other cell of the crown, where no fire burns.
-      for t in (-9..=9).step_by(2) {
-        let p = cell_at(axis, ca + 10 * out, ct + t, g + TOWER_ROWS);
-        if self.grid.get(p) == Some(StrongholdRole::Air) {
-          let one = CellBox::new([p.x, p.y, p.z], [p.x, p.y, p.z]);
-          self.fill(one, StrongholdRole::Brick);
-        }
-      }
     }
   }
 

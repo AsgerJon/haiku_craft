@@ -15,6 +15,7 @@ pub(crate) mod smelting;
 pub(crate) mod stonecutting_recipes;
 pub(crate) mod tool_and_armor_recipes;
 pub(crate) mod dye_recipes;
+pub(crate) mod arms_recipes;
 
 // --------------------------------------------------------------------------
 // Constants

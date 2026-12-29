@@ -1,7 +1,8 @@
 //! BitmapFont: the built-in 5 by 7 ASCII bitmap font (Spec 12.8.3).
 //!
 //! The glyphs are our own art: the spec names no font (R21). Characters
-//! outside printable ASCII draw as a box (architecture section 8).
+//! outside printable ASCII draw as a box (architecture section 8), but for
+//! two letters: those that the name of the dream begins with (R617).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -33,6 +34,18 @@ const LAST_CODE: u32 = 126;
 /// section 8; our own art, R21).
 const BOX: [&str; GLYPH_ROWS] = [
   "#####", "#   #", "#   #", "#   #", "#   #", "#   #", "#####",
+];
+
+/// The capital letter of the name "The \u{c6}ther" (our own art, APPROX,
+/// R617).
+const AE_CAPITAL: [&str; GLYPH_ROWS] = [
+  " ####", "# #  ", "# #  ", "#####", "# #  ", "# #  ", "# ###",
+];
+
+/// The small letter that goes with `AE_CAPITAL` (our own art, APPROX,
+/// R617).
+const AE_SMALL: [&str; GLYPH_ROWS] = [
+  "     ", "     ", "## # ", "  # #", " ####", "# #  ", " ####",
 ];
 
 /// The glyph rows of printable ASCII, space first. A `#` is a lit
@@ -359,10 +372,13 @@ impl BitmapFont {
 /// The glyph rows of `ch`, the box glyph when `ch` has none.
 fn glyph(ch: char) -> &'static [&'static str; GLYPH_ROWS] {
   let code = u32::from(ch);
-  if (FIRST_CODE..=LAST_CODE).contains(&code) {
-    &GLYPHS[(code - FIRST_CODE) as usize]
-  } else {
-    &BOX
+  match ch {
+    '\u{c6}' => &AE_CAPITAL,
+    '\u{e6}' => &AE_SMALL,
+    _ if (FIRST_CODE..=LAST_CODE).contains(&code) => {
+      &GLYPHS[(code - FIRST_CODE) as usize]
+    }
+    _ => &BOX,
   }
 }
 
@@ -395,6 +411,39 @@ mod tests {
   fn unknown_character_draws_the_box() {
     assert!(BitmapFont::is_set('\u{e9}', 0, 0));
     assert!(!BitmapFont::is_set('\u{e9}', 2, 3));
+  }
+
+  #[test]
+  fn r617_the_two_letters_of_the_dream_are_drawn() {
+    // The drawing of docs/aether_design.md, 4.
+    let drawn = |ch: char| -> Vec<String> {
+      (0..GLYPH_ROWS)
+        .map(|row| {
+          (0..GLYPH_COLUMNS)
+            .map(|col| {
+              if BitmapFont::is_set(ch, col, row) {
+                '#'
+              } else {
+                '.'
+              }
+            })
+            .collect()
+        })
+        .collect()
+    };
+    let capital = [
+      ".####", "#.#..", "#.#..", "#####", "#.#..", "#.#..", "#.###",
+    ];
+    assert_eq!(drawn('\u{c6}'), capital);
+    let small = [
+      ".....", ".....", "##.#.", "..#.#", ".####", "#.#..", ".####",
+    ];
+    assert_eq!(drawn('\u{e6}'), small);
+    // The letters beside them in the table of characters have none yet.
+    for ch in ['\u{c5}', '\u{c7}', '\u{e5}', '\u{e7}'] {
+      assert!(BitmapFont::is_set(ch, 0, 0), "a box for {ch}");
+      assert!(!BitmapFont::is_set(ch, 2, 3));
+    }
   }
 
   #[test]

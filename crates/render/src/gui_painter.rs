@@ -5,6 +5,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use std::ops::Range;
+
 use haiku_content::{Biome, BlockId, Content, ItemKind};
 use haiku_core::{mix64, text_width, Aabb, Direction, Rgb, GLYPH_ADVANCE};
 use haiku_items::{ItemStack, MenuKind};
@@ -25,7 +27,11 @@ use crate::texture_id::{Front, TextureId};
 use crate::textured_items::{block_boxes, is_box_model};
 use crate::ui_sprite::UiSprite;
 use crate::window_art::{WindowArt, BURN_BOX, FUEL_BOX};
+use crate::world_picture::scaled;
 
+mod banner_art;
+mod effect_art;
+mod island_art;
 mod pack_art;
 
 // --------------------------------------------------------------------------
@@ -50,7 +56,7 @@ const HUE_SPAN_MASK: u64 = 0x7F;
 const SLOT_SIDE: i32 = 18;
 
 /// The side of an item icon in canvas units, 16 (own art, R21).
-const ICON_SIDE: i32 = 16;
+pub(crate) const ICON_SIDE: i32 = 16;
 
 /// The height of a line of text in canvas units, 9: the 7 glyph rows
 /// and 2 of spacing (own layout, R21).
@@ -92,8 +98,12 @@ const DURABILITY_WIDTH: f64 = 13.0;
 /// (own layout, R21).
 const PREVIEW_SPAN: f32 = 40.0;
 
+/// What the pixels of enchanted armour have over their colour in the
+/// scratch framebuffer of the preview, a bit that no colour uses (R590).
+const SHIMMER_PIXEL: u32 = 1 << 24;
+
 /// The biome whose colours the title panorama uses (own art, R21).
-const PANORAMA_BIOME: Biome = Biome::Plains;
+pub(crate) const PANORAMA_BIOME: Biome = Biome::Plains;
 
 /// The panel fill, light grey (own palette, R21).
 const PANEL_FILL: u32 = 0xFF_C6_C6_C6;
@@ -143,8 +153,35 @@ const FIELD_FOCUS: u32 = 0xFF_FF_FF_FF;
 /// The highlight of selected text in a field (own palette, R21; issue cua).
 const FIELD_SELECTION: u32 = 0xFF_33_66_CC;
 
-/// The selected list row tint (own palette, R21).
-const LIST_SELECTED: u32 = 0x60_80_80_FF;
+/// The selected list row tint, faint enough for the grey lines on it (own
+/// palette, R21; R606).
+const LIST_SELECTED: u32 = 0x40_80_80_FF;
+
+/// The line about a row of the list of worlds: white that lets the ground
+/// through, so that it is lighter than any sky behind it (APPROX, own
+/// palette, R606).
+const LIST_EDGE: u32 = 0x50_FF_FF_FF;
+
+/// The line about the selected row of the list (APPROX, own palette,
+/// R606).
+const LIST_EDGE_SELECTED: u32 = 0xFF_FF_FF_FF;
+
+/// The dark frame about the picture of a world (APPROX, own palette,
+/// R606).
+const PICTURE_EDGE: u32 = 0xFF_10_10_10;
+
+/// The lines of a list row under its name, a light grey (APPROX, own
+/// palette, R606). On the ground of the list its contrast is about 4 to 1
+/// over the plain sky of the menu, and 3 to 1 over the brightest cloud.
+const LIST_GREY: Rgb = Rgb::from_hex(0xD8_D8_D8);
+
+/// The room between the picture of a world and its lines, and between the
+/// lines and the edge of the row, in canvas units (APPROX, own layout,
+/// R606).
+const LIST_PAD: i32 = 4;
+
+/// What ends a line of a list row that is too long for it (R606).
+const DOTS: &str = "...";
 
 /// The filled part of a slider (own palette, R21).
 const SLIDER_FILL: u32 = 0xFF_4A_6A_9A;
@@ -179,11 +216,64 @@ const BREW_FUEL_FULL: u32 = 0xFF_FF_8A_1A;
 /// The durability bar back (own palette, R21).
 const DURABILITY_BACK: u32 = 0xFF_00_00_00;
 
+/// The faint outline of a pearl in its empty slot: dark and mostly clear, so
+/// that the slot reads as empty (own palette, R694).
+const PEARL_SHADE: u32 = 0x60_20_20_20;
+
+/// The outline of a pearl of 12 units in an icon of 16, as runs of units:
+/// the row, the first column, and the length (APPROX, our own drawing,
+/// R694). The last four lie inside, as light and shade on it. No unit is
+/// named twice.
+const PEARL_OUTLINE: [(i32, i32, i32); 26] = [
+  (2, 6, 4),
+  (3, 4, 2),
+  (3, 10, 2),
+  (4, 3, 1),
+  (4, 12, 1),
+  (5, 3, 1),
+  (5, 12, 1),
+  (6, 2, 1),
+  (6, 13, 1),
+  (7, 2, 1),
+  (7, 13, 1),
+  (8, 2, 1),
+  (8, 13, 1),
+  (9, 2, 1),
+  (9, 13, 1),
+  (10, 3, 1),
+  (10, 12, 1),
+  (11, 3, 1),
+  (11, 12, 1),
+  (12, 4, 2),
+  (12, 10, 2),
+  (13, 6, 4),
+  (5, 6, 2),
+  (6, 5, 1),
+  (9, 10, 1),
+  (10, 8, 2),
+];
+
+/// The veil over an item that cannot be used yet: pale, as L5563 has it, and
+/// half clear, so that the item shows through (own palette, R650).
+const COOLDOWN_VEIL: u32 = 0x80_FF_FF_FF;
+
 /// The full colour of text, white (own palette, R21).
 const TEXT_WHITE: Rgb = Rgb::from_hex(0xFF_FF_FF);
 
 /// The colour of disabled text and dim labels (own palette, R21).
 const TEXT_DIM: Rgb = Rgb::from_hex(0x70_70_70);
+
+/// The colour of the time of day before a line of the chat: a quiet grey
+/// (APPROX, own palette, R592).
+const CHAT_STAMP: Rgb = Rgb::from_hex(0xA0_A0_A0);
+
+/// The alpha of the strip behind a row of the chat, half of 255 (L5664, 50
+/// percent).
+const CHAT_BG_ALPHA: f32 = 128.0;
+
+/// The space beside the text of a row of the chat, 2. The game wraps the
+/// lines with the same (`ChatPlace` of haiku_game, R592).
+const CHAT_PAD: i32 = 2;
 
 /// The colour of a hint in an empty text field (own palette, R21).
 const TEXT_HINT: Rgb = Rgb::from_hex(0x90_90_90);
@@ -202,12 +292,13 @@ const TEXT_WHITE_ARGB: u32 = 0xFF_FF_FF_FF;
 /// canvas is the framebuffer divided by `gui_scale` (architecture
 /// section 8). Drawing outside the framebuffer is clipped.
 ///
-/// The overlay has the size of the framebuffer and is laid over it
-/// after the painting (lag stage 27). A colour with alpha blends over
+/// The overlay has the size of the GUI (`FrameSizes`, R706) and is laid
+/// over the frame after the painting (lag stage 27), and a framebuffer pixel
+/// here is one of the overlay. A colour with alpha blends over
 /// what the overlay holds at that texel, and where the overlay is still
 /// empty it keeps its alpha for the world under it.
 pub struct GuiPainter<'a> {
-  /// The overlay painted into, at the size of the framebuffer.
+  /// The overlay painted into, at the size of the GUI.
   overlay: &'a mut Overlay,
   /// The framebuffer the sky of the title panorama is drawn into before
   /// it is copied into the overlay. The renderer keeps it between
@@ -231,6 +322,12 @@ pub struct GuiPainter<'a> {
   /// into its picture. None while no window was drawn from a picture of
   /// the pack (R569).
   pictured: Option<(i32, i32, MenuKind)>,
+  /// Whether the icon that is being painted is that of an enchanted item,
+  /// whose texels the overlay marks for the shimmer (R590).
+  shimmers: bool,
+  /// The place of the slot made for the Super Ender Pearl, from the time it
+  /// is told until the next slot is painted (R694).
+  pearl_at: Option<(i32, i32)>,
 }
 
 // --------------------------------------------------------------------------
@@ -265,7 +362,20 @@ impl<'a> GuiPainter<'a> {
       atlas,
       needle: None,
       pictured: None,
+      shimmers: false,
+      pearl_at: None,
     }
+  }
+
+  /// Goes on painting at `gui_scale` pixels per canvas unit, and returns
+  /// the scale so far, for the caller to go back to (R592).
+  ///
+  /// # Panics
+  ///
+  /// When `gui_scale` is 0.
+  pub(crate) fn set_scale(&mut self, gui_scale: u32) -> u32 {
+    assert!(gui_scale >= 1, "the GUI scale must be at least 1");
+    std::mem::replace(&mut self.gui_scale, gui_scale)
   }
 
   /// Sets the viewer whose reading an Ender Compass icon shows (R537).
@@ -360,11 +470,31 @@ impl<'a> GuiPainter<'a> {
     height: i32,
     columns: i32,
   ) {
+    self.blit_fit_span((x, y), image, (width, height), 0..columns);
+  }
+
+  /// As `blit_fit`, drawing only the units `columns` of the fitted picture,
+  /// each where it lies in the whole of it, so that a bar can be broken into
+  /// pieces. `at` is the top left of the whole picture and `size` its width
+  /// and height; what `columns` holds beyond them is left out (R646).
+  ///
+  /// # Panics
+  ///
+  /// When a side of `size` is not above 0.
+  pub(crate) fn blit_fit_span(
+    &mut self,
+    at: (i32, i32),
+    image: &PackImage,
+    size: (i32, i32),
+    columns: Range<i32>,
+  ) {
+    let ((x, y), (width, height)) = (at, size);
     assert!(width > 0 && height > 0, "a fitted picture needs a size");
     let scale = self.gui_scale as i32;
     let (pw, ph) = (i64::from(image.width()), i64::from(image.height()));
     let (w, h) = (i64::from(width * scale), i64::from(height * scale));
-    let shown = columns.clamp(0, width) * scale;
+    let first = columns.start.clamp(0, width) * scale;
+    let last = columns.end.clamp(0, width) * scale;
     let (wide, high) =
       (self.overlay.width() as i32, self.overlay.height() as i32);
     for ty in 0..height * scale {
@@ -373,7 +503,7 @@ impl<'a> GuiPainter<'a> {
       // at the pixels of the screen, so a larger scale shows more of it
       // (R556).
       let sy = (2 * i64::from(ty) + 1) * ph / (2 * h);
-      for tx in 0..shown {
+      for tx in first..last {
         let (px, py) = (x * scale + tx, y * scale + ty);
         if !(0..wide).contains(&px) || !(0..high).contains(&py) {
           continue;
@@ -430,13 +560,28 @@ impl<'a> GuiPainter<'a> {
     }
   }
 
-  /// Draws a bevelled grey panel over a rectangle.
+  /// Draws the bevelled panel behind a list or a dialog over a rectangle:
+  /// the picture of the pack, which may let the world shine through, or
+  /// grey without one.
   pub fn panel(&mut self, r: (i32, i32, i32, i32)) {
-    let (x, y, w, h) = r;
     match self.ui_sprite(UiSprite::MenuListBackground) {
       Some(image) => self.tile_within(r, image),
       None => self.fill(r, PANEL_FILL),
     }
+    self.bevel(r);
+  }
+
+  /// Draws the bevelled grey panel of a window with slots over a
+  /// rectangle. Nothing shines through it, whatever the pack gives for the
+  /// back of a list (the owner's features/inventory_icons.md, R589).
+  pub fn solid_panel(&mut self, r: (i32, i32, i32, i32)) {
+    self.fill(r, PANEL_FILL);
+    self.bevel(r);
+  }
+
+  /// Draws the light and the dark edges of a panel over a rectangle.
+  fn bevel(&mut self, r: (i32, i32, i32, i32)) {
+    let (x, y, w, h) = r;
     self.fill((x, y, w, 1), PANEL_LIGHT);
     self.fill((x, y, 1, h), PANEL_LIGHT);
     self.fill((x, y + h - 1, w, 1), PANEL_DARK);
@@ -487,6 +632,26 @@ impl<'a> GuiPainter<'a> {
     let (sx, sy) = (x + SHADOW_OFFSET, y + SHADOW_OFFSET);
     self.glyphs_argb(sx, sy, text, dim, 1);
     self.glyphs_argb(x, y, text, cover | color.to_u32(), 1);
+  }
+
+  /// Draws a row of the chat over the strip `r`: the time of day `stamp` in
+  /// grey, and `text` in white, `indent` units to the right of the place
+  /// of the time. The strip and both texts have the opacity `alpha` from 0
+  /// to 1 (12.7.2; R552, R592). The HUD draws the closed chat with this and
+  /// the chat screen the open one.
+  pub fn chat_row(
+    &mut self,
+    r: (i32, i32, i32, i32),
+    stamp: &str,
+    text: &str,
+    indent: i32,
+    alpha: f32,
+  ) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    self.fill(r, ((CHAT_BG_ALPHA * alpha).round() as u32) << 24);
+    let (x, y) = (r.0 + CHAT_PAD, r.1 + 1);
+    self.faded_text(x, y, stamp, CHAT_STAMP, alpha);
+    self.faded_text(x + indent, y, text, TEXT_WHITE, alpha);
   }
 
   /// Draws a button with a centred label.
@@ -629,27 +794,103 @@ impl<'a> GuiPainter<'a> {
     }
   }
 
-  /// Draws one list row: a highlight when selected, then its lines.
+  /// Draws the row `r` of the list of worlds (R606): a thin line about it,
+  /// `picture` in the area `place` with a dark frame about that, and to the
+  /// right of it `lines`, the first one in white and the others in grey.
+  /// The line about the selected row is white, and the row is lighter
+  /// behind its lines and not over its picture.
+  ///
+  /// A line that is longer than the row has room for is cut and ends in
+  /// dots. The lines lie in the middle of the height of the row.
+  ///
+  /// # Panics
+  ///
+  /// When `place` is empty.
   pub fn list_row(
     &mut self,
     r: (i32, i32, i32, i32),
+    place: (i32, i32, i32, i32),
+    picture: &PackImage,
     lines: &[String],
     selected: bool,
   ) {
-    let (x, y, _, h) = r;
+    let (x, y, w, h) = r;
     if selected {
       self.fill(r, LIST_SELECTED);
+      self.outline(r, LIST_EDGE_SELECTED);
+    } else {
+      self.outline(r, LIST_EDGE);
     }
+    let (px, py, pw, ph) = place;
+    self.outline((px - 1, py - 1, pw + 2, ph + 2), PICTURE_EDGE);
+    self.world_picture(place, picture);
+    let left = px + pw + 1 + LIST_PAD;
+    let room = x + w - LIST_PAD - left;
+    let below = LINE_HEIGHT - GLYPH_ROWS as i32;
+    let high = lines.len() as i32 * LINE_HEIGHT - below;
+    let top = y + (h - high) / 2;
     for (i, line) in lines.iter().enumerate() {
-      let ly = y + 2 + i as i32 * LINE_HEIGHT;
-      if ly + GLYPH_ROWS as i32 > y + h {
-        break;
-      }
-      self.text(x + 3, ly, line, TEXT_WHITE, true, 1);
+      let colour = if i == 0 { TEXT_WHITE } else { LIST_GREY };
+      let ly = top + i as i32 * LINE_HEIGHT;
+      self.text(left, ly, &cut_to(line, room), colour, true, 1);
     }
   }
 
+  /// Draws `picture` over the rectangle `r`, scaled to its pixels on the
+  /// screen by averages (R606).
+  fn world_picture(
+    &mut self,
+    r: (i32, i32, i32, i32),
+    picture: &PackImage,
+  ) {
+    let (x, y, w, h) = r;
+    assert!(w > 0 && h > 0, "the picture of a world needs a place");
+    let scale = self.gui_scale as i32;
+    let (across, down) = (w * scale, h * scale);
+    let shown = scaled(picture, (across as u32, down as u32));
+    let (wide, high) =
+      (self.overlay.width() as i32, self.overlay.height() as i32);
+    for (index, argb) in shown.into_iter().enumerate() {
+      let index = index as i32;
+      let (px, py) =
+        (x * scale + index % across, y * scale + index / across);
+      if (0..wide).contains(&px) && (0..high).contains(&py) {
+        self.overlay.blend((py * wide + px) as usize, argb);
+      }
+    }
+  }
+
+  /// Draws a line of one unit along the inside of the edges of a rectangle,
+  /// over no place twice, so that a colour with an alpha is even (R606).
+  fn outline(&mut self, r: (i32, i32, i32, i32), argb: u32) {
+    let (x, y, w, h) = r;
+    self.fill((x, y, w, 1), argb);
+    self.fill((x, y + h - 1, w, 1), argb);
+    self.fill((x, y + 1, 1, h - 2), argb);
+    self.fill((x + w - 1, y + 1, 1, h - 2), argb);
+  }
+
+  /// Draws the cell of a slot, `SLOT_SIDE` wide, whose top left corner is at
+  /// (`x`, `y`): sunk into the panel, dark above and light below.
+  fn cell(&mut self, x: i32, y: i32) {
+    self.fill((x, y, SLOT_SIDE, SLOT_SIDE), SLOT_LIGHT);
+    self.fill((x, y, SLOT_SIDE - 1, SLOT_SIDE - 1), SLOT_DARK);
+    self.fill((x + 1, y + 1, ICON_SIDE, ICON_SIDE), SLOT_FILL);
+  }
+
+  /// Tells that the slot at (`x`, `y`), which is painted next, is the one
+  /// made for the Super Ender Pearl (R694). No pack has it in its picture of
+  /// the inventory, so its cell is drawn over that (`pearl_cell`), and while
+  /// it is empty the faint outline of a pearl.
+  pub fn pearl_place(&mut self, x: i32, y: i32) {
+    self.pearl_at = Some((x, y));
+  }
+
   /// Draws an inventory slot with its item, if any.
+  ///
+  /// A pack may give two pictures for the slot under the pointer, one for
+  /// behind the item and one for before it. One that hides the item lies
+  /// behind it, whatever the pack calls it (`hides_item`, R589).
   ///
   /// # Panics
   ///
@@ -664,16 +905,25 @@ impl<'a> GuiPainter<'a> {
     // In a pictured window the picture has the slot, and the icon lies
     // in it at the place that the layout gives. The built-in slot is
     // drawn from that place, with its icon one unit in (R569).
+    let of_pearl = self.pearl_at.take() == Some((x, y));
     let (ix, iy) = if self.pictured.is_some() {
+      if of_pearl {
+        self.pearl_cell(x - 1, y - 1);
+      }
       (x, y)
     } else {
-      self.fill((x, y, SLOT_SIDE, SLOT_SIDE), SLOT_LIGHT);
-      self.fill((x, y, SLOT_SIDE - 1, SLOT_SIDE - 1), SLOT_DARK);
-      self.fill((x + 1, y + 1, ICON_SIDE, ICON_SIDE), SLOT_FILL);
+      self.cell(x, y);
       (x + 1, y + 1)
     };
+    if of_pearl && stack.is_none() {
+      for (row, column, wide) in PEARL_OUTLINE {
+        self.fill((ix + column, iy + row, wide, 1), PEARL_SHADE);
+      }
+    }
     let back = self.ui_sprite(UiSprite::SlotHighlightBack);
     let front = self.ui_sprite(UiSprite::SlotHighlightFront);
+    let back = back.or(front.filter(|image| hides_item(image)));
+    let front = front.filter(|image| !hides_item(image));
     let centre = (ix + ICON_SIDE / 2, iy + ICON_SIDE / 2);
     if hovered {
       if back.is_none() && front.is_none() {
@@ -693,23 +943,45 @@ impl<'a> GuiPainter<'a> {
     }
   }
 
+  /// Lays the veil of a cooldown over the item that `slot` has drawn at the
+  /// same place, for an item that has to wait out the part `share` of it, 0
+  /// to 1 (L5563; R650).
+  pub fn slot_veil(&mut self, x: i32, y: i32, share: f32) {
+    // The built-in slot has its icon one unit in, as `slot` draws it.
+    let edge = i32::from(self.pictured.is_none());
+    self.veil(x + edge, y + edge, veil_rows(share));
+  }
+
+  /// Lays the veil of a cooldown over the lowest `rows` units of the icon at
+  /// (`x`, `y`). It shrinks toward the bottom as the time runs out (L5563;
+  /// R650).
+  pub(crate) fn veil(&mut self, x: i32, y: i32, rows: i32) {
+    self.fill((x, y + ICON_SIDE - rows, ICON_SIDE, rows), COOLDOWN_VEIL);
+  }
+
   /// Draws an item's 16 by 16 icon, its count, and its durability bar.
   ///
   /// Blocks draw as an isometric cube. Other items draw their sprite from
   /// the texture pack (R152), or a flat disc when the pack has none; the
-  /// disc colour comes from the item's name (own palette, R21).
+  /// disc colour comes from the item's name (own palette, R21). The icon of
+  /// an enchanted item is marked for the shimmer, which its count and its
+  /// durability bar lie over (`ItemStack::shimmers`, R590).
   ///
   /// # Panics
   ///
   /// When the stack's item is not registered in the catalog.
   pub fn item(&mut self, x: i32, y: i32, stack: &ItemStack) {
+    self.shimmers = stack.shimmers(self.content);
     let def = stack.def(self.content);
     // A dyed item without a picture is a disc in its dye (R565).
     let hue = match stack.dyed {
       Some(dye) => dye,
       None => name_hue(def.name),
     };
+    // A banner shows its cloth, and so does a shield with arms (R652).
+    let bears = self.arms_icon(x, y, stack);
     match def.kind {
+      _ if bears => {}
       ItemKind::Block(kind) => {
         let block = self.content.blocks.id(kind);
         if is_box_model(self.content.blocks.def(block).model) {
@@ -762,6 +1034,7 @@ impl<'a> GuiPainter<'a> {
         }
       }
     }
+    self.shimmers = false;
     if stack.count > 1 {
       let count = stack.count.to_string();
       let span = text_span(&count, 1);
@@ -781,12 +1054,25 @@ impl<'a> GuiPainter<'a> {
   }
 
   /// The compass picture `stack` shows, or None when it is no Ender
-  /// Compass (R537).
-  fn needle_frame(&self, stack: &ItemStack) -> Option<usize> {
-    match self.needle {
+  /// Compass (R537). The overlay notes it, since the needle turns with the
+  /// viewer and with time (R586).
+  fn needle_frame(&mut self, stack: &ItemStack) -> Option<usize> {
+    let frame = match self.needle {
       Some(view) => view.frame(stack, self.content),
       None => (stack.def(self.content).kind == ItemKind::EnderCompass)
         .then_some(REST_FRAME),
+    };
+    if let Some(frame) = frame {
+      self.overlay.note_needle(stack, frame);
+    }
+    frame
+  }
+
+  /// Has the overlay note an icon of `tile` when the tile moves with time
+  /// (R586).
+  fn note_tile(&mut self, tile: TextureId) {
+    if self.atlas.moves(tile) {
+      self.overlay.note_moving();
     }
   }
 
@@ -865,7 +1151,10 @@ impl<'a> GuiPainter<'a> {
     self.fill((x, y, width, 4), BREW_FUEL_FULL);
   }
 
-  /// Draws a tooltip box with one coloured line of text per entry.
+  /// Draws a tooltip box with one coloured line of text per entry, its top
+  /// left at (`x`, `y`). A box that would leave the canvas there is moved
+  /// inside it, so that every line of an enchanted item is seen (APPROX,
+  /// R590). One larger than the canvas starts at its left or top edge.
   pub fn tooltip(&mut self, x: i32, y: i32, lines: &[(String, Rgb)]) {
     if lines.is_empty() {
       return;
@@ -876,6 +1165,9 @@ impl<'a> GuiPainter<'a> {
       .fold(0, i32::max);
     let w = widest + 8;
     let h = lines.len() as i32 * LINE_HEIGHT + 2;
+    let (wide, high) = self.canvas();
+    let x = x.min(wide - w).max(0);
+    let y = y.min(high - h).max(0);
     self.fill((x, y, w, h), TOOLTIP_FILL);
     self.fill((x, y, w, 1), TOOLTIP_EDGE);
     self.fill((x, y + h - 1, w, 1), TOOLTIP_EDGE);
@@ -892,7 +1184,8 @@ impl<'a> GuiPainter<'a> {
   /// The model turns toward the pointer at (`look_x`, `look_y`) in
   /// canvas units, within 40 units of the rectangle's centre (own
   /// layout, R21). It is drawn into a scratch framebuffer and copied
-  /// over the pixels it covers, which become opaque texels.
+  /// over the pixels it covers, which become opaque texels. Those of
+  /// enchanted armour and wings are marked for the shimmer (R590).
   ///
   /// # Panics
   ///
@@ -919,7 +1212,11 @@ impl<'a> GuiPainter<'a> {
     self
       .models
       .draw_preview(&mut batch, p, f64::from(nx), f64::from(ny));
-    batch.fill(&mut scratch, &preview_camera(), self.models);
+    let marked = |shown: Rgb, _: (u32, u32), _: u32| {
+      SHIMMER_PIXEL | shown.to_u32()
+    };
+    let cam = preview_camera();
+    batch.fill_lit(&mut scratch, &cam, self.models, marked);
     let fw = i64::from(self.overlay.width());
     let fh = i64::from(self.overlay.height());
     let ox = i64::from(x) * i64::from(scale);
@@ -935,12 +1232,18 @@ impl<'a> GuiPainter<'a> {
           continue;
         }
         let dst = dy as usize * fw as usize + dx as usize;
-        self.overlay.put(dst, scratch.color[src]);
+        let seen = scratch.color[src];
+        self.overlay.put(dst, seen);
+        if seen & SHIMMER_PIXEL != 0 {
+          self.overlay.mark(dx as u32, dy as u32, scale, 0xFF);
+        }
       }
     }
   }
 
   /// Draws the title panorama at `seconds` over the whole framebuffer.
+  /// The window has it under the overlay instead, where the GPU draws it
+  /// (`Renderer::draw_panorama`, R592).
   ///
   /// The sky is drawn into the scratch framebuffer, which takes the size
   /// of the overlay first, and every pixel of it becomes an opaque texel
@@ -1042,6 +1345,9 @@ impl<'a> GuiPainter<'a> {
       self.face_tile(block, Direction::North),
       self.face_tile(block, Direction::East),
     ];
+    for tile in tiles {
+      self.note_tile(tile);
+    }
     let shades = [SHADE_TOP, SHADE_LEFT, SHADE_RIGHT];
     let mut boxes = block_boxes(self.content, block).to_vec();
     boxes.sort_by(|a, b| icon_depth(a).total_cmp(&icon_depth(b)));
@@ -1079,24 +1385,51 @@ impl<'a> GuiPainter<'a> {
 
   /// Paints an icon of 16 by 16 units at (`x`, `y`) pixel by pixel: the
   /// pixel (`px`, `py`) of the icon, which is 16 times the scale wide, is
-  /// blended as `argb_at(px, py)` (R556).
+  /// blended as `argb_at(px, py)` (R556). When the item is enchanted, each
+  /// is marked for the shimmer as strongly as it covers (R590): at scale 1
+  /// most texels of a thin item, as a bow, are averages with a clear one
+  /// (`icon_texel`).
   fn icon<F>(&mut self, x: i32, y: i32, argb_at: F)
+  where
+    F: Fn(u32, u32) -> u32,
+  {
+    self.square((x, y, ICON_SIDE), argb_at);
+  }
+
+  /// Paints a square, given as its left, its top and its side in units,
+  /// pixel by pixel as `icon` does (R597).
+  fn square<F>(&mut self, (x, y, side): (i32, i32, i32), argb_at: F)
+  where
+    F: Fn(u32, u32) -> u32,
+  {
+    self.oblong((x, y, side, side), argb_at);
+  }
+
+  /// Paints a rectangle, given as its left, its top, its width and its
+  /// height in units, pixel by pixel as `icon` does (R652).
+  fn oblong<F>(&mut self, (x, y, w, h): (i32, i32, i32, i32), argb_at: F)
   where
     F: Fn(u32, u32) -> u32,
   {
     let scale = self.gui_scale as i32;
     let (wide, high) =
       (self.overlay.width() as i32, self.overlay.height() as i32);
-    for py in 0..ICON_SIDE * scale {
-      for px in 0..ICON_SIDE * scale {
+    for py in 0..h * scale {
+      for px in 0..w * scale {
         let (sx, sy) = (x * scale + px, y * scale + py);
         if !(0..wide).contains(&sx) || !(0..high).contains(&sy) {
           continue;
         }
         let argb = argb_at(px as u32, py as u32);
-        if argb >> 24 != 0 {
-          let at = sy as usize * wide as usize + sx as usize;
-          self.overlay.blend(at, argb);
+        let alpha = (argb >> 24) as u8;
+        if alpha == 0 {
+          continue;
+        }
+        let at = sy as usize * wide as usize + sx as usize;
+        self.overlay.blend(at, argb);
+        if self.shimmers {
+          let (column, row) = (sx as u32, sy as u32);
+          self.overlay.mark(column, row, self.gui_scale, alpha);
         }
       }
     }
@@ -1132,6 +1465,7 @@ impl<'a> GuiPainter<'a> {
   /// Draws the sprite on atlas tile `tile` as an icon, leaving its holes
   /// (texels with alpha 0) as they are.
   fn icon_sprite(&mut self, x: i32, y: i32, tile: TextureId) {
+    self.note_tile(tile);
     let (atlas, scale) = (self.atlas, self.gui_scale);
     self.icon(x, y, |px, py| {
       Self::icon_texel(atlas, scale, tile, (px, py))
@@ -1147,6 +1481,7 @@ impl<'a> GuiPainter<'a> {
     tile: TextureId,
     color: Rgb,
   ) {
+    self.note_tile(tile);
     let (atlas, scale) = (self.atlas, self.gui_scale);
     self.icon(x, y, |px, py| {
       let texel = Self::icon_texel(atlas, scale, tile, (px, py));
@@ -1160,20 +1495,44 @@ impl<'a> GuiPainter<'a> {
 
   /// A flat disc of `hue` with a darker rim in a 16 by 16 icon.
   fn icon_disc(&mut self, x: i32, y: i32, hue: Rgb) {
-    let rim = hue.scale(RIM_SHADE);
-    for py in 0..ICON_SIDE {
-      for px in 0..ICON_SIDE {
-        let dx = f64::from(px) + 0.5 - 8.0;
-        let dy = f64::from(py) + 0.5 - 8.0;
-        let d = dx.hypot(dy);
-        if d > FLAT_RADIUS {
-          continue;
-        }
-        let colour = if d > FLAT_FILL_RADIUS { rim } else { hue };
-        self.fill((x + px, y + py, 1, 1), 0xFF_00_00_00 | colour.to_u32());
-      }
-    }
+    let scale = self.gui_scale;
+    self.icon(x, y, |px, py| {
+      disc_texel((px / scale) as i32, (py / scale) as i32, hue)
+    });
   }
+}
+
+/// Whether a highlight picture that lies centred over a slot would hide the
+/// item in it: half of the texels over the icon or more are opaque (APPROX,
+/// our own bound, R589).
+fn hides_item(image: &PackImage) -> bool {
+  let side = ICON_SIDE as u32;
+  let (wide, high) = (image.width().min(side), image.height().min(side));
+  let left = (image.width() - wide) / 2;
+  let top = (image.height() - high) / 2;
+  let opaque = (0..high)
+    .flat_map(|y| (0..wide).map(move |x| (x, y)))
+    .filter(|&(x, y)| image.texel(left + x, top + y) >> 24 == 0xFF)
+    .count();
+  2 * opaque >= (side * side) as usize
+}
+
+/// The texel at (`x`, `y`) of the flat disc of `hue` that stands for an
+/// item without a picture, as 0xAARRGGBB: `ICON_SIDE` texels square, clear
+/// outside the disc and darker at its rim (own art, R21).
+pub(crate) fn disc_texel(x: i32, y: i32, hue: Rgb) -> u32 {
+  let dx = f64::from(x) + 0.5 - 8.0;
+  let dy = f64::from(y) + 0.5 - 8.0;
+  let d = dx.hypot(dy);
+  if d > FLAT_RADIUS {
+    return 0;
+  }
+  let colour = if d > FLAT_FILL_RADIUS {
+    hue.scale(RIM_SHADE)
+  } else {
+    hue
+  };
+  0xFF_00_00_00 | colour.to_u32()
 }
 
 /// The pixel width of `text` at `scale`, in canvas units.
@@ -1181,11 +1540,28 @@ pub(crate) fn text_span(text: &str, scale: u32) -> i32 {
   text_width(text) * scale as i32
 }
 
+/// `text`, or as much of its beginning as leaves room for `DOTS` after it
+/// in `room` canvas units (R606).
+fn cut_to(text: &str, room: i32) -> String {
+  if text_span(text, 1) <= room {
+    return text.to_string();
+  }
+  let kept = (room - text_span(DOTS, 1)).max(0) / GLYPH_ADVANCE;
+  let start: String = text.chars().take(kept as usize).collect();
+  format!("{}{DOTS}", start.trim_end())
+}
+
 /// The colour of a durability bar at `left` of its full length.
 fn durability_colour(left: f32) -> u32 {
   let green = (510.0 * left).min(255.0) as u32;
   let red = (510.0 * (1.0 - left)).min(255.0) as u32;
   0xFF_00_00_00 | (red << 16) | (green << 8)
+}
+
+/// The rows of an icon that the veil of a cooldown covers when the part
+/// `share` of it, 0 to 1, is left: at least one until it is over (R650).
+pub(crate) fn veil_rows(share: f32) -> i32 {
+  (share.clamp(0.0, 1.0) * ICON_SIDE as f32).ceil() as i32
 }
 
 /// A stable colour for an item or block name, from a muted palette
@@ -1367,6 +1743,61 @@ mod tests {
     assert_eq!(icon[0], 0, "the corner is filled, so it is flat");
     assert_ne!(icon[8 * 16 + 8], 0, "the centre is empty");
     assert_eq!(icon[8 * 16 + 8] & OPAQUE, OPAQUE, "the centre is opaque");
+  }
+
+  #[test]
+  fn r606_a_row_has_its_picture_on_the_left_and_its_lines_beside_it() {
+    let atlas = TextureAtlas::build(Content::get());
+    let green = 0xFF_00_80_00;
+    let picture = PackImage::new(1, 1, vec![green]);
+    let long = "W".repeat(60);
+    let lines = vec![long.clone(), "b".to_string(), long.clone(), long];
+    for (scale, selected) in [(1, false), (1, true), (3, false), (4, true)] {
+      let size = (310 * scale, 44 * scale);
+      let row = painted_with(&atlas, size, scale, |painter| {
+        let (r, place) = ((5, 2, 300, 40), (7, 4, 64, 36));
+        painter.list_row(r, place, &picture, &lines, selected);
+      });
+      let at = |x: u32, y: u32| {
+        row[(y * scale * size.0 + x * scale) as usize]
+      };
+      let edge = if selected { LIST_EDGE_SELECTED } else { LIST_EDGE };
+      assert_eq!(at(5, 2) >> 24, edge >> 24, "the line about the row");
+      assert_eq!(at(6, 3), PICTURE_EDGE);
+      let ground = at(302, 20);
+      assert_eq!(ground != 0, selected, "the selected row is lighter");
+      for y in 0..44 {
+        for x in (0..5).chain(305..310) {
+          assert_eq!(at(x, y), 0, "({x}, {y}) is outside the row");
+        }
+        if (4..40).contains(&y) {
+          assert!((7..71).all(|x| at(x, y) == green), "row {y}");
+        }
+        if (3..41).contains(&y) {
+          let beside = (72..76).chain(301..304);
+          for x in beside {
+            assert_eq!(at(x, y), ground, "a line runs over ({x}, {y})");
+          }
+        }
+      }
+      let line_has = |top: u32, colour: Rgb| {
+        let wanted = OPAQUE | colour.to_u32();
+        (top..top + 7).any(|y| (76..301).any(|x| at(x, y) == wanted))
+      };
+      assert!(line_has(5, TEXT_WHITE), "the name is white");
+      assert!(!line_has(14, TEXT_WHITE) && line_has(14, LIST_GREY));
+    }
+  }
+
+  #[test]
+  fn r606_a_line_that_is_too_long_ends_in_dots() {
+    assert_eq!(cut_to("abc", 18), "abc");
+    assert_eq!(cut_to("abcdef", 35), "ab...");
+    assert_eq!(cut_to("ab cdefg", 36), "ab...", "no space before them");
+    assert_eq!(cut_to("", 0), "");
+    for room in 18..100 {
+      assert!(text_span(&cut_to(&"x".repeat(50), room), 1) <= room);
+    }
   }
 
   /// The icon of `stack` painted for the viewer `view`, as texels.
@@ -1675,6 +2106,66 @@ mod tests {
   }
 
   #[test]
+  fn r694_the_empty_slot_of_the_pearl_has_a_cell_and_a_faint_outline() {
+    let content = Content::get();
+    let pearl = ItemStack::of(ItemKind::SuperEnderPearl, 1, content);
+    let size = (24_u32, 24_u32);
+    let shown = |own: bool, stack: Option<&ItemStack>| {
+      painted(size, 1, |painter| {
+        if own {
+          painter.pearl_place(3, 3);
+        }
+        painter.slot(3, 3, stack, false);
+      })
+    };
+    // Without a pack the cell is that of any slot, and the outline lies in
+    // it: once round, and gone when a thing lies there.
+    let (plain, empty) = (shown(false, None), shown(true, None));
+    let marked = plain.iter().zip(&empty).filter(|(a, b)| a != b).count();
+    let units: i32 = PEARL_OUTLINE.iter().map(|(_, _, wide)| wide).sum();
+    assert_eq!(marked, units as usize, "no unit is painted twice");
+    assert_eq!(shown(false, Some(&pearl)), shown(true, Some(&pearl)));
+    for (row, column, wide) in PEARL_OUTLINE {
+      assert!((0..ICON_SIDE).contains(&row), "row {row}");
+      assert!(column >= 0 && column + wide <= ICON_SIDE, "row {row}");
+    }
+  }
+
+  #[test]
+  fn r694_the_next_slot_is_no_slot_of_the_pearl() {
+    let size = (48_u32, 24_u32);
+    let twice = painted(size, 1, |painter| {
+      painter.pearl_place(3, 3);
+      painter.slot(3, 3, None, false);
+      painter.slot(24, 3, None, false);
+    });
+    let place = |x: usize| -> Vec<u32> {
+      let row = |y: usize| twice[y * 48 + x..y * 48 + x + 18].to_vec();
+      (3..21).flat_map(row).collect()
+    };
+    assert_ne!(place(3), place(24), "the outline lies in the first alone");
+  }
+
+  #[test]
+  fn r650_the_veil_of_a_cooldown_shrinks_to_the_bottom_of_the_icon() {
+    let rows = [1.0, 0.5, 0.01, 0.0].map(veil_rows);
+    assert_eq!(rows, [16, 8, 1, 0]);
+    // An empty canvas of one icon: what is painted is the veil alone.
+    let veiled = |rows: i32| {
+      painted((16, 16), 1, |painter| painter.veil(0, 0, rows))
+    };
+    let out = veiled(5);
+    let (clear, covered) = out.split_at(11 * 16);
+    assert!(clear.iter().all(|&t| t == 0), "the upper rows are free");
+    assert!(covered.iter().all(|&t| t >> 24 == 0x80), "and half clear");
+    assert!(veiled(0).iter().all(|&t| t == 0));
+    // In a built-in slot the icon lies one unit in, and so does the veil.
+    let slot = painted((18, 18), 1, |painter| painter.slot_veil(0, 0, 1.0));
+    assert_eq!(slot.iter().filter(|&&t| t != 0).count(), 16 * 16);
+    assert_eq!((slot[0], slot[17 * 18 + 17]), (0, 0));
+  }
+
+  #[test]
   fn name_hue_is_stable_and_in_range() {
     let a = name_hue("stone");
     assert_eq!(a, name_hue("stone"));
@@ -1848,6 +2339,38 @@ mod tests {
   }
 
   #[test]
+  fn r590_the_enchanted_armour_of_the_preview_is_marked() {
+    use haiku_content::{ArmorMaterial, Enchantment};
+    let content = Content::get();
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    let preview = |player: &Player| {
+      let mut texels = Vec::new();
+      let marks = marks_of(Vec::new(), (64, 64), 2, |painter| {
+        painter.player_preview((0, 0, 32, 32), player, 0.0, 0.0);
+        texels = painter.overlay.bytes().to_vec();
+      });
+      (texels, marks)
+    };
+    // Armour slot 36 holds the helmet (R161).
+    *player.inventory.slot_mut(36) = Some(helmet(ArmorMaterial::Iron));
+    let (plain, none) = preview(&player);
+    assert!(none.iter().all(|&mark| mark == 0), "a plain helmet");
+    let safe = vec![(Enchantment::Protection, 1)];
+    let enchanted = helmet(ArmorMaterial::Iron).with_enchants(safe, content);
+    *player.inventory.slot_mut(36) = Some(enchanted);
+    let (same, marks) = preview(&player);
+    assert_eq!(same, plain, "the picture itself does not change");
+    // The head is in the upper half, and the texels beside it have none.
+    let marked = marks.iter().filter(|&&mark| mark == 255).count();
+    assert!(marked > 20, "{marked} texels of the helmet");
+    assert!(marks[32 * 64..].iter().all(|&mark| mark == 0), "the legs");
+    for (at, &mark) in marks.iter().enumerate() {
+      let alpha = plain[4 * at + 3];
+      assert!(mark == 0 || alpha == 255, "texel {at} shows no player");
+    }
+  }
+
+  #[test]
   fn r561_every_registered_item_draws_an_icon() {
     // The Item Selection screen of Creative mode lists every registered
     // item, so it is the first place that draws the icon of each one
@@ -1960,6 +2483,162 @@ mod tests {
     assert_eq!(icon[8 * 16 + 8], 0xFF_5E_7C_16);
   }
 
+  /// The strengths of the shimmer over an overlay of `size` pixels that
+  /// `paint` paints into, row by row, from a pack of the item files
+  /// `files`.
+  fn marks_of<F>(
+    files: Vec<(String, Vec<u8>)>,
+    size: (u32, u32),
+    gui_scale: u32,
+    paint: F,
+  ) -> Vec<u8>
+  where
+    F: FnOnce(&mut GuiPainter<'_>),
+  {
+    let content = Content::get();
+    let pack = crate::texture_pack::TexturePack::from_files(
+      content,
+      Vec::new(),
+      files,
+    )
+    .expect("the sprites load");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let sky = SkyRenderer::new(false);
+    let models = EntityModel::new(content);
+    let mut overlay = Overlay::new(size.0, size.1);
+    let mut sky_frame = Framebuffer::new(0, 0);
+    let mut painter = GuiPainter::new(
+      &mut overlay,
+      &mut sky_frame,
+      gui_scale,
+      content,
+      &sky,
+      &models,
+      &atlas,
+    );
+    paint(&mut painter);
+    match overlay.marks().rows() {
+      Some(_) => overlay.marks().strengths(0, size.1).to_vec(),
+      None => vec![0; size.0 as usize * size.1 as usize],
+    }
+  }
+
+  #[test]
+  fn r590_the_opaque_texels_of_an_enchanted_icon_are_marked() {
+    use haiku_content::{ArmorMaterial, Enchantment};
+    let content = Content::get();
+    // The helmet is the left half of the icon.
+    let files =
+      || vec![("iron_helmet.png".to_string(), half_sprite(|x| x < 8))];
+    let plain = helmet(ArmorMaterial::Iron);
+    let safe =
+      vec![(Enchantment::Protection, 1), (Enchantment::Unbreaking, 1)];
+    let enchanted = plain.clone().with_enchants(safe, content);
+    let marked = |stack: &ItemStack, scale: u32| {
+      let side = 20 * scale;
+      marks_of(files(), (side, side), scale, |painter| {
+        painter.item(2, 2, stack);
+      })
+    };
+    assert!(marked(&plain, 1).iter().all(|&mark| mark == 0));
+    for scale in 1..=3_u32 {
+      let marks = marked(&enchanted, scale);
+      for (index, &mark) in marks.iter().enumerate() {
+        let index = u32::try_from(index).expect("a small overlay");
+        let (x, y) = (index % (20 * scale), index / (20 * scale));
+        let (x, y) = (x / scale, y / scale);
+        let inside = (2..10).contains(&x) && (2..18).contains(&y);
+        let wanted = if inside { 255 } else { 0 };
+        assert_eq!(mark, wanted, "({x}, {y}) at scale {scale}");
+      }
+    }
+    // An item without a picture is a disc, which shimmers as well.
+    let disc = marks_of(Vec::new(), (16, 16), 1, |painter| {
+      painter.item(0, 0, &enchanted);
+    });
+    assert_eq!((disc[8 * 16 + 8], disc[0]), (255, 0));
+  }
+
+  #[test]
+  fn r590_the_edge_of_an_icon_at_scale_1_shimmers_by_its_share() {
+    use haiku_content::{ArmorMaterial, Enchantment};
+    let content = Content::get();
+    // Pictures of 32 texels a side: the leather is the left 17 columns, and
+    // the stitches over it are the columns 7 to 10.
+    let columns = |lit: std::ops::Range<usize>| {
+      let data: Vec<u8> = (0..32 * 32_usize)
+        .flat_map(|i| [if lit.contains(&(i % 32)) { 0xFF } else { 0 }; 4])
+        .collect();
+      let kind = png::ColorType::Rgba;
+      crate::texture_pack_image::encode_png(32, 32, kind, &data)
+    };
+    let files = vec![
+      ("leather_helmet.png".to_string(), columns(0..17)),
+      ("leather_helmet_overlay.png".to_string(), columns(7..11)),
+    ];
+    // A dyed piece paints the two pictures one over the other (R565).
+    let enchanted = helmet(ArmorMaterial::Leather)
+      .with_dyed(Rgb::from_hex(0x3C_44_AA), content)
+      .with_enchants(vec![(Enchantment::Protection, 1)], content);
+    let marks = marks_of(files, (16, 16), 1, |painter| {
+      painter.item(0, 0, &enchanted);
+    });
+    // Column 8 is half covered. The half covered edges of the stitches, in
+    // the columns 3 and 5, lie on leather and are as strong as it is.
+    let row = &marks[8 * 16..9 * 16];
+    assert_eq!(row[..8], [255; 8]);
+    assert_eq!(row[8..], [128, 0, 0, 0, 0, 0, 0, 0]);
+  }
+
+  #[test]
+  fn r590_a_tooltip_stays_on_the_canvas() {
+    let line = |text: &str| (text.to_string(), Rgb::from_hex(0xFF_FF_FF));
+    let lines = [line("Sword"), line("Smite V")];
+    let (wide, high) = (text_span("Smite V", 1) + 8, 2 * LINE_HEIGHT + 2);
+    // The first and the last texel of the edge, as column and row.
+    let shown = |x: i32, y: i32, size: (u32, u32)| {
+      let texels = painted(size, 1, |painter| painter.tooltip(x, y, &lines));
+      let edges: Vec<(i32, i32)> = (0..)
+        .zip(&texels)
+        .filter(|&(_, &texel)| texel == TOOLTIP_EDGE)
+        .map(|(at, _)| (at % size.0 as i32, at / size.0 as i32))
+        .collect();
+      (edges[0], edges[edges.len() - 1])
+    };
+    // With room for it, it is where it was asked for.
+    let far = (3 + wide - 1, 4 + high - 1);
+    assert_eq!(shown(3, 4, (100, 60)), ((3, 4), far));
+    // At the lower right corner it is moved so that the edge is seen.
+    let near = (100 - wide, 60 - high);
+    assert_eq!(shown(90, 55, (100, 60)), (near, (99, 59)));
+    assert_eq!(shown(-5, -8, (100, 60)).0, (0, 0));
+    // A canvas that is too small shows the start of it.
+    assert_eq!(shown(5, 5, (20, 10)).0, (0, 0));
+  }
+
+  #[test]
+  fn r590_the_shimmer_lies_under_the_bar_the_tooltip_and_the_next_icon() {
+    use haiku_content::{ArmorMaterial, Enchantment};
+    let content = Content::get();
+    let files =
+      || vec![("iron_helmet.png".to_string(), half_sprite(|_| true))];
+    let plain = helmet(ArmorMaterial::Iron);
+    let mut worn = plain
+      .clone()
+      .with_enchants(vec![(Enchantment::Protection, 1)], content);
+    worn.damage = 20;
+    let marks = marks_of(files(), (16, 16), 1, |painter| {
+      painter.item(0, 0, &worn);
+    });
+    // The bar covers 13 by 2 texels from (2, 13).
+    assert_eq!((marks[12 * 16 + 5], marks[13 * 16 + 5]), (255, 0));
+    let covered = marks_of(files(), (16, 16), 1, |painter| {
+      painter.item(0, 0, &worn);
+      painter.item(0, 0, &plain);
+    });
+    assert!(covered.iter().all(|&mark| mark == 0), "a plain icon on top");
+  }
+
   #[test]
   fn r566_a_trimmed_icon_has_the_trim_in_the_colour_of_its_material() {
     use haiku_content::{
@@ -1986,5 +2665,27 @@ mod tests {
       assert_eq!(icon[8 * 16 + 4], 0xFF_FF_FF_FF, "the helmet");
       assert_eq!(icon[8 * 16 + 12], OPAQUE | tint.to_u32(), "{material:?}");
     }
+  }
+
+  #[test]
+  fn r646_a_span_of_a_picture_lies_where_it_lies_in_the_whole() {
+    let inks = [0xFF_10_00_00, 0xFF_20_00_00, 0xFF_30_00_00, 0xFF_40_00_00];
+    let image = PackImage::new(4, 1, inks.to_vec());
+    let row = |columns: Range<i32>| -> Vec<u32> {
+      painted((12, 2), 2, |gui| {
+        gui.blit_fit_span((1, 0), &image, (4, 1), columns);
+      })[..12]
+        .to_vec()
+    };
+    let [a, b, c, d] = inks;
+    assert_eq!(row(0..4), [0, 0, a, a, b, b, c, c, d, d, 0, 0]);
+    assert_eq!(row(1..3), [0, 0, 0, 0, b, b, c, c, 0, 0, 0, 0]);
+    assert_eq!(row(-3..1), row(0..1), "nothing lies beside the picture");
+    assert_eq!(row(2..9), row(2..4));
+    assert_eq!(row(4..7), [0; 12], "nor behind it");
+    let whole = painted((12, 2), 2, |gui| {
+      gui.blit_fit_columns(1, 0, &image, 4, 1, 3);
+    });
+    assert_eq!(whole[..12], row(0..3), "a bar that fills from its left");
   }
 }

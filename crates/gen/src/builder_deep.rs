@@ -4,14 +4,53 @@
 //! APPROX: the design gives the hall (33 by 33 by 13), the camp (33 by 9,
 //! 3 up), the dais (9 by 9, 3 high, steps on four sides), a closed shrine
 //! on the dais with a fire before it, and a stair that arrives at the
-//! camp. Here the steps are three rows on each side (R544: one stair for
-//! each of the three cells of rise, the top one in the layer of the
-//! dais's top blocks), the shrine is
-//! 7 by 5 outside with an upright Nether portal of 3 by 3 cells (frame
-//! extending along x, no corners), the single fire of the design is four
-//! fires, one on the dais edge on each side (the one on the front side
-//! is the one before the shrine), so that a window on any side can see
-//! one, and the stair from the last reward room is 3 wide.
+//! camp. Here the shrine is 7 by 5 outside with an upright Nether portal
+//! of 3 by 3 cells (frame extending along x, no corners), the single fire
+//! of the design is four fires, one on the dais edge on each side (the one
+//! on the front side is the one before the shrine), so that a window on
+//! any side can see one, and the stair from the last reward room is 3
+//! wide.
+//!
+//! THE GROUND ROUND THE DAIS (R629, see the ends of a flight in
+//! `builder_level.rs`). The steps stood against the dais itself, so that
+//! they ended one cell before the shrine, and on the front side they ran
+//! down into the wall of the camp's terrace. Now an apron of the dais's
+//! height lies round it, 17 cells wide, up to the terrace: one walks level
+//! from the camp to the shrine, with no steps on that side. West, north
+//! and east a flight leads down from the edge of the apron. From the wall
+//! of the shrine to the wall of the hall are 13 cells: 5 before the steps,
+//! 3 steps and 5 behind them. Before the fire, which the lines of sight
+//! hold in the middle of each side (`builder_sight.rs`), only 4 cells
+//! would be left, so no steps lie there: the flight has two halves of 4
+//! lanes, and between them a spur of the apron, one cell wide, runs out as
+//! far as the steps. A pilaster of the hall's wall stands opposite it.
+//!
+//! ```text
+//! the hall from above, one letter a cell: '#' the apron and the terrace,
+//! 'S' the shrine, 'f' a fire, '^' '<' '>' a step by its way down
+//!
+//!   ...........................
+//!   .........^^^^#^^^^.........
+//!   .........^^^^#^^^^.........
+//!   .........^^^^#^^^^.........
+//!   .....#################.....
+//!   .....#################.....
+//!   .....#################.....
+//!   .....#################.....
+//!   ..<<<########f########>>>..
+//!   ..<<<#################>>>..
+//!   ..<<<#####SSSSSSS#####>>>..
+//!   ..<<<#####SSSSSSS#####>>>..
+//!   ..#######fSSSSSSSf#######..
+//!   ..<<<#####SSSSSSS#####>>>..
+//!   ..<<<#####SSSSSSS#####>>>..
+//!   ..<<<#################>>>..
+//!   ..<<<#####f###########>>>..
+//!   ..#######################..
+//!   ..#######################..
+//!   ..#######################..
+//!   ###########################   the terrace of the camp
+//! ```
 
 // --------------------------------------------------------------------------
 // Imports
@@ -19,6 +58,7 @@
 
 use haiku_core::{Axis, Direction};
 
+use crate::cell_box::CellBox;
 use crate::plan_builder::PlanBuilder;
 use crate::plan_part::PlanPart;
 use crate::point_kind::PointKind;
@@ -38,6 +78,22 @@ const HALL_CLEAR: i32 = 13;
 /// 3 (design 8.2, 13.1).
 const RISE: i32 = 3;
 
+/// Half the width of the apron round the dais: 17 cells wide (R629,
+/// APPROX: the shrine's wall lies 3 cells from the axis, so 5 cells are
+/// free before a flight at its edge).
+const APRON_HALF: i32 = 8;
+
+/// The southernmost `v` of the apron, the cell before the terrace (R629).
+const APRON_FRONT: i32 = 7;
+
+/// The northernmost `v` of the two corners between a flight and the
+/// terrace, which are filled up to the apron's height (R629).
+const CORNER_BACK: i32 = 5;
+
+/// The lanes of the two halves of a flight, from the middle of its side
+/// (R629).
+const FLIGHT_LANES: [(i32, i32); 2] = [(-4, -1), (1, 4)];
+
 /// The beds of the camp, as their `u` (design 13.1: at least 4).
 const CAMP_BEDS: [i32; 4] = [-14, -12, -10, -8];
 
@@ -53,6 +109,11 @@ const TUNNEL_RUN: i32 = 10;
 
 /// The free cells over a stair block of the tunnel.
 const TUNNEL_CLEAR: i32 = 4;
+
+/// The `u` of the last cell of the landing at the tunnel's foot: 5 cells
+/// lie behind the bottom stair, before the wall. The way out to the camp
+/// is in the side of the first three (R629; before, there were only 3).
+const TUNNEL_END: i32 = -4;
 
 // --------------------------------------------------------------------------
 // Types
@@ -76,14 +137,78 @@ impl PlanBuilder {
     self.detail_warded(terrace);
     let camp = self.bx((-h, h), (d + RISE, d + HALL_CLEAR - 1), (8, h));
     self.name_box(PlanPart::Camp, 0, 0, camp, (d + RISE, 10));
+    self.apron();
     self.dais();
     self.shrine();
     self.camp_furniture();
     self.tunnel();
   }
 
-  /// The dais of 9 by 9 and 3 high under the Well, with steps on its four
-  /// sides, and the four fires on its edge (design 13.1).
+  /// The apron round the dais, at its height, with a flight on three
+  /// sides and level ground up to the camp on the fourth (design 13.1; see
+  /// the module doc, R629).
+  ///
+  /// By the rule of a flight (`builder_shaft.rs`) the apron's top blocks
+  /// lie at `deep + 2` and the hall's floor blocks under `deep`, so three
+  /// stairs stand at `deep + 2`, `deep + 1` and `deep`, with masonry under
+  /// each down to the floor.
+  fn apron(&mut self) {
+    let d = self.deep;
+    let half = APRON_HALF;
+    let tall = (d, d + RISE - 1);
+    let ground = self.bx((-half, half), tall, (-half, APRON_FRONT));
+    self.detail_warded(ground);
+    // The corners between the flights west and east and the terrace, as
+    // wide as the flights are long. The last flight of the Well stair
+    // lands on the one in the west (`builder_shaft.rs`).
+    for u in [(-half - RISE, -half - 1), (half + 1, half + RISE)] {
+      let corner = self.bx(u, tall, (CORNER_BACK, APRON_FRONT));
+      self.detail_warded(corner);
+    }
+    for k in 0..RISE {
+      let ring = half + 1 + k;
+      let y = d + RISE - 1 - k;
+      for facing in [Direction::West, Direction::North, Direction::East] {
+        let spur = self.ring_row(ring, facing, (0, 0), tall);
+        self.detail_warded(spur);
+        for lanes in FLIGHT_LANES {
+          if y > d {
+            let under = self.ring_row(ring, facing, lanes, (d, y - 1));
+            self.detail_warded(under);
+          }
+          let step = self.ring_row(ring, facing, lanes, (y, y));
+          self.detail(step, StrongholdRole::Stair { facing });
+        }
+      }
+    }
+  }
+
+  /// The cells `ring` cells from the axis on the side `side`, in the lanes
+  /// `lanes` counted from the middle of that side, in the rows `rows`
+  /// (R629).
+  ///
+  /// # Panics
+  ///
+  /// When `side` is up or down.
+  pub(crate) fn ring_row(
+    &self,
+    ring: i32,
+    side: Direction,
+    lanes: (i32, i32),
+    rows: (i32, i32),
+  ) -> CellBox {
+    let (u, v) = match side {
+      Direction::North => (lanes, (-ring, -ring)),
+      Direction::South => (lanes, (ring, ring)),
+      Direction::West => ((-ring, -ring), lanes),
+      Direction::East => ((ring, ring), lanes),
+      other => panic!("a ring has no side {other:?}"),
+    };
+    self.bx(u, rows, v)
+  }
+
+  /// The dais of 9 by 9 and 3 high under the Well, and the four fires on
+  /// its edge (design 13.1).
   fn dais(&mut self) {
     let d = self.deep;
     let dais = self.bx((-4, 4), (d, d + RISE - 1), (-4, 4));
@@ -99,28 +224,6 @@ impl PlanBuilder {
       self.detail(rim, StrongholdRole::Accent);
     }
     self.name_box(PlanPart::Dais, 0, 0, dais, (d + RISE, 0));
-    // The flight on each side (R544, the rule of a flight in
-    // `builder_shaft.rs`): the dais's top blocks lie at `d + RISE - 1`
-    // and the hall's floor blocks under `d`, so three stairs stand at
-    // `d + 2`, `d + 1` and `d`, in the rings 5, 6 and 7 from the axis,
-    // with masonry under each down to the floor.
-    for k in 0..RISE {
-      let ring = 5 + k;
-      let y = d + RISE - 1 - k;
-      for (u, v, facing) in [
-        ((-4, 4), (ring, ring), Direction::South),
-        ((-4, 4), (-ring, -ring), Direction::North),
-        ((ring, ring), (-4, 4), Direction::East),
-        ((-ring, -ring), (-4, 4), Direction::West),
-      ] {
-        if y > d {
-          let under = self.bx(u, (d, y - 1), v);
-          self.detail_warded(under);
-        }
-        let step = self.bx(u, (y, y), v);
-        self.detail(step, StrongholdRole::Stair { facing });
-      }
-    }
     // Slot 0 is the front (south), then west, back (north) and east.
     // R544: the front fire stands three cells west of the middle of the
     // edge. The last flight (design 8.4) runs along the front, over the
@@ -208,12 +311,12 @@ impl PlanBuilder {
   /// deep hall's footprint, and turns north through the hall's front wall
   /// onto the camp (design 8.1 step 6).
   ///
-  /// By the rule of a flight (`builder_shaft.rs`) the stair of the reward
-  /// room, the step in the door plane and the cells of the tunnel are one
-  /// flight from the reward room's floor blocks (`deep + 16` on the last
-  /// level) down to the landing's blocks (`deep + 2`): stair blocks at
-  /// `deep + 16` down to `deep + 3`, one for each cell from `u` 14 to 1.
-  /// Here are the cells from the door plane (`u` 11) to the landing.
+  /// By the rule of a flight (`builder_shaft.rs`) the step in the door
+  /// plane and the cells of the tunnel are one flight from the blocks of
+  /// the landing in the reward room (`deep + 13` on the last level) down
+  /// to those of the landing here (`deep + 2`): stair blocks at `deep + 13`
+  /// down to `deep + 3`, one for each cell from `u` 11 to 1. Before R629
+  /// the three steps of the reward room were part of it.
   fn tunnel(&mut self) {
     let d = self.deep;
     for u in 1..=TUNNEL_RUN {
@@ -238,14 +341,14 @@ impl PlanBuilder {
         facing: Direction::West,
       },
     );
-    let landing = self.bx((-2, 0), (d + 3, d + 6), (18, 20));
+    let landing = self.bx((TUNNEL_END, 0), (d + 3, d + 6), (18, 20));
     self.shell(landing);
     self.air(landing);
     let gate = self.bx((-2, 0), (d + 3, d + 6), (17, 17));
     self.air(gate);
     self.name_box(PlanPart::Door, 0, 3, gate, (d + 3, 0));
     let top = d + 2 + TUNNEL_RUN + TUNNEL_CLEAR;
-    let whole = self.bx((-2, TUNNEL_RUN), (d + 3, top), (18, 20));
+    let whole = self.bx((TUNNEL_END, TUNNEL_RUN), (d + 3, top), (18, 20));
     self.name_box(PlanPart::Tunnel, 0, 0, whole, (d + 3, 4));
   }
 }

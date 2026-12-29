@@ -12,6 +12,20 @@
 //! and presence flags are one byte (0 or 1), and enums are one-byte
 //! tags.
 //!
+//! Behind all of that stands the tail of the dream (R618;
+//! docs/aether_design.md, 9.1), only when it says something new
+//! (`Player::has_dream_tail`): the byte `DREAM_TAG`, a byte of flags, and
+//! his homes, the one used last at the end. A record without it is read as
+//! `Homes::of_older_file` says. A later field comes behind a tag of its
+//! own.
+//!
+//! Behind that stands the tail of the Super Ender Pearl (R694), only when he
+//! has it (`Player::has_super_pearl`): the byte `PEARL_TAG`, and the slot
+//! that is made for it as any slot is written, empty while the pearl lies
+//! elsewhere. A record without it is one of a player without the pearl. The
+//! tail is there wherever the pearl lies, since an older version of the game
+//! would skip its name in a slot and lose it; so it refuses the record.
+//!
 //! Not saved, with the reason for each:
 //! - `menu`, `damage_window`, `mining`, and `using`: the record list of
 //!   Spec 11.5 (L5254) names what a player record holds, and none of
@@ -34,11 +48,13 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Content, ContentCodec, DecodeContext, StatusEffect};
+use haiku_content::{
+  Content, ContentCodec, DecodeContext, ItemKind, StatusEffect,
+};
 use haiku_core::{
   BinReader, BinWriter, BlockPos, Codec, CodecError, DimensionId, Vec3,
 };
-use haiku_items::PlayerInventory;
+use haiku_items::{ItemStack, PlayerInventory};
 
 use crate::abilities::Abilities;
 use crate::active_effects::ActiveEffects;
@@ -48,6 +64,8 @@ use crate::effect_instance::{EffectInstance, PHASE_PERIOD};
 use crate::experience::Experience;
 use crate::food_data::FoodData;
 use crate::game_mode::GameMode;
+use crate::home::Home;
+use crate::homes::Homes;
 use crate::perspective::Perspective;
 use crate::player::Player;
 use crate::pose::Pose;
@@ -70,6 +88,23 @@ const XP_TOTAL_MAX: u32 = i32::MAX as u32;
 
 /// Deepest hidden chain a record may hold (R104).
 const HIDDEN_DEPTH_MAX: u32 = 256;
+
+/// The byte before the tail of the dream (R618; APPROX, our own).
+const DREAM_TAG: u8 = 0xD1;
+
+/// The flag of one whose place is in the dream (R618).
+const DREAMING: u8 = 1;
+
+/// The flag of homes that came from an older file (R618).
+const OLDER_HOMES: u8 = 2;
+
+/// The byte before the tail of the Super Ender Pearl (R694; APPROX, our
+/// own).
+const PEARL_TAG: u8 = 0xD2;
+
+/// Field name for a tail of the pearl in a record without the pearl, or with
+/// another thing in its slot (R694).
+const PEARL_FIELD: &str = "super ender pearl";
 
 // --------------------------------------------------------------------------
 // Types
@@ -129,6 +164,14 @@ impl ContentCodec for Player {
       Codec::encode(&point.dimension, w);
       w.u8(point.kind.code());
     }
+    if self.has_dream_tail() {
+      w.u8(DREAM_TAG);
+      encode_dream(self, w);
+    }
+    if self.has_super_pearl() {
+      w.u8(PEARL_TAG);
+      encode_pearl(self, w, content);
+    }
   }
 
   /// Reads the record that `encode` wrote.
@@ -140,14 +183,14 @@ impl ContentCodec for Player {
   ///
   /// Any `CodecError` from the reads, or `InvalidValue` for a game
   /// mode id, pose, perspective, or sleep tag that names no value, a
-  /// health above the maximum, an effect repeated in the record, or a
-  /// number outside the range the game keeps it in.
+  /// health above the maximum, an effect or a home repeated in the
+  /// record, or a number outside the range the game keeps it in.
   fn decode(
     r: &mut BinReader<'_>,
     ctx: &mut DecodeContext,
   ) -> Result<Player, CodecError> {
     let body = decode_body(r)?;
-    let inventory = <PlayerInventory as ContentCodec>::decode(r, ctx)?;
+    let mut inventory = <PlayerInventory as ContentCodec>::decode(r, ctx)?;
     let game_mode = decode_mode(r)?;
     let previous_game_mode = if r.bool()? {
       Some(decode_mode(r)?)
@@ -187,6 +230,18 @@ impl ContentCodec for Player {
       Some(point) if r.remaining() > 0 => Some(decode_point_tail(r, point)?),
       other => other,
     };
+    // R618: a record that ends here is one without the tail of the dream.
+    let (dreaming, homes) = if r.peek() == Some(DREAM_TAG) {
+      r.u8()?;
+      decode_dream(r)?
+    } else {
+      (false, Homes::of_older_file(respawn))
+    };
+    // R694: a record that ends here is one of a player without the pearl.
+    if r.peek() == Some(PEARL_TAG) {
+      r.u8()?;
+      decode_pearl(r, ctx, &mut inventory)?;
+    }
 
     let mut player = Player::new(body.pos, game_mode, ctx.content);
     if !(0.0..=player.max_health()).contains(&health) {
@@ -204,6 +259,8 @@ impl ContentCodec for Player {
     player.effects = effects;
     player.sleep = sleep;
     player.respawn = respawn;
+    player.homes = homes;
+    player.dreaming = dreaming;
     player.pose = pose;
     // A saved glide goes on where it was (R558).
     player.gliding = pose == Pose::Gliding;
@@ -245,6 +302,98 @@ fn decode_point_tail(
     return Err(invalid("respawn dimension", u64::from(dimension.code())));
   }
   Ok(point)
+}
+
+/// Writes the tail of the dream behind its tag (R618): the flags, the
+/// count, and the homes in the order of the list.
+fn encode_dream(player: &Player, w: &mut BinWriter) {
+  let mut flags = 0;
+  if player.dreaming {
+    flags |= DREAMING;
+  }
+  if player.homes.older {
+    flags |= OLDER_HOMES;
+  }
+  w.u8(flags);
+  let homes = player.homes.oldest_first();
+  let count = u32::try_from(homes.len())
+    .expect("a player keeps at most `Homes::MOST` homes");
+  w.u32(count);
+  for home in homes {
+    Codec::encode(&home.point.pos, w);
+    w.f32(home.point.angle);
+    Codec::encode(&home.point.dimension, w);
+    w.u8(home.point.kind.code());
+    w.bool(home.day.is_some());
+    if let Some(day) = home.day {
+      w.u64(day);
+    }
+  }
+}
+
+/// Reads the tail that `encode_dream` wrote: whether he dreams, and his
+/// homes.
+///
+/// # Errors
+///
+/// `InvalidValue` for a flag that has no meaning, for more homes than a
+/// player keeps, for two at one place, and as `decode_point_tail`.
+fn decode_dream(r: &mut BinReader<'_>) -> Result<(bool, Homes), CodecError> {
+  let flags = r.u8()?;
+  if flags & !(DREAMING | OLDER_HOMES) != 0 {
+    return Err(invalid("dream flags", u64::from(flags)));
+  }
+  let count = r.u32()?;
+  if count as usize > Homes::MOST {
+    return Err(invalid("home count", u64::from(count)));
+  }
+  let mut homes = Homes::default();
+  for place in 0..count {
+    let pos = <BlockPos as Codec>::decode(r)?;
+    let angle = finite_f32(r, "home angle")?;
+    let point = decode_point_tail(r, RespawnPoint::bed(pos, angle))?;
+    let day = if r.bool()? { Some(r.u64()?) } else { None };
+    if homes.at(point.dimension, point.pos).is_some() {
+      return Err(invalid("home repeated", u64::from(place)));
+    }
+    homes.note(Home { point, day });
+  }
+  homes.older = flags & OLDER_HOMES != 0;
+  Ok((flags & DREAMING != 0, homes))
+}
+
+/// Writes the tail of the Super Ender Pearl behind its tag (R694): the slot
+/// that is made for it. The open menu is not saved, so a pearl on its cursor
+/// is written into the slot, which is empty then: it is not lost by a crash
+/// after a save.
+fn encode_pearl(player: &Player, w: &mut BinWriter, content: &Content) {
+  let own = player.inventory.slot(PlayerInventory::PEARL);
+  let kept = own.or(player.carried_super_pearl()).cloned();
+  ItemStack::encode_slot(&kept, w, content);
+}
+
+/// Reads the tail that `encode_pearl` wrote, and puts what it has into the
+/// slot of `inventory` that is made for the pearl.
+///
+/// # Errors
+///
+/// As `ItemStack::decode_slot`, and `InvalidValue` when the slot holds
+/// another thing, or when the player has no Super Ender Pearl at all.
+fn decode_pearl(
+  r: &mut BinReader<'_>,
+  ctx: &mut DecodeContext,
+  inventory: &mut PlayerInventory,
+) -> Result<(), CodecError> {
+  let kept = ItemStack::decode_slot(r, ctx)?;
+  let c = ctx.content;
+  if let Some(other) = kept.as_ref().filter(|s| !s.is_super_pearl(c)) {
+    return Err(invalid(PEARL_FIELD, other.item.index() as u64));
+  }
+  *inventory.slot_mut(PlayerInventory::PEARL) = kept;
+  if inventory.count(c.items.id(ItemKind::SuperEnderPearl)) == 0 {
+    return Err(invalid(PEARL_FIELD, 0));
+  }
+  Ok(())
 }
 
 /// A `CodecError::InvalidValue` for field `what` holding `value`.
@@ -658,9 +807,9 @@ fn decode_perspective(
 mod tests {
   use super::*;
   use crate::mining_state::MiningState;
-  use haiku_content::ItemKind;
-  use haiku_core::Direction;
-  use haiku_items::ItemStack;
+  use haiku_core::{Direction, Rng};
+  use haiku_items::Menu;
+  use haiku_world::World;
 
   fn content() -> &'static Content {
     Content::get()
@@ -680,7 +829,17 @@ mod tests {
     Ok(player)
   }
 
-  /// A player with non-default values in every persisted field.
+  /// The busy player as a file from before R618 has him, with the respawn
+  /// point `point`.
+  fn older_player(point: Option<RespawnPoint>) -> Player {
+    let mut p = busy_player();
+    p.respawn = point;
+    p.homes = Homes::of_older_file(point);
+    p
+  }
+
+  /// A player with non-default values in every persisted field but the
+  /// dream, so that his record has no tail of R618.
   fn busy_player() -> Player {
     let feet = Vec3::new(10.5, 64.0, -3.25);
     let mut p = Player::new(feet, GameMode::Creative, content());
@@ -750,6 +909,7 @@ mod tests {
     });
     p.sleep = SleepState::Waking { ticks: 5 };
     p.respawn = Some(RespawnPoint::anchor(BlockPos::new(5, 64, -2), 1.5));
+    p.homes = Homes::of_older_file(p.respawn);
     p.pose = Pose::Swimming;
     p.sprinting = true;
     p.perspective = Perspective::ThirdPersonBack;
@@ -794,6 +954,7 @@ mod tests {
     assert_eq!(after.effects, before.effects);
     assert_eq!(after.sleep, before.sleep);
     assert_eq!(after.respawn, before.respawn);
+    assert_eq!(after.homes, before.homes);
     assert_eq!(after.pose, Pose::Swimming);
     assert!(after.sprinting);
     assert!(!after.sneaking);
@@ -815,6 +976,16 @@ mod tests {
     assert!(after.using.is_none());
     assert_eq!(after.damage_window.invul_ticks, 0);
     assert_eq!(after.damage_window.hurt_flash, 0);
+  }
+
+  #[test]
+  fn r597_the_icon_of_an_effect_that_has_run_out_is_not_saved() {
+    let mut p = Player::new(Vec3::ZERO, GameMode::Survival, content());
+    let clean = encode_bytes(&p);
+    p.effects.add(EffectInstance::timed(StatusEffect::Speed, 0, 1));
+    p.effects.tick(false);
+    assert_eq!(p.shown_effects(true).len(), 1, "its icon lingers");
+    assert_eq!(encode_bytes(&p), clean, "leaving the world ends it");
   }
 
   #[test]
@@ -849,9 +1020,8 @@ mod tests {
 
   #[test]
   fn r539_a_record_without_the_tail_loads_as_an_overworld_bed() {
-    let mut p = busy_player();
     let at = BlockPos::new(5, 64, -2);
-    p.respawn = Some(RespawnPoint::bed(at, 1.5));
+    let p = older_player(Some(RespawnPoint::bed(at, 1.5)));
     let bytes = encode_bytes(&p);
     // An older file ends where the tail begins: two bytes before the end.
     let old = &bytes[..bytes.len() - 2];
@@ -861,18 +1031,15 @@ mod tests {
 
   #[test]
   fn r539_a_record_with_no_point_has_no_tail_and_loads() {
-    let mut p = busy_player();
-    p.respawn = None;
-    let bytes = encode_bytes(&p);
+    let bytes = encode_bytes(&older_player(None));
     let after = decode_bytes(&bytes).expect("decodes");
     assert_eq!(after.respawn, None);
   }
 
   #[test]
   fn r539_an_anchor_point_keeps_its_dimension_and_kind() {
-    let mut p = busy_player();
     let point = RespawnPoint::anchor(BlockPos::new(7, 130, 9), 2.0);
-    p.respawn = Some(point);
+    let p = older_player(Some(point));
     let after = decode_bytes(&encode_bytes(&p)).expect("decodes");
     assert_eq!(after.respawn, Some(point));
     assert_eq!(after.respawn_dimension(), DimensionId::Nether);
@@ -880,9 +1047,8 @@ mod tests {
 
   #[test]
   fn r539_a_point_no_device_works_in_is_refused() {
-    let mut p = busy_player();
-    p.respawn = Some(RespawnPoint::anchor(BlockPos::new(1, 2, 3), 0.0));
-    let mut bytes = encode_bytes(&p);
+    let anchor = RespawnPoint::anchor(BlockPos::new(1, 2, 3), 0.0);
+    let mut bytes = encode_bytes(&older_player(Some(anchor)));
     let n = bytes.len();
     // The dimension byte of the tail names the Overworld: an anchor
     // there is no point.
@@ -900,5 +1066,260 @@ mod tests {
         value: 9
       })
     );
+  }
+
+  /// A bed of the Overworld at x `x`, used on `day`.
+  fn bed_home(x: i32, day: Option<u64>) -> Home {
+    Home {
+      point: RespawnPoint::bed(BlockPos::new(x, 64, -2), 1.5),
+      day,
+    }
+  }
+
+  /// An anchor of the Nether at x `x`, used on `day`.
+  fn anchor_home(x: i32, day: Option<u64>) -> Home {
+    Home {
+      point: RespawnPoint::anchor(BlockPos::new(x, 130, 7), -90.0),
+      day,
+    }
+  }
+
+  /// The homes in `list`, the one used last at its end.
+  fn homes_of(list: &[Home], older: bool) -> Homes {
+    let mut homes = Homes::default();
+    for home in list {
+      homes.note(*home);
+    }
+    homes.older = older;
+    homes
+  }
+
+  #[test]
+  fn r618_a_record_from_before_the_dream_keeps_its_bytes() {
+    let bed = bed_home(5, None).point;
+    let anchor = anchor_home(9, None).point;
+    for point in [None, Some(bed), Some(anchor)] {
+      let mut p = older_player(point);
+      assert!(!p.has_dream_tail(), "{point:?}");
+      let old = encode_bytes(&p);
+      let read = decode_bytes(&old).expect("an old record loads");
+      assert_eq!(encode_bytes(&read), old, "{point:?}");
+      assert!(!read.dreaming);
+      // The tail comes behind all that an older version wrote.
+      p.dreaming = true;
+      let new = encode_bytes(&p);
+      assert_eq!(new[..old.len()], old[..], "{point:?}");
+      assert_eq!(new[old.len()], DREAM_TAG);
+    }
+  }
+
+  #[test]
+  fn r618_an_old_point_is_one_home_without_a_day_until_he_uses_a_bed() {
+    let old_bed = bed_home(5, None);
+    let old = encode_bytes(&older_player(Some(old_bed.point)));
+    let mut p = decode_bytes(&old).expect("an old record loads");
+    let homes: Vec<&Home> = p.homes.latest_first().collect();
+    assert_eq!(homes, [&old_bed]);
+    assert!(p.homes.older, "his other beds are not in it");
+    assert_eq!(encode_bytes(&p), old, "until he uses a bed");
+    let mut w = World::new(1, Rng::new(1), content());
+    w.clock.set(5 * 24_000 + 18_000);
+    p.settle(old_bed.point, &w);
+    assert_eq!(p.respawn, Some(old_bed.point));
+    assert!(p.has_dream_tail());
+    let back = decode_bytes(&encode_bytes(&p)).expect("loads");
+    let homes: Vec<&Home> = back.homes.latest_first().collect();
+    assert_eq!(homes, [&bed_home(5, Some(5))], "the day of the clock");
+    assert!(back.homes.older, "the others are still missing");
+    // Nobody but an old file with a point has older homes.
+    let none = encode_bytes(&older_player(None));
+    let none = decode_bytes(&none).expect("loads");
+    assert_eq!(none.homes, Homes::default());
+  }
+
+  #[test]
+  fn r618_every_mixture_of_the_dream_reads_back() {
+    let (bed, anchor) = (bed_home(5, None), anchor_home(9, None));
+    let lists = [
+      vec![],
+      vec![bed],
+      vec![bed_home(5, Some(0))],
+      vec![anchor],
+      vec![anchor_home(9, Some(41))],
+      vec![bed_home(8, Some(3)), anchor, bed_home(5, Some(u64::MAX))],
+    ];
+    for list in &lists {
+      for point in [None, Some(bed.point), Some(anchor.point)] {
+        for flags in 0..4 {
+          let mut p = older_player(point);
+          p.dreaming = flags & 1 != 0;
+          p.homes = homes_of(list, flags & 2 != 0);
+          let bytes = encode_bytes(&p);
+          let back = decode_bytes(&bytes).expect("it decodes");
+          let what = format!("{list:?}, {point:?}, {flags}");
+          assert_eq!(back.dreaming, p.dreaming, "{what}");
+          assert_eq!(back.homes, p.homes, "{what}");
+          assert_eq!(back.respawn, point, "{what}");
+          assert_eq!(encode_bytes(&back), bytes, "{what}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r618_a_point_without_a_home_is_not_read_as_one() {
+    // His bed is gone and forgotten, and the respawn point stays until he
+    // dies, as it always has.
+    let point = bed_home(5, None).point;
+    let mut p = older_player(Some(point));
+    assert!(p.homes.forget(point.dimension, point.pos));
+    let back = decode_bytes(&encode_bytes(&p)).expect("loads");
+    assert_eq!(back.homes.latest_first().count(), 0);
+    assert!(back.homes.older);
+    assert_eq!(back.respawn, p.respawn);
+  }
+
+  #[test]
+  fn r618_a_record_that_is_cut_off_is_an_error() {
+    let mut p = older_player(Some(anchor_home(9, None).point));
+    let before = encode_bytes(&p).len();
+    p.dreaming = true;
+    p.homes = homes_of(
+      &[bed_home(5, None), bed_home(8, Some(3)), anchor_home(9, Some(4))],
+      true,
+    );
+    let bytes = encode_bytes(&p);
+    for end in 0..bytes.len() {
+      let back = decode_bytes(&bytes[..end]);
+      // Two lengths are those of older versions: that of R539, and the one
+      // before it, whose two bytes are missing.
+      let older = end == before || end == before - 2;
+      assert_eq!(back.is_ok(), older, "{end} of {} bytes", bytes.len());
+    }
+  }
+
+  #[test]
+  fn r618_a_tail_that_no_player_can_have_is_refused() {
+    let before = encode_bytes(&older_player(None)).len();
+    let mut p = older_player(None);
+    let home = bed_home(5, None);
+    p.homes = homes_of(&[home, bed_home(6, None)], false);
+    let bytes = encode_bytes(&p);
+    assert!(decode_bytes(&bytes).is_ok());
+    let refused = |at: usize, value: u8| {
+      let mut bytes = bytes.clone();
+      bytes[at] = value;
+      match decode_bytes(&bytes) {
+        Err(CodecError::InvalidValue { what, .. }) => what,
+        other => panic!("byte {at} as {value} is read: {other:?}"),
+      }
+    };
+    // The tag, the flags, the count, and then each home: 12 bytes of its
+    // cell, 4 of its angle, its dimension, its kind, and whether it has a
+    // day.
+    let (flags, count, first) = (before + 1, before + 2, before + 6);
+    assert_eq!(refused(flags, 4), "dream flags");
+    assert_eq!(refused(count + 3, 65), "home count");
+    let nether = DimensionId::Nether.code();
+    assert_eq!(refused(first + 16, nether), "respawn dimension");
+    assert_eq!(refused(first + 17, 9), "respawn kind");
+    // The lowest byte of the x of the second one makes it the first again.
+    assert_eq!(refused(first + 19 + 3, 5), "home repeated");
+  }
+
+  /// One item of `kind`.
+  fn one(kind: ItemKind) -> ItemStack {
+    ItemStack::of(kind, 1, content())
+  }
+
+  #[test]
+  fn r694_the_super_pearl_comes_back_in_every_slot_with_every_tail() {
+    let pearl = one(ItemKind::SuperEnderPearl);
+    let bed = bed_home(5, None).point;
+    let slots = [0, 20, PlayerInventory::OFFHAND, PlayerInventory::PEARL];
+    for point in [None, Some(bed)] {
+      for dreaming in [false, true] {
+        let mut p = older_player(point);
+        p.dreaming = dreaming;
+        let without = encode_bytes(&p);
+        let read = decode_bytes(&without).expect("a record of old loads");
+        assert!(!read.has_super_pearl());
+        assert_eq!(encode_bytes(&read), without, "it keeps its bytes");
+        for slot in slots {
+          let mut p = older_player(point);
+          p.dreaming = dreaming;
+          *p.inventory.slot_mut(slot) = Some(pearl.clone());
+          let bytes = encode_bytes(&p);
+          let back = decode_bytes(&bytes).expect("it decodes");
+          let what = format!("slot {slot}, {point:?}, {dreaming}");
+          assert_eq!(back.inventory, p.inventory, "{what}");
+          assert_eq!(back.dreaming, dreaming, "{what}");
+          assert_eq!(back.respawn, point, "{what}");
+          assert_eq!(encode_bytes(&back), bytes, "{what}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r694_a_version_without_the_super_pearl_finds_bytes_that_it_refuses() {
+    // It reads up to where a record without the pearl ends, and `finish`
+    // refuses what follows.
+    let bare = encode_bytes(&older_player(None));
+    let bytes_with = |slot: usize| {
+      let mut p = older_player(None);
+      *p.inventory.slot_mut(slot) = Some(one(ItemKind::SuperEnderPearl));
+      encode_bytes(&p)
+    };
+    let bytes = bytes_with(PlayerInventory::PEARL);
+    assert_eq!(bytes[..bare.len()], bare[..]);
+    assert_eq!(bytes[bare.len()], PEARL_TAG);
+    // So it is with a pearl in the hotbar, whose unknown name that version
+    // would skip: the tag and an empty slot stand at the end.
+    let bytes = bytes_with(4);
+    assert_eq!(bytes[bytes.len() - 2..], [PEARL_TAG, 0]);
+  }
+
+  #[test]
+  fn r694_a_save_while_he_carries_the_pearl_on_the_cursor_keeps_it() {
+    let mut p = older_player(None);
+    let mut menu = Menu::inventory();
+    menu.cursor = Some(one(ItemKind::SuperEnderPearl));
+    p.menu = Some(menu);
+    assert!(p.has_super_pearl());
+    let back = decode_bytes(&encode_bytes(&p)).expect("it decodes");
+    let own = back.inventory.slot(PlayerInventory::PEARL);
+    assert_eq!(own, Some(&one(ItemKind::SuperEnderPearl)));
+  }
+
+  #[test]
+  fn r694_a_tail_of_the_pearl_that_no_player_can_have_is_refused() {
+    let tail = |slot: Option<ItemStack>| {
+      let mut w = BinWriter::new();
+      w.u8(PEARL_TAG);
+      ItemStack::encode_slot(&slot, &mut w, content());
+      let mut bytes = encode_bytes(&older_player(None));
+      bytes.extend(w.into_bytes());
+      decode_bytes(&bytes)
+    };
+    assert!(tail(Some(one(ItemKind::SuperEnderPearl))).is_ok());
+    for slot in [None, Some(one(ItemKind::EnderPearl))] {
+      match tail(slot) {
+        Err(CodecError::InvalidValue { what, .. }) => {
+          assert_eq!(what, PEARL_FIELD);
+        }
+        other => panic!("it is read: {other:?}"),
+      }
+    }
+    // A record that ends in the middle of the tail.
+    let mut p = older_player(None);
+    let before = encode_bytes(&p).len();
+    *p.inventory.slot_mut(PlayerInventory::PEARL) =
+      Some(one(ItemKind::SuperEnderPearl));
+    let bytes = encode_bytes(&p);
+    for end in before..bytes.len() {
+      let read = decode_bytes(&bytes[..end]);
+      assert_eq!(read.is_ok(), end == before, "{end}");
+    }
   }
 }

@@ -4,8 +4,9 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_core::Vec3;
 use haiku_mobs::EntityKind;
-use haiku_world::FluidMode;
+use haiku_world::{BlockHit, FluidMode};
 
 use super::Session;
 use crate::debug_option::DebugOption;
@@ -25,6 +26,15 @@ use crate::target_readout::TargetReadout;
 // --------------------------------------------------------------------------
 
 impl Session {
+  /// The block that the rules would hit for `look`, a yaw and a pitch in
+  /// degrees, or None when none is in reach (R586): the ray of `target`,
+  /// from the eye of the last tick, along the look of a frame.
+  pub fn block_along(&self, (yaw, pitch): (f32, f32)) -> Option<BlockHit> {
+    let eye = self.player.eye_pos();
+    let reach = Vec3::from_angles(yaw, pitch) * self.player.block_reach();
+    self.world.raycast(eye, eye + reach, FluidMode::Ignore)
+  }
+
   /// The lines of the target readout for what the crosshair is on, or no
   /// lines when "Target readout" is off or nothing is in reach (R545).
   ///
@@ -128,6 +138,10 @@ mod tests {
       dimension: DimensionId::Overworld,
       portals: Vec::new(),
       strongholds: StrongholdRecord::new(),
+      end: haiku_save::EndRecord::default(),
+      dream: haiku_save::DreamRecord::default(),
+      world_type: haiku_world::WorldType::Normal,
+      dragon: haiku_core::DragonRecord::default(),
     };
     let layout = SaveLayout::new(dir.join("saves"), dir.join("backups"));
     let save = WorldSave::create(&layout, "world", &level, c)

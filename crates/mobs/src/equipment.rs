@@ -6,11 +6,11 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  ArmorMaterial, ArmorPiece, Content, DecodeContext, ItemKind, MobKind,
-  ToolKind, ToolMaterial,
+  ArmorMaterial, ArmorPiece, Content, DamageType, DecodeContext, ItemKind,
+  MobKind, ToolKind, ToolMaterial,
 };
 use haiku_core::{BinReader, BinWriter, CodecError, Rng};
-use haiku_items::{EquipmentSlot, ItemStack};
+use haiku_items::{enchant_at, EquipmentSlot, ItemStack};
 use haiku_world::Difficulty;
 
 // --------------------------------------------------------------------------
@@ -51,6 +51,22 @@ const NORMAL_ARMOR_CHANCE: f64 = 0.075;
 /// have, so the middle of the range, 8.4375 percent, is ours.
 const HARD_ARMOR_CHANCE: f64 = 0.084375;
 
+/// Chance that the bow of a skeleton is enchanted on Normal. APPROX: the bow
+/// document gives 0 to 25 percent that grows with the danger level of the
+/// region (9), which this game does not have, so the middle of the range is
+/// taken, as for the armour of a zombie.
+const NORMAL_BOW_CHANCE: f64 = 0.125;
+
+/// Chance that the bow of a skeleton is enchanted on Hard. APPROX: the bow
+/// document gives 3 to 25 percent, of which this is the middle.
+const HARD_BOW_CHANCE: f64 = 0.14;
+
+/// The least and the most power with which such a bow is enchanted, as an
+/// enchanting table of that power would do it. APPROX, our own: the bow
+/// document gives none. Flame needs 20 of it, so every enchantment that the
+/// table has for a bow comes up, and the high ones seldom.
+const BOW_POWER: (i32, i32) = (5, 25);
+
 /// The shares, in percent, of the helmet materials, after leather (spec
 /// 5.2): copper 32.2, gold 33.3, chain 9.7, iron 1.1, diamond 0.04.
 const OTHER_SHARES: [(ArmorMaterial, f64); 5] = [
@@ -63,6 +79,9 @@ const OTHER_SHARES: [(ArmorMaterial, f64); 5] = [
 
 /// The whole of the shares, in percent.
 const SHARE_TOTAL: f64 = 100.0;
+
+/// The most points of enchantment protection that count (L4682).
+const PROTECTION_CAP: f32 = 20.0;
 
 // --------------------------------------------------------------------------
 // Types
@@ -181,6 +200,52 @@ impl Equipment {
     gear
   }
 
+  /// Enchants the bow in the hand of a skeleton that has just come into
+  /// being, with the chance of `difficulty` (bow document, 9; R691): never
+  /// on Easy. The enchantments are those of the enchanting table. APPROX:
+  /// Peaceful has no skeletons, and takes the rule of Easy.
+  ///
+  /// One without a bow gets nothing.
+  pub(crate) fn roll_bow(
+    &mut self,
+    difficulty: Difficulty,
+    c: &Content,
+    rng: &mut Rng,
+  ) {
+    let chance = match difficulty {
+      Difficulty::Peaceful | Difficulty::Easy => return,
+      Difficulty::Normal => NORMAL_BOW_CHANCE,
+      Difficulty::Hard => HARD_BOW_CHANCE,
+    };
+    if !self.has_bow(c) || !rng.chance(chance) {
+      return;
+    }
+    let power = rng.range_i32(BOW_POWER.0, BOW_POWER.1);
+    let power = u32::try_from(power).expect("a power is not negative");
+    let enchants = enchant_at(ItemKind::Bow, power, rng);
+    let bow = self.slots[0].take().expect("it holds a bow");
+    self.slots[0] = Some(bow.with_enchants(enchants, c));
+  }
+
+  /// The item `piece` of a creature as it drops: with its enchantments, and
+  /// a bow worn by a random amount (bow document, 10; R691). APPROX, our
+  /// own: every state from what it has to the last shot is equally likely.
+  pub(crate) fn as_dropped(
+    piece: &ItemStack,
+    c: &Content,
+    rng: &mut Rng,
+  ) -> ItemStack {
+    let mut stack = piece.clone();
+    let def = stack.def(c);
+    if def.kind == ItemKind::Bow {
+      let least = i32::from(stack.damage);
+      let most = (i32::from(def.max_damage) - 1).max(least);
+      stack.damage = u16::try_from(rng.range_i32(least, most))
+        .expect("the wear of a bow is below its durability");
+    }
+    stack
+  }
+
   /// The item in `slot`, if any.
   ///
   /// # Panics
@@ -249,6 +314,17 @@ impl Equipment {
       .map_or(0.0, |stack| figure_of(stack.def(c).kind, c))
   }
 
+  /// Whether a blow with the main-hand item puts the raised shield of the
+  /// player out of use, as an axe does (L2546; R650). The zombies of the
+  /// fourth and the fifth level of a stronghold carry one (R670), and
+  /// `Mob::equip` can give one to others.
+  pub fn disables_shield(&self, c: &Content) -> bool {
+    self
+      .get(EquipmentSlot::Mainhand)
+      .and_then(|stack| stack.def(c).tool)
+      .is_some_and(|tool| tool.kind.disables_shield())
+  }
+
   /// The armour points and the toughness the worn pieces add (spec
   /// 6.5.2, 6.5.3), each piece counting only in its own slot.
   pub fn armor_totals(&self, c: &Content) -> (f32, f32) {
@@ -282,6 +358,22 @@ impl Equipment {
       total += f64::from(material.knockback_resistance());
     }
     total
+  }
+
+  /// The points of enchantment protection that the worn pieces give against
+  /// `kind`, 20 at the most, as for the player (`ArmorStats::protection`,
+  /// L4682; R670). A piece lies in no slot but its own (`set`).
+  pub fn protection(&self, kind: DamageType) -> f32 {
+    let mut points = 0.0_f32;
+    for slot in &SLOTS[1..] {
+      let Some(stack) = self.get(*slot) else {
+        continue;
+      };
+      for &(e, level) in &stack.enchants {
+        points += e.protection_points(level, kind);
+      }
+    }
+    points.min(PROTECTION_CAP)
   }
 
   /// Writes the hand flag and the five slots (R527).
@@ -586,6 +678,63 @@ mod tests {
   }
 
   #[test]
+  fn r691_a_bow_comes_enchanted_by_the_chance_of_the_difficulty() {
+    use haiku_content::Enchantment;
+    let c = Content::get();
+    let n = 20_000_u64;
+    for (difficulty, p) in [
+      (Difficulty::Easy, 0.0),
+      (Difficulty::Normal, 0.125),
+      (Difficulty::Hard, 0.14),
+    ] {
+      let mut rng = Rng::new(691);
+      let mut found = std::collections::HashSet::new();
+      let mut enchanted = 0_u64;
+      for _ in 0..n {
+        let mut gear = Equipment::fixed_right_handed(MobKind::Skeleton, c);
+        gear.roll_bow(difficulty, c, &mut rng);
+        let bow = gear.get(EquipmentSlot::Mainhand).expect("a bow");
+        enchanted += u64::from(!bow.enchants.is_empty());
+        found.extend(bow.enchants.iter().map(|&(e, _)| e));
+      }
+      let close = near(enchanted, n, p, 4.0);
+      assert!(close, "{difficulty:?}: {enchanted} of {n}");
+      for e in [Enchantment::Power, Enchantment::Punch, Enchantment::Flame]
+      {
+        assert_eq!(found.contains(&e), p > 0.0, "{difficulty:?}: {e:?}");
+      }
+    }
+    // One without a bow gets none.
+    let mut bare = Equipment::empty();
+    bare.roll_bow(Difficulty::Hard, c, &mut Rng::new(1));
+    assert!(bare.is_empty());
+  }
+
+  #[test]
+  fn r691_a_bow_drops_worn_by_chance_and_keeps_its_enchantments() {
+    use haiku_content::Enchantment;
+    let c = Content::get();
+    let mut rng = Rng::new(692);
+    let level = vec![(Enchantment::Power, 2)];
+    let bow = ItemStack::of(ItemKind::Bow, 1, c).with_enchants(level, c);
+    let most = i32::from(bow.def(c).max_damage);
+    let mut wears = Vec::new();
+    for _ in 0..2_000 {
+      let dropped = Equipment::as_dropped(&bow, c, &mut rng);
+      assert_eq!(dropped.level_of(Enchantment::Power), 2);
+      wears.push(i32::from(dropped.damage));
+    }
+    let low = wears.iter().copied().min().expect("some");
+    let high = wears.iter().copied().max().expect("some");
+    assert!((0..=5).contains(&low), "{low} is almost whole");
+    assert!((most - 6..most).contains(&high), "{high} still shoots");
+    // Another weapon keeps the wear that it has.
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Stone);
+    let sword = ItemStack::of(sword, 1, c);
+    assert_eq!(Equipment::as_dropped(&sword, c, &mut rng), sword);
+  }
+
+  #[test]
   fn r527_the_weapon_figure_is_the_added_damage_of_the_item() {
     let c = Content::get();
     let mut gear = Equipment::empty();
@@ -608,6 +757,31 @@ mod tests {
     let (armor, toughness) = gear.armor_totals(c);
     assert_eq!(armor, 3.0);
     assert_eq!(toughness, ArmorMaterial::Diamond.toughness());
+  }
+
+  #[test]
+  fn r670_the_protection_of_worn_pieces_is_summed_and_not_of_a_weapon() {
+    use haiku_content::Enchantment;
+    let c = Content::get();
+    let mut gear = Equipment::empty();
+    assert_eq!(gear.protection(DamageType::PlayerAttack), 0.0);
+    let one = |kind: ItemKind| {
+      let level = vec![(Enchantment::Protection, 1)];
+      Some(ItemStack::of(kind, 1, c).with_enchants(level, c))
+    };
+    let mail = ArmorMaterial::Netherite;
+    for (slot, piece) in [
+      (EquipmentSlot::Head, ArmorPiece::Helmet),
+      (EquipmentSlot::Chest, ArmorPiece::Chestplate),
+      (EquipmentSlot::Legs, ArmorPiece::Leggings),
+      (EquipmentSlot::Feet, ArmorPiece::Boots),
+    ] {
+      gear.set(slot, one(ItemKind::Armor(piece, mail)), c);
+    }
+    let axe = ItemKind::Tool(ToolKind::Axe, ToolMaterial::Netherite);
+    gear.set(EquipmentSlot::Mainhand, Some(ItemStack::of(axe, 1, c)), c);
+    // [L4817]: a point a level on each piece.
+    assert_eq!(gear.protection(DamageType::PlayerAttack), 4.0);
   }
 
   #[test]

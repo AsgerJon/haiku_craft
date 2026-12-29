@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_core::{GATE_HEART, TALLY_HEART};
+
 use crate::PropertyKey;
 
 // --------------------------------------------------------------------------
@@ -202,11 +204,13 @@ impl PropertySpec {
     DRY,
   ];
 
-  /// Fence gate: facing, open, in wall (L1659) (powered is SHOULD).
+  /// Fence gate: facing, open, in wall, and powered, the input that the gate
+  /// saw last (L1659; R625).
   pub const FENCE_GATE: &'static [PropertySpec] = &[
     FACING_NORTH,
     PropertySpec::flag(PropertyKey::Open, false),
     PropertySpec::flag(PropertyKey::InWall, false),
+    PropertySpec::flag(PropertyKey::Powered, false),
   ];
 
   /// Leaves: distance 1 to 7 (default 7), persistent, water (L1675).
@@ -284,17 +288,19 @@ impl PropertySpec {
     PropertySpec::new(PropertyKey::HoneyLevel, 0, 5, 0),
   ];
 
-  /// Barrel: the six-way facing (the clicked face, as a rod's), default up,
-  /// and the open state (L1741, L1767; R223).
+  /// Barrel: the six-way facing (toward the one who places it, R682),
+  /// default up, and the open state (L1741, L1767; R223).
   pub const BARREL: &'static [PropertySpec] = &[
     PropertySpec::new(PropertyKey::Facing, 0, 5, 1),
     PropertySpec::flag(PropertyKey::Open, false),
   ];
 
-  /// Shulker Box: the six-way facing, default up (APPROX, R237: the spec
-  /// gives no facing, so the barrel's is used), and the open state (L1767;
-  /// R237), default false (APPROX: the spec gives no default open state).
-  /// A box has no waterlogged key, as the spec names none.
+  /// Shulker Box: the six-way facing, which is the way its lid opens, away
+  /// from what it was set against, default up (the owner, R681), and the
+  /// open state (L1767; R237), default false (APPROX: the spec gives no
+  /// default open state). A box has no waterlogged key, as the spec names
+  /// none. A chunk file keeps the facing under another word
+  /// (`saved_state.rs` of the world crate).
   pub const SHULKER_BOX: &'static [PropertySpec] = &[
     PropertySpec::new(PropertyKey::Facing, 0, 5, 1),
     PropertySpec::flag(PropertyKey::Open, false),
@@ -345,6 +351,22 @@ impl PropertySpec {
     PropertySpec::flag(PropertyKey::South, false),
     PropertySpec::flag(PropertyKey::West, false),
   ];
+
+  /// Sculk Vein: the six faces it covers, none by default (L6081; R680). The
+  /// floor comes last. A vein that was saved without it lies on none.
+  pub const SCULK_VEIN: &'static [PropertySpec] = &[
+    PropertySpec::flag(PropertyKey::Up, false),
+    PropertySpec::flag(PropertyKey::North, false),
+    PropertySpec::flag(PropertyKey::East, false),
+    PropertySpec::flag(PropertyKey::South, false),
+    PropertySpec::flag(PropertyKey::West, false),
+    PropertySpec::flag(PropertyKey::Down, false),
+  ];
+
+  /// Sculk Catalyst: whether it blooms, at rest by default and when it was
+  /// saved without the key (L6129; R679).
+  pub const SCULK_CATALYST: &'static [PropertySpec] =
+    &[PropertySpec::flag(PropertyKey::Bloom, false)];
 
   /// Huge mushroom blocks: six cap faces, all shown by default (L1518).
   pub const MUSHROOM_BLOCK: &'static [PropertySpec] = &[
@@ -699,6 +721,28 @@ impl PropertySpec {
   /// R376). The facing and the default are APPROX: L1753 names the wall
   /// fan with no facing.
   pub const CORAL_WALL_FAN: &'static [PropertySpec] = &[FACING_NORTH, DRY];
+
+  /// Wing gate: the axis it runs along, which of its nine cells the block
+  /// is, whether it is open, and whether it is awake (APPROX, R632). The
+  /// default is the middle cell of a gate along x, shut and asleep: the cell
+  /// that the picture of the whole gate is drawn from.
+  pub const WING_GATE: &'static [PropertySpec] = &[
+    PropertySpec::new(PropertyKey::HorizontalAxis, 0, 1, 0),
+    PropertySpec::new(PropertyKey::GateCell, 0, 8, GATE_HEART),
+    PropertySpec::flag(PropertyKey::Open, false),
+    PropertySpec::flag(PropertyKey::Lit, false),
+  ];
+
+  /// Tally gate: the side of the arena, which of its twelve cells the block
+  /// is, how many marks it has, and whether it is open (APPROX, R695). The
+  /// default is the middle cell of a shut gate with one mark whose arena
+  /// lies in the north.
+  pub const TALLY_GATE: &'static [PropertySpec] = &[
+    FACING_NORTH,
+    PropertySpec::new(PropertyKey::TallyCell, 0, 11, TALLY_HEART),
+    PropertySpec::new(PropertyKey::Marks, 1, 5, 1),
+    PropertySpec::flag(PropertyKey::Open, false),
+  ];
 }
 
 // --------------------------------------------------------------------------
@@ -721,8 +765,9 @@ mod tests {
     // the trapdoor schema: 64. R374 adds the standing sign, wall sign, and
     // ceiling hanging sign schemas: 67. R375 adds the standing banner and
     // wall banner schemas: 69. R376 adds the coral wall fan schema: 70.
-    // R576 adds the bell schema: 71.
-    let schemas: [&[PropertySpec]; 71] = [
+    // R576 adds the bell schema: 71. R632 adds the wing gate schema: 72.
+    // R695 adds the tally gate schema: 73.
+    let schemas: [&[PropertySpec]; 73] = [
       PropertySpec::AXIS,
       PropertySpec::HORIZONTAL_FACING,
       PropertySpec::FURNACE,
@@ -794,11 +839,28 @@ mod tests {
       PropertySpec::WALL_BANNER,
       PropertySpec::CORAL_WALL_FAN,
       PropertySpec::BELL,
+      PropertySpec::WING_GATE,
+      PropertySpec::TALLY_GATE,
     ];
     for schema in schemas {
       for spec in schema {
         spec.validate("shared schema");
       }
+    }
+  }
+
+  #[test]
+  fn r680_the_schemas_of_the_vein_and_the_catalyst_rest_by_default() {
+    let vein = PropertySpec::SCULK_VEIN;
+    assert_eq!(vein.len(), 6, "one flag for each side of the cell");
+    assert_eq!(&vein[..5], PropertySpec::VINE, "the floor comes last");
+    assert_eq!(vein[5].key, PropertyKey::Down);
+    let catalyst = PropertySpec::SCULK_CATALYST;
+    assert_eq!(catalyst.len(), 1);
+    assert_eq!(catalyst[0].key, PropertyKey::Bloom);
+    for spec in vein.iter().chain(catalyst) {
+      spec.validate("sculk");
+      assert_eq!(spec.default, 0, "{:?}", spec.key);
     }
   }
 

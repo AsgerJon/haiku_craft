@@ -1,5 +1,5 @@
-//! PresentUniform: the sizes, the flags, and the background colour that
-//! the composite pass of a GPU frame reads.
+//! PresentUniform: the sizes, the flags, the background colour, and the
+//! place of the shimmer that the composite pass of a GPU frame reads.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -7,12 +7,16 @@
 
 use haiku_core::Rgb;
 
+use crate::glint_art::GLINT_SIDE;
+use crate::glint_scroll::GlintScroll;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The bytes of the `Present` uniform of present.wgsl: twelve words.
-pub(crate) const PRESENT_BYTES: usize = 48;
+/// The bytes of the `Present` uniform of present.wgsl: twenty words, of
+/// which the last two are unused.
+pub(crate) const PRESENT_BYTES: usize = 80;
 
 /// The bytes of one word of the uniform.
 const WORD_BYTES: usize = 4;
@@ -28,11 +32,11 @@ const OPAQUE: u32 = 255;
 /// present.wgsl (lag stage 27).
 ///
 /// Every word is a whole number, since the pass works in whole numbers
-/// only: two sizes, four flags, and a colour as bytes.
+/// only: three sizes, four flags, a colour as bytes, and the place of the
+/// shimmer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PresentUniform {
-  /// The size of the world's picture and of the overlay, in texels: width
-  /// and height.
+  /// The size of the world's picture, in texels: width and height.
   pub(crate) frame: (u32, u32),
   /// The size of the target of the pass, in pixels: width and height.
   pub(crate) window: (u32, u32),
@@ -45,6 +49,13 @@ pub(crate) struct PresentUniform {
   /// The colour under the overlay of a frame that drew no world, or None
   /// when the frame drew one and the pass reads the world's picture.
   pub(crate) background: Option<Rgb>,
+  /// Where the picture of the shimmer lies over the overlay, or None when
+  /// the overlay has no enchanted item, and the pass reads neither the
+  /// marks nor the picture (R590).
+  pub(crate) glint: Option<GlintScroll>,
+  /// The size of the overlay, in texels: width and height. A side is as long
+  /// as that of the world's picture, or shorter (R706).
+  pub(crate) gui: (u32, u32),
 }
 
 // --------------------------------------------------------------------------
@@ -54,15 +65,26 @@ pub(crate) struct PresentUniform {
 impl PresentUniform {
   /// The uniform as bytes: the frame size at byte 0, the target size at
   /// byte 8, the flags at byte 16 (wobble, ripple, tint, world drawn),
-  /// and the background colour at byte 32 (red, green, blue, 255).
+  /// the background colour at byte 32 (red, green, blue, 255), the shimmer
+  /// at byte 48 (the pixels that its picture covers, the texels that it is
+  /// shifted by across and down, and the texels of a side), and the overlay
+  /// size at byte 64. Two zero words fill it up to the length that a
+  /// uniform struct with a vec4 has.
   ///
   /// A frame that drew a world has no background, and the four words of
-  /// the colour are zero: the pass does not read them then.
+  /// the colour are zero: the pass does not read them then. Without a
+  /// shimmer its four words are zero.
   pub(crate) fn to_bytes(self) -> [u8; PRESENT_BYTES] {
     let (wobble, ripple) = self.warps;
     let colour = match self.background {
       Some(rgb) => {
         [u32::from(rgb.r), u32::from(rgb.g), u32::from(rgb.b), OPAQUE]
+      }
+      None => [0; 4],
+    };
+    let glint = match self.glint {
+      Some(place) => {
+        [place.span, place.shift.0, place.shift.1, GLINT_SIDE]
       }
       None => [0; 4],
     };
@@ -79,6 +101,14 @@ impl PresentUniform {
       colour[1],
       colour[2],
       colour[3],
+      glint[0],
+      glint[1],
+      glint[2],
+      glint[3],
+      self.gui.0,
+      self.gui.1,
+      0,
+      0,
     ];
     let mut bytes = [0_u8; PRESENT_BYTES];
     let (slots, _) = bytes.as_chunks_mut::<WORD_BYTES>();
@@ -110,18 +140,49 @@ mod tests {
       warps: (false, false),
       tint: false,
       background: None,
+      glint: None,
+      gui: (960, 540),
     }
   }
 
   #[test]
-  fn the_uniform_is_twelve_words() {
+  fn the_uniform_is_twenty_words() {
     let bytes = known().to_bytes();
-    assert_eq!(bytes.len(), 48);
-    assert_eq!(PRESENT_BYTES, 12 * WORD_BYTES);
-    // A uniform struct with a vec4 is a multiple of 16 bytes long: three
+    assert_eq!(bytes.len(), 80);
+    assert_eq!(PRESENT_BYTES, 20 * WORD_BYTES);
+    // A uniform struct with a vec4 is a multiple of 16 bytes long: five
     // times 16 here. The tests of gpu_present.rs hold the size and the
     // offsets against the struct of the shader itself.
-    assert_eq!(PRESENT_BYTES, 3 * 16);
+    assert_eq!(PRESENT_BYTES, 5 * 16);
+  }
+
+  #[test]
+  fn r706_the_size_of_the_overlay_lies_at_byte_64() {
+    // A world of 3840 by 2160 under a GUI of 1920 by 1080.
+    let sharp = PresentUniform {
+      frame: (3840, 2160),
+      window: (3840, 2160),
+      gui: (1920, 1080),
+      ..known()
+    };
+    let bytes = sharp.to_bytes();
+    let words = [0, 4, 8, 12, 64, 68, 72, 76].map(|at| word_at(&bytes, at));
+    assert_eq!(words, [3840, 2160, 3840, 2160, 1920, 1080, 0, 0]);
+  }
+
+  #[test]
+  fn r590_the_place_of_the_shimmer_lies_at_byte_48() {
+    let shimmering = PresentUniform {
+      glint: Some(GlintScroll {
+        span: 128,
+        shift: (224, 240),
+      }),
+      ..known()
+    };
+    let bytes = shimmering.to_bytes();
+    let words = [48, 52, 56, 60].map(|at| word_at(&bytes, at));
+    assert_eq!(words, [128, 224, 240, 256]);
+    assert!(known().to_bytes()[48..64].iter().all(|&b| b == 0), "without");
   }
 
   #[test]
@@ -140,7 +201,7 @@ mod tests {
     assert_eq!(word_at(&bytes, 20), 0, "no ripple");
     assert_eq!(word_at(&bytes, 24), 0, "no tint");
     assert_eq!(word_at(&bytes, 28), 1, "the frame drew a world");
-    assert!(bytes[32..].iter().all(|&b| b == 0), "no background");
+    assert!(bytes[32..64].iter().all(|&b| b == 0), "no background");
   }
 
   #[test]

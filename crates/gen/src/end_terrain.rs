@@ -12,7 +12,10 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{BlockKind, Content, RockKind};
-use haiku_core::{ChunkPos, DimensionHeights, OctaveNoise, Rng, CHUNK_WIDTH};
+use haiku_core::{
+  ChunkPos, DimensionHeights, OctaveNoise, Rng, CHUNK_WIDTH,
+  DOCKS_FROM_CHUNK,
+};
 use haiku_world::Chunk;
 
 use crate::end_causeway::EndCauseway;
@@ -27,8 +30,8 @@ use crate::end_island::{EndIsland, CELL_WIDTH};
 const END_NOISE_SALT: u64 = 0x454E_4453_4E4F;
 
 /// The End's noise height in layers (Spec 2.13 (L911)). No island block
-/// is placed at or above it, so the upper layers of the 256 stay air
-/// (APPROX reading, R391).
+/// is placed at or above it, so the layers from there up stay air (APPROX
+/// reading, R391).
 const NOISE_HEIGHT: i32 = 128;
 
 /// Wavelength of the edge noise's first octave in blocks (APPROX, R391).
@@ -76,18 +79,25 @@ impl EndTerrain {
 
   /// The End Stone of chunk `pos` (Spec 2.13, R391).
   ///
-  /// The chunk has the End's height, 256 layers from 0, and holds End
+  /// The chunk has the End's height, 320 layers from 0 (R640), and holds End
   /// Stone only, in the layers below `NOISE_HEIGHT`. No liquid, bedrock
   /// floor, or feature is placed (gaps, R391), but the exit portal of the
   /// central island (R538) and the causeway from the arrival platform
   /// (R549). The biome cells keep the chunk's default biome, since the
   /// End biomes are not built (gap, R391).
   ///
+  /// From `DOCKS_FROM_CHUNK` on lie the docks, where no land is made: such
+  /// a chunk is empty, and the decoration writes the great End ships into
+  /// it (R600).
+  ///
   /// # Panics
   ///
   /// When the catalog lacks End Stone, which `Content::build` rules out.
   pub(crate) fn generate(&self, pos: ChunkPos, c: &Content) -> Chunk {
     let mut chunk = Chunk::new(pos, DimensionHeights::END);
+    if pos.x >= DOCKS_FROM_CHUNK {
+      return chunk;
+    }
     let end_stone =
       c.blocks.default_state(BlockKind::Rock(RockKind::EndStone));
     let islands = self.islands_near(pos);
@@ -154,12 +164,13 @@ mod tests {
     let c = Content::get();
     let chunk = EndTerrain::new(1234).generate(ChunkPos::new(0, 0), c);
     let stone = end_stone(c);
-    // R538: the middle of the top layer is the base of the exit portal,
-    // bedrock, with the portal on it; the rest of the layer is stone.
+    // R538, R673: in the middle of the top layer lies the exit portal, with
+    // bedrock under it; the rest of the layer is stone.
     let bedrock = c.blocks.default_state(BlockKind::Bedrock);
     let portal = c.blocks.default_state(BlockKind::EndPortal);
-    assert_eq!(chunk.block(0, CENTRAL_TOP, 0), bedrock);
-    assert_eq!(chunk.block(0, CENTRAL_TOP + 1, 0), portal);
+    assert_eq!(chunk.block(0, CENTRAL_TOP - 1, 0), bedrock);
+    assert_eq!(chunk.block(0, CENTRAL_TOP, 0), portal);
+    assert_eq!(chunk.block(0, CENTRAL_TOP + 1, 0), BlockStateId::AIR);
     assert_eq!(chunk.block(8, CENTRAL_TOP, 8), stone);
     assert_eq!(chunk.block(15, CENTRAL_TOP, 15), stone);
     assert_eq!(chunk.block(0, 30, 0), stone);
@@ -211,6 +222,29 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn r600_no_land_is_made_in_the_docks() {
+    let c = Content::get();
+    let terrain = EndTerrain::new(1234);
+    let stone = end_stone(c);
+    let is_land = |pos: ChunkPos| {
+      let chunk = terrain.generate(pos, c);
+      (0..NOISE_HEIGHT).any(|y| {
+        (0..256_i32).any(|i| {
+          chunk.block((i % 16) as u8, y, (i / 16) as u8) == stone
+        })
+      })
+    };
+    // Whether one of 24 by 24 chunks from column `from` on holds stone.
+    let holds_stone = |from: i32| {
+      (from..from + 24)
+        .flat_map(|x| (0..24).map(move |z| ChunkPos::new(x, z)))
+        .any(is_land)
+    };
+    assert!(!holds_stone(DOCKS_FROM_CHUNK), "the first chunks of the docks");
+    assert!(holds_stone(DOCKS_FROM_CHUNK - 24), "the last ones of the land");
   }
 
   #[test]

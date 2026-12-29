@@ -1,13 +1,14 @@
 //! The exit of the End: its cells are written by the generator, and
 //! written again here into chunks that were saved before they existed
-//! (R538). The causeway from the arrival platform to the island is kept
+//! (R538), or while the portal lay on the floor and not in it (R673). The
+//! causeway from the arrival platform to the island is kept
 //! the same way, chunk by chunk (R549).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::BlockKind;
+use haiku_content::{BlockKind, BlockStateId};
 use haiku_core::{BlockPos, ChunkPos, DimensionId};
 use haiku_gen::{EndCauseway, EndExit};
 use haiku_world::{ChunkStatus, SetBlockFlags};
@@ -42,7 +43,8 @@ impl Session {
   /// A cell of the exit that a player changed is not looked at: the
   /// portal cells and the bedrock cannot be broken, so a missing middle
   /// cell means a chunk of the old kind. APPROX: R538 gives no rule for
-  /// old chunks.
+  /// old chunks. One from before R673 has bedrock there, and its portal one
+  /// layer higher, which goes.
   ///
   /// The causeway is looked at every tick, not once a second: this step
   /// runs after the chunks of the tick are loaded and before the player
@@ -95,6 +97,15 @@ impl Session {
         .set_block(p, state, SetBlockFlags::DEFAULT)
         .unwrap_or_else(|e| panic!("a loaded cell {p:?} refused: {e:?}"));
       written += 1;
+    }
+    for p in EndExit::cells_over() {
+      if self.is_end_portal(p) {
+        self
+          .world
+          .set_block(p, BlockStateId::AIR, SetBlockFlags::DEFAULT)
+          .unwrap_or_else(|e| panic!("a loaded cell {p:?} refused: {e:?}"));
+        written += 1;
+      }
     }
     written
   }
@@ -206,7 +217,8 @@ mod tests {
   /// A cell beside the exit, outside its pillars, where a walker stands.
   fn beside() -> Vec3 {
     let at = EndExit::centre();
-    Vec3::new(f64::from(at.x) + 3.5, f64::from(at.y), f64::from(at.z) + 3.5)
+    let floor = f64::from(at.y + 1);
+    Vec3::new(f64::from(at.x) + 3.5, floor, f64::from(at.z) + 3.5)
   }
 
   #[test]
@@ -224,9 +236,9 @@ mod tests {
       assert!(is_kind(&session, p, BlockKind::Bedrock), "{p:?}");
     }
     // He walks in from the side: the stone of the island beside it is as
-    // high as the base, and the cells above the base are open.
+    // high as the frame, and the cells above the frame are open.
     let at = EndExit::centre();
-    let step = BlockPos::new(at.x + 2, at.y, at.z);
+    let step = BlockPos::new(at.x + 2, at.y + 1, at.z);
     assert!(is_kind(&session, step, BlockKind::Air), "open to walk in");
     session.player.body.pos = Vec3::new(
       f64::from(at.x) + 0.5,
@@ -257,7 +269,7 @@ mod tests {
       .into_iter()
       .chain(EndExit::portal_cells());
     for p in exit {
-      let state = if p.y < EndExit::centre().y {
+      let state = if p.y <= EndExit::centre().y {
         stone
       } else {
         haiku_content::BlockStateId::AIR
@@ -277,6 +289,39 @@ mod tests {
     }
     // A second look changes nothing.
     assert_eq!(session.ensure_end_exit(), 0);
+    session.close().expect("closes");
+  }
+
+  #[test]
+  fn r673_the_exit_of_an_older_world_sinks_into_the_floor() {
+    let dir = scratch("end_exit_sinks");
+    let mut session = open(&dir);
+    session
+      .switch_dimension(DimensionId::End)
+      .expect("the End opens");
+    go(&mut session, beside());
+    // As it was: bedrock over the whole base, and the portal on it.
+    let blocks = &session.world.content().blocks;
+    let bedrock = blocks.default_state(BlockKind::Bedrock);
+    let portal = blocks.default_state(BlockKind::EndPortal);
+    let end_stone = BlockKind::Rock(haiku_content::RockKind::EndStone);
+    let stone = blocks.default_state(end_stone);
+    for p in EndExit::portal_cells() {
+      for (up, state) in [(-1, stone), (0, bedrock), (1, portal)] {
+        session
+          .world
+          .set_block(p.add(0, up, 0), state, SetBlockFlags::RAW)
+          .expect("loaded");
+      }
+    }
+    run(&mut session, 25);
+    for p in EndExit::portal_cells() {
+      assert!(is_kind(&session, p, BlockKind::EndPortal), "{p:?}");
+      let (under, over) = (p.add(0, -1, 0), p.add(0, 1, 0));
+      assert!(is_kind(&session, under, BlockKind::Bedrock), "{under:?}");
+      assert!(is_kind(&session, over, BlockKind::Air), "{over:?}");
+    }
+    assert_eq!(session.ensure_end_exit(), 0, "a second look");
     session.close().expect("closes");
   }
 

@@ -50,6 +50,9 @@ pub(crate) struct SkinFace {
   /// blended in, or None: the dye of leather and of wings, and the
   /// material of a trim (R565, R566).
   pub(crate) tint: Option<Rgb>,
+  /// The texels of the picture to a 16th of a block when the shimmer of an
+  /// enchanted piece lies over the face, else None (R590).
+  pub(crate) glint: Option<u32>,
 }
 
 // --------------------------------------------------------------------------
@@ -122,6 +125,7 @@ mod tests {
       light,
       overlay,
       tint: None,
+      glint: None,
     }
   }
 

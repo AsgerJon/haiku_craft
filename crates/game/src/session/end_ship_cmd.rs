@@ -1,6 +1,7 @@
 //! The command `locate end_city`: the tool that tests and the owner use
-//! to reach the ship of an End City, which holds the Elytra (Spec 3.17.2
-//! (L1410), R567).
+//! to reach the ship of an End City, where the Elytra is found (Spec 3.17.2
+//! (L1410), R567). Since R605 it names the great End ships, which have taken
+//! the place of the small ones in new land.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -20,10 +21,9 @@ use crate::command_output::CommandOutput;
 const NOT_THE_END: &str = "There is no End City outside the End";
 
 /// The reply to `locate end_city` when the search finds no ship. The
-/// search covers 16 regions of 320 blocks on each side, and a ship lies
-/// at most 168 blocks from the candidate of its region, so every ship
-/// within 4,900 blocks is found (R567).
-const NONE_NEAR: &str = "There is no End City within 4900 blocks";
+/// search covers 6 groups of 960 blocks to each side of the asker's own, so
+/// every ship within 5,760 blocks is found (R605).
+const NONE_NEAR: &str = "There is no End City within 5760 blocks";
 
 // --------------------------------------------------------------------------
 // Types
@@ -38,6 +38,10 @@ impl Session {
   /// begins on its island, and the distance across to it (R567). Of an
   /// End City only its ship is built, so the ship is what is found.
   ///
+  /// Aboard an End ship the search starts where the player is seen in the
+  /// land. A site where a player has built has no ship and is passed over
+  /// (R605). The small ships of older worlds are not named any more.
+  ///
   /// # Errors
   ///
   /// `Failed` outside the End, which alone has End Cities, and when no
@@ -48,11 +52,13 @@ impl Session {
     if self.dimension != DimensionId::End {
       return Err(CommandError::Failed(NOT_THE_END.to_owned()));
     }
-    let here = self.player.body.pos;
+    let here = self.place();
     let at = BlockPos::containing(here);
-    let Some(ship) = self.generator.end_ship_nearest(at.x, at.z) else {
-      return Err(CommandError::Failed(NONE_NEAR.to_owned()));
-    };
+    let refused = self.refused_sites();
+    let ship = self
+      .generator
+      .great_ship_nearest(at.x, at.z, &refused)
+      .ok_or_else(|| CommandError::Failed(NONE_NEAR.to_owned()))?;
     let target = ship.mooring();
     let across = (f64::from(target.x) + 0.5 - here.x)
       .hypot(f64::from(target.z) + 0.5 - here.z);
@@ -71,16 +77,18 @@ impl Session {
 #[cfg(test)]
 mod tests {
   use haiku_content::{BlockKind, Content, ItemKind};
-  use haiku_core::Vec3;
+  use haiku_core::{in_docks, ChunkRect, Vec3, DOCKS_SHIFT};
+  use haiku_gen::ShipPlan;
   use haiku_items::BlockEntity;
   use haiku_save::ChunkLoad;
   use haiku_world::{ChestLoot, ChunkStatus};
 
-  use super::super::fill_chest;
   use super::super::stronghold_fixture::{
-    go, is_kind, open, reopen, scratch, wait_ring,
+    go, is_kind, open, reopen, scratch,
   };
+  use super::super::{block_feet, fill_chest};
   use super::*;
+  use crate::chunk_budget::ChunkBudget;
   use crate::command::Command;
 
   /// Runs the command line in `session`.
@@ -93,16 +101,6 @@ mod tests {
       .execute(session)
   }
 
-  /// The place on the deck over the chest at `chest`. The deck lies four
-  /// cells above the floor of the hold.
-  fn deck_over(chest: BlockPos) -> Vec3 {
-    Vec3::new(
-      f64::from(chest.x) + 0.5,
-      f64::from(chest.y + 4),
-      f64::from(chest.z) + 0.5,
-    )
-  }
-
   /// The number of Elytra in the chest at `chest`.
   ///
   /// # Panics
@@ -112,7 +110,7 @@ mod tests {
     let c = session.world.content();
     let Some(BlockEntity::Chest(held)) = session.block_entities.get(chest)
     else {
-      panic!("the chest of the hold was not filled");
+      panic!("the chest beside the loom was not filled");
     };
     let stacks = (0..held.len()).filter_map(|i| held.slot(i));
     stacks.filter(|s| s.def(c).kind == ItemKind::Elytra).count()
@@ -168,7 +166,7 @@ mod tests {
     let at = BlockPos::containing(here);
     let ship = session
       .generator
-      .end_ship_nearest(at.x, at.z)
+      .great_ship_nearest(at.x, at.z, &[])
       .expect("a ship within reach");
     let m = ship.mooring();
     let lines = command(&mut session, "locate end_city")
@@ -181,29 +179,43 @@ mod tests {
     let across = (f64::from(m.x) + 0.5 - here.x)
       .hypot(f64::from(m.z) + 0.5 - here.z);
     assert!(line.contains(&format!(" {across:.0} blocks away")), "{line}");
+    // A site where a player has built has no ship: the next one is named.
+    session.level.end.sites.push((ship.id(), false));
+    let next = session
+      .generator
+      .great_ship_nearest(at.x, at.z, &[ship.id()])
+      .expect("a ship within reach");
+    let lines = command(&mut session, "locate end_city")
+      .expect("the command runs")
+      .lines;
+    let m = next.mooring();
+    let place = format!("moored at {} {} {},", m.x, m.y, m.z);
+    assert!(lines[0].contains(&place), "{lines:?}");
     session.close().expect("closes");
   }
 
   #[test]
-  fn r567_the_ship_in_the_world_holds_one_elytra_in_its_hold() {
-    let dir = scratch("end_city_chest");
+  fn r600_locate_end_city_from_a_great_ship_names_a_ship_in_the_land() {
+    let dir = scratch("end_city_docks");
     let mut session = open(&dir);
     session
       .switch_dimension(DimensionId::End)
       .expect("the End opens");
-    let ship = session
-      .generator
-      .end_ship_nearest(0, 0)
-      .expect("a ship within reach");
-    let chest = ship.chest();
-    go(&mut session, deck_over(chest));
-    assert!(is_kind(&session, chest, BlockKind::Chest), "the chest");
-    assert_eq!(wings_in(&session, chest), 1, "exactly one Elytra");
+    command(&mut session, "ship board").expect("the command runs");
+    let aboard = session.player.body.pos;
+    assert!(in_docks(aboard), "at {aboard:?}");
+    let from_deck = command(&mut session, "locate end_city");
+    // The answer is that for one who stands in the land below her.
+    let x = aboard.x - f64::from(DOCKS_SHIFT);
+    session.player.body.pos = Vec3::new(x, aboard.y, aboard.z);
+    let from_land = command(&mut session, "locate end_city");
+    assert!(from_land.is_ok(), "{from_land:?}");
+    assert_eq!(from_deck, from_land);
     session.close().expect("closes");
   }
 
   #[test]
-  fn r567_a_ship_chest_of_an_unfinished_chunk_keeps_its_loot() {
+  fn r605_a_chest_of_a_dock_chunk_that_is_not_full_keeps_its_contents() {
     let dir = scratch("end_city_reload");
     let mut session = open(&dir);
     session
@@ -211,18 +223,21 @@ mod tests {
       .expect("the End opens");
     let ship = session
       .generator
-      .end_ship_nearest(0, 0)
+      .great_ship_nearest(0, 0, &[])
       .expect("a ship within reach");
-    let chest = ship.chest();
+    // The chest with the worn wings, beside the loom.
+    let [x, y, z] = ShipPlan::LOOM;
+    let chest = ship.dock_cell([x, y, z - 2]);
     let home = chest.chunk();
-    let deck = deck_over(chest);
-    // Three chunks to the east: two rings of chunks round the player are
-    // finished, and the third, where the chest is, is decorated only.
-    let aside = Vec3::new(deck.x + 48.0, deck.y, deck.z);
-    wait_ring(&mut session, aside);
-    assert_eq!(wings_in(&session, chest), 1, "filled by the decoration");
+    // Its chunk is decorated and nothing round it is, so it is not `Full`.
+    for pos in ChunkRect::around(home, 1).positions() {
+      let bare = session.generator.generate_terrain(pos);
+      session.world.insert_terrain(bare);
+    }
+    session.decorate_ready(home, &mut ChunkBudget::unlimited());
+    assert_eq!(wings_in(&session, chest), 5, "filled by the decoration");
     session.close().expect("closes");
-    // The save holds the chest with its loot (R572).
+    // The save holds the chest with its contents (R572).
     let mut again = reopen(&dir);
     assert_eq!(again.dimension, DimensionId::End);
     let time = again.world.game_time;
@@ -232,9 +247,9 @@ mod tests {
     };
     assert_eq!(kept.chunk.status, ChunkStatus::Decorated);
     assert!(!kept.block_entities.is_empty(), "the contents were saved");
-    go(&mut again, deck);
+    go(&mut again, block_feet(ship.dock_cell([x + 1, y, z])));
     assert!(is_kind(&again, chest, BlockKind::Chest), "the chest");
-    assert_eq!(wings_in(&again, chest), 1, "exactly one Elytra");
+    assert_eq!(wings_in(&again, chest), 5, "and once only");
     again.close().expect("closes");
   }
 }

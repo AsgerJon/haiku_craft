@@ -17,8 +17,13 @@
 pub enum PlanPart {
   /// The whole underground structure with its perimeter, 59 by 59.
   Underground,
-  /// The tower on the surface: the inside, from the plaza up (7.1).
+  /// The tower on the surface: the inside, from the plaza up to the old
+  /// crown row (7.1).
   Gatehouse,
+  /// The rest of the tower, over the plan's own box (R627): `slot` 0 the
+  /// inside up to the top layer of the world, 1 the deck on the crown with
+  /// all that stands on it.
+  Tower,
   /// The paved square of 53 by 53, one layer, the floor cells (7.1).
   Plaza,
   /// The cells above the plaza that the writer must clear (7.2). Under
@@ -85,6 +90,7 @@ impl PlanPart {
     matches!(
       self,
       PlanPart::Gatehouse
+        | PlanPart::Tower
         | PlanPart::Well
         | PlanPart::WellStair
         | PlanPart::Staging
@@ -132,6 +138,7 @@ mod tests {
     assert!(!PlanPart::Champion.is_safe());
     assert!(PlanPart::Gate.is_arena() && !PlanPart::Gate.is_safe());
     assert!(PlanPart::Door.is_safe() && !PlanPart::Door.is_arena());
+    assert!(PlanPart::Tower.is_safe() && !PlanPart::Tower.is_arena());
     assert!(PlanPart::Ward.is_safe());
     assert!(PlanPart::Staging.is_safe());
     assert!(PlanPart::DeepHall.is_safe());

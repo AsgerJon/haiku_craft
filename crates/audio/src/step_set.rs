@@ -36,7 +36,7 @@ pub enum StepSet {
   Stone,
   /// Planks, logs, bamboo, shelves, and other wood.
   Wood,
-  /// Plants, leaves, fungi, and soft earth.
+  /// Plants, leaves, fungi, and what is overgrown.
   Grass,
   /// Loose gravel.
   Gravel,
@@ -50,6 +50,10 @@ pub enum StepSet {
   Glass,
   /// Wool, sponge, slime, honey, and other soft blocks.
   Soft,
+  /// Bare earth with roots in it (R664).
+  Earth,
+  /// Mud, wet or packed (R664).
+  Mud,
 }
 
 // --------------------------------------------------------------------------
@@ -69,7 +73,7 @@ pub(crate) fn walk_kinds(folder: &str) -> &'static [&'static str] {
 
 impl StepSet {
   /// Number of footstep families, the length of `StepSet::ALL`.
-  pub const COUNT: usize = 9;
+  pub const COUNT: usize = 11;
 
   /// Every footstep family, in declaration order.
   pub const ALL: [StepSet; StepSet::COUNT] = [
@@ -82,6 +86,8 @@ impl StepSet {
     StepSet::Metal,
     StepSet::Glass,
     StepSet::Soft,
+    StepSet::Earth,
+    StepSet::Mud,
   ];
 
   /// Position of this family in `ALL`.
@@ -89,21 +95,29 @@ impl StepSet {
     self as usize
   }
 
-  /// The folders of the sound folder that make this family (R452).
+  /// The one folder of the sound folder whose clips this family plays.
+  ///
+  /// It is one and not several (R664): the steps of a walk take turns among
+  /// the clips, and with those of other materials among them every other
+  /// step sounded wrong, as if a second sound went along. Stone had
+  /// concrete, marble and floor tiles in it, glass thin ice, and grass bare
+  /// earth and mud.
   ///
   /// APPROX: the spec names no sound files, so which folder sounds like
-  /// which family is our own table.
-  pub fn folders(self) -> &'static [&'static str] {
+  /// which family is our own table (R452).
+  pub fn folder(self) -> &'static str {
     match self {
-      StepSet::Stone => &["stone", "concrete", "marble", "lino"],
-      StepSet::Wood => &["wood", "bluntwood", "squeakywood", "deckwood"],
-      StepSet::Grass => &["grass", "dirt", "mud"],
-      StepSet::Gravel => &["gravel"],
-      StepSet::Sand => &["sand", "quicksand"],
-      StepSet::Snow => &["snow", "muffledice"],
-      StepSet::Metal => &["metalbar", "metalbox"],
-      StepSet::Glass => &["glass", "weakice"],
-      StepSet::Soft => &["rug"],
+      StepSet::Stone => "stone",
+      StepSet::Wood => "wood",
+      StepSet::Grass => "grass",
+      StepSet::Gravel => "gravel",
+      StepSet::Sand => "sand",
+      StepSet::Snow => "snow",
+      StepSet::Metal => "metalbar",
+      StepSet::Glass => "glass",
+      StepSet::Soft => "rug",
+      StepSet::Earth => "dirt",
+      StepSet::Mud => "mud",
     }
   }
 }
@@ -117,8 +131,8 @@ mod tests {
   use super::*;
 
   #[test]
-  fn r382_there_are_9_step_sets() {
-    assert_eq!(StepSet::COUNT, 9);
+  fn r382_there_are_11_step_sets() {
+    assert_eq!(StepSet::COUNT, 11);
     assert_eq!(StepSet::ALL.len(), StepSet::COUNT);
   }
 
@@ -130,22 +144,12 @@ mod tests {
   }
 
   #[test]
-  fn r452_every_family_has_folders() {
-    for set in StepSet::ALL {
-      assert!(!set.folders().is_empty(), "{set:?}");
-    }
-  }
-
-  #[test]
-  fn r452_every_folder_is_in_one_family() {
-    let mut folders: Vec<&str> = StepSet::ALL
-      .iter()
-      .flat_map(|set| set.folders().iter().copied())
-      .collect();
-    assert_eq!(folders.len(), 21);
+  fn r664_every_family_has_a_folder_of_its_own() {
+    let mut folders: Vec<&str> =
+      StepSet::ALL.iter().map(|set| set.folder()).collect();
     folders.sort_unstable();
     folders.dedup();
-    assert_eq!(folders.len(), 21, "a folder is in two families");
+    assert_eq!(folders.len(), StepSet::COUNT, "a folder is in two families");
   }
 
   #[test]

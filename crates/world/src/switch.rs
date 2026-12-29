@@ -1,5 +1,6 @@
 //! Levers and buttons: a use toggles a lever or presses a button, and a
-//! scheduled tick releases a pressed button (Spec 5.7.2; R301).
+//! scheduled tick releases a pressed button (Spec 5.7.2; R301). Each of
+//! these clicks, by `WorldEvent::PartMoved` (L6277; R612).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -7,6 +8,7 @@
 
 use crate::block_updates::solid_face;
 use crate::door;
+use crate::fence_gate;
 use crate::trapdoor;
 use crate::World;
 use haiku_content::{AttachFace, BlockKind, BlockStateId, PropertyKey};
@@ -111,6 +113,7 @@ pub(crate) fn use_at(w: &mut World, pos: BlockPos) -> bool {
   }
   if kind == BlockKind::Lever {
     let on = w.value(s, PropertyKey::Powered);
+    w.part_moved(pos.center(), s, on == 0);
     let next = w.with(s, PropertyKey::Powered, 1 - on);
     w.put(pos, next);
     return true;
@@ -119,6 +122,7 @@ pub(crate) fn use_at(w: &mut World, pos: BlockPos) -> bool {
     return false;
   };
   if w.value(s, PropertyKey::Powered) == 0 {
+    w.part_moved(pos.center(), s, true);
     let next = w.with(s, PropertyKey::Powered, 1);
     w.put(pos, next);
     w.schedule_state(pos, next, hold);
@@ -151,7 +155,8 @@ fn is_copper_hand_only(w: &World, pos: BlockPos) -> bool {
 /// (R372), and so does a wooden trapdoor (R373). A copper door or trapdoor
 /// does not: the spec names only the wood door for wind charges (L1655,
 /// L2162; R420). A door's two halves take it once, and the burst does not
-/// toggle a door twice. Returns how many took it.
+/// toggle a door twice. A fence gate takes it too (L2085, L2162; R625), and
+/// opens away from `centre`. Returns how many took it.
 pub(crate) fn burst_at(w: &mut World, centre: Vec3, radius: f64) -> u32 {
   let reach = Vec3::new(radius, radius, radius);
   let low = BlockPos::containing(centre - reach);
@@ -169,7 +174,7 @@ pub(crate) fn burst_at(w: &mut World, centre: Vec3, radius: f64) -> u32 {
           continue;
         }
         let pair = door_pair(w, pos);
-        if use_at(w, pos) {
+        if fence_gate::use_at(w, pos, centre) || use_at(w, pos) {
           used += 1;
           done.push(pos);
           done.extend(pair);
@@ -191,6 +196,7 @@ pub(crate) fn release_tick(w: &mut World, pos: BlockPos) {
     return;
   }
   if w.value(s, PropertyKey::Powered) == 1 {
+    w.part_moved(pos.center(), s, false);
     let next = w.with(s, PropertyKey::Powered, 0);
     w.put(pos, next);
   }
@@ -203,7 +209,7 @@ pub(crate) fn release_tick(w: &mut World, pos: BlockPos) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::world::tests::{all_chunks, flat_world, put_kind};
+  use crate::world::tests::{all_chunks, flat_world, moved, put_kind};
   use crate::SetBlockFlags;
   use haiku_content::{CopperStage, WoodType};
 
@@ -501,5 +507,36 @@ mod tests {
     let centre = BlockPos::new(0, 64, 0).center();
     assert_eq!(burst_at(&mut w, centre, 1.2), 0, "too far for the burst");
     assert_eq!(w.power_at(BlockPos::new(6, 64, 5)), 0, "still off");
+  }
+
+  #[test]
+  fn r612_a_button_clicks_when_it_is_pressed_and_when_it_is_released() {
+    let mut w = flat_world();
+    let button = BlockPos::new(0, 64, 0);
+    put_kind(&mut w, button, BlockKind::StoneButton);
+    w.drain_events();
+    use_at(&mut w, button);
+    use_at(&mut w, button);
+    let kind = BlockKind::StoneButton;
+    assert_eq!(moved(&mut w), [(kind, true)], "one click for two uses");
+    run_ticks(&mut w, 19);
+    assert!(moved(&mut w).is_empty(), "it is held");
+    run_ticks(&mut w, 1);
+    assert_eq!(moved(&mut w), [(kind, false)], "released");
+  }
+
+  #[test]
+  fn r612_a_wind_burst_is_heard_at_the_door_and_the_lever_it_moves() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(0, 64, 0);
+    let door = BlockKind::WoodDoor(WoodType::Oak);
+    put_door_pair(&mut w, lower, door);
+    w.drain_events();
+    burst_at(&mut w, lower.center(), 1.2);
+    assert_eq!(moved(&mut w), [(door, true)], "both halves in reach");
+    let lever = BlockPos::new(5, 64, 5);
+    put_kind(&mut w, lever, BlockKind::Lever);
+    burst_at(&mut w, lever.center(), 1.2);
+    assert_eq!(moved(&mut w), [(BlockKind::Lever, true)]);
   }
 }

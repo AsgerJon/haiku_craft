@@ -86,15 +86,21 @@ pub(crate) fn layer_file(
   stack: &ResourcePackStack,
   relative: &str,
 ) -> Result<Option<Vec<u8>>, TexturePackError> {
-  for layer in stack.layers() {
-    let path = layer.join(relative);
-    if path.is_file() {
-      let bytes =
-        fs::read(&path).map_err(|source| io_error(&path, source))?;
-      return Ok(Some(bytes));
-    }
-  }
-  Ok(None)
+  let Some(path) = layer_path(stack, relative) else {
+    return Ok(None);
+  };
+  let bytes = fs::read(&path).map_err(|source| io_error(&path, source))?;
+  Ok(Some(bytes))
+}
+
+/// The path of the file `relative` in the first layer of `stack` that has
+/// it, or None when no layer has it (R580).
+pub(crate) fn layer_path(
+  stack: &ResourcePackStack,
+  relative: &str,
+) -> Option<PathBuf> {
+  let mut paths = stack.layers().iter().map(|layer| layer.join(relative));
+  paths.find(|path| path.is_file())
 }
 
 /// The place in `stack` of the first layer that has the file `relative`,
@@ -115,6 +121,28 @@ fn read_folder(
   path: &Path,
   folder: &str,
 ) -> Result<PackFiles, TexturePackError> {
+  let mut files = Vec::new();
+  for (name, file) in list_folder(path, folder, PNG_SUFFIX)? {
+    let bytes = fs::read(&file).map_err(|source| io_error(&file, source))?;
+    files.push((name, bytes));
+  }
+  Ok(files)
+}
+
+/// The names and the paths of the files directly inside `folder` under
+/// the pack folder `path` whose names end in `suffix`, sorted by name
+/// (R580). A folder the pack does not have gives no files, and subfolders
+/// are not looked into.
+///
+/// # Errors
+///
+/// `Io` when the folder cannot be read, or a file in it has a name that
+/// is not UTF-8.
+pub(crate) fn list_folder(
+  path: &Path,
+  folder: &str,
+  suffix: &str,
+) -> Result<Vec<(String, PathBuf)>, TexturePackError> {
   let dir = path.join(folder);
   if !dir.is_dir() {
     return Ok(Vec::new());
@@ -138,12 +166,10 @@ fn read_folder(
             io::Error::new(io::ErrorKind::InvalidData, "name is not UTF-8"),
           )
         })?;
-    if !name.ends_with(PNG_SUFFIX) {
+    if !name.ends_with(suffix) {
       continue;
     }
-    let bytes =
-      fs::read(&file_path).map_err(|source| io_error(&file_path, source))?;
-    files.push((name.to_string(), bytes));
+    files.push((name.to_string(), file_path));
   }
   files.sort_by(|a, b| a.0.cmp(&b.0));
   Ok(files)

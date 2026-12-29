@@ -12,11 +12,17 @@ use crate::effect_instance::EffectInstance;
 // Constants
 // --------------------------------------------------------------------------
 
-/// Regeneration interval at amplifier 0, halving per level (L4923).
+/// Regeneration interval at amplifier 0, halving per level (L4923): 2
+/// points in the 140 ticks of a stew (APPROX, suspicious stew document, 5
+/// (V)).
 const REGEN_INTERVAL: u32 = 50;
 
 /// Poison interval at amplifier 0, halving per level (L4931).
 const POISON_INTERVAL: u32 = 25;
+
+/// Wither interval at amplifier 0, halving per level (L4932): 3 points in
+/// the 140 ticks of a stew (APPROX, suspicious stew document, 5 (V)).
+const WITHER_INTERVAL: u32 = 40;
 
 /// Exhaustion per tick for each level of Hunger (L4930).
 const HUNGER_EXHAUSTION: f32 = 0.005;
@@ -28,17 +34,24 @@ const HUNGER_EXHAUSTION: f32 = 0.005;
 /// The effects' totals for one tick, applied by the caller.
 ///
 /// `magic_damage` comes from Poison only, and the caller must keep the
-/// player at 1 health or more when it applies it (Spec 10.9.2). `heal`
-/// from Regeneration is capped by the caller at full health.
-/// `exhaustion` comes from Hunger and is for players only.
+/// player at 1 health or more when it applies it (Spec 10.9.2).
+/// `wither_damage` has no such floor. `heal` from Regeneration is capped
+/// by the caller at full health. `exhaustion` comes from Hunger and `food`
+/// from Saturation, and both are for players only.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EffectPulse {
   /// Health points restored this tick by Regeneration.
   pub heal: f32,
   /// Magic damage points dealt this tick by Poison.
   pub magic_damage: f32,
+  /// Damage points dealt this tick by Wither, which can kill (L4932). No
+  /// creature gets Wither: a wither skeleton's blow and a stew give it, to
+  /// the player.
+  pub wither_damage: f32,
   /// Exhaustion added this tick by Hunger.
   pub exhaustion: f32,
+  /// Hunger points given this tick by Saturation (`FoodData::feed`).
+  pub food: i32,
 }
 
 // --------------------------------------------------------------------------
@@ -62,10 +75,18 @@ impl EffectPulse {
           self.magic_damage += 1.0;
         }
       }
+      StatusEffect::Wither => {
+        if acts_on(e, interval(WITHER_INTERVAL, e.amplifier)) {
+          self.wither_damage += 1.0;
+        }
+      }
       StatusEffect::Hunger => {
         let level = f32::from(e.amplifier) + 1.0;
         self.exhaustion += HUNGER_EXHAUSTION * level;
       }
+      // One hunger point on every tick (suspicious stew document, 5;
+      // R596). APPROX: one for each level, as L4935 has it.
+      StatusEffect::Saturation => self.food += i32::from(e.amplifier) + 1,
       StatusEffect::Absorption
       | StatusEffect::Resistance
       | StatusEffect::FireResistance
@@ -89,7 +110,11 @@ impl EffectPulse {
       | StatusEffect::Oozing
       | StatusEffect::Infested
       // The villagers ask for it (R575).
-      | StatusEffect::HeroOfTheVillage => {}
+      | StatusEffect::HeroOfTheVillage
+      // The stance, the blows and the fog ask for it (R596).
+      | StatusEffect::Blindness
+      // The mining and the attack speed ask for it (R678).
+      | StatusEffect::Haste => {}
     }
   }
 }
@@ -167,6 +192,29 @@ mod tests {
     assert_eq!(p.magic_damage, 0.0);
     p.accumulate(&at(StatusEffect::Poison, 0, 25), false);
     assert_eq!(p.magic_damage, 1.0);
+  }
+
+  #[test]
+  fn r596_wither_hits_every_40_ticks_and_halves_per_amplifier() {
+    let hit = |amplifier, elapsed| {
+      let mut p = EffectPulse::default();
+      p.accumulate(&at(StatusEffect::Wither, amplifier, elapsed), false);
+      assert_eq!(p.magic_damage, 0.0, "poison has a floor, this has none");
+      p.wither_damage
+    };
+    assert_eq!((hit(0, 39), hit(0, 40), hit(0, 41)), (0.0, 1.0, 0.0));
+    assert_eq!((hit(1, 20), hit(3, 5), hit(9, 1)), (1.0, 1.0, 1.0));
+  }
+
+  #[test]
+  fn r596_saturation_feeds_on_every_tick_and_blindness_does_nothing() {
+    let mut p = EffectPulse::default();
+    p.accumulate(&at(StatusEffect::Blindness, 0, 1), false);
+    assert_eq!(p, EffectPulse::default());
+    p.accumulate(&at(StatusEffect::Saturation, 0, 1), false);
+    assert_eq!(p.food, 1);
+    p.accumulate(&at(StatusEffect::Saturation, 1, 2), false);
+    assert_eq!(p.food, 3, "two more at level II");
   }
 
   #[test]

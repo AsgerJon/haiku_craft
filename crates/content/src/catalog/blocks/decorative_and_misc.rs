@@ -25,7 +25,7 @@
 use crate::blocks::block_row::BlockRow;
 use crate::{
   BlockKind, BlockLoot, BlockModel, CollisionRule, Flammability, HarvestTier,
-  ItemKind, PropertySpec, RenderLayer, StateFlags, ToolKind,
+  ItemKind, PropertySpec, RenderLayer, SilkRule, StateFlags, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -105,8 +105,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1753][L1593] Live Tube Coral Block 1.5 / 6, pickaxe (L1753). Without
-  // silk touch it drops the Dead Tube Coral Block (L1593); silk touch is
-  // DEFER. Death without water: R376 (coral.rs; APPROX delay).
+  // Silk Touch it drops the Dead Tube Coral Block, with it itself (L1593;
+  // R675). Death without water: R376 (coral.rs; APPROX delay).
   BlockRow {
     kind: BlockKind::TubeCoralBlock,
     name: "tube_coral_block",
@@ -123,8 +123,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1753][L1593] Live Brain Coral Block 1.5 / 6, pickaxe (L1753). Without
-  // silk touch it drops the Dead Brain Coral Block (L1593); silk touch is
-  // DEFER. Death without water: R376 (coral.rs; APPROX delay).
+  // Silk Touch it drops the Dead Brain Coral Block, with it itself (L1593;
+  // R675). Death without water: R376 (coral.rs; APPROX delay).
   BlockRow {
     kind: BlockKind::BrainCoralBlock,
     name: "brain_coral_block",
@@ -141,8 +141,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1753][L1593] Live Bubble Coral Block 1.5 / 6, pickaxe (L1753). Without
-  // silk touch it drops the Dead Bubble Coral Block (L1593); silk touch is
-  // DEFER. Death without water: R376 (coral.rs; APPROX delay).
+  // Silk Touch it drops the Dead Bubble Coral Block, with it itself (L1593;
+  // R675). Death without water: R376 (coral.rs; APPROX delay).
   BlockRow {
     kind: BlockKind::BubbleCoralBlock,
     name: "bubble_coral_block",
@@ -159,8 +159,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1753][L1593] Live Fire Coral Block 1.5 / 6, pickaxe (L1753). Without
-  // silk touch it drops the Dead Fire Coral Block (L1593); silk touch is
-  // DEFER. Death without water: R376 (coral.rs; APPROX delay).
+  // Silk Touch it drops the Dead Fire Coral Block, with it itself (L1593;
+  // R675). Death without water: R376 (coral.rs; APPROX delay).
   BlockRow {
     kind: BlockKind::FireCoralBlock,
     name: "fire_coral_block",
@@ -177,8 +177,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1753][L1593] Live Horn Coral Block 1.5 / 6, pickaxe (L1753). Without
-  // silk touch it drops the Dead Horn Coral Block (L1593); silk touch is
-  // DEFER. Death without water: R376 (coral.rs; APPROX delay).
+  // Silk Touch it drops the Dead Horn Coral Block, with it itself (L1593;
+  // R675). Death without water: R376 (coral.rs; APPROX delay).
   BlockRow {
     kind: BlockKind::HornCoralBlock,
     name: "horn_coral_block",
@@ -194,7 +194,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     },
     ..BlockRow::SOLID
   },
-  // [L1751][L1489] Bookshelf 1.5 / 1.5; drops 3 Books; axe speeds.
+  // [L1751][L1489] Bookshelf 1.5 / 1.5; drops 3 Books, itself with Silk
+  // Touch; axe speeds.
   BlockRow {
     kind: BlockKind::Bookshelf,
     name: "bookshelf",
@@ -315,7 +316,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     ..BlockRow::SOLID
   },
   // [L1751][L1862] Cobweb 4 / 4; shears give the Cobweb, a sword gives
-  // String; no drop without a sword or shears.
+  // String, and the Cobweb with Silk Touch; no drop without a sword or
+  // shears.
   // APPROX: no collision (entities move through it), opacity 0, Cutout.
   BlockRow {
     kind: BlockKind::Cobweb,
@@ -332,6 +334,7 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    silk: SilkRule::Itself,
     collision: CollisionRule::Empty,
     opacity: 0,
     flags: StateFlags::WASHABLE,
@@ -410,9 +413,9 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
   },
   // [L1751][L1541][L1779] Creaking Heart 10 / 10, an axis block (L1541),
   // mineable by axe (L1779). No correct tool is named for its drop, so
-  // requires_tool stays false. It drops Resin Clump (L1751). Silk touch
-  // would drop the block itself; that is DEFER. APPROX: the count of 1,
-  // as the spec gives no count. Light 0, as L1724 lists no light for it.
+  // requires_tool stays false. It drops Resin Clump (L1751), and the block
+  // itself with Silk Touch (R675). APPROX: the count of 1, as the spec
+  // gives no count. Light 0, as L1724 lists no light for it.
   // Dormant form only: uprooted and awake are gaps (R227). APPROX: the
   // `axis` property and the Column model; L1541 gives the three states
   // (uprooted, dormant, awake) and no axis (R236).
@@ -488,10 +491,11 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     flammability: Some(Flammability { ignite: 5, burn: 100 }),
     ..BlockRow::SOLID
   },
-  // [L1752][L1780] Sculk 0.2, hoe (L1780), drops itself. APPROX: resistance
-  // 0.2 (the spec gives only the hardness). The experience it gives when
-  // broken is not built: the spec says "rules elsewhere" and gives no value
-  // (R222). Its spread with catalysts is not built.
+  // [L1752][L1780] Sculk 0.2, hoe (L1780). It drops nothing but 1
+  // experience, and itself without experience under Silk Touch (the owner's
+  // second report of 28 December, issue 4; R675). APPROX: resistance 0.2
+  // (the spec gives only the hardness). It spreads by a catalyst (`sculk.rs`
+  // of haiku_world, R679).
   BlockRow {
     kind: BlockKind::Sculk,
     name: "sculk",
@@ -499,13 +503,18 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     hardness: 0.2,
     resistance: 0.2,
     mineable: Some(ToolKind::Hoe),
+    loot: BlockLoot::Nothing,
+    xp: Some((1, 1)),
     ..BlockRow::SOLID
   },
   // [L1734][L1752][L1780] Sculk Catalyst 3 / 3, light 6 (L1734). The hoe
   // speeds mining and is not a drop gate, so no tool is required (APPROX
-  // reading of L1780). Drops itself (APPROX: the spec names no drop). Its
-  // spread of sculk is not built (R228). APPROX: the Cube model and the
-  // SOLID flags, as the spec gives neither (R236).
+  // reading of L1780). It drops nothing but 5 experience, and itself with
+  // Silk Touch, as the Sculk (R675). It turns the experience of what dies
+  // near it into sculk (`sculk.rs` of haiku_world, R679). Its light is 6 in
+  // bloom too, as L1734 names one figure: the bloom is a picture that glows.
+  // APPROX: the Cube model and the SOLID flags, as the spec gives neither
+  // (R236).
   BlockRow {
     kind: BlockKind::SculkCatalyst,
     name: "sculk_catalyst",
@@ -513,13 +522,16 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 3.0,
     mineable: Some(ToolKind::Hoe),
+    properties: PropertySpec::SCULK_CATALYST,
     light: 6,
+    loot: BlockLoot::Nothing,
+    xp: Some((5, 5)),
     ..BlockRow::SOLID
   },
-  // [L1752][L1780] Sculk Shrieker 3 / 3, hoe (L1780). Drops itself (APPROX:
-  // the spec names no drop). Its shriek and the Warden it summons are not
-  // built (R228). APPROX: the Cube model and the SOLID flags, as the spec
-  // gives neither (R236).
+  // [L1752][L1780] Sculk Shrieker 3 / 3, hoe (L1780). It drops nothing but
+  // 5 experience, and itself with Silk Touch, as the Sculk (R675). Its
+  // shriek and the Warden it summons are not built (R228). APPROX: the Cube
+  // model and the SOLID flags, as the spec gives neither (R236).
   BlockRow {
     kind: BlockKind::SculkShrieker,
     name: "sculk_shrieker",
@@ -527,10 +539,13 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     hardness: 3.0,
     resistance: 3.0,
     mineable: Some(ToolKind::Hoe),
+    loot: BlockLoot::Nothing,
+    xp: Some((5, 5)),
     ..BlockRow::SOLID
   },
   // [L1752][L1780] Sculk Sensor 1.5, hoe (L1780). Resistance 1.5 is APPROX
-  // (the spec gives only the hardness). Drops itself (APPROX). Light 0 is
+  // (the spec gives only the hardness). It drops nothing but 5 experience,
+  // and itself with Silk Touch, as the Sculk (R675). Light 0 is
   // the inactive form, the only one the registry holds. APPROX: light 1
   // when active (L1752) is a gap, as no active state is built (R236). The
   // SculkSensor model, the NONE flags, and the low outline are APPROX (R228,
@@ -546,11 +561,14 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     model: BlockModel::SculkSensor,
     opacity: 0,
     flags: StateFlags::NONE,
+    loot: BlockLoot::Nothing,
+    xp: Some((5, 5)),
     ..BlockRow::SOLID
   },
   // [L1752][L1780] Calibrated Sculk Sensor 1.5, hoe (L1780). The same
-  // gaps as the Sculk Sensor (R228): resistance 1.5 is APPROX, it drops
-  // itself (APPROX), and it stays inactive. Its 16 block range is not built.
+  // gaps as the Sculk Sensor (R228): resistance 1.5 is APPROX, and it stays
+  // inactive. It drops nothing but 5 experience, and itself with Silk Touch,
+  // as that one (R675). Its 16 block range is not built.
   // APPROX: the SculkSensor model, the NONE flags, and light 0, as the spec
   // gives no model, flags, or light for the calibrated sensor (R236).
   BlockRow {
@@ -563,6 +581,8 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     model: BlockModel::SculkSensor,
     opacity: 0,
     flags: StateFlags::NONE,
+    loot: BlockLoot::Nothing,
+    xp: Some((5, 5)),
     ..BlockRow::SOLID
   },
   // [L1759][L1780] Nether Wart Block 1 / 1, hoe (L1780), drops itself.
@@ -632,9 +652,10 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     light: 1,
     ..BlockRow::SOLID
   },
-  // [L1751] Spawner 5 / 5, pickaxe, drops nothing, and releases 15 to 43
-  // experience (L1751). Spawning is not built (R229). The spec gives no
-  // model or transparency, so it is a plain cube (APPROX, opacity 15).
+  // [L1751] Spawner 5 / 5, pickaxe, drops nothing, with Silk Touch neither,
+  // and releases 15 to 43 experience (L1751), with Silk Touch none (L4852).
+  // The spec gives no model or transparency, so it is a plain cube (APPROX,
+  // opacity 15).
   // APPROX: light 0, as the spec gives no light for it (R236).
   BlockRow {
     kind: BlockKind::Spawner,
@@ -645,6 +666,7 @@ pub(crate) const DECORATIVE_AND_MISC: &[BlockRow] = &[
     mineable: Some(ToolKind::Pickaxe),
     requires_tool: true,
     loot: BlockLoot::Nothing,
+    silk: SilkRule::NoDifference,
     xp: Some((15, 43)),
     // R540: the block keeps a block entity (kind, range, clock) when a
     // spawner works, so the world reports its loss and a piston leaves it.

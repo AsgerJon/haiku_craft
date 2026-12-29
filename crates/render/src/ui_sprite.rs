@@ -110,6 +110,38 @@ pub enum UiSprite {
   BrewBubbles,
   /// The filled fuel gauge of a Brewing Stand (R569).
   BrewFuel,
+  /// The frame of the icon of a status effect (SS 8; R597).
+  EffectBack,
+  /// The frame of the icon of an effect from a beacon (SS 8; R597).
+  EffectBackAmbient,
+  /// The window of a Loom (R652).
+  WindowLoom,
+  /// A button of the Loom with a pattern on it (R652).
+  LoomPattern,
+  /// The same under the pointer (R652).
+  LoomPatternHovered,
+  /// The same when its pattern is chosen (R652).
+  LoomPatternChosen,
+  /// The scroller of the Loom (R652).
+  LoomScroller,
+  /// The scroller of the Loom with nothing to scroll (R652).
+  LoomScrollerOff,
+  /// The empty bar of steel, for the locked bar of the dragon (R646).
+  BossWhiteBack,
+  /// The filled bar of steel (R646).
+  BossWhiteFront,
+  /// The empty bar in magenta, for the pieces of her heart (R646).
+  BossPinkBack,
+  /// The filled bar in magenta (R646).
+  BossPinkFront,
+  /// The empty bar of a crystal that floats or falls (R646).
+  BossPurpleBack,
+  /// The filled bar of such a crystal (R646).
+  BossPurpleFront,
+  /// The empty bar of a crystal whose time runs down (R646).
+  BossRedBack,
+  /// The filled bar of such a crystal (R646).
+  BossRedFront,
 }
 
 // --------------------------------------------------------------------------
@@ -118,7 +150,7 @@ pub enum UiSprite {
 
 impl UiSprite {
   /// Every interface picture, in index order.
-  pub(crate) const ALL: [UiSprite; 46] = [
+  pub(crate) const ALL: [UiSprite; 62] = [
     UiSprite::Crosshair,
     UiSprite::Hotbar,
     UiSprite::HotbarSelection,
@@ -165,6 +197,22 @@ impl UiSprite {
     UiSprite::BrewProgress,
     UiSprite::BrewBubbles,
     UiSprite::BrewFuel,
+    UiSprite::EffectBack,
+    UiSprite::EffectBackAmbient,
+    UiSprite::WindowLoom,
+    UiSprite::LoomPattern,
+    UiSprite::LoomPatternHovered,
+    UiSprite::LoomPatternChosen,
+    UiSprite::LoomScroller,
+    UiSprite::LoomScrollerOff,
+    UiSprite::BossWhiteBack,
+    UiSprite::BossWhiteFront,
+    UiSprite::BossPinkBack,
+    UiSprite::BossPinkFront,
+    UiSprite::BossPurpleBack,
+    UiSprite::BossPurpleFront,
+    UiSprite::BossRedBack,
+    UiSprite::BossRedFront,
   ];
 
   /// The position of this picture in `ALL`.
@@ -326,6 +374,68 @@ impl UiSprite {
         "assets/minecraft/textures/gui/sprites/container/brewing_stand/\
          fuel_length.png"
       }
+      UiSprite::EffectBack => {
+        "assets/minecraft/textures/gui/sprites/hud/effect_background.png"
+      }
+      UiSprite::EffectBackAmbient => {
+        "assets/minecraft/textures/gui/sprites/hud/\
+         effect_background_ambient.png"
+      }
+      UiSprite::WindowLoom => {
+        "assets/minecraft/textures/gui/container/loom.png"
+      }
+      UiSprite::LoomPattern => {
+        "assets/minecraft/textures/gui/sprites/container/loom/\
+         pattern.png"
+      }
+      UiSprite::LoomPatternHovered => {
+        "assets/minecraft/textures/gui/sprites/container/loom/\
+         pattern_highlighted.png"
+      }
+      UiSprite::LoomPatternChosen => {
+        "assets/minecraft/textures/gui/sprites/container/loom/\
+         pattern_selected.png"
+      }
+      UiSprite::LoomScroller => {
+        "assets/minecraft/textures/gui/sprites/container/loom/\
+         scroller.png"
+      }
+      UiSprite::LoomScrollerOff => {
+        "assets/minecraft/textures/gui/sprites/container/loom/\
+         scroller_disabled.png"
+      }
+      UiSprite::BossWhiteBack => {
+        "assets/minecraft/textures/gui/sprites/boss_bar/\
+         white_background.png"
+      }
+      UiSprite::BossWhiteFront => {
+        "assets/minecraft/textures/gui/sprites/boss_bar/\
+         white_progress.png"
+      }
+      UiSprite::BossPinkBack => {
+        "assets/minecraft/textures/gui/sprites/boss_bar/\
+         pink_background.png"
+      }
+      UiSprite::BossPinkFront => {
+        "assets/minecraft/textures/gui/sprites/boss_bar/\
+         pink_progress.png"
+      }
+      UiSprite::BossPurpleBack => {
+        "assets/minecraft/textures/gui/sprites/boss_bar/\
+         purple_background.png"
+      }
+      UiSprite::BossPurpleFront => {
+        "assets/minecraft/textures/gui/sprites/boss_bar/\
+         purple_progress.png"
+      }
+      UiSprite::BossRedBack => {
+        "assets/minecraft/textures/gui/sprites/boss_bar/\
+         red_background.png"
+      }
+      UiSprite::BossRedFront => {
+        "assets/minecraft/textures/gui/sprites/boss_bar/\
+         red_progress.png"
+      }
     }
   }
 }
@@ -358,8 +468,8 @@ mod tests {
   }
 
   #[test]
-  fn r569_the_interface_has_46_pictures_and_no_file_twice() {
-    assert_eq!(UiSprite::ALL.len(), 46);
+  fn r569_the_interface_has_62_pictures_and_no_file_twice() {
+    assert_eq!(UiSprite::ALL.len(), 62);
     for (place, first) in UiSprite::ALL.iter().enumerate() {
       for second in &UiSprite::ALL[place + 1..] {
         assert_ne!(first.path(), second.path(), "{first:?}, {second:?}");
@@ -380,5 +490,14 @@ mod tests {
     let bubbles = UiSprite::BrewBubbles.path();
     let gauges = format!("{folder}/gui/sprites/container");
     assert_eq!(bubbles, format!("{gauges}/brewing_stand/bubbles.png"));
+  }
+
+  #[test]
+  fn r646_the_bars_have_their_pictures_in_a_folder_of_their_own() {
+    let folder = "assets/minecraft/textures/gui/sprites/boss_bar";
+    let steel = UiSprite::BossWhiteFront.path();
+    assert_eq!(steel, format!("{folder}/white_progress.png"));
+    let empty = UiSprite::BossPinkBack.path();
+    assert_eq!(empty, format!("{folder}/pink_background.png"));
   }
 }

@@ -31,7 +31,7 @@ use haiku_content::{BlockKind, PropertyKey};
 use haiku_core::{Aabb, BlockPos, Direction, Vec3};
 use haiku_items::{
   BlockEntities, BlockEntity, BrewingStand, Container, HopperFace,
-  ItemStack,
+  ItemStack, WingLoom,
 };
 use haiku_mobs::{EntityKind, EntityStore};
 use haiku_world::World;
@@ -153,8 +153,9 @@ fn is_container(kind: BlockKind) -> bool {
 
 /// Pushes one item from the hopper's slots into the store of `front`, the
 /// container it faces (L2284). A front block with no store, a furnace (a
-/// gap), or a store with no room takes nothing. Returns whether an item
-/// moved.
+/// gap), or a store with no room takes nothing. Before a shulker box the
+/// hopper passes over the shulker boxes in it, so that they stop nothing
+/// else (R733). Returns whether an item moved.
 fn push(
   pos: BlockPos,
   front: BlockPos,
@@ -169,11 +170,18 @@ fn push(
   if kind == BlockKind::BrewingStand {
     return push_to_stand(pos, front, world, blocks);
   }
+  if kind == BlockKind::WingLoom {
+    return push_to_loom(pos, front, world, blocks);
+  }
   if !keeps_store(kind) {
     return false;
   }
   let store = hopper_store(blocks, pos);
-  let Some(slot) = first_filled(store) else {
+  let goes = |slot: &usize| {
+    let stack = store.slot(*slot);
+    stack.is_some_and(|stack| stack.may_lie_in(kind, content))
+  };
+  let Some(slot) = (0..store.len()).find(goes) else {
     return false;
   };
   let one = one_of(store, slot);
@@ -209,6 +217,7 @@ fn pull(
     Some(BlockKind::BrewingStand) => {
       take_from_stand(pos, above, world, blocks)
     }
+    Some(BlockKind::WingLoom) => take_from_loom(pos, above, world, blocks),
     Some(kind) if is_container(kind) => {
       keeps_store(kind) && take_from_store(pos, above, world, blocks)
     }
@@ -337,6 +346,75 @@ fn take_from_stand(
   true
 }
 
+/// Pushes one Chorus Fruit from the hopper at `pos` into the fruit slot of
+/// the Wing Loom at `front`, from above or from a side (APPROX, R601:
+/// `WingLoom::has_room_for`). A loom with no entry yet is asked as an empty
+/// loom, and gets its entry only when it takes the fruit, as a stand does.
+/// Returns whether an item moved.
+fn push_to_loom(
+  pos: BlockPos,
+  front: BlockPos,
+  world: &World,
+  blocks: &mut BlockEntities,
+) -> bool {
+  let content = world.content();
+  let store = hopper_store(blocks, pos);
+  let Some(slot) = first_filled(store) else {
+    return false;
+  };
+  let one = one_of(store, slot);
+  let room = match blocks.get(front) {
+    Some(BlockEntity::WingLoom(loom)) => loom.has_room_for(&one, content),
+    Some(_) => false,
+    None => WingLoom::new().has_room_for(&one, content),
+  };
+  if !room {
+    return false;
+  }
+  if blocks.get(front).is_none() {
+    let loom = BlockEntity::empty_for(BlockKind::WingLoom)
+      .expect("a wing loom keeps an entry");
+    blocks.insert(front, loom);
+  }
+  hopper_store_mut(blocks, pos)
+    .take_one(slot)
+    .expect("the slot holds an item");
+  let Some(BlockEntity::WingLoom(loom)) = blocks.get_mut(front) else {
+    panic!("the loom was found above");
+  };
+  loom.hopper_insert(&one, content);
+  true
+}
+
+/// Takes the finished wings from the Wing Loom at `above` into the hopper
+/// at `pos` below it (R601). APPROX: the fruit stays, so a hopper below
+/// never starves the loom. The hopper must have room. Returns whether an
+/// item moved.
+fn take_from_loom(
+  pos: BlockPos,
+  above: BlockPos,
+  world: &World,
+  blocks: &mut BlockEntities,
+) -> bool {
+  let content = world.content();
+  let Some(BlockEntity::WingLoom(loom)) = blocks.get(above) else {
+    return false;
+  };
+  let Some(wings) = loom.wings.clone() else {
+    return false;
+  };
+  if !hopper_store(blocks, pos).fits(&wings, content) {
+    return false;
+  }
+  let Some(BlockEntity::WingLoom(loom)) = blocks.get_mut(above) else {
+    panic!("the loom was found above");
+  };
+  loom.wings = None;
+  let rest = hopper_store_mut(blocks, pos).insert(wings, content);
+  assert!(rest.is_none(), "the hopper has room for the item");
+  true
+}
+
 /// Takes one item from the first item entity in the pickup box whose pickup
 /// delay has run out and whose item fits the hopper (L3816, L2284). Returns
 /// whether an item moved.
@@ -437,6 +515,184 @@ fn hopper_store_mut(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use haiku_content::{Content, FoodKind, ItemKind};
+  use haiku_core::{ChunkPos, DimensionHeights, Rng};
+  use haiku_items::Hopper;
+  use haiku_world::{Chunk, SetBlockFlags};
+
+  /// The cell of the hopper in the tests of the Wing Loom (R601).
+  const HOP: BlockPos = BlockPos::new(4, 65, 4);
+
+  #[test]
+  fn r733_a_hopper_puts_no_shulker_box_into_a_shulker_box() {
+    let c = Content::get();
+    let front = BlockPos::new(HOP.x, HOP.y - 1, HOP.z);
+    let mut world = World::new(0, Rng::new(0), c);
+    let chunk = ChunkPos::new(0, 0);
+    world.insert_chunk(Chunk::new(chunk, DimensionHeights::OVERWORLD));
+    let kinds =
+      [(HOP, BlockKind::Hopper), (front, BlockKind::ShulkerBox)];
+    for (at, kind) in kinds {
+      let state = c.blocks.default_state(kind);
+      world
+        .set_block(at, state, SetBlockFlags::RAW)
+        .expect("the cell lies in a loaded chunk");
+    }
+    let mut blocks = BlockEntities::new();
+    blocks.insert(HOP, BlockEntity::Hopper(Hopper::new()));
+    let boxed = ItemKind::Block(BlockKind::ShulkerBox);
+    for kind in [boxed, ItemKind::Stick] {
+      let one = ItemStack::of(kind, 1, c);
+      let rest = hopper_store_mut(&mut blocks, HOP).insert(one, c);
+      assert!(rest.is_none());
+    }
+    assert!(push(HOP, front, &world, &mut blocks), "the stick goes");
+    assert!(!push(HOP, front, &world, &mut blocks), "the box stays");
+    let kept = hopper_store(&blocks, HOP);
+    let left = kept.slot(0).expect("the box is still in the hopper");
+    assert!(left.is_shulker_box(c));
+    let inside = blocks.get(front).and_then(BlockEntity::container);
+    let inside = inside.expect("the shulker box has a store");
+    let stick = inside.slot(0).expect("the stick lies in it");
+    assert_eq!(stick.def(c).kind, ItemKind::Stick);
+  }
+
+  /// One chunk with a hopper of the facing `facing` at `HOP` and a Wing
+  /// Loom at `loom` (R601).
+  fn r601_world(facing: u8, loom: BlockPos) -> World {
+    let c = Content::get();
+    let mut w = World::new(0, Rng::new(0), c);
+    let chunk = ChunkPos::new(0, 0);
+    w.insert_chunk(Chunk::new(chunk, DimensionHeights::OVERWORLD));
+    let hopper = c.blocks.default_state(BlockKind::Hopper);
+    let key = PropertyKey::HopperFacing;
+    let hopper = c.blocks.with_value(hopper, key, facing);
+    let machine = c.blocks.default_state(BlockKind::WingLoom);
+    for (at, state) in [(HOP, hopper), (loom, machine)] {
+      w.set_block(at, state, SetBlockFlags::RAW)
+        .expect("the cell lies in a loaded chunk");
+    }
+    w
+  }
+
+  /// `n` items of `kind` (R601).
+  fn r601_stack(kind: ItemKind, n: u8) -> ItemStack {
+    ItemStack::of(kind, n, Content::get())
+  }
+
+  /// `n` Chorus Fruit (R601).
+  fn r601_fruit(n: u8) -> ItemStack {
+    r601_stack(ItemKind::Food(FoodKind::ChorusFruit), n)
+  }
+
+  /// A hopper entity that holds `slots`, from the first slot on (R601).
+  fn r601_hopper(slots: &[ItemStack]) -> BlockEntity {
+    let mut hopper = Hopper::new();
+    for (i, stack) in slots.iter().enumerate() {
+      *hopper.store_mut().slot_mut(i) = Some(stack.clone());
+    }
+    BlockEntity::Hopper(hopper)
+  }
+
+  /// The loom at `at` (R601).
+  fn r601_loom(blocks: &BlockEntities, at: BlockPos) -> WingLoom {
+    match blocks.get(at) {
+      Some(BlockEntity::WingLoom(loom)) => (**loom).clone(),
+      other => panic!("no loom at {at:?}, but {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r601_a_hopper_feeds_the_loom_from_above_and_from_a_side() {
+    let ways = [(0, Direction::Down), (1, Direction::North)];
+    for (facing, way) in ways {
+      let at = HOP.offset(way);
+      let w = r601_world(facing, at);
+      let mut entities = EntityStore::new(w.content());
+      let mut blocks = BlockEntities::new();
+      blocks.insert(HOP, r601_hopper(&[r601_fruit(3)]));
+      tick(HOP, &w, &mut blocks, &mut entities);
+      assert_eq!(r601_loom(&blocks, at).fruit, Some(r601_fruit(1)));
+      assert_eq!(hopper_store(&blocks, HOP).slot(0), Some(&r601_fruit(2)));
+      for _ in 0..16 {
+        tick(HOP, &w, &mut blocks, &mut entities);
+      }
+      assert_eq!(r601_loom(&blocks, at).fruit, Some(r601_fruit(3)));
+      assert_eq!(hopper_store(&blocks, HOP).slot(0), None, "{way:?}");
+    }
+  }
+
+  #[test]
+  fn r601_the_loom_takes_no_other_item_and_no_more_than_a_stack() {
+    let at = HOP.offset(Direction::Down);
+    let w = r601_world(0, at);
+    let mut entities = EntityStore::new(w.content());
+    let wings = r601_stack(ItemKind::Elytra, 1);
+    let mut blocks = BlockEntities::new();
+    blocks.insert(HOP, r601_hopper(std::slice::from_ref(&wings)));
+    tick(HOP, &w, &mut blocks, &mut entities);
+    assert!(blocks.get(at).is_none(), "a refused item leaves no entry");
+    assert_eq!(hopper_store(&blocks, HOP).slot(0), Some(&wings));
+    let full = WingLoom {
+      fruit: Some(r601_fruit(64)),
+      ..WingLoom::new()
+    };
+    let mut blocks = BlockEntities::new();
+    blocks.insert(HOP, r601_hopper(&[r601_fruit(1)]));
+    blocks.insert(at, BlockEntity::WingLoom(Box::new(full.clone())));
+    tick(HOP, &w, &mut blocks, &mut entities);
+    assert_eq!(r601_loom(&blocks, at), full);
+    assert_eq!(hopper_store(&blocks, HOP).slot(0), Some(&r601_fruit(1)));
+  }
+
+  #[test]
+  fn r601_a_hopper_below_takes_the_wings_once_and_leaves_the_fruit() {
+    let c = Content::get();
+    let at = HOP.offset(Direction::Up);
+    let w = r601_world(0, at);
+    let mut entities = EntityStore::new(c);
+    let mut blocks = BlockEntities::new();
+    let stocked = WingLoom {
+      fruit: Some(r601_fruit(64)),
+      ..WingLoom::new()
+    };
+    blocks.insert(HOP, r601_hopper(&[]));
+    blocks.insert(at, BlockEntity::WingLoom(Box::new(stocked)));
+    // As the session does: the loom ticks, and then the hopper. The first
+    // pair is made at tick 400 and the second at tick 801.
+    for now in 0..810 {
+      if let Some(BlockEntity::WingLoom(loom)) = blocks.get_mut(at) {
+        loom.tick(c);
+      }
+      tick(HOP, &w, &mut blocks, &mut entities);
+      let store = hopper_store(&blocks, HOP);
+      let made = (0..5).filter(|&i| store.slot(i).is_some()).count();
+      let due = usize::from(now >= 400) + usize::from(now >= 801);
+      assert_eq!(made, due, "at tick {now}");
+      let loom = r601_loom(&blocks, at);
+      assert!(loom.wings.is_none(), "taken in the tick it is made");
+      let fruit = loom.fruit.map_or(0, |s| s.count);
+      assert_eq!(fruit, if now < 401 { 32 } else { 0 }, "at tick {now}");
+    }
+  }
+
+  #[test]
+  fn r601_a_full_hopper_leaves_the_wings_in_the_loom() {
+    let at = HOP.offset(Direction::Up);
+    let w = r601_world(0, at);
+    let mut entities = EntityStore::new(w.content());
+    let mut blocks = BlockEntities::new();
+    let done = WingLoom {
+      wings: Some(r601_stack(ItemKind::Elytra, 1)),
+      ..WingLoom::new()
+    };
+    let sticks = r601_stack(ItemKind::Stick, 64);
+    let slots: [ItemStack; 5] = std::array::from_fn(|_| sticks.clone());
+    blocks.insert(HOP, r601_hopper(&slots));
+    blocks.insert(at, BlockEntity::WingLoom(Box::new(done.clone())));
+    tick(HOP, &w, &mut blocks, &mut entities);
+    assert_eq!(r601_loom(&blocks, at), done);
+  }
 
   #[test]
   fn r308_a_hopper_faces_down_then_north_south_west_and_east() {

@@ -12,7 +12,7 @@ use crate::{fire_spread, World};
 use haiku_content::{
   BlockKind, BlockStateId, FluidKind, FluidState, PropertyKey, StateFlags,
 };
-use haiku_core::{BlockPos, Direction, Vec3};
+use haiku_core::{BlockPos, ChunkPos, Direction, Vec3, SECTION_SIZE};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -93,6 +93,10 @@ const FALL_PUSH: f64 = 6.0;
 
 /// The least strength of lava that water takes over: 4 of 9 (WF 9).
 const THICK_LAVA: u8 = 4;
+
+/// Ticks after which a fluid cell beside land that is not loaded looks
+/// again, 2 seconds. APPROX, our own (R593).
+const EDGE_WAIT: u32 = 40;
 
 /// Block kinds that block water although the catalog flags them washable
 /// (WF 8.1). APPROX: the list is ours. The document names sugar cane as
@@ -221,6 +225,83 @@ pub(crate) fn fluid_tick(w: &mut World, pos: BlockPos) {
     }
   }
   spread(w, pos, current);
+  // What is not loaded takes no fluid, and nothing would tell this cell
+  // when it is there. So it looks again in a while (R593).
+  let edge = Direction::HORIZONTAL
+    .iter()
+    .any(|&d| !w.is_loaded(pos.offset(d)));
+  if edge {
+    let s = w.block(pos).expect("the updated cell is loaded");
+    if is_fluid_block(w, s) {
+      w.schedule_state(pos, s, EDGE_WAIT);
+    }
+  }
+}
+
+/// The fluid blocks of the chunk at `pos` that have somewhere to go, with
+/// their states: the cell below takes them, or a cell beside them does and
+/// their strength reaches it. Over a drop only a source runs to its sides,
+/// as in `spread` (R593). And those that nothing feeds any more, which an
+/// update takes away (R644).
+///
+/// The generator leaves the fluid of the aquifers standing where a cave
+/// cuts it open, and schedules nothing. Fluid that has come to rest is
+/// seldom among these, and an update leaves it as it is. When the stage of
+/// the dragon goes, a spring of the player's goes with it, and nobody tells
+/// the water that it fed.
+pub(crate) fn standing(
+  w: &World,
+  pos: ChunkPos,
+) -> Vec<(BlockPos, BlockStateId)> {
+  let Some(chunk) = w.chunk(pos) else {
+    return Vec::new();
+  };
+  let fast = w.dimension.ultrawarm;
+  let mut out = Vec::new();
+  for layer in 0..chunk.section_count() {
+    let Some(states) = chunk.section(layer).states() else {
+      continue;
+    };
+    let floor = w.dimension.heights.min_y + layer as i32 * SECTION_SIZE;
+    // Most cells hold what the one before them holds.
+    let mut dry = BlockStateId::AIR;
+    for (i, &s) in states.iter().enumerate() {
+      if s == dry {
+        continue;
+      }
+      let fluid = w.content().blocks.info(s).fluid;
+      let Some(f) = fluid.filter(|_| is_fluid_block(w, s)) else {
+        dry = s;
+        continue;
+      };
+      let i = i as i32;
+      let (x, z) = (i % SECTION_SIZE, i / SECTION_SIZE % SECTION_SIZE);
+      let y = i / (SECTION_SIZE * SECTION_SIZE);
+      let (west, north) = (pos.min_block_x(), pos.min_block_z());
+      let at = BlockPos::new(west + x, floor + y, north + z);
+      // A neighbour in this section with the same state takes nothing, and
+      // a look at the list is far cheaper than one at the world: a sea has
+      // ten thousand cells a chunk.
+      let takes = |d: Direction| {
+        let n = at.offset(d);
+        let inside = n.chunk() == pos
+          && n.y >= floor
+          && n.y < floor + SECTION_SIZE;
+        !(inside && states[n.local_index()] == s) && accepts(w, n, f.kind)
+      };
+      let reaches = strength(f) > drop_off(f.kind, fast);
+      let unfed = !f.is_source() && incoming(w, at, f.kind).is_none();
+      let flows = unfed
+        || takes(Direction::Down)
+        || (reaches
+          && (f.is_source() || !stands_over_drop(w, at, f.kind))
+          && Direction::HORIZONTAL.iter().any(|&d| takes(d)));
+      if flows {
+        out.push((at, s));
+      }
+    }
+  }
+  out
 }
 
 /// The strength a fluid passes on: 8 for a source or falling fluid, its
@@ -303,7 +384,10 @@ fn spread(w: &mut World, pos: BlockPos, f: FluidState) {
   }
   let fell = if place(w, below, kind) {
     true
-  } else if kind == FluidKind::Lava && takes_stone(w, below) {
+  } else if kind == FluidKind::Lava
+    && takes_stone(w, below)
+    && !w.is_warded(below)
+  {
     // Lava falling into water makes stone (Spec 5.2.4 [L1899]).
     let stone = w
       .state_of(BlockKind::Rock(haiku_content::RockKind::Stone));
@@ -500,14 +584,14 @@ fn place(w: &mut World, p: BlockPos, kind: FluidKind) -> bool {
 
 /// Whether water of `kind` may enter the cell `p` (WF 6.4, 9): an open
 /// cell takes it. Water also takes a lava cell that is at least 4/9 full
-/// (see `lava_is_thick`); thinner lava refuses it. Any other cell refuses.
+/// (see `lava_is_thick`); thinner lava refuses it. Any other cell refuses,
+/// and so does every warded one (R602).
 fn accepts(w: &World, p: BlockPos, kind: FluidKind) -> bool {
-  if open(w, p) {
-    return true;
-  }
-  kind == FluidKind::Water
-    && holds(w, p, FluidKind::Lava)
-    && lava_is_thick(w, p)
+  let takes = open(w, p)
+    || kind == FluidKind::Water
+      && holds(w, p, FluidKind::Lava)
+      && lava_is_thick(w, p);
+  takes && !w.is_warded(p)
 }
 
 /// Whether the lava at `p` is at least 4/9 full (WF 9): a source, flowing
@@ -524,7 +608,7 @@ fn lava_is_thick(w: &World, p: BlockPos) -> bool {
 
 /// Lava touched by water on any side but below becomes obsidian (a
 /// source) or cobblestone (Spec 5.2.4 (L1897-L1898)); true when it
-/// changed.
+/// changed. Warded lava stays lava (R602).
 pub(crate) fn lava_meets_water(w: &mut World, pos: BlockPos) -> bool {
   let Some(lava) = w.fluid(pos) else {
     return false;
@@ -544,7 +628,7 @@ pub(crate) fn lava_meets_water(w: &mut World, pos: BlockPos) -> bool {
     w.fluid(pos.offset(d))
       .is_some_and(|f| f.kind == FluidKind::Water)
   });
-  if !touched {
+  if !touched || w.is_warded(pos) {
     return false;
   }
   let result = if lava.is_source() {
@@ -923,6 +1007,66 @@ mod tests {
     raw_state(w, p, s);
   }
 
+  #[test]
+  fn r593_water_that_was_left_standing_is_found_and_flows() {
+    let mut w = flat_world();
+    let home = ChunkPos::new(0, 0);
+    // A wall of water over the ground, as a cave leaves it, and a pool in
+    // the ground that has nowhere to go.
+    for y in 2..5 {
+      raw(&mut w, BlockPos::new(8, SURFACE + y, 8), BlockKind::Water);
+    }
+    raw(&mut w, BlockPos::new(3, SURFACE, 3), BlockKind::Water);
+    let found: Vec<BlockPos> =
+      standing(&w, home).into_iter().map(|(at, _)| at).collect();
+    // The lowest one can fall. The two over it are sources, which run out
+    // to their sides over water too (WF 6.2).
+    let wall = [2, 3, 4].map(|y| BlockPos::new(8, SURFACE + y, 8));
+    assert_eq!(found, wall);
+    assert!(standing(&w, ChunkPos::new(1, 0)).is_empty());
+    assert!(standing(&w, ChunkPos::new(90, 0)).is_empty(), "not loaded");
+    assert_eq!(w.wake_fluids(home), 3);
+    run(&mut w, 60);
+    assert_eq!(amount(&w, at(8, 8)), Some(8), "it fell to the ground");
+    assert_eq!(amount(&w, at(9, 8)), Some(8), "it falls beside it too");
+    assert_eq!(amount(&w, at(10, 8)), Some(7), "and ran out there");
+    let pool = w.fluid(BlockPos::new(3, SURFACE, 3));
+    assert!(pool.is_some_and(|f| f.is_source()));
+    assert!(standing(&w, home).is_empty(), "all of it is at rest");
+  }
+
+  #[test]
+  fn r644_water_whose_spring_is_gone_is_found_and_dries_up() {
+    let mut w = flat_world();
+    let home = ChunkPos::new(0, 0);
+    let spring = BlockPos::new(8, SURFACE + 9, 8);
+    let source = w.state_of(BlockKind::Water);
+    let falls = w.with(source, PropertyKey::Level, 8);
+    // A pit in the ground, so that the foot of the fall runs nowhere.
+    let foot = BlockPos::new(8, SURFACE, 8);
+    for y in foot.y..spring.y {
+      raw_state(&mut w, BlockPos { y, ..foot }, falls);
+    }
+    raw_state(&mut w, spring, source);
+    let wall = BlockKind::Rock(RockKind::Stone);
+    for d in Direction::HORIZONTAL {
+      raw(&mut w, spring.offset(d), wall);
+    }
+    assert!(standing(&w, home).is_empty(), "it is fed, and at rest");
+    // The spring goes, and nobody tells the water under it.
+    raw(&mut w, spring, BlockKind::Air);
+    run(&mut w, 60);
+    let top = spring.offset(Direction::Down);
+    assert!(w.fluid(top).is_some(), "nothing would ever take it away");
+    let found = standing(&w, home);
+    assert_eq!(found, [(top, falls)]);
+    assert_eq!(w.wake_fluids(home), 1);
+    run(&mut w, 60);
+    for y in foot.y..=spring.y {
+      assert_eq!(w.fluid(BlockPos { y, ..foot }), None, "layer {y}");
+    }
+  }
+
   /// WF 2 and 8.2: an empty cell, a plant, a torch and a snow layer are
   /// open to water; a stone block is not.
   #[test]
@@ -1182,5 +1326,70 @@ mod tests {
     run(&mut w, WATER_DELAY);
     assert_eq!(amount(&w, at(1, 0)), Some(7), "it flows as a source");
     assert_eq!(w.kind_at(at(0, 0)), Some(trap), "the trapdoor stays");
+  }
+
+  #[test]
+  fn r602_no_fluid_flows_or_falls_into_a_ward() {
+    let lo = at(1, -8);
+    let hi = BlockPos::new(8, SURFACE + 3, 8);
+    for (block, kind) in [
+      (BlockKind::Water, FluidKind::Water),
+      (BlockKind::Lava, FluidKind::Lava),
+    ] {
+      let mut w = flat_world();
+      w.set_wards(vec![(lo, hi)]);
+      // One source beside the ward, and one on top of it.
+      put_kind(&mut w, at(0, 0), block);
+      let top = BlockPos::new(4, hi.y + 1, 0);
+      put_kind(&mut w, top, block);
+      run(&mut w, 600);
+      assert!(holds(&w, at(-1, 0), kind), "{kind:?} flows the other way");
+      assert!(holds(&w, top.add(1, 0, 0), kind), "and over the ward");
+      for x in lo.x..=hi.x {
+        for y in lo.y..=hi.y {
+          for z in lo.z..=hi.z {
+            let cell = BlockPos::new(x, y, z);
+            let state = w.block(cell);
+            assert_eq!(state, Some(BlockStateId::AIR), "{cell:?}");
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r602_the_water_and_the_lava_of_a_ward_turn_into_no_stone() {
+    let mut w = flat_world();
+    let (bath, hearth) = (at(0, 0), at(4, 0));
+    raw(&mut w, bath, BlockKind::Water);
+    raw(&mut w, hearth, BlockKind::Lava);
+    w.set_wards(vec![(bath, bath), (hearth, hearth)]);
+    put_kind(&mut w, bath.offset(Direction::Up), BlockKind::Lava);
+    run(&mut w, 100);
+    assert_eq!(w.kind_at(bath), Some(BlockKind::Water));
+    put_kind(&mut w, hearth.offset(Direction::Up), BlockKind::Water);
+    run(&mut w, 200);
+    assert_eq!(w.kind_at(bath), Some(BlockKind::Water));
+    assert_eq!(w.kind_at(hearth), Some(BlockKind::Lava));
+  }
+
+  #[test]
+  fn r602_lava_sets_no_warded_cell_alight() {
+    let mut w = flat_world();
+    w.rules.fire_spread_radius = -1;
+    let (lava, planks) = (at(0, 0), at(1, 0));
+    let over = planks.offset(Direction::Up);
+    raw(&mut w, lava, BlockKind::Lava);
+    put_kind(&mut w, planks, BlockKind::Planks(WoodType::Oak));
+    w.set_wards(vec![(planks, over)]);
+    for _ in 0..5_000 {
+      lava_random_tick(&mut w, lava, &[]);
+    }
+    assert_eq!(w.kind_at(over), Some(BlockKind::Air));
+    w.set_wards(Vec::new());
+    for _ in 0..5_000 {
+      lava_random_tick(&mut w, lava, &[]);
+    }
+    assert_eq!(w.kind_at(over), Some(BlockKind::Fire), "on free ground");
   }
 }

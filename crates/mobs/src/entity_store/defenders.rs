@@ -5,7 +5,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::SpawnCategory;
+use haiku_content::{Enchantment, SpawnCategory};
 use haiku_core::{Aabb, BlockPos, EntityId, Rng, Vec3};
 use haiku_items::ItemStack;
 use haiku_player::Body;
@@ -39,9 +39,11 @@ impl EntityStore {
   ///
   /// The creature is persistent and an adult, wears exactly the listed
   /// gear, has the health figure of the spec, and carries the fight's
-  /// mark. Like a command summon it skips the light, biome, cap, no-spawn
-  /// and difficulty rules; it refuses only a position outside the world
-  /// height, in an unloaded chunk, or inside a solid block.
+  /// mark. All of its gear has the Curse of Vanishing, and its armour the
+  /// Protection of the spec (R670). Like a command summon it skips the
+  /// light, biome, cap, no-spawn and difficulty rules; it refuses only a
+  /// position outside the world height, in an unloaded chunk, or inside a
+  /// solid block.
   ///
   /// # Errors
   ///
@@ -51,7 +53,8 @@ impl EntityStore {
   /// # Panics
   ///
   /// When the spec lists gear for a kind that carries nothing, or an item
-  /// that does not fit its slot, or a health figure that is not positive.
+  /// that does not fit its slot, or a health figure that is not positive, or
+  /// a level that Protection has not.
   pub fn summon_defender(
     &mut self,
     spec: &DefenderSpec,
@@ -74,7 +77,12 @@ impl EntityStore {
     if Equipment::can_carry(spec.kind) {
       state.clear_equipment();
       for &(slot, item) in &spec.gear {
-        let stack = ItemStack::of(item, 1, content);
+        let mut stack = ItemStack::of(item, 1, content);
+        if spec.protection > 0 && stack.def(content).armor.is_some() {
+          let level = vec![(Enchantment::Protection, spec.protection)];
+          stack = stack.with_enchants(level, content);
+        }
+        let stack = stack.with_vanishing(content);
         state.equip(slot, Some(stack), content);
       }
     } else {
@@ -217,6 +225,7 @@ mod tests {
       tag: tag(arena),
       max_health: None,
       gear: Vec::new(),
+      protection: 0,
     }
   }
 
@@ -281,6 +290,44 @@ mod tests {
       &mut rng,
     );
     assert_eq!(got, Err(SummonError::Obstructed));
+  }
+
+  #[test]
+  fn r670_all_that_a_defender_has_bears_the_curse_and_armour_protection() {
+    let content = Content::get();
+    let world = sealed_world(BlockKind::Rock(RockKind::Stone));
+    let mut store = EntityStore::new(content);
+    let mut rng = Rng::new(9);
+    let mut zombie = spec(MobKind::Zombie, 0);
+    zombie.protection = 1;
+    let axe = ItemKind::Tool(ToolKind::Axe, ToolMaterial::Netherite);
+    zombie.gear = vec![
+      (EquipmentSlot::Mainhand, axe),
+      (
+        EquipmentSlot::Chest,
+        ItemKind::Armor(ArmorPiece::Chestplate, ArmorMaterial::Netherite),
+      ),
+    ];
+    let feet = Vec3::new(2.5, 64.0, 4.5);
+    let id = store
+      .summon_defender(&zombie, feet, &world, &mut rng)
+      .expect("the spot is free");
+    let mob = mob_of(&store, id);
+    let curse = (Enchantment::CurseOfVanishing, 1_u8);
+    let held = mob.equipped(EquipmentSlot::Mainhand).expect("an axe");
+    assert_eq!(held.enchants, [curse]);
+    let worn = mob.equipped(EquipmentSlot::Chest).expect("a chestplate");
+    assert_eq!(worn.enchants, [(Enchantment::Protection, 1), curse]);
+    assert!(mob.equipment().disables_shield(content));
+    // A skeleton of the second level: its bow bears the curse too.
+    let mut skeleton = spec(MobKind::Skeleton, 0);
+    skeleton.gear = vec![(EquipmentSlot::Mainhand, ItemKind::Bow)];
+    let feet = Vec3::new(6.5, 64.0, 4.5);
+    let id = store
+      .summon_defender(&skeleton, feet, &world, &mut rng)
+      .expect("the spot is free");
+    let mob = mob_of(&store, id);
+    assert!(mob.equipment().pieces().all(ItemStack::vanishes_on_death));
   }
 
   #[test]

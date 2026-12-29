@@ -133,9 +133,10 @@ fn sample_columns(cx: i32, cz: i32) -> Vec<(i32, i32)> {
 /// writer cuts the high ground away down to G and fills the low ground
 /// up to it, so a very rough site becomes a deep pit or a tall mound;
 /// the lead may add a cap (a spread of at most about 40, then piers or
-/// the least rough centre) if that looks wrong. A centre whose tower
+/// the least rough centre) if that looks wrong. A centre whose least tower
 /// would rise above the top of the world (`g + TOP_RISE` over the
-/// Overworld's highest cell) passes neither search. When no centre is
+/// Overworld's highest cell) passes neither search; the tower of every other
+/// one fills the height that is left (R627). When no centre is
 /// dry either, the plaza stands on piers at the ring point itself, three
 /// cells above the sea surface.
 ///
@@ -228,8 +229,60 @@ mod tests {
     PIER_RISE, PLAZA_HALF, TOP_RISE,
   };
   use haiku_core::DimensionHeights;
+  use crate::noise_router::NoiseRouter;
   use crate::site_ring::ring_point;
-  use crate::terrain_shaper::SEA_LEVEL;
+  use crate::terrain_shaper::{TerrainShaper, SEA_LEVEL};
+
+  /// The axis and the plaza level that the fit gave while the tower was 24
+  /// high (R529), written out with the figures of that day, or `None` where
+  /// it put the plaza on piers.
+  fn fit_before(
+    seed: i64,
+    index: usize,
+    surface: &dyn Fn(i32, i32) -> i32,
+  ) -> Option<((i32, i32), i32)> {
+    let ring = ring_point(seed, index);
+    for level_only in [true, false] {
+      for (dx, dz) in search_offsets() {
+        let (cx, cz) = (ring.0 + dx, ring.1 + dz);
+        let mut heights: Vec<i32> = sample_columns(cx, cz)
+          .into_iter()
+          .map(|(x, z)| surface(x, z))
+          .collect();
+        heights.sort_unstable();
+        let (low, high) = (heights[0], heights[heights.len() - 1]);
+        let g = heights[heights.len() / 2] + 1;
+        let rough = level_only && high - low > 6;
+        if low > 63 && !rough && g + 24 <= 319 {
+          return Some(((cx, cz), g));
+        }
+      }
+    }
+    None
+  }
+
+  #[test]
+  fn r627_no_site_has_moved_since_the_tower_was_24_high() {
+    assert_eq!(TOP_RISE, 24, "the least height of the tower");
+    let shaper = TerrainShaper::new();
+    for seed in [5, 11, 404] {
+      let router = NoiseRouter::new(seed);
+      let land = |x: i32, z: i32| shaper.preliminary_surface(&router, x, z);
+      // A land so high that the top of the world decides.
+      let peaks = |x: i32, z: i32| {
+        286 + (x.div_euclid(40) * 7 + z.div_euclid(40) * 5).rem_euclid(24)
+      };
+      let fields: [&dyn Fn(i32, i32) -> i32; 2] = [&land, &peaks];
+      for (index, field) in (0..6).flat_map(|i| fields.map(|f| (i, f))) {
+        let site = fit_site(seed, index, field);
+        match fit_before(seed, index, field) {
+          Some(before) => assert_eq!((site.axis, site.g), before),
+          None => assert!(site.on_piers, "seed {seed} site {index}"),
+        }
+        assert_eq!(site.levels, levels_that_fit(site.g, -64));
+      }
+    }
+  }
 
   #[test]
   fn r529_the_search_starts_at_the_ring_point_and_stays_in_reach() {

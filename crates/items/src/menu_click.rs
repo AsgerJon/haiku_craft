@@ -13,7 +13,7 @@ use crate::player_inventory::armor_slot;
 use crate::brewing_stand::BOTTLE_SLOTS;
 use crate::{
   BlockEntities, ClickAction, ClickResult, CraftMatch, ItemStack, Menu,
-  MenuKind, PlayerInventory, SlotRef, grind_xp,
+  MenuKind, PlayerInventory, SlotRef, WingLoom, grind_xp,
 };
 
 // --------------------------------------------------------------------------
@@ -46,10 +46,12 @@ pub(crate) fn click(
 ) -> ClickResult {
   let mut out = ClickResult {
     dropped: Vec::new(),
+    thrown: None,
     xp: 0,
     crafted: None,
     levels: 0,
     anvil_wear: false,
+    woven: 0,
   };
   let output_before = menu.output_count(e);
   match a {
@@ -84,7 +86,9 @@ pub(crate) fn click(
     }
     ClickAction::SpreadEven(slots) => spread(menu, &slots, false, inv, e, c),
     ClickAction::SpreadOne(slots) => spread(menu, &slots, true, inv, e, c),
-    ClickAction::DropCursor { whole } => drop_cursor(menu, whole, &mut out),
+    ClickAction::DropCursor { whole } => {
+      drop_cursor(menu, whole, c, &mut out);
+    }
     ClickAction::Choose { index } => choose(menu, index, c),
     ClickAction::Enchant { offer } => enchant(menu, offer, inv, e, c),
     ClickAction::Trade { index } => {
@@ -144,6 +148,10 @@ fn primary(
     stonecut_to_cursor(menu, inv, e, c, out);
     return;
   }
+  if s == SlotRef::WeaveResult {
+    weave_to_cursor(menu, c, out);
+    return;
+  }
   match (menu.cursor.clone(), menu.read(s, inv, e, c)) {
     (None, None) => {}
     (None, Some(st)) => {
@@ -172,12 +180,13 @@ fn primary(
 }
 
 /// Whether `s` shows the result of an anvil, a smithing table, a
-/// grindstone or a cartography table (R572). Such a result is computed from
-/// the inputs and holds nothing, so `Menu::write` refuses it. Only the
-/// primary click and shift-click take it (R401, R403). APPROX: the right
-/// click, the number keys, the off-hand key and the drop key do nothing on
-/// it. L5516 lists these gestures for container screens as a whole and does
-/// not say what they do on a result with a price or several inputs.
+/// grindstone, a cartography table (R572) or a Loom (R652). Such a result is
+/// computed from the inputs and holds nothing, so `Menu::write` refuses it.
+/// Only the primary click and shift-click take it (R401, R403). APPROX: the
+/// right click, the number keys, the off-hand key and the drop key do
+/// nothing on it. L5516 lists these gestures for container screens as a
+/// whole and does not say what they do on a result with a price or several
+/// inputs.
 fn is_station_result(s: SlotRef) -> bool {
   matches!(
     s,
@@ -185,6 +194,7 @@ fn is_station_result(s: SlotRef) -> bool {
       | SlotRef::SmithResult
       | SlotRef::GrindResult
       | SlotRef::CartResult
+      | SlotRef::WeaveResult
   )
 }
 
@@ -264,6 +274,10 @@ fn quick_move(
     cart_quick(menu, inv, c);
     return;
   }
+  if s == SlotRef::WeaveResult {
+    weave_all(menu, inv, c, out);
+    return;
+  }
   let Some(st) = menu.read(s, inv, e, c) else {
     return;
   };
@@ -299,7 +313,7 @@ fn swap_with(
         finish_craft(menu, &m, inv, c, out);
       }
     }
-    SlotRef::FurnaceOutput => {
+    SlotRef::FurnaceOutput | SlotRef::LoomWings => {
       if let (None, Some(st)) = (held, menu.read(s, inv, e, c)) {
         menu.write(s, inv, e, None);
         *inv.slot_mut(pi) = Some(st);
@@ -324,9 +338,10 @@ fn swap_with(
   }
 }
 
-/// The drop key over a slot with an empty cursor: one item, or the
-/// whole stack. Over the crafting output it crafts once and drops
-/// the result. Over a station result it does nothing (`is_station_result`).
+/// The drop key over a slot with an empty cursor throws out one item, or
+/// the whole stack. Over the crafting output it crafts once and throws out
+/// the result. Over a station result it does nothing (`is_station_result`),
+/// and nothing throws out the Super Ender Pearl (R693).
 fn drop_from(
   menu: &mut Menu,
   s: SlotRef,
@@ -341,14 +356,14 @@ fn drop_from(
   }
   if s == SlotRef::GridResult {
     if let Some(m) = menu.result() {
-      out.dropped.push(m.result.clone());
+      out.thrown = Some(m.result.clone());
       finish_craft(menu, &m, inv, c, out);
     }
     return;
   }
   if s == SlotRef::StonecutterOutput {
     if let Some(result) = menu.read(s, inv, e, c) {
-      out.dropped.push(result);
+      out.thrown = Some(result);
       stonecut_use(menu, inv, e, c);
     }
     return;
@@ -356,8 +371,11 @@ fn drop_from(
   let Some(st) = menu.read(s, inv, e, c) else {
     return;
   };
+  if st.is_super_pearl(c) {
+    return;
+  }
   let n = if whole { st.count } else { 1 };
-  out.dropped.push(take(menu, s, n, inv, e, c));
+  out.thrown = Some(take(menu, s, n, inv, e, c));
 }
 
 /// Double-click on an empty slot: fills the cursor from matching
@@ -510,16 +528,25 @@ pub(crate) fn press_plan(
   spread_plan(menu, &[s], one, inv, e, c)
 }
 
-/// A click outside the window: drops one item or the whole cursor.
-fn drop_cursor(menu: &mut Menu, whole: bool, out: &mut ClickResult) {
+/// A click outside the window: throws out one item or the whole cursor. The
+/// Super Ender Pearl stays on it (R693).
+fn drop_cursor(
+  menu: &mut Menu,
+  whole: bool,
+  c: &Content,
+  out: &mut ClickResult,
+) {
   let Some(mut cur) = menu.cursor.clone() else {
     return;
   };
+  if cur.is_super_pearl(c) {
+    return;
+  }
   if whole || cur.count == 1 {
     menu.cursor = None;
-    out.dropped.push(cur);
+    out.thrown = Some(cur);
   } else {
-    out.dropped.push(cur.split(1));
+    out.thrown = Some(cur.split(1));
     menu.cursor = Some(cur);
   }
 }
@@ -598,9 +625,14 @@ fn finish_craft(
   menu.refresh(c);
 }
 
-/// Chooses option `index` of the stonecutter input. An index past the
-/// input's options, or no input, does nothing; so does any other menu.
+/// Chooses option `index` of the stonecutter input, or of the patterns of a
+/// Loom (R652). An index past the input's options, or no input, does
+/// nothing; so does any other menu.
 fn choose(menu: &mut Menu, index: usize, c: &Content) {
+  if menu.kind == MenuKind::Loom {
+    menu.weave_mut().pick(index, c);
+    return;
+  }
   if menu.kind != MenuKind::Stonecutter {
     return;
   }
@@ -807,6 +839,48 @@ fn smith_quick(menu: &mut Menu, inv: &mut PlayerInventory, c: &Content) {
   }
 }
 
+/// Primary click on the result of the Loom: one banner with its new layer
+/// comes onto the cursor while that is empty or holds the same with room for
+/// one more, and one banner and one dye are used (R652).
+fn weave_to_cursor(menu: &mut Menu, c: &Content, out: &mut ClickResult) {
+  let made = menu.weave().and_then(|state| state.result(c));
+  let Some(made) = made else {
+    return;
+  };
+  let held = match menu.cursor.clone() {
+    None => made,
+    Some(cur) if cur.stacks_with(&made) && cur.count < cur.max_stack(c) => {
+      ItemStack {
+        count: cur.count + made.count,
+        ..cur
+      }
+    }
+    Some(_) => return,
+  };
+  menu.cursor = Some(held);
+  menu.weave_mut().consume();
+  out.woven = 1;
+}
+
+/// Shift-click on the result of the Loom: weaves again and again while a
+/// banner and a dye are left and what comes out fits in the player slots
+/// (R652).
+fn weave_all(
+  menu: &mut Menu,
+  inv: &mut PlayerInventory,
+  c: &Content,
+  out: &mut ClickResult,
+) {
+  let state = menu.weave_mut();
+  while let Some(made) = state.result(c) {
+    if inv.insert(made, c).is_some() {
+      break;
+    }
+    state.consume();
+    out.woven += 1;
+  }
+}
+
 /// Primary click on the stonecutter output: one use gives its result
 /// onto the cursor while the cursor is empty or holds the same stack,
 /// up to the stack size. The rest goes to the player slots, and what
@@ -888,13 +962,16 @@ fn stonecut_use(
 /// L5550; R561): the cursor then holds a full stack of `item`, or one
 /// item when `whole` is false, in place of what it held (APPROX: the
 /// spec does not say what a click does to a stack already carried, nor
-/// what a right click takes). Any other menu is left alone.
+/// what a right click takes). A cursor with the Super Ender Pearl takes
+/// nothing, since the pearl would be gone (R693). Any other menu is left
+/// alone.
 ///
 /// # Panics
 ///
 /// When `item` is not registered.
 fn creative_take(menu: &mut Menu, item: ItemId, whole: bool, c: &Content) {
-  if menu.kind != MenuKind::Creative {
+  let keeps = menu.cursor.as_ref().is_some_and(|s| s.is_super_pearl(c));
+  if menu.kind != MenuKind::Creative || keeps {
     return;
   }
   let count = if whole { c.items.def(item).max_stack } else { 1 };
@@ -1104,7 +1181,7 @@ fn quick_targets(
 ) -> Vec<Vec<SlotRef>> {
   let SlotRef::Player(i) = s else {
     let reverse = matches!(s, SlotRef::Container { .. })
-      || s == SlotRef::FurnaceOutput
+      || matches!(s, SlotRef::FurnaceOutput | SlotRef::LoomWings)
       || matches!(s, SlotRef::BrewBottle(_));
     return vec![to_player(reverse)];
   };
@@ -1115,14 +1192,30 @@ fn quick_targets(
     main()
   };
   match menu.kind {
+    // R694: the pearl comes back to where it can be thrown from. Every
+    // other thing goes to the main slots first (APPROX, our own).
+    MenuKind::Inventory if i == PlayerInventory::PEARL => {
+      vec![hotbar(), main()]
+    }
     MenuKind::Inventory if !storage.contains(&i) => vec![to_player(false)],
     MenuKind::Inventory => {
       let mut stages = Vec::new();
+      // R694: its own slot refuses all but the Super Ender Pearl.
+      if st.is_super_pearl(c) {
+        stages.push(vec![SlotRef::Player(PlayerInventory::PEARL)]);
+      }
       if let Some(piece) = st.def(c).worn_piece() {
         let slot = armor_slot(piece);
         if inv.slot(slot).is_none() {
           stages.push(vec![SlotRef::Player(slot)]);
         }
+      }
+      // R650: a shield goes to the hand that it is for (L2542), as armour
+      // goes to its slot. From a chest it goes to the inventory, as
+      // everything does (APPROX).
+      let free = inv.slot(PlayerInventory::OFFHAND).is_none();
+      if free && st.def(c).kind == ItemKind::Shield {
+        stages.push(vec![SlotRef::Player(PlayerInventory::OFFHAND)]);
       }
       stages.push(other_row);
       stages
@@ -1168,6 +1261,23 @@ fn quick_targets(
         vec![other_row]
       }
     }
+    MenuKind::WingLoom => {
+      if WingLoom::is_fruit(st, c) {
+        vec![vec![SlotRef::LoomFruit]]
+      } else {
+        vec![other_row]
+      }
+    }
+    // Each thing fits one slot only, and all else goes to the other row
+    // (R652). A thing whose slot is taken does so too (APPROX).
+    MenuKind::Loom => vec![
+      vec![
+        SlotRef::WeaveBanner,
+        SlotRef::WeaveDye,
+        SlotRef::WeavePattern,
+      ],
+      other_row,
+    ],
     MenuKind::Furnace(station) => {
       if c.cooking.find(station.kind(), st.item).is_some() {
         vec![vec![SlotRef::FurnaceInput]]
@@ -1756,6 +1866,202 @@ mod tests {
   }
 
   #[test]
+  fn r650_a_shift_click_puts_a_shield_into_the_free_off_hand() {
+    let (mut inv, mut e, _) = fixture();
+    let off = SlotRef::Player(PlayerInventory::OFFHAND);
+    // From a chest it goes to the hotbar, as everything does.
+    let mut m = chest_menu(&mut e);
+    m.write(
+      chest_slot(0),
+      &mut inv,
+      &mut e,
+      Some(stack(ItemKind::Shield, 1)),
+    );
+    act(&mut m, &mut inv, &mut e, ClickAction::QuickMove(chest_slot(0)));
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(8)), Some(1));
+    // From the hotbar and from the main slots it goes to the off hand.
+    let mut m = Menu::inventory();
+    for slot in [8, 20] {
+      *inv.slot_mut(PlayerInventory::OFFHAND) = None;
+      *inv.slot_mut(slot) = Some(stack(ItemKind::Shield, 1));
+      let quick = ClickAction::QuickMove(SlotRef::Player(slot));
+      act(&mut m, &mut inv, &mut e, quick);
+      assert_eq!(count(&m, &inv, &e, off), Some(1), "from {slot}");
+      assert!(inv.slot(slot).is_none(), "from {slot}");
+    }
+    // A hand that holds something keeps it, and another item than a shield
+    // does not go there.
+    let stick = stack(ItemKind::Stick, 1);
+    *inv.slot_mut(PlayerInventory::OFFHAND) = Some(stick);
+    *inv.slot_mut(20) = Some(stack(ItemKind::Shield, 1));
+    let quick = ClickAction::QuickMove(SlotRef::Player(20));
+    act(&mut m, &mut inv, &mut e, quick.clone());
+    assert_eq!(count(&m, &inv, &e, SlotRef::Player(0)), Some(1));
+    *inv.slot_mut(PlayerInventory::OFFHAND) = None;
+    *inv.slot_mut(20) = Some(stack(ItemKind::Bow, 1));
+    act(&mut m, &mut inv, &mut e, quick);
+    assert!(inv.slot(PlayerInventory::OFFHAND).is_none(), "a bow");
+  }
+
+  /// The Super Ender Pearl.
+  fn super_pearl() -> ItemStack {
+    stack(ItemKind::SuperEnderPearl, 1)
+  }
+
+  /// The slot that is made for it (R694).
+  const OWN: SlotRef = SlotRef::Player(PlayerInventory::PEARL);
+
+  /// How many Super Ender Pearls the player has, in his slots and on the
+  /// cursor of `m`.
+  fn super_pearls(m: &Menu, inv: &PlayerInventory) -> u32 {
+    let c = content();
+    let carried = m.cursor.as_ref().is_some_and(|s| s.is_super_pearl(c));
+    inv.count(super_pearl().item) + u32::from(carried)
+  }
+
+  #[test]
+  fn r694_a_shift_click_sends_the_super_pearl_to_its_slot_and_back() {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::inventory();
+    *inv.slot_mut(0) = Some(stack(ItemKind::Stick, 1));
+    for from in [4, 17] {
+      *inv.slot_mut(from) = Some(super_pearl());
+      let there = ClickAction::QuickMove(SlotRef::Player(from));
+      act(&mut m, &mut inv, &mut e, there);
+      assert!(inv.slot(from).is_none(), "from slot {from}");
+      assert_eq!(inv.slot(PlayerInventory::PEARL), Some(&super_pearl()));
+      act(&mut m, &mut inv, &mut e, ClickAction::QuickMove(OWN));
+      assert!(inv.slot(PlayerInventory::PEARL).is_none());
+      assert_eq!(inv.slot(1), Some(&super_pearl()), "the first free place");
+      *inv.slot_mut(1) = None;
+    }
+    // Out of the off hand it goes to the player's rows, as all things do.
+    *inv.slot_mut(40) = Some(super_pearl());
+    let off = ClickAction::QuickMove(SlotRef::Player(40));
+    act(&mut m, &mut inv, &mut e, off);
+    assert_eq!(inv.slot(9), Some(&super_pearl()));
+    // Nothing else is sent there.
+    *inv.slot_mut(20) = Some(stack(ItemKind::EnderPearl, 2));
+    let plain = ClickAction::QuickMove(SlotRef::Player(20));
+    act(&mut m, &mut inv, &mut e, plain);
+    assert!(inv.slot(PlayerInventory::PEARL).is_none());
+  }
+
+  #[test]
+  fn r694_clicks_and_keys_move_the_super_pearl_in_and_out_of_its_slot() {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::inventory();
+    let pearl = || Some(super_pearl());
+    let primary = ClickAction::Primary(OWN);
+    m.cursor = pearl();
+    act(&mut m, &mut inv, &mut e, primary.clone());
+    assert_eq!((m.cursor.clone(), inv.slot(41).cloned()), (None, pearl()));
+    // Another thing on the cursor neither goes in nor swaps with it.
+    let sticks = Some(stack(ItemKind::Stick, 5));
+    m.cursor = sticks.clone();
+    for click in [primary.clone(), ClickAction::Secondary(OWN)] {
+      act(&mut m, &mut inv, &mut e, click);
+      assert_eq!(m.cursor, sticks);
+      assert_eq!(inv.slot(41).cloned(), pearl());
+    }
+    m.cursor = None;
+    act(&mut m, &mut inv, &mut e, primary);
+    assert_eq!((m.cursor.clone(), inv.slot(41).cloned()), (pearl(), None));
+    m.cursor = None;
+    // The number keys and the off-hand key swap it with an empty place, and
+    // not with a thing that its slot refuses.
+    *inv.slot_mut(41) = pearl();
+    let key = |hotbar: u8| ClickAction::HotbarSwap { slot: OWN, hotbar };
+    act(&mut m, &mut inv, &mut e, key(3));
+    assert_eq!((inv.slot(3).cloned(), inv.slot(41)), (pearl(), None));
+    act(&mut m, &mut inv, &mut e, key(3));
+    *inv.slot_mut(5) = sticks.clone();
+    act(&mut m, &mut inv, &mut e, key(5));
+    assert_eq!(inv.slot(5).cloned(), sticks);
+    assert_eq!(inv.slot(41).cloned(), pearl());
+    act(&mut m, &mut inv, &mut e, ClickAction::OffhandSwap(OWN));
+    assert_eq!((inv.slot(40).cloned(), inv.slot(41)), (pearl(), None));
+  }
+
+  #[test]
+  fn r693_no_gesture_throws_the_super_pearl_out() {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::inventory();
+    let places = [2, 30, PlayerInventory::OFFHAND, PlayerInventory::PEARL];
+    for place in places {
+      *inv.slot_mut(place) = Some(super_pearl());
+      for whole in [false, true] {
+        let slot = SlotRef::Player(place);
+        let drop = ClickAction::Drop { slot, whole };
+        let out = act(&mut m, &mut inv, &mut e, drop);
+        assert_eq!((out.thrown, out.dropped), (None, Vec::new()));
+        assert_eq!(inv.slot(place), Some(&super_pearl()), "slot {place}");
+      }
+      *inv.slot_mut(place) = None;
+    }
+    m.cursor = Some(super_pearl());
+    for whole in [false, true] {
+      let outside = ClickAction::DropCursor { whole };
+      let out = act(&mut m, &mut inv, &mut e, outside);
+      assert_eq!(out.thrown, None);
+      assert_eq!(m.cursor, Some(super_pearl()));
+    }
+  }
+
+  #[test]
+  fn r693_no_gesture_puts_the_super_pearl_into_a_chest() {
+    let mut e = BlockEntities::new();
+    let mut m = chest_menu(&mut e);
+    let mut inv = PlayerInventory::new();
+    let filled = SlotRef::Container { target: 0, index: 1 };
+    let sticks = Some(stack(ItemKind::Stick, 5));
+    m.write(filled, &mut inv, &mut e, sticks.clone());
+    let from = SlotRef::Player(4);
+    for to in [chest_slot(0), filled] {
+      let gestures = [
+        ClickAction::Primary(to),
+        ClickAction::Secondary(to),
+        ClickAction::SpreadEven(vec![to, chest_slot(2)]),
+        ClickAction::SpreadOne(vec![to, chest_slot(2)]),
+        ClickAction::HotbarSwap { slot: to, hotbar: 4 },
+        ClickAction::OffhandSwap(to),
+        ClickAction::QuickMove(from),
+      ];
+      for (at, gesture) in gestures.into_iter().enumerate() {
+        // The first four act with the cursor, the others with a slot.
+        let mut bag = PlayerInventory::new();
+        m.cursor = (at < 4).then(super_pearl);
+        *bag.slot_mut(4) = (at == 4 || at == 6).then(super_pearl);
+        *bag.slot_mut(40) = (at == 5).then(super_pearl);
+        let out = act(&mut m, &mut bag, &mut e, gesture.clone());
+        assert_eq!((out.thrown, out.dropped), (None, Vec::new()));
+        assert_eq!(super_pearls(&m, &bag), 1, "{gesture:?}");
+        assert_eq!(m.stack(filled, &bag, &e, content()), sticks);
+        for slot in [chest_slot(0), chest_slot(2)] {
+          assert_eq!(count(&m, &bag, &e, slot), None, "{gesture:?}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r693_the_catalogue_takes_no_place_from_the_super_pearl() {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = Menu::creative();
+    m.cursor = Some(super_pearl());
+    let item = stack(ItemKind::Stick, 1).item;
+    for whole in [false, true] {
+      let take = ClickAction::CreativeTake { item, whole };
+      act(&mut m, &mut inv, &mut e, take);
+      assert_eq!(m.cursor, Some(super_pearl()));
+    }
+    // It is put down in the hotbar as any stack is.
+    let put = ClickAction::Primary(SlotRef::Player(3));
+    act(&mut m, &mut inv, &mut e, put);
+    assert_eq!((m.cursor.clone(), super_pearls(&m, &inv)), (None, 1));
+  }
+
+  #[test]
   fn spec_12_4_shift_click_swaps_main_and_hotbar() {
     let (mut inv, mut e, mut rng) = fixture();
     let mut m = Menu::inventory();
@@ -1885,6 +2191,148 @@ mod tests {
     );
     assert_eq!(count(&m, &inv, &e, SlotRef::BrewBottle(2)), None);
     assert!(m.cursor.is_some(), "the stick stays on the cursor");
+  }
+
+  /// A Wing Loom menu over the loom `l` (R601).
+  fn loom_menu(e: &mut BlockEntities, l: WingLoom) -> Menu {
+    let p = BlockPos::new(7, 64, 7);
+    e.insert(p, BlockEntity::WingLoom(Box::new(l)));
+    Menu::wing_loom(p)
+  }
+
+  /// A stack of `n` Chorus Fruit (R601).
+  fn fruit(n: u8) -> ItemStack {
+    stack(ItemKind::Food(FoodKind::ChorusFruit), n)
+  }
+
+  /// A new Elytra (R601).
+  fn wings() -> ItemStack {
+    stack(ItemKind::Elytra, 1)
+  }
+
+  #[test]
+  fn r601_shift_click_sends_fruit_in_and_all_else_to_the_other_row() {
+    let (mut inv, mut e, _) = fixture();
+    let mut m = loom_menu(&mut e, WingLoom::new());
+    *inv.slot_mut(9) = Some(fruit(40));
+    *inv.slot_mut(10) = Some(wings());
+    *inv.slot_mut(11) = Some(fruit(64));
+    for i in 9..12 {
+      let a = ClickAction::QuickMove(SlotRef::Player(i));
+      act(&mut m, &mut inv, &mut e, a);
+    }
+    assert_eq!(count(&m, &inv, &e, SlotRef::LoomFruit), Some(64));
+    assert!(inv.slot(9).is_none(), "40 went in");
+    assert_eq!(inv.slot(11), Some(&fruit(40)), "24 of 64 found room");
+    assert_eq!(inv.slot(0), Some(&wings()), "wings go to the hotbar");
+    assert_eq!(count(&m, &inv, &e, SlotRef::LoomWings), None);
+    // With a full fruit slot a shift-click moves nothing.
+    let a = ClickAction::QuickMove(SlotRef::Player(11));
+    act(&mut m, &mut inv, &mut e, a);
+    assert_eq!(inv.slot(11), Some(&fruit(40)));
+    // And the fruit comes out again, merged and then in an empty slot.
+    let a = ClickAction::QuickMove(SlotRef::LoomFruit);
+    act(&mut m, &mut inv, &mut e, a);
+    assert_eq!(count(&m, &inv, &e, SlotRef::LoomFruit), None);
+    assert_eq!(inv.slot(11), Some(&fruit(64)));
+    assert_eq!(inv.slot(9), Some(&fruit(40)));
+  }
+
+  #[test]
+  fn r601_every_gesture_takes_the_wings_out_once() {
+    let s = SlotRef::LoomWings;
+    let gestures = [
+      ClickAction::Primary(s),
+      ClickAction::Secondary(s),
+      ClickAction::QuickMove(s),
+      ClickAction::HotbarSwap { slot: s, hotbar: 4 },
+      ClickAction::OffhandSwap(s),
+      ClickAction::Drop {
+        slot: s,
+        whole: false,
+      },
+    ];
+    let id = content().items.id(ItemKind::Elytra);
+    for a in gestures {
+      let (mut inv, mut e, _) = fixture();
+      let l = WingLoom {
+        wings: Some(wings()),
+        ..WingLoom::new()
+      };
+      let mut m = loom_menu(&mut e, l);
+      let out = act(&mut m, &mut inv, &mut e, a.clone());
+      let held = u32::from(m.cursor == Some(wings()));
+      let thrown = u32::from(out.thrown == Some(wings()));
+      assert_eq!(inv.count(id) + held + thrown, 1, "{a:?}");
+      assert_eq!(count(&m, &inv, &e, s), None, "{a:?}");
+    }
+  }
+
+  #[test]
+  fn r601_no_gesture_puts_a_thing_into_the_wings_slot() {
+    let s = SlotRef::LoomWings;
+    for thing in [wings(), fruit(5)] {
+      let (mut inv, mut e, _) = fixture();
+      let mut m = loom_menu(&mut e, WingLoom::new());
+      m.cursor = Some(thing.clone());
+      for a in [
+        ClickAction::Primary(s),
+        ClickAction::Secondary(s),
+        ClickAction::SpreadEven(vec![s]),
+        ClickAction::SpreadOne(vec![s]),
+      ] {
+        act(&mut m, &mut inv, &mut e, a.clone());
+        assert_eq!(m.cursor, Some(thing.clone()), "{a:?}");
+        assert_eq!(count(&m, &inv, &e, s), None, "{a:?}");
+      }
+      m.cursor = None;
+      *inv.slot_mut(2) = Some(thing.clone());
+      *inv.slot_mut(PlayerInventory::OFFHAND) = Some(thing.clone());
+      let swap = ClickAction::HotbarSwap { slot: s, hotbar: 2 };
+      act(&mut m, &mut inv, &mut e, swap);
+      act(&mut m, &mut inv, &mut e, ClickAction::OffhandSwap(s));
+      assert_eq!(count(&m, &inv, &e, s), None);
+      assert_eq!(inv.slot(2), Some(&thing));
+      assert_eq!(inv.slot(PlayerInventory::OFFHAND), Some(&thing));
+    }
+  }
+
+  #[test]
+  fn r601_a_full_inventory_leaves_the_wings_in_the_loom() {
+    let (mut inv, mut e, _) = fixture();
+    for i in 0..PlayerInventory::MAIN.end {
+      *inv.slot_mut(i) = Some(stack(ItemKind::Stick, 64));
+    }
+    let l = WingLoom {
+      wings: Some(wings()),
+      ..WingLoom::new()
+    };
+    let mut m = loom_menu(&mut e, l);
+    let s = SlotRef::LoomWings;
+    let full = inv.clone();
+    let swap = ClickAction::HotbarSwap { slot: s, hotbar: 0 };
+    for a in [ClickAction::QuickMove(s), swap] {
+      let out = act(&mut m, &mut inv, &mut e, a);
+      assert_eq!((out.dropped.len(), out.thrown), (0, None));
+      assert_eq!(count(&m, &inv, &e, s), Some(1));
+      assert_eq!(inv, full);
+    }
+  }
+
+  #[test]
+  fn r601_closing_the_loom_leaves_its_slots_and_gives_the_cursor_back() {
+    let (mut inv, mut e, _) = fixture();
+    let l = WingLoom {
+      fruit: Some(fruit(10)),
+      wings: None,
+      work_left: 90,
+    };
+    let mut m = loom_menu(&mut e, l.clone());
+    m.cursor = Some(fruit(3));
+    assert!(m.close(&mut inv, content()).is_empty());
+    assert_eq!(inv.slot(0), Some(&fruit(3)));
+    let kept = e.get(m.targets[0]);
+    assert_eq!(kept, Some(&BlockEntity::WingLoom(Box::new(l))));
   }
 
   #[test]
@@ -2254,7 +2702,7 @@ mod tests {
       &mut rng,
       ClickAction::Drop { slot, whole: false },
     );
-    assert_eq!(one.dropped.iter().map(|s| s.count).sum::<u8>(), 1);
+    assert_eq!(one.thrown.as_ref().map(|s| s.count), Some(1));
     let all = run(
       &mut m,
       &mut inv,
@@ -2262,7 +2710,7 @@ mod tests {
       &mut rng,
       ClickAction::Drop { slot, whole: true },
     );
-    assert_eq!(all.dropped.iter().map(|s| s.count).sum::<u8>(), 4);
+    assert_eq!(all.thrown.as_ref().map(|s| s.count), Some(4));
     assert_eq!(count(&m, &inv, &e, slot), None);
   }
 
@@ -2280,7 +2728,7 @@ mod tests {
       &mut rng,
       ClickAction::Drop { slot, whole: true },
     );
-    assert!(r.dropped.is_empty());
+    assert_eq!(r.thrown, None);
   }
 
   #[test]
@@ -2303,8 +2751,7 @@ mod tests {
       &mut rng,
       ClickAction::Drop { slot, whole: false },
     );
-    assert_eq!(r.dropped.len(), 1);
-    assert_eq!(r.dropped[0].count, 4);
+    assert_eq!(r.thrown.as_ref().map(|s| s.count), Some(4));
     assert!(r.crafted.is_some());
     assert_eq!(count(&m, &inv, &e, SlotRef::Grid(0)), None);
   }
@@ -2321,7 +2768,7 @@ mod tests {
       &mut rng,
       ClickAction::DropCursor { whole: false },
     );
-    assert_eq!(one.dropped[0].count, 1);
+    assert_eq!(one.thrown.as_ref().map(|s| s.count), Some(1));
     assert_eq!(m.cursor.as_ref().map(|s| s.count), Some(2));
     let all = run(
       &mut m,
@@ -2330,8 +2777,33 @@ mod tests {
       &mut rng,
       ClickAction::DropCursor { whole: true },
     );
-    assert_eq!(all.dropped[0].count, 2);
+    assert_eq!(all.thrown.as_ref().map(|s| s.count), Some(2));
     assert_eq!(m.cursor, None);
+  }
+
+  #[test]
+  fn r579_a_throw_is_told_apart_from_what_found_no_room() {
+    // The drop key on the output throws out the 3 Sugar. The Glass Bottle
+    // finds neither its cell, where a Honey Bottle is left, nor a slot.
+    let (mut inv, mut e, mut rng) = fixture();
+    let mut m = Menu::inventory();
+    let honey = ItemKind::Food(FoodKind::HoneyBottle);
+    m.cursor = Some(stack(honey, 2));
+    let lay = ClickAction::Primary(SlotRef::Grid(0));
+    run(&mut m, &mut inv, &mut e, &mut rng, lay);
+    for i in 0..PlayerInventory::MAIN.end {
+      *inv.slot_mut(i) = Some(stack(PLANKS, 64));
+    }
+    let before = inv.clone();
+    let key = ClickAction::Drop {
+      slot: SlotRef::GridResult,
+      whole: false,
+    };
+    let out = run(&mut m, &mut inv, &mut e, &mut rng, key);
+    assert_eq!(out.thrown, Some(stack(ItemKind::Sugar, 3)));
+    assert_eq!(out.dropped, vec![stack(ItemKind::GlassBottle, 1)]);
+    assert_eq!(count(&m, &inv, &e, SlotRef::Grid(0)), Some(1));
+    assert_eq!(inv, before);
   }
 
   #[test]
@@ -2904,64 +3376,38 @@ mod tests {
     assert_eq!(m, before);
   }
 
-  fn issued_helmet() -> ItemStack {
+  /// The iron helmet of a kit (R666).
+  fn kit_helmet() -> ItemStack {
     use haiku_content::{ArmorMaterial, ArmorPiece};
     stack(ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron), 1)
-      .with_issued()
+      .with_vanishing(content())
   }
 
   #[test]
-  fn r535_the_anvil_refuses_issued_armour_in_either_slot() {
+  fn r666_the_anvil_repairs_and_names_the_helmet_of_a_kit() {
     let mut m = anvil_menu();
     let (mut inv, mut e, _) = fixture();
-    let mut worn = issued_helmet();
+    let mut worn = kit_helmet();
     worn.damage = 50;
     *inv.slot_mut(0) = Some(worn);
     *inv.slot_mut(1) = Some(stack(ItemKind::IronIngot, 2));
     move_to(&mut m, &mut inv, &mut e, 0, SlotRef::AnvilLeft);
     move_to(&mut m, &mut inv, &mut e, 1, SlotRef::AnvilRight);
-    assert_eq!(m.stack(SlotRef::AnvilResult, &inv, &e, content()), None);
-    let plan = m.anvil_plan(content()).expect("the anvil answers");
-    assert_eq!(plan.cost(), crate::TOO_EXPENSIVE, "too expensive");
     m.set_anvil_name("Mine");
-    assert_eq!(m.stack(SlotRef::AnvilResult, &inv, &e, content()), None);
+    let out = m
+      .stack(SlotRef::AnvilResult, &inv, &e, content())
+      .expect("it is worked as any other");
+    assert!(out.damage < 50 && out.vanishes_on_death());
+    assert_eq!(out.name.as_deref(), Some("Mine"));
   }
 
   #[test]
-  fn r535_the_grindstone_and_the_smithing_table_give_no_issued_armour() {
-    use haiku_content::{ArmorMaterial, ArmorPiece, Enchantment};
-    let c = content();
-    let mut m = Menu::grindstone();
-    let (mut inv, mut e, _) = fixture();
-    let plain = stack(
-      ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron),
-      1,
-    );
-    let enchanted = plain
-      .clone()
-      .with_enchants(vec![(Enchantment::Protection, 2)], c)
-      .with_issued();
-    *inv.slot_mut(0) = Some(enchanted);
-    move_to(&mut m, &mut inv, &mut e, 0, SlotRef::GrindTop);
-    assert_eq!(m.stack(SlotRef::GrindResult, &inv, &e, c), None, "strip");
-    *inv.slot_mut(1) = Some(issued_helmet());
-    move_to(&mut m, &mut inv, &mut e, 1, SlotRef::GrindBottom);
-    assert_eq!(m.stack(SlotRef::GrindResult, &inv, &e, c), None, "combine");
-    // A free piece beside an issued one is refused too.
-    let mut free = Menu::grindstone();
-    *inv.slot_mut(2) = Some(plain.clone());
-    *inv.slot_mut(3) = Some(issued_helmet());
-    move_to(&mut free, &mut inv, &mut e, 2, SlotRef::GrindTop);
-    move_to(&mut free, &mut inv, &mut e, 3, SlotRef::GrindBottom);
-    assert_eq!(free.stack(SlotRef::GrindResult, &inv, &e, c), None);
-  }
-
-  #[test]
-  fn r535_the_enchanting_table_takes_no_issued_armour() {
+  fn r666_the_enchanting_table_takes_no_cursed_helmet() {
+    // [R333]: no item that has an enchantment, and a curse is one.
     let c = content();
     let mut m = Menu::enchanting(15, 7);
     let (mut inv, mut e, _) = fixture();
-    *inv.slot_mut(0) = Some(issued_helmet());
+    *inv.slot_mut(0) = Some(kit_helmet());
     move_to(&mut m, &mut inv, &mut e, 0, SlotRef::EnchantItem);
     assert_eq!(m.stack(SlotRef::EnchantItem, &inv, &e, c), None);
     for slot in 1..=3 {
@@ -2970,29 +3416,11 @@ mod tests {
   }
 
   #[test]
-  fn r535_issued_stacks_move_split_and_merge_only_with_issued() {
-    let mut m = Menu::inventory();
-    let (mut inv, mut e, _) = fixture();
-    *inv.slot_mut(0) = Some(stack(ItemKind::Arrow, 10).with_issued());
-    *inv.slot_mut(1) = Some(stack(ItemKind::Arrow, 10));
-    let lift = ClickAction::Secondary(SlotRef::Player(0));
-    act(&mut m, &mut inv, &mut e, lift);
-    let half = m.cursor.clone().expect("half is lifted");
-    assert!(half.issued && half.count == 5, "a split keeps the mark");
-    // Putting the issued half on the free stack does not merge: the
-    // click swaps them instead.
-    act(&mut m, &mut inv, &mut e, ClickAction::Primary(SlotRef::Player(1)));
-    let held = m.cursor.clone().expect("the free stack is lifted");
-    assert!(!held.issued, "the stacks did not merge");
-    assert!(inv.slot(1).expect("the half sits there").issued);
-  }
-
-  #[test]
-  fn r535_two_damaged_issued_pieces_in_a_grid_repair_nothing() {
+  fn r535_two_damaged_pieces_of_a_kit_in_a_grid_repair_nothing() {
     let mut m = Menu::crafting_table();
     let (mut inv, mut e, _) = fixture();
     for (i, slot) in [0usize, 1].into_iter().enumerate() {
-      let mut piece = issued_helmet();
+      let mut piece = kit_helmet();
       piece.damage = 30;
       *inv.slot_mut(slot) = Some(piece);
       move_to(&mut m, &mut inv, &mut e, slot, SlotRef::Grid(i));
@@ -3000,7 +3428,7 @@ mod tests {
     assert_eq!(
       m.stack(SlotRef::GridResult, &inv, &e, content()),
       None,
-      "no recipe repairs by crafting, issued or not"
+      "no recipe repairs by crafting"
     );
   }
 
@@ -3176,6 +3604,117 @@ mod tests {
     (m, inv)
   }
 
+  /// `n` red banners.
+  fn red_banners(n: u8) -> ItemStack {
+    let red = haiku_content::DyeColor::Red;
+    stack(ItemKind::Block(BlockKind::Banner(red)), n)
+  }
+
+  /// `n` white dyes.
+  fn white_dyes(n: u8) -> ItemStack {
+    stack(ItemKind::Dye(haiku_content::DyeColor::White), n)
+  }
+
+  /// A Loom with `banners` red banners and `dyes` white dyes, put in by
+  /// shift-click, and its first pattern chosen.
+  fn loom_with(
+    banners: u8,
+    dyes: u8,
+  ) -> (Menu, PlayerInventory, BlockEntities) {
+    let (mut inv, mut e, _) = fixture();
+    let mut menu = Menu::loom();
+    *inv.slot_mut(0) = Some(red_banners(banners));
+    *inv.slot_mut(1) = Some(white_dyes(dyes));
+    for i in [0, 1] {
+      let a = ClickAction::QuickMove(SlotRef::Player(i));
+      act(&mut menu, &mut inv, &mut e, a);
+    }
+    let first = ClickAction::Choose { index: 0 };
+    act(&mut menu, &mut inv, &mut e, first);
+    (menu, inv, e)
+  }
+
+  #[test]
+  fn r652_a_shift_click_sends_each_thing_to_its_slot_of_the_loom() {
+    use haiku_content::PatternItem;
+    let (mut menu, mut inv, mut e) = loom_with(3, 5);
+    let sheet = stack(ItemKind::BannerPattern(PatternItem::Globe), 1);
+    *inv.slot_mut(2) = Some(sheet.clone());
+    *inv.slot_mut(3) = Some(stack(ItemKind::Stick, 1));
+    for i in [2, 3] {
+      let a = ClickAction::QuickMove(SlotRef::Player(i));
+      act(&mut menu, &mut inv, &mut e, a);
+    }
+    let c = content();
+    let held = |s| menu.stack(s, &inv, &e, c);
+    assert_eq!(held(SlotRef::WeaveBanner), Some(red_banners(3)));
+    assert_eq!(held(SlotRef::WeaveDye), Some(white_dyes(5)));
+    assert_eq!(held(SlotRef::WeavePattern), Some(sheet));
+    assert!(inv.slot(3).is_none(), "a stick goes to the other row");
+    for (slot, wrong) in [
+      (SlotRef::WeaveBanner, white_dyes(1)),
+      (SlotRef::WeaveDye, red_banners(1)),
+      (SlotRef::WeavePattern, white_dyes(1)),
+      (SlotRef::WeaveResult, red_banners(1)),
+    ] {
+      assert!(!menu.accepts(slot, &wrong, c), "{slot:?}");
+    }
+  }
+
+  #[test]
+  fn r652_a_click_takes_one_banner_and_more_onto_the_same() {
+    let (mut menu, mut inv, mut e) = loom_with(3, 2);
+    let take = ClickAction::Primary(SlotRef::WeaveResult);
+    let out = act(&mut menu, &mut inv, &mut e, take.clone());
+    assert_eq!(out.woven, 1);
+    let one = menu.cursor.clone().expect("a banner");
+    assert_eq!((one.count, one.arms.map(|a| a.count())), (1, Some(1)));
+    let out = act(&mut menu, &mut inv, &mut e, take.clone());
+    assert_eq!(out.woven, 1);
+    assert_eq!(menu.cursor.as_ref().map(|s| s.count), Some(2));
+    // The dye is used up, and one banner is left.
+    let out = act(&mut menu, &mut inv, &mut e, take);
+    assert_eq!(out.woven, 0);
+    assert_eq!(menu.cursor.as_ref().map(|s| s.count), Some(2));
+    let back = menu.close(&mut inv, content());
+    assert!(back.is_empty(), "all has room");
+    let counts: Vec<u8> = (0..36)
+      .filter_map(|i| inv.slot(i))
+      .map(|s| s.count)
+      .collect();
+    assert_eq!(counts, vec![2, 1], "the woven ones and the plain one");
+  }
+
+  #[test]
+  fn r652_a_shift_click_weaves_as_many_as_banner_and_dye_allow() {
+    let (mut menu, mut inv, mut e) = loom_with(4, 9);
+    let all = ClickAction::QuickMove(SlotRef::WeaveResult);
+    let out = act(&mut menu, &mut inv, &mut e, all.clone());
+    assert_eq!(out.woven, 4);
+    let c = content();
+    let dye = menu.stack(SlotRef::WeaveDye, &inv, &e, c);
+    assert_eq!(dye, Some(white_dyes(5)));
+    let made = inv.slot(0).expect("they lie in the inventory");
+    assert_eq!((made.count, made.arms.is_some()), (4, true));
+    let out = act(&mut menu, &mut inv, &mut e, all);
+    assert_eq!(out.woven, 0, "no banner is left");
+  }
+
+  #[test]
+  fn r652_the_loom_weaves_nothing_into_a_full_inventory() {
+    let (mut menu, mut inv, mut e) = loom_with(2, 2);
+    for i in 0..36 {
+      *inv.slot_mut(i) = Some(stack(ItemKind::Stick, 64));
+    }
+    let all = ClickAction::QuickMove(SlotRef::WeaveResult);
+    assert_eq!(act(&mut menu, &mut inv, &mut e, all).woven, 0);
+    let c = content();
+    let banner = menu.stack(SlotRef::WeaveBanner, &inv, &e, c);
+    assert_eq!(banner, Some(red_banners(2)), "nothing is used");
+    // Closed, it gives back what found no room, to be dropped.
+    assert_eq!(menu.close(&mut inv, c).len(), 2);
+  }
+
   /// The four stations that show a result, each with its result slot: a
   /// repair, a netherite upgrade, a disenchanting and a map copy (R572).
   fn r572_stations() -> Vec<(Menu, PlayerInventory, SlotRef)> {
@@ -3248,6 +3787,7 @@ mod tests {
         assert_eq!(menu, m, "{gesture:?} changed the station");
         assert_eq!(slots, inv, "{gesture:?} changed the player slots");
         assert!(out.dropped.is_empty(), "{gesture:?} dropped a stack");
+        assert_eq!(out.thrown, None, "{gesture:?} threw a stack out");
         assert_eq!(out.levels, 0, "{gesture:?} cost levels");
       }
     }

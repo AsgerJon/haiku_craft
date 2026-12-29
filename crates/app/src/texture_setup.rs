@@ -8,10 +8,11 @@
 use std::path::PathBuf;
 
 use haiku_content::{ArmorMaterial, ArmorPiece, Content, MobKind};
-use haiku_game::DEFAULT_RESOURCE_PACKS;
+use haiku_game::{Game, DEFAULT_RESOURCE_PACKS};
 use haiku_render::{
-  ArmourLooks, ArmourTextures, PackImage, Renderer, ResourcePackStack,
-  SkyArt, TextureAtlas, TexturePack,
+  ArmourLooks, ArmourTextures, ArmsLooks, BookTexts, GlintArt, PackImage,
+  Renderer, ResourcePackStack, SkinKey, SkyArt, TextureAtlas, TexturePack,
+  TotemPacks,
 };
 use haiku_render::MobLook;
 
@@ -41,6 +42,8 @@ pub struct Textures {
   pub wool: Option<PackImage>,
   /// The picture of the worn wings, when the pack gives one (R558).
   pub wings: Option<PackImage>,
+  /// The sheet of the shield, when the pack gives one (R650).
+  pub shield: Option<PackImage>,
   /// The pictures of the babies and of the cold and warm coats that the
   /// pack gives (R571).
   pub mob_looks: Vec<(MobLook, PackImage)>,
@@ -49,9 +52,20 @@ pub struct Textures {
   /// The pictures of the sky that the pack gives: the sun, the moon of
   /// each phase, and the End sky (R570). Without a pack it has none.
   pub sky: SkyArt,
+  /// The shimmer over enchanted items, of the pack or built in (R590).
+  pub glint: GlintArt,
   /// The pictures of worn armour that is dyed or trimmed, those that the
   /// pack gives (R565, R566).
   pub armour_looks: ArmourLooks,
+  /// The pictures of banners and of shields with arms (R652).
+  pub arms_looks: ArmsLooks,
+  /// The totem animations of the packs, with their pictures (R580).
+  pub totems: TotemPacks,
+  /// The texts of the books of an End ship, those of the packs before the
+  /// built-in ones (R601).
+  pub books: BookTexts,
+  /// The pictures of the story of the dragon that the pack gives (R641).
+  pub fight: Vec<(SkinKey, PackImage)>,
 }
 
 // --------------------------------------------------------------------------
@@ -72,7 +86,9 @@ pub fn default_layers() -> Vec<PathBuf> {
 ///
 /// A summary goes to standard error: the folders of the stack, how many
 /// tiles and interface pictures the stack replaced, and how many of its
-/// files name no block or item, so a misspelt name shows as a count.
+/// files name no block or item, so a misspelt name shows as a count. What
+/// is wrong with a totem animation goes there too, and stops nothing
+/// (R580), and so does each book text that does not fit (R601).
 ///
 /// # Errors
 ///
@@ -88,10 +104,16 @@ pub fn load_textures(
       armour: Vec::new(),
       wool: None,
       wings: None,
+      shield: None,
       mob_looks: Vec::new(),
       baby_wool: None,
       sky: SkyArt::default(),
+      glint: GlintArt::default(),
       armour_looks: ArmourLooks::default(),
+      arms_looks: ArmsLooks::default(),
+      totems: TotemPacks::default(),
+      books: BookTexts::built_in(),
+      fight: Vec::new(),
     });
   }
   let stack = ResourcePackStack::new(layers.to_vec())
@@ -113,6 +135,15 @@ pub fn load_textures(
     loaded.unmatched().len(),
     loaded.item_unmatched().len(),
   );
+  let totems = TotemPacks::load(&stack);
+  for fault in totems.library.faults() {
+    let (name, reason) = (&fault.name, &fault.reason);
+    eprintln!("haiku_craft: totem animation {name}: {reason}");
+  }
+  let books = BookTexts::load(&stack);
+  for fault in &books.faults {
+    eprintln!("haiku_craft: book text {fault}");
+  }
   let mob_skins = MobKind::ALL
     .iter()
     .filter_map(|&kind| {
@@ -125,11 +156,45 @@ pub fn load_textures(
     armour: loaded.armour().to_vec(),
     wool: loaded.wool().cloned(),
     wings: loaded.wings().cloned(),
+    shield: loaded.shield().cloned(),
     mob_looks: loaded.mob_looks().to_vec(),
     baby_wool: loaded.baby_wool().cloned(),
     sky: loaded.sky().clone(),
+    glint: loaded.glint().clone(),
     armour_looks: loaded.armour_looks().clone(),
+    arms_looks: loaded.arms_looks().clone(),
+    totems,
+    books,
+    fight: loaded.fight_pictures().to_vec(),
   })
+}
+
+/// Gives the crystals of the End, the figures on the island and the
+/// fireballs their pictures from `pictures` (R641). Each of the three gets
+/// one call, and one without an entry is drawn plain, so that none of an
+/// earlier pack stays.
+pub fn apply_fight(
+  renderer: &mut Renderer,
+  pictures: &[(SkinKey, PackImage)],
+) {
+  for key in [SkinKey::Crystal, SkinKey::Shade, SkinKey::Ball] {
+    let picture = pictures
+      .iter()
+      .find(|(held, _)| *held == key)
+      .map(|(_, picture)| picture.clone());
+    renderer.set_fight_picture(key, picture);
+  }
+}
+
+/// Gives the game the totem animations of the packs, and the renderer
+/// their pictures (R580). Those of an earlier pack do not stay.
+pub fn apply_totems(
+  game: &mut Game,
+  renderer: &mut Renderer,
+  totems: TotemPacks,
+) {
+  renderer.set_totem_films(totems.films);
+  game.set_totem_library(totems.library);
 }
 
 /// Gives each roster mob its skin from `skins` (R437, R438).
@@ -210,7 +275,9 @@ mod tests {
   use std::fs;
   use std::path::Path;
 
+  use haiku_audio::Audio;
   use haiku_core::Rgb;
+  use haiku_game::{CreateWorldOptions, GameConfig};
   use haiku_render::{write_png, Framebuffer, RenderSettings};
 
   use super::*;
@@ -405,5 +472,120 @@ mod tests {
     let mut renderer = renderer();
     renderer.set_sky_art(textures.sky);
     renderer.set_sky_art(SkyArt::default());
+  }
+
+  /// A pack folder in the temp directory that holds nothing but a totem
+  /// animation `red`, whose one red picture fills the screen, and another
+  /// one that does not read (R580).
+  fn totem_pack() -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_app_totem_pack_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let space = dir.join("assets/trollingofundying");
+    for folder in ["totem_animations", "textures"] {
+      fs::create_dir_all(space.join(folder)).expect("make the folder");
+    }
+    let mut picture = Framebuffer::new(2, 2);
+    picture.clear(Rgb::from_hex(0xC0_10_20));
+    let file = space.join("textures/red.png");
+    write_png(&picture, &file).expect("write the picture");
+    let red = r#"{ "frames": "trollingofundying:textures/red.png",
+      "keyframes": [ { "size": 2 } ] }"#;
+    let animations = space.join("totem_animations");
+    fs::write(animations.join("red.json"), red).expect("write one");
+    fs::write(animations.join("bad.json"), "{").expect("write the other");
+    dir
+  }
+
+  #[test]
+  fn r601_a_pack_that_holds_book_texts_alone_loads() {
+    let built_in = load_textures(Content::get(), &[]).expect("no pack");
+    let titles = |textures: &Textures| {
+      let texts = textures.books.texts.values();
+      let mut titles: Vec<String> =
+        texts.map(|text| text.title().to_string()).collect();
+      titles.sort();
+      titles
+    };
+    // R616: and the book of the dream.
+    let dream = "The \u{C6}ther";
+    let own = ["Harbour Light", "The Warm Water", dream, "To Steer Her"];
+    assert_eq!(titles(&built_in), own);
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_app_book_pack_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let folder = dir.join("assets/haiku_craft/books");
+    fs::create_dir_all(&folder).expect("make the folder");
+    let text = "My Own Book\n---\nmine\n";
+    fs::write(folder.join("to_steer_her.txt"), text).expect("write one");
+    fs::write(folder.join("warm_water.txt"), "").expect("write another");
+    let textures = pack_textures(&dir);
+    let faults = &textures.books.faults;
+    assert_eq!(faults.len(), 1, "a bad file stops nothing: {faults:?}");
+    let ours = ["Harbour Light", "My Own Book", "The Warm Water", dream];
+    assert_eq!(titles(&textures), ours);
+  }
+
+  #[test]
+  fn r580_a_pack_of_totem_animations_plays_from_the_command_to_the_frame() {
+    let textures = pack_textures(&totem_pack());
+    let faults = textures.totems.library.faults();
+    assert_eq!(faults.len(), 1, "a broken file stops nothing: {faults:?}");
+    assert_eq!(faults[0].name, "bad");
+    let root = std::env::temp_dir()
+      .join(format!("haiku_app_totem_game_{}", std::process::id()));
+    if root.exists() {
+      fs::remove_dir_all(&root).expect("clear the game folder");
+    }
+    fs::create_dir_all(&root).expect("make the game folder");
+    let config = GameConfig::in_game_dir(root.clone(), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("the game starts");
+    let mut options = CreateWorldOptions::defaults();
+    options.seed_text = "haiku".to_string();
+    options.commands_allowed = true;
+    game.create_world(options).expect("the world opens");
+    let mut renderer = renderer();
+    apply_totems(&mut game, &mut renderer, textures.totems);
+    let played = game.run_command("totem play").expect("it plays");
+    assert_eq!(played.lines, ["Playing the totem animation red"]);
+    renderer.clear_gui_background(Rgb::from_hex(0));
+    let session = game.session().expect("the world is open");
+    renderer.draw_totem(&session.totem_views(0.0));
+    renderer.compose();
+    let shown = &renderer.framebuffer().color;
+    assert!(shown.iter().all(|&c| c == 0xC0_10_20), "{shown:x?}");
+    game.save_and_quit().expect("the world closes");
+    fs::remove_dir_all(&root).expect("remove the game folder");
+  }
+
+  #[test]
+  fn r641_a_pack_gives_the_fireballs_their_picture() {
+    // Their sheet is 16 units square. One of another size is not used.
+    for (side, used) in [(32, 1), (100, 0)] {
+      let dir = std::env::temp_dir().join(format!(
+        "haiku_app_dragon_pack_{}_{side}",
+        std::process::id()
+      ));
+      if dir.exists() {
+        fs::remove_dir_all(&dir).expect("clear the pack folder");
+      }
+      let folder =
+        dir.join("assets/minecraft/textures/entity/enderdragon");
+      fs::create_dir_all(&folder).expect("make the folder");
+      let mut picture = Framebuffer::new(side, side);
+      picture.clear(Rgb::from_hex(0x30_20_40));
+      write_png(&picture, &folder.join("dragon_fireball.png"))
+        .expect("write the picture");
+      let textures = pack_textures(&dir);
+      assert_eq!(textures.fight.len(), used, "{side} texels");
+      let balls = textures.fight.iter().all(|(k, _)| *k == SkinKey::Ball);
+      assert!(balls, "the others are drawn plain");
+      apply_fight(&mut renderer(), &textures.fight);
+    }
   }
 }

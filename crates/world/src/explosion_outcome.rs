@@ -76,11 +76,7 @@ pub(crate) fn apply(w: &mut World, plan: ExplosionPlan) -> ExplosionOutcome {
       continue;
     }
     if w.rules.block_drops {
-      let ctx = DropContext {
-        tool_correct: true,
-        shears: false,
-        explosion_radius: None,
-      };
+      let ctx = DropContext::mined(true, false);
       let content = w.content();
       let mut drops = content.block_drops(s, ctx, w.rng());
       if decay {

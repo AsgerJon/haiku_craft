@@ -19,8 +19,8 @@
 
 use crate::blocks::block_row::BlockRow;
 use crate::{
-  BlockKind, BlockLoot, BlockModel, CollisionRule, ItemKind, PropertySpec,
-  RenderLayer, StateFlags, TintKind, ToolKind,
+  BlockKind, BlockLoot, BlockModel, CollisionRule, FortuneRule, ItemKind,
+  PropertySpec, RenderLayer, StateFlags, TintKind, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -201,7 +201,8 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
     flags: StateFlags::SOLID.union(StateFlags::FALLS),
     ..BlockRow::SOLID
   },
-  // [L1609][L1781][L1504] Gravel 0.6 / 0.6, Flint at 0.1, else Gravel.
+  // [L1609][L1781][L1504] Gravel 0.6 / 0.6, Flint at 0.1, else Gravel;
+  // Flint at 0.14, 0.25, and 1 with Fortune, and Gravel with Silk Touch.
   BlockRow {
     kind: BlockKind::Gravel,
     name: "gravel",
@@ -214,6 +215,7 @@ pub(crate) const SOIL_SAND_SNOW_ICE: &[BlockRow] = &[
       chance: 0.1,
       otherwise: ItemKind::Block(BlockKind::Gravel),
     },
+    fortune: FortuneRule::Chances([0.14, 0.25, 1.0]),
     flags: StateFlags::SOLID.union(StateFlags::FALLS),
     ..BlockRow::SOLID
   },

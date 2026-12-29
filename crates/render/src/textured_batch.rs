@@ -5,7 +5,9 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_content::Content;
 use haiku_core::{Aabb, Direction, Vec3};
+use haiku_items::ItemStack;
 
 use crate::textured_triangle::TexturedTriangle;
 
@@ -76,6 +78,28 @@ impl TexturedBatch {
     &self.triangles
   }
 
+  /// How many triangles are recorded, which `shift_since` takes as the
+  /// place to start from (R603).
+  pub(crate) fn mark(&self) -> usize {
+    self.triangles.len()
+  }
+
+  /// Moves the triangles recorded since `mark` by `by`: from the
+  /// coordinates of an End ship to those of the eye (R603).
+  ///
+  /// # Panics
+  ///
+  /// When `mark` lies past the end of the batch.
+  pub(crate) fn shift_since(&mut self, mark: usize, by: Vec3) {
+    let triangles = &mut self.triangles[mark..];
+    if by == Vec3::ZERO {
+      return;
+    }
+    for tri in triangles {
+      tri.corners = tri.corners.map(|corner| corner + by);
+    }
+  }
+
   /// Adds the quad `corners`, given in order around its perimeter, with
   /// the atlas tile `tile`. `light` is (block, sky).
   pub(crate) fn push_quad(
@@ -111,6 +135,7 @@ impl TexturedBatch {
         sky_light,
         shade,
         tint,
+        shimmers: false,
       });
     };
     tri([a, b, c], [uv[0], uv[1], uv[2]]);
@@ -120,6 +145,26 @@ impl TexturedBatch {
   /// Adds one triangle as it is, with its own tile, light, and shade.
   pub(crate) fn push_triangle(&mut self, tri: TexturedTriangle) {
     self.triangles.push(tri);
+  }
+
+  /// Lays the shimmer over the triangles from the one at `start` on, those
+  /// of the item `stack`, when the item shimmers (R590).
+  ///
+  /// # Panics
+  ///
+  /// When `start` lies past the end of the batch, or the item is not
+  /// registered.
+  pub(crate) fn shimmer_from(
+    &mut self,
+    start: usize,
+    stack: &ItemStack,
+    c: &Content,
+  ) {
+    if stack.shimmers(c) {
+      for tri in &mut self.triangles[start..] {
+        tri.shimmers = true;
+      }
+    }
   }
 
   /// Adds the six faces of a box given by its eight corners. Corner `i`
@@ -140,6 +185,7 @@ impl TexturedBatch {
   }
 
   /// Adds the axis-aligned box from `min` to `max`, as `push_box` does.
+  #[cfg(test)]
   pub(crate) fn push_cube(
     &mut self,
     min: Vec3,
@@ -171,6 +217,31 @@ impl TexturedBatch {
       let shade = FACE_SHADE[face];
       self.push_quad_uv(quad, uv, tiles[face], light, shade, tint);
     }
+  }
+
+  /// Adds one face of the box `cell`, which lies in cell units, with the
+  /// box moved by `by`. Each corner takes the texture coordinates that `uv`
+  /// gives for its point in the cell (R681). `drawn` is the box and the way
+  /// its face looks.
+  pub(crate) fn push_face(
+    &mut self,
+    drawn: (Aabb, Direction),
+    by: Vec3,
+    uv: impl Fn(Vec3) -> [f32; 2],
+    tile: u32,
+    light: (f32, f32),
+    tint: [f32; 3],
+  ) {
+    let (cell, face) = drawn;
+    let at = FACE_DIRECTIONS
+      .iter()
+      .position(|&way| way == face)
+      .expect("a box has a face on every side");
+    let points = box_corners(cell.min, cell.max);
+    let quad = FACE_CORNERS[at].map(|i| points[i]);
+    let corners = quad.map(|p| p + by);
+    let shade = FACE_SHADE[at];
+    self.push_quad_uv(corners, quad.map(uv), tile, light, shade, tint);
   }
 }
 
@@ -242,6 +313,70 @@ mod tests {
     let tris = batch.triangles();
     assert_eq!(tris.len(), 2);
     assert_eq!(tris[0].corners[0], tris[1].corners[0]);
+  }
+
+  #[test]
+  fn r590_the_shimmer_lies_over_the_triangles_of_an_enchanted_item() {
+    use haiku_content::{Enchantment, ItemKind, ToolKind, ToolMaterial};
+    let content = Content::get();
+    let kind = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron);
+    let plain = ItemStack::of(kind, 1, content);
+    let sharp = plain
+      .clone()
+      .with_enchants(vec![(Enchantment::Sharpness, 1)], content);
+    let mut batch = TexturedBatch::new();
+    let quad = |batch: &mut TexturedBatch| {
+      batch.push_quad([Vec3::ZERO; 4], 3, (0.0, 0.0), 1.0, [1.0; 3]);
+    };
+    quad(&mut batch);
+    batch.shimmer_from(0, &plain, content);
+    let start = batch.triangles().len();
+    quad(&mut batch);
+    batch.shimmer_from(start, &sharp, content);
+    quad(&mut batch);
+    let lit: Vec<bool> =
+      batch.triangles().iter().map(|tri| tri.shimmers).collect();
+    assert_eq!(lit, vec![false, false, true, true, false, false]);
+  }
+
+  #[test]
+  fn r681_a_face_lies_on_its_side_of_the_box_and_moves_with_it() {
+    let half = Vec3::new(0.5, 0.5, 0.5);
+    let cell = Aabb::new(Vec3::ZERO, half);
+    let by = Vec3::new(10.0, 20.0, 30.0);
+    for (at, face) in FACE_DIRECTIONS.into_iter().enumerate() {
+      let mut batch = TexturedBatch::new();
+      let uv = |p: Vec3| [p.x as f32, p.y as f32];
+      batch.push_face((cell, face), by, uv, 7, (1.0, 2.0), [1.0; 3]);
+      assert_eq!(batch.triangles().len(), 2, "{face:?}");
+      let (dx, dy, dz) = face.offset();
+      let way = Vec3::new(f64::from(dx), f64::from(dy), f64::from(dz));
+      let middle = cell.center() + way * 0.25 + by;
+      for tri in batch.triangles() {
+        assert_eq!((tri.tile, tri.shade), (7, FACE_SHADE[at]));
+        for (corner, uv) in tri.corners.iter().zip(tri.uv) {
+          let off = (*corner - middle).dot(way);
+          assert_eq!(off, 0.0, "{face:?}: a corner off the face");
+          let p = *corner - by;
+          assert_eq!(uv, [p.x as f32, p.y as f32]);
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r603_a_shift_moves_only_what_follows_the_mark() {
+    let mut batch = TexturedBatch::new();
+    let quad = [Vec3::new(1.0, 2.0, 3.0); 4];
+    batch.push_quad(quad, 3, (0.0, 0.0), 1.0, [1.0; 3]);
+    let mark = batch.mark();
+    batch.push_quad(quad, 3, (0.0, 0.0), 1.0, [1.0; 3]);
+    batch.shift_since(mark, Vec3::new(-4_194_304.0, 6.5, 0.0));
+    let first = [Vec3::new(1.0, 2.0, 3.0); 3];
+    let moved = [Vec3::new(-4_194_303.0, 8.5, 3.0); 3];
+    let corners: Vec<[Vec3; 3]> =
+      batch.triangles().iter().map(|tri| tri.corners).collect();
+    assert_eq!(corners, vec![first, first, moved, moved]);
   }
 
   #[test]

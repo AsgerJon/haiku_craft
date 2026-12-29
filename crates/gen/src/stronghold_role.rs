@@ -30,7 +30,8 @@ pub enum StrongholdRole {
     /// Percent of dark brick in the masonry at this depth.
     dark: u8,
   },
-  /// Breakable stone brick of the Gatehouse tower above ground.
+  /// Breakable stone brick of the Gatehouse tower above ground, worn by
+  /// its height over the plaza (R627).
   Brick,
   /// Unbreakable bedrock of the perimeter (design 8.6).
   Bedrock,
@@ -77,9 +78,9 @@ pub enum StrongholdRole {
     /// sanctuary.
     place: u8,
   },
-  /// The reward vault of one level.
+  /// The reward vault, on the last level alone (R669).
   Vault {
-    /// The level number, 1 to 5.
+    /// The level number, 5.
     level: u8,
   },
   /// A brazier beside a staging hall door; `number` counts from 1.
@@ -87,7 +88,8 @@ pub enum StrongholdRole {
     /// The brazier's number in its hall, 1 to the level number.
     number: u8,
   },
-  /// The readable lore fragment of one level's reward room.
+  /// A sign with half of the lore fragment of one level's reward room, on
+  /// the south wall and facing north (R668). A body and the light pass it.
   Lore {
     /// The level number, 1 to 5.
     level: u8,
@@ -144,6 +146,16 @@ pub enum StrongholdRole {
     /// The brazier's number in its hall, 1 to 5.
     number: u8,
   },
+  /// A stair block of the tower's breakable brick that nobody climbs: the
+  /// slope on a ledge, and upside down a corbel (R627).
+  Trim {
+    /// The side on which the block has its full height.
+    facing: Direction,
+    /// Whether it hangs upside down, its whole face on top.
+    hanging: bool,
+  },
+  /// A glowing block of the great fire on the tower (R627).
+  Ember,
 }
 
 // --------------------------------------------------------------------------
@@ -164,6 +176,7 @@ impl StrongholdRole {
         | StrongholdRole::EndOpening
         | StrongholdRole::Lava
         | StrongholdRole::Water
+        | StrongholdRole::Lore { .. }
     )
   }
 
@@ -206,6 +219,7 @@ impl StrongholdRole {
         | StrongholdRole::EndOpening
         | StrongholdRole::Lava
         | StrongholdRole::Water
+        | StrongholdRole::Lore { .. }
     )
   }
 
@@ -222,7 +236,6 @@ impl StrongholdRole {
           | StrongholdRole::Spawner
           | StrongholdRole::ProvisionChest { .. }
           | StrongholdRole::Vault { .. }
-          | StrongholdRole::Lore { .. }
           | StrongholdRole::PortalFrame
           | StrongholdRole::EndFrame
       )
@@ -236,6 +249,7 @@ impl StrongholdRole {
 #[cfg(test)]
 mod tests {
   use super::StrongholdRole;
+  use haiku_core::Direction;
 
   #[test]
   fn r529_air_is_open_and_masonry_is_solid() {
@@ -243,6 +257,13 @@ mod tests {
     assert!(StrongholdRole::Warded { dark: 0 }.is_solid());
     assert!(StrongholdRole::Warded { dark: 0 }.is_unbreakable());
     assert!(!StrongholdRole::Brick.is_unbreakable());
+  }
+
+  #[test]
+  fn r668_a_sign_on_a_wall_stops_neither_a_body_nor_the_light() {
+    let sign = StrongholdRole::Lore { level: 2 };
+    assert!(!sign.is_solid() && sign.is_see_through());
+    assert!(!sign.is_floor() && !sign.is_unbreakable());
   }
 
   #[test]
@@ -257,6 +278,20 @@ mod tests {
     for lamp in [StrongholdRole::Lamp, StrongholdRole::ArenaLamp] {
       assert!(lamp.is_solid() && lamp.is_unbreakable());
       assert!(lamp.is_floor() && !lamp.is_see_through());
+    }
+  }
+
+  #[test]
+  fn r627_the_trim_and_the_embers_of_the_tower_are_ordinary_blocks() {
+    let facing = Direction::North;
+    let trims = [false, true].map(|hanging| StrongholdRole::Trim {
+      facing,
+      hanging,
+    });
+    for role in [trims[0], trims[1], StrongholdRole::Ember] {
+      assert!(role.is_solid() && role.is_floor(), "{role:?}");
+      assert!(!role.is_unbreakable(), "{role:?}");
+      assert!(!role.is_see_through(), "{role:?}");
     }
   }
 

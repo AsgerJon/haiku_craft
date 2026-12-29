@@ -68,6 +68,16 @@ impl KillContext {
     KillContext { looting, ..self }
   }
 
+  /// This context as if the player had made the kill, for what a sculk
+  /// catalyst gets of it: "It doesn't matter what killed it" (the second
+  /// playtest report of 28 December 2026, issue 5; R679).
+  pub(crate) fn whoever_did_it(self) -> KillContext {
+    KillContext {
+      by_player: true,
+      ..self
+    }
+  }
+
   /// This context marked as the kill of a charged creeper's blast (spec
   /// 7.5; R530).
   pub(crate) fn with_charged_blast(self) -> KillContext {
@@ -109,6 +119,16 @@ mod tests {
     let kill = KillContext::of(&zombie(), &src, true);
     assert!(kill.by_player);
     assert!(kill.on_fire);
+  }
+
+  #[test]
+  fn r679_a_catalyst_does_not_ask_who_did_it() {
+    let src = DamageSource::new(DamageType::Starve);
+    let kill = KillContext::of(&zombie(), &src, true).with_looting(2);
+    assert!(!kill.by_player);
+    let any = kill.whoever_did_it();
+    assert!(any.by_player && any.on_fire, "the other fields stay");
+    assert_eq!(any.looting, 2);
   }
 
   #[test]

@@ -42,7 +42,7 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 1.9 (world border, simple clamp) | SHOULD | haiku_content, haiku_world, haiku_player, haiku_save, haiku_game | W5 | pending |
 | 1.11 (interactions summary; its rules are owned by the rows they summarize, R62) | Reference only | - | - | n/a |
 | 1.2.2 (the Nether); 1.3.1 to 1.3.5 (Nether Portal travel, R249) | MUST (user request, R249) | haiku_core, haiku_content, haiku_world, haiku_gen, haiku_save, haiku_game, haiku_render | W6 | done |
-| 1.2.3 to 1.2.5; 1.3.6, 1.3.7; 1.8.3, 1.8.4; 1.10.2 to 1.10.4 and 2.1.2 (presets, superflat; R43) | DEFER | - | - | deferred |
+| 1.2.3 to 1.2.5; 1.3.6, 1.3.7; 1.8.3, 1.8.4; 1.10.2 to 1.10.4 and 2.1.2 (presets; R43; superflat with two presets built by R665) | DEFER | - | - | deferred |
 
 ## Section 2: terrain generation
 
@@ -86,7 +86,7 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 4.6.1 to 4.6.3 (tags, as data) | MUST | haiku_content | W1 | done |
 | 4.5 (interactive behaviours summary; its rules are owned by the rows they summarize, R62) | Reference only | - | - | n/a |
 | 4.4.5 (doors, trapdoors, buttons, pressure plates); 4.4.10 (anvil, with 7.7) | SHOULD | haiku_content, haiku_world, haiku_player, haiku_mobs, haiku_render | W5 | pending |
-| 4.4.13 (other stations); 4.4.14 (other decorative); 4.4.15; 4.4.16 (technical); signs, banners, flower pots, item frames, sculk, copper bulbs, crafter, vault, trial spawner, redstone, pistons, hoppers, rails; 4.7 (read only, R62) | DEFER | - | - | deferred |
+| 4.4.13 (other stations); 4.4.14 (other decorative); 4.4.15; 4.4.16 (technical); signs, banners, flower pots, item frames, sculk (its spreading built by R679 and R680), copper bulbs, crafter, vault, trial spawner, redstone, pistons, hoppers, rails; 4.7 (read only, R62) | DEFER | - | - | deferred |
 
 ## Section 5: fluids, fire, explosions
 
@@ -200,7 +200,7 @@ rows with owner "-" are `n/a`. The table is complete when no row is
 | 10.6.1 (arrows) | MUST | haiku_mobs | W4 | pending |
 | 10.6.2 (bow) | MUST | haiku_player | W3 | pending |
 | 10.9.1 to 10.9.3 (effect mechanism; effects of v1 items, mobs, food) | MUST | haiku_player | W3 | pending |
-| 10.3.3 (sweep); 10.3.5 (mace smash, via 6.3.6, R26); 10.9.2 (other simple effects) | SHOULD | haiku_content, haiku_player, haiku_mobs, haiku_game, haiku_render | W5 | pending |
+| 10.3.3 (sweep, built in R671); 10.3.5 (mace smash, via 6.3.6, R26); 10.9.2 (other simple effects) | SHOULD | haiku_content, haiku_player, haiku_mobs, haiku_game, haiku_render | W5 | pending |
 | 10.6.3; 10.6.4; 10.7; 10.8; 10.9.4; 10.10 to 10.12; 10.13 (read only) | DEFER | - | - | deferred |
 
 ## Section 11: saving and process

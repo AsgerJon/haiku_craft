@@ -29,13 +29,23 @@ const SHOWN_FORMATS: [wgpu::TextureFormat; 2] = [
   wgpu::TextureFormat::Rgba8Unorm,
 ];
 
-/// How the surface hands its textures to the screen: without waiting for
-/// the screen's refresh. The window's own timer of 60 redraws a second
-/// keeps the pace, as it did for the software present, so asking for a
-/// texture does not block a frame, and the ticks that run inside a frame
-/// are not held up while the window is hidden. The price is that a
-/// frame may tear on a window system that shows a texture at once.
-const PRESENT_MODE: wgpu::PresentMode = wgpu::PresentMode::AutoNoVsync;
+/// How the surface hands its textures to the screen with VSync, which is
+/// on by default (L5769; R582): one at each refresh, in order. Asking for a
+/// texture waits for the screen, which keeps the pace of the frames, and no
+/// frame tears.
+///
+/// `Fifo` and not `AutoVsync`, which may pick the mode that shows a late
+/// frame at once and so tears it. Every GPU offers `Fifo`. The price is
+/// that a window that is hidden while it has the focus may hold a frame up.
+/// The app leaves that time out of the time of the world (R586).
+const WAITING_MODE: wgpu::PresentMode = wgpu::PresentMode::Fifo;
+
+/// The ways to show a frame without VSync, the best first (R586): the
+/// newest frame at each refresh, which waits for nothing and does not tear,
+/// and each frame at once, which tears. A surface that offers neither waits
+/// for the screen all the same.
+const FREE_MODES: [wgpu::PresentMode; 2] =
+  [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate];
 
 /// How the window system blends the surface with what is behind it: the
 /// GPU backend picks, opaque where the surface offers it. The composite
@@ -76,6 +86,10 @@ pub(crate) struct GpuSurface {
   /// The colour format the surface is configured with, one of
   /// `SHOWN_FORMATS`.
   format: wgpu::TextureFormat,
+  /// The ways of showing a frame that the surface offers.
+  modes: Vec<wgpu::PresentMode>,
+  /// Whether the frames wait for the screen (VSync, L5769).
+  vsync: bool,
   /// The configuration in use, or None before the first one and after
   /// the surface was made again.
   config: Option<wgpu::SurfaceConfiguration>,
@@ -119,11 +133,13 @@ impl GpuSurface {
     surface: wgpu::Surface<'static>,
     size: (u32, u32),
   ) -> Result<GpuSurface, GpuError> {
-    let format = offered_format(gpu, &surface)?;
+    let (format, modes) = offered(gpu, &surface)?;
     Ok(GpuSurface {
       surface: Some(surface),
       window,
       format,
+      modes,
+      vsync: true,
       config: None,
       state: SurfaceState::new(size),
     })
@@ -134,6 +150,15 @@ impl GpuSurface {
   /// whatever the number of resizes before it.
   pub(crate) fn resize(&mut self, size: (u32, u32)) {
     self.state.resize(size);
+  }
+
+  /// Has the frames wait for the screen from the next one on, or not
+  /// (VSync, L5769; R586). Only a change configures the surface again.
+  pub(crate) fn set_vsync(&mut self, on: bool) {
+    if self.vsync != on {
+      self.vsync = on;
+      self.state.change();
+    }
   }
 
   /// Shows one frame in the window. `draw` is given the view of the
@@ -240,7 +265,8 @@ impl GpuSurface {
     let Some(size) = self.state.pending_size() else {
       return Ok(());
     };
-    let config = configuration(self.format, size);
+    let mode = present_mode(self.vsync, &self.modes);
+    let config = configuration(self.format, size, mode);
     let surface = self.surface();
     let ((), raised) =
       gpu.validated(|| surface.configure(&gpu.device, &config));
@@ -266,7 +292,7 @@ impl GpuSurface {
     self.surface = None;
     self.config = None;
     let surface = GpuSurface::create(&gpu.instance, &self.window)?;
-    self.format = offered_format(gpu, &surface)?;
+    (self.format, self.modes) = offered(gpu, &surface)?;
     self.surface = Some(surface);
     Ok(())
   }
@@ -278,6 +304,8 @@ impl fmt::Debug for GpuSurface {
     f.debug_struct("GpuSurface")
       .field("surface", &self.surface)
       .field("format", &self.format)
+      .field("modes", &self.modes)
+      .field("vsync", &self.vsync)
       .field("config", &self.config)
       .field("state", &self.state)
       .finish_non_exhaustive()
@@ -285,17 +313,33 @@ impl fmt::Debug for GpuSurface {
 }
 
 /// The format to show frames in on `surface`, drawn to by the adapter of
-/// `gpu`.
+/// `gpu`, and the ways of showing a frame that it offers.
 ///
 /// # Errors
 ///
 /// As for `choose_format`.
-fn offered_format(
+fn offered(
   gpu: &GpuDevice,
   surface: &wgpu::Surface<'_>,
-) -> Result<wgpu::TextureFormat, GpuError> {
-  let offered = surface.get_capabilities(&gpu.physical).formats;
-  choose_format(&offered)
+) -> Result<(wgpu::TextureFormat, Vec<wgpu::PresentMode>), GpuError> {
+  let offered = surface.get_capabilities(&gpu.physical);
+  let format = choose_format(&offered.formats)?;
+  Ok((format, offered.present_modes))
+}
+
+/// The way to show frames on a surface that offers `modes`, with or
+/// without VSync (L5769; R586).
+fn present_mode(
+  vsync: bool,
+  modes: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+  if vsync {
+    return WAITING_MODE;
+  }
+  FREE_MODES
+    .into_iter()
+    .find(|mode| modes.contains(mode))
+    .unwrap_or(WAITING_MODE)
 }
 
 /// The format to show frames in, among those a surface offers in its own
@@ -318,8 +362,9 @@ fn choose_format(
 }
 
 /// The configuration of a surface of `format` in a window of `size`
-/// (width, height) pixels: a target of the composite pass and nothing
-/// else, since the surface's texture is never read.
+/// (width, height) pixels that shows its frames as `mode` says: a target
+/// of the composite pass and nothing else, since the surface's texture is
+/// never read.
 ///
 /// # Panics
 ///
@@ -327,6 +372,7 @@ fn choose_format(
 fn configuration(
   format: wgpu::TextureFormat,
   size: (u32, u32),
+  mode: wgpu::PresentMode,
 ) -> wgpu::SurfaceConfiguration {
   assert!(
     size.0 > 0 && size.1 > 0,
@@ -338,7 +384,7 @@ fn configuration(
     color_space: wgpu::SurfaceColorSpace::Auto,
     width: size.0,
     height: size.1,
-    present_mode: PRESENT_MODE,
+    present_mode: mode,
     desired_maximum_frame_latency: FRAME_LATENCY,
     alpha_mode: ALPHA_MODE,
     view_formats: Vec::new(),
@@ -352,6 +398,7 @@ fn configuration(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use wgpu::PresentMode as Mode;
   use wgpu::TextureFormat as Format;
 
   #[test]
@@ -402,16 +449,17 @@ mod tests {
 
   #[test]
   fn the_configuration_has_the_size_of_the_window() {
-    let config = configuration(Format::Bgra8Unorm, (854, 480));
+    let config = configuration(Format::Bgra8Unorm, (854, 480), Mode::Fifo);
     assert_eq!((config.width, config.height), (854, 480));
     assert_eq!(config.format, Format::Bgra8Unorm);
   }
 
   #[test]
-  fn the_configuration_is_a_plain_target_that_does_not_wait() {
-    let config = configuration(Format::Rgba8Unorm, (1, 1));
+  fn r582_the_configuration_is_a_plain_target_that_waits_for_the_screen() {
+    let mode = present_mode(true, &[Mode::Mailbox, Mode::Fifo]);
+    let config = configuration(Format::Rgba8Unorm, (1, 1), mode);
     assert_eq!(config.usage, wgpu::TextureUsages::RENDER_ATTACHMENT);
-    assert_eq!(config.present_mode, wgpu::PresentMode::AutoNoVsync);
+    assert_eq!(config.present_mode, wgpu::PresentMode::Fifo);
     assert_eq!(config.alpha_mode, wgpu::CompositeAlphaMode::Auto);
     assert_eq!(config.color_space, wgpu::SurfaceColorSpace::Auto);
     assert_eq!(config.desired_maximum_frame_latency, 2);
@@ -419,8 +467,18 @@ mod tests {
   }
 
   #[test]
+  fn r586_without_vsync_the_best_offered_way_waits_for_nothing() {
+    let all = [Mode::Fifo, Mode::Immediate, Mode::Mailbox];
+    assert_eq!(present_mode(true, &all), Mode::Fifo);
+    assert_eq!(present_mode(false, &all), Mode::Mailbox);
+    let tears = [Mode::Fifo, Mode::Immediate];
+    assert_eq!(present_mode(false, &tears), Mode::Immediate);
+    assert_eq!(present_mode(false, &[Mode::Fifo]), Mode::Fifo);
+  }
+
+  #[test]
   #[should_panic(expected = "zero side")]
   fn a_configuration_with_a_zero_side_is_refused() {
-    configuration(Format::Bgra8Unorm, (854, 0));
+    configuration(Format::Bgra8Unorm, (854, 0), Mode::Fifo);
   }
 }

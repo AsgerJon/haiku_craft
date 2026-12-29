@@ -1,5 +1,5 @@
 //! DimensionType: the rules of the Overworld, the Nether, and the End
-//! (Spec 1.2.1 to 1.2.3).
+//! (Spec 1.2.1 to 1.2.3), and of the dream (R616).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -33,7 +33,8 @@ pub struct DimensionType {
   pub has_weather: bool,
   /// Free illumination in darkness, 0 for none.
   pub ambient_light: f32,
-  /// The height of the cloud layer.
+  /// The height of the cloud layer. The spec gives 192.33 for the
+  /// Overworld (L87), and the owner's newer word is 192 (R587).
   pub cloud_height: f64,
   /// The highest block light at which monsters may spawn.
   pub monster_block_light_limit: u8,
@@ -59,6 +60,14 @@ pub struct DimensionType {
   /// fog, no sun, moon, clouds, or day cycle (Spec 1.8.3 [L324], 13.1.5
   /// [L6030], R394).
   pub end_sky: bool,
+  /// The share of its gravity with which a thing falls here: 1 where the
+  /// spec's figures hold, less in the End (R626). `pull` applies it.
+  pub gravity_share: f64,
+  /// Whether a fall hurts here, the player and creatures alike (R626).
+  pub falls_hurt: bool,
+  /// Whether it is the dream: nothing hurts there, the clock stands still,
+  /// and it has a sky of its own (R616).
+  pub dream: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -69,7 +78,8 @@ impl DimensionType {
   /// The Overworld.
   ///
   /// Spec 1.2.1 [L84-L87]: layers -64 to 319, sea level 63, sky,
-  /// skylight, weather, no ceiling, ambient light 0, clouds at 192.33.
+  /// skylight, weather, no ceiling, ambient light 0. The clouds are at
+  /// 192, by the owner's word, and not at 192.33 as there (R587).
   /// Spec 1.7.2 [L299-L300]: monsters need block light 0, and local
   /// brightness at most a uniform draw from 0 to 7. R362 (user ruling
   /// R360 item 3): the draw top is 0 (APPROX, the ruling), so a monster
@@ -81,7 +91,7 @@ impl DimensionType {
     has_ceiling: false,
     has_weather: true,
     ambient_light: 0.0,
-    cloud_height: 192.33,
+    cloud_height: 192.0,
     monster_block_light_limit: 0,
     monster_light_max: 0,
     monster_light_fixed: false,
@@ -89,6 +99,9 @@ impl DimensionType {
     ultrawarm: false,
     fixed_time: false,
     end_sky: false,
+    gravity_share: 1.0,
+    falls_hurt: true,
+    dream: false,
   };
 
   /// The Nether.
@@ -113,20 +126,23 @@ impl DimensionType {
     ultrawarm: true,
     fixed_time: true,
     end_sky: false,
+    gravity_share: 1.0,
+    falls_hurt: true,
+    dream: false,
   };
 
   /// The End.
   ///
-  /// Spec 1.2.3 [L104-L111] and the table of 1.1.2 [L67]: layers 0 to
-  /// 255 with logical height 256 (the height is the R390 user ruling),
-  /// no ceiling, skylight without weather, fixed time, coordinate scale
+  /// Spec 1.2.3 [L104-L111] and the table of 1.1.2 [L67]: layers from 0 on,
+  /// of which the spec has 256 and R640 has 320 (APPROX), no ceiling,
+  /// skylight without weather, fixed time, coordinate scale
   /// 1, ambient light 0.25, sea level 0, and monsters with block light
   /// limit 0. The monster top is 0 by the R362 ruling, extended to the
   /// End by the R390 track note (APPROX; the spec gives a fixed 15 here,
   /// Spec 1.7.2 (L300) and 8.2.3 (L3337)). Endermen are exempt from
   /// that rule in the End; the exemption is not part of this type.
   pub const END: DimensionType = DimensionType {
-    // Layers 0 to 255, logical height 256 (Spec 1.1.2 [L67]; R390).
+    // Layers 0 to 319 (APPROX, R640; 0 to 255 by Spec 1.1.2 [L67]).
     heights: DimensionHeights::END,
     // Sea level 0 (Spec 1.2.3 [L109]).
     sea_level: 0,
@@ -159,7 +175,53 @@ impl DimensionType {
     // The End's sky is a fixed starry void (Spec 1.8.3 [L324], 13.1.5
     // [L6030]), so the renderer draws it without the clock (R394).
     end_sky: true,
+    // APPROX: the owner's "slightly reduced gravity" (R626). This is the
+    // one figure to tune, and nothing else holds it. A jump rises 1.495
+    // blocks by it, against 1.252 at a share of 1. Fences, walls and the
+    // rails of the End ship are 1.5 high: under a share of 0.797 a jump
+    // clears them all, and `FLOOR_REACH` of the voyage has to grow too.
+    gravity_share: 0.8,
+    // The owner: "no fall damage in the end dimension" (R626).
+    falls_hurt: false,
+    dream: false,
   };
+
+  /// The Aether, the dream over the clouds (docs/aether_design.md, 6.1).
+  ///
+  /// It is no place of the spec, so every figure is our own (APPROX, R616):
+  /// layers 0 to 255, skylight without weather, the clouds of the Overworld
+  /// (R587), and a clock that stands still. No monster appears by itself
+  /// there, whatever the three figures say. It pulls like the Overworld,
+  /// and a fall hurts nobody.
+  pub const AETHER: DimensionType = DimensionType {
+    heights: DimensionHeights::AETHER,
+    sea_level: 0,
+    has_skylight: true,
+    has_ceiling: false,
+    has_weather: false,
+    ambient_light: 0.0,
+    cloud_height: 192.0,
+    monster_block_light_limit: 0,
+    monster_light_max: 0,
+    monster_light_fixed: false,
+    coordinate_scale: 1.0,
+    ultrawarm: false,
+    fixed_time: true,
+    end_sky: false,
+    gravity_share: 1.0,
+    falls_hurt: false,
+    dream: true,
+  };
+
+  /// What this dimension leaves of `gravity`, the pull per tick of a thing
+  /// by its own rules, in blocks per tick squared (R626).
+  ///
+  /// Whatever moves a body asks for it with the world that the body is in.
+  /// The body keeps its own figure, so a change of dimension and a save
+  /// need no care. With a share of 1 it is `gravity` to the bit.
+  pub fn pull(&self, gravity: f64) -> f64 {
+    gravity * self.gravity_share
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -197,8 +259,8 @@ mod tests {
   }
 
   #[test]
-  fn spec_1_2_1_overworld_cloud_layer_at_192_33() {
-    assert_eq!(DimensionType::OVERWORLD.cloud_height, 192.33);
+  fn r587_the_overworld_cloud_layer_is_at_192() {
+    assert_eq!(DimensionType::OVERWORLD.cloud_height, 192.0);
   }
 
   #[test]
@@ -240,15 +302,15 @@ mod tests {
   }
 
   #[test]
-  fn r390_end_height_is_256_from_layer_0_to_255() {
-    // The user ruling R390 fixes the height at 256; Spec 1.1.2 [L67]
-    // gives the same 0 to 255 span with logical height 256.
+  fn r640_end_height_is_320_from_layer_0_to_319() {
+    // Spec 1.1.2 [L67] and the ruling R390 have 256 layers. The stage of
+    // the dragon needs 64 more on top (R640).
     let h = DimensionType::END.heights;
     assert_eq!(h, DimensionHeights::END);
-    assert_eq!(h.height, 256);
+    assert_eq!(h.height, 320);
     assert_eq!(h.min_y, 0);
-    assert_eq!(h.max_y(), 255);
-    assert_eq!(h.logical_height, 256);
+    assert_eq!(h.max_y(), 319);
+    assert_eq!(h.logical_height, 320);
   }
 
   #[test]
@@ -276,7 +338,8 @@ mod tests {
 
   #[test]
   fn r390_overworld_and_nether_values_are_unchanged() {
-    // The literal values both types held before the End was added.
+    // The literal values both types held before the End was added, but
+    // for the clouds, which R587 moved from 192.33 to 192.
     let overworld = DimensionType {
       heights: DimensionHeights::OVERWORLD,
       sea_level: 63,
@@ -284,7 +347,7 @@ mod tests {
       has_ceiling: false,
       has_weather: true,
       ambient_light: 0.0,
-      cloud_height: 192.33,
+      cloud_height: 192.0,
       monster_block_light_limit: 0,
       monster_light_max: 0,
       monster_light_fixed: false,
@@ -292,6 +355,9 @@ mod tests {
       ultrawarm: false,
       fixed_time: false,
       end_sky: false,
+      gravity_share: 1.0,
+      falls_hurt: true,
+      dream: false,
     };
     let nether = DimensionType {
       heights: DimensionHeights::NETHER,
@@ -308,6 +374,9 @@ mod tests {
       ultrawarm: true,
       fixed_time: true,
       end_sky: false,
+      gravity_share: 1.0,
+      falls_hurt: true,
+      dream: false,
     };
     assert_eq!(DimensionType::OVERWORLD, overworld);
     assert_eq!(DimensionType::NETHER, nether);
@@ -337,5 +406,40 @@ mod tests {
     // the End, so the sky never reads a clock or rain (R394).
     let d = DimensionType::END;
     assert!(d.end_sky && d.fixed_time && !d.has_weather);
+  }
+
+  #[test]
+  fn r626_the_end_alone_pulls_less_and_hurts_nobody_who_falls() {
+    let end = DimensionType::END;
+    assert_eq!((end.gravity_share, end.falls_hurt), (0.8, false));
+    assert!((end.pull(0.08) - 0.064).abs() < 1e-15);
+    // Elsewhere every figure of the spec is what it was, to the bit.
+    for d in [DimensionType::OVERWORLD, DimensionType::NETHER] {
+      assert!(d.falls_hurt);
+      for gravity in [0.0, 0.01, 0.03, 0.04, 0.05, 0.07, 0.08] {
+        let pull: f64 = d.pull(gravity);
+        assert_eq!(pull.to_bits(), f64::to_bits(gravity));
+      }
+    }
+  }
+
+  #[test]
+  fn r616_only_the_aether_is_the_dream_and_it_is_calm() {
+    let d = DimensionType::AETHER;
+    assert!(d.dream);
+    assert_eq!(d.heights, DimensionHeights::AETHER);
+    assert_eq!((d.cloud_height, d.ambient_light), (192.0, 0.0));
+    assert!(d.has_skylight && !d.has_ceiling && !d.has_weather);
+    assert!(d.fixed_time && !d.end_sky && !d.ultrawarm);
+    assert_eq!((d.coordinate_scale, d.sea_level), (1.0, 0));
+    assert_eq!((d.monster_block_light_limit, d.monster_light_max), (0, 0));
+    assert_eq!((d.gravity_share, d.falls_hurt), (1.0, false));
+    for other in [
+      DimensionType::OVERWORLD,
+      DimensionType::NETHER,
+      DimensionType::END,
+    ] {
+      assert!(!other.dream);
+    }
   }
 }

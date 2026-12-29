@@ -422,7 +422,7 @@ fn raise_level(
 }
 
 /// Whether the player has the trading screen of the villager `id` open.
-fn serves(id: EntityId, player: &Player) -> bool {
+pub(super) fn serves(id: EntityId, player: &Player) -> bool {
   player
     .menu
     .as_ref()

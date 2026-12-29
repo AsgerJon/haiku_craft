@@ -247,7 +247,8 @@ pub(crate) fn creature_boxes(kind: MobKind) -> Option<Vec<ModelBox>> {
       model.push(ModelBox::on((0, 0), [8, 8, 8], 0.0, 8.0, 10.0));
       model.push(ModelBox::on((16, 16), [4, 3, 1], 0.0, 9.0, 14.5));
     }
-    MobKind::Cow => {
+    // The sheets of a mooshroom are laid out as the cow's (R596).
+    MobKind::Cow | MobKind::Mooshroom => {
       model.extend(legs((0, 16), [4, 12, 4], 4.0, 6.0, -7.0));
       model.push(ModelBox::lying((18, 4), [12, 18, 10], 12.0, 0.0));
       model.push(ModelBox::lying((52, 0), [4, 6, 1], 11.0, -5.0));

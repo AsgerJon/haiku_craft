@@ -25,6 +25,9 @@ const MID_SIDE: usize = 2;
 /// The side of a group at LOD 2, in blocks (R365, user ruling R360).
 const FAR_SIDE: usize = 4;
 
+/// The number of levels (structural, R583).
+pub(crate) const LEVELS: usize = 3;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -50,6 +53,15 @@ pub enum Lod {
 // --------------------------------------------------------------------------
 
 impl Lod {
+  /// The place of this level in a list of all `LEVELS`, nearest first.
+  pub(crate) fn index(self) -> usize {
+    match self {
+      Lod::Near => 0,
+      Lod::Mid => 1,
+      Lod::Far => 2,
+    }
+  }
+
   /// The side of the groups this level draws, in blocks.
   ///
   /// The near level draws single blocks, so its side is 1.
@@ -82,7 +94,7 @@ impl Lod {
 /// The distance in chunks between two chunk columns (R365).
 ///
 /// The larger of the two axis gaps, so the distance is the square ring
-/// the render distance covers (`in_range_sections`).
+/// the render distance covers (`TerrainGrid::place`).
 ///
 /// # Panics
 ///
@@ -106,6 +118,13 @@ mod tests {
     assert_eq!(Lod::Near.group_side(), 1);
     assert_eq!(Lod::Mid.group_side(), 2);
     assert_eq!(Lod::Far.group_side(), 4);
+  }
+
+  #[test]
+  fn r583_every_level_has_a_place_of_its_own() {
+    let places = [Lod::Near, Lod::Mid, Lod::Far].map(Lod::index);
+    assert_eq!(places, [0, 1, 2]);
+    assert_eq!(places.len(), LEVELS);
   }
 
   #[test]

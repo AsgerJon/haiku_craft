@@ -11,6 +11,8 @@
 //!   spec gives no rule for a held signal and a use.
 //! - Halves: a trapdoor has one cell, so its half is only a shape input
 //!   (`block_shapes.rs`, L1657).
+//! - Sound: a panel that moves says so by `WorldEvent::PartMoved`, as a
+//!   door does (L6276; R612).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -48,6 +50,9 @@ pub(crate) fn power_update(w: &mut World, pos: BlockPos, s: BlockStateId) {
   if powered == w.value(s, PropertyKey::Powered) {
     return;
   }
+  if powered != w.value(s, PropertyKey::Open) {
+    w.part_moved(pos.center(), s, powered == 1);
+  }
   let next = w.with(s, PropertyKey::Powered, powered);
   let next = w.with(next, PropertyKey::Open, powered);
   w.put(pos, next);
@@ -58,6 +63,7 @@ pub(crate) fn power_update(w: &mut World, pos: BlockPos, s: BlockStateId) {
 /// kept.
 pub(crate) fn toggle(w: &mut World, pos: BlockPos, s: BlockStateId) {
   let open = 1 - w.value(s, PropertyKey::Open);
+  w.part_moved(pos.center(), s, open == 1);
   let next = w.with(s, PropertyKey::Open, open);
   w.put(pos, next);
 }
@@ -71,7 +77,7 @@ mod tests {
   use super::*;
   use crate::random_ticks::random_tick;
   use crate::switch::use_at;
-  use crate::world::tests::{flat_world, put_kind};
+  use crate::world::tests::{flat_world, moved, put_kind};
   use haiku_content::{BlockKind, CopperStage, WoodType};
 
   /// The value of `key` in the cell at `pos`.
@@ -153,5 +159,24 @@ mod tests {
     let exposed = BlockKind::CopperTrapdoor(CopperStage::Exposed);
     assert_eq!(w.kind_at(trap), Some(exposed), "one stage on");
     assert_eq!(value(&w, trap, PropertyKey::Open), 0, "shut is kept");
+  }
+
+  #[test]
+  fn r612_a_trapdoor_is_heard_when_it_moves() {
+    let mut w = flat_world();
+    let trap = BlockPos::new(1, 64, 0);
+    let lever = BlockPos::new(0, 64, 0);
+    let wood = BlockKind::WoodTrapdoor(WoodType::Oak);
+    put_kind(&mut w, trap, wood);
+    put_kind(&mut w, lever, BlockKind::Lever);
+    w.drain_events();
+    use_at(&mut w, trap);
+    assert_eq!(moved(&mut w), [(wood, true)], "by a hand");
+    // The signal finds it open, and shuts it when it goes.
+    use_at(&mut w, lever);
+    assert_eq!(moved(&mut w), [(BlockKind::Lever, true)]);
+    use_at(&mut w, lever);
+    let told = [(BlockKind::Lever, false), (wood, false)];
+    assert_eq!(moved(&mut w), told, "by power");
   }
 }

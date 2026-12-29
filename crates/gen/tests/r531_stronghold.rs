@@ -35,8 +35,8 @@ use haiku_world::{SetBlockFlags, World};
 /// the trees of the chunks beside the box are there to be kept out.
 const MARGIN: i32 = 12;
 
-/// The cells above the plan's box that are read, to see that the plaza
-/// stays clear above the tower.
+/// The cells above the plan's box that are read, to see that nothing but
+/// the tower stands over the plaza (R627).
 const ABOVE: i32 = 50;
 
 /// The least block light on a walkable cell of a safe part (R531).
@@ -358,7 +358,7 @@ fn kinds_of(role: R) -> Vec<BlockKind> {
     R::BedHead { .. } | R::BedFoot { .. } => vec![K::Bed(DyeColor::Red)],
     R::ProvisionChest { .. } => vec![K::ProvisionChest],
     R::Vault { .. } => vec![K::Vault],
-    R::Lore { .. } => vec![K::Rock(RockKind::ChiseledStoneBricks)],
+    R::Lore { .. } => vec![K::WoodWallSign(WoodType::DarkOak)],
     R::PortalFrame => vec![K::WardedObsidian],
     R::Portal { .. } => vec![K::NetherPortal],
     R::ShrineWall | R::Pier => vec![K::WardedDeepslateBricks],
@@ -377,6 +377,8 @@ fn kinds_of(role: R) -> Vec<BlockKind> {
     R::Dress { theme, tone } => vec![dress_kind(theme, tone)],
     R::Water => vec![K::Water],
     R::BrazierUnlit { .. } => vec![K::Brazier],
+    R::Trim { .. } => vec![K::RockStairs(RockKind::StoneBricks)],
+    R::Ember => vec![K::Shroomlight],
   }
 }
 
@@ -410,6 +412,10 @@ fn mismatch(snap: &Snap, p: BlockPos, role: R) -> Option<String> {
       v(PropertyKey::BedPart) != Some(0)
         || v(PropertyKey::HorizontalFacing) != Some(facing_value(facing))
     }
+    R::Lore { .. } => {
+      let north = facing_value(Direction::North);
+      v(PropertyKey::HorizontalFacing) != Some(north)
+    }
     R::Portal { axis } => {
       v(PropertyKey::HorizontalAxis) != Some(u8::from(axis == Axis::Z))
     }
@@ -418,6 +424,10 @@ fn mismatch(snap: &Snap, p: BlockPos, role: R) -> Option<String> {
     R::Lava => v(PropertyKey::Level) != Some(0),
     R::Lamp => v(PropertyKey::Lit) != Some(1),
     R::ArenaLamp => v(PropertyKey::Lit) != Some(0),
+    R::Trim { facing, hanging } => {
+      v(PropertyKey::HorizontalFacing) != Some(facing_value(facing))
+        || v(PropertyKey::Half) != Some(u8::from(hanging))
+    }
     _ => false,
   };
   wrong.then(|| format!("{role:?} has the wrong state at {k:?}"))
@@ -447,6 +457,7 @@ fn is_floor(snap: &Snap, p: BlockPos) -> bool {
       | BlockKind::Bed(_)
       | BlockKind::ProvisionChest
       | BlockKind::Vault
+      | BlockKind::WoodWallSign(_)
       | BlockKind::Brazier
       | BlockKind::RespawnAnchor
       | BlockKind::Spawner
@@ -577,17 +588,23 @@ fn r531_the_plaza_is_clear_above_the_plan_and_forests_stand_beside_it() {
   let site = *b.plan.site();
   let (ax, az) = site.axis;
   let top = b.snap.area.hi[1];
+  // R627: over the plan's box the tower goes on, cell by cell as the plan
+  // has it, and everything else over the plaza is air.
   let mut stray = Vec::new();
+  let mut tower = 0;
   for x in ax - 26..=ax + 26 {
     for z in az - 26..=az + 26 {
       for y in site.g + 25..=top {
         let p = BlockPos::new(x, y, z);
-        if b.snap.get(p) != BlockStateId::AIR {
-          stray.push((p, kind(&b.snap, p)));
+        let role = b.plan.role_at(p).unwrap_or(R::Air);
+        tower += u32::from(role != R::Air);
+        if let Some(why) = mismatch(&b.snap, p, role) {
+          stray.push((p, why));
         }
       }
     }
   }
+  assert!(tower > 5_000, "only {tower} blocks of the tower");
   assert!(
     stray.is_empty(),
     "{} cells above the plaza: {:?}",

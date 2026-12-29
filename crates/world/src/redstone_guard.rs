@@ -12,8 +12,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_core::BlockPos;
-use std::collections::{HashMap, HashSet};
+use haiku_core::{BlockPos, PosMap, PosSet};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -40,9 +39,9 @@ pub(crate) struct RedstoneGuard {
   /// Writes still allowed in the running cascade.
   left: usize,
   /// The level each wire was last computed at in the running cascade.
-  visited: HashMap<BlockPos, u8>,
+  visited: PosMap<BlockPos, u8>,
   /// Wire cells queued and not yet taken from the queue (R312).
-  queued: HashSet<BlockPos>,
+  queued: PosSet<BlockPos>,
   /// Writes made by the running cascade.
   writes: usize,
   /// The most writes made by one cascade since the world began.
@@ -63,8 +62,8 @@ impl RedstoneGuard {
     RedstoneGuard {
       budget: WIRE_BUDGET,
       left: WIRE_BUDGET,
-      visited: HashMap::new(),
-      queued: HashSet::new(),
+      visited: PosMap::default(),
+      queued: PosSet::default(),
       writes: 0,
       peak: 0,
       deferred: 0,

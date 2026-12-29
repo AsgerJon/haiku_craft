@@ -1,4 +1,4 @@
-//! ChatLineView: one chat line as the HUD draws it (Spec 12.7.2).
+//! ChatLineView: one row of the chat as the HUD draws it (Spec 12.7.2).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -12,18 +12,25 @@
 // Types
 // --------------------------------------------------------------------------
 
-/// A chat line for the HUD, already filtered and timed by the game.
+/// A row of the chat for the HUD, already filtered, timed, wrapped and
+/// placed by the game.
 ///
-/// The game decides which lines show and how faded they are; the
-/// renderer only lays them out (architecture section 3.9).
+/// The game decides which rows show, where, and how faded they are; the
+/// renderer only paints them, as it paints those of the open chat
+/// (`GuiPainter::chat_row`, R592).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatLineView {
-  /// The text of the line, without wrapping.
+  /// The strip of the row as (x, y, width, height), in units of the scale
+  /// of the chat.
+  pub rect: (i32, i32, i32, i32),
+  /// The time of day of the line, or empty on a row that goes on with it.
+  pub stamp: String,
+  /// The text of the row.
   pub text: String,
-  /// The line's opacity from 0 (hidden) to 1 (fully shown).
+  /// The units from the place of the time of day to that of the text.
+  pub indent: i32,
+  /// The row's opacity from 0 (hidden) to 1 (fully shown).
   pub alpha: f32,
-  /// Whether the line is a system message, drawn in white.
-  pub system: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -41,9 +48,11 @@ mod tests {
   #[test]
   fn clone_keeps_every_field() {
     let line = ChatLineView {
+      rect: (2, 40, 320, 10),
+      stamp: String::from("[14:07]"),
       text: String::from("hello"),
+      indent: 48,
       alpha: 0.5,
-      system: true,
     };
     assert_eq!(line.clone(), line);
   }

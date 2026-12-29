@@ -206,6 +206,7 @@ impl Lake {
       smite: 0,
       bane: 0,
       looting: 0,
+      sweep: None,
     };
     let mut ctx = MobTickContext {
       world: &mut self.world,

@@ -5,33 +5,34 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_core::BlockPos;
+
+use crate::cell_box::CellBox;
+use crate::gatehouse_tower::GatehouseTower;
 use crate::plan_builder::PlanBuilder;
 use crate::plan_part::PlanPart;
 use crate::point_kind::PointKind;
 use crate::site_fit::PLAZA_HALF;
 use crate::stronghold_role::StrongholdRole;
-use crate::stronghold_site::LANDING_REACH;
+use crate::stronghold_site::{LANDING_REACH, TOP_RISE};
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// Half the side of the tower, outside: 21 by 21 (design 7.1).
-pub(crate) const TOWER_HALF: i32 = 10;
-
-/// The cells the tower rises above the plaza: 24, "at least 24 high"
-/// (design 7.1).
-pub(crate) const TOWER_HEIGHT: i32 = 24;
-
 /// The distance from the axis of the centre of each of the twelve marks
 /// of the sign, in cells: the figure of the ritual (a 5 by 5 square,
 /// three marks a side) at nine cells to the step, so that its edge lies
-/// at 18 cells, between the tower (10) and the plaza's edge (26).
+/// at 18 cells, between the tower (15, and 17 at its corners, where there is
+/// no mark) and the plaza's edge (26).
 const MARK_STEP: i32 = 9;
 
 /// Half the side of one mark of the sign (APPROX: the spec gives only
 /// that the marks read from the air; a mark is 5 by 5 cells).
 const MARK_HALF: i32 = 2;
+
+/// Cells from the axis to the doorway, in the south wall of the tower.
+const DOOR_AT: i32 = 10;
 
 /// Cells from the axis to the middle of the doorway's side.
 const DOOR_HALF: i32 = 1;
@@ -106,7 +107,7 @@ impl PlanBuilder {
     let high = self.site.ground_high.max(g) + CLEAR_MARGIN;
     let clear = self.bx(
       (-PLAZA_HALF, PLAZA_HALF),
-      (g, high.max(g + TOWER_HEIGHT + 1)),
+      (g, high.max(g + TOP_RISE + 1)),
       (-PLAZA_HALF, PLAZA_HALF),
     );
     self.name_box(PlanPart::PlazaClear, 0, 0, clear, (0, 0));
@@ -130,36 +131,49 @@ impl PlanBuilder {
     }
   }
 
-  /// The tower: walls of breakable brick 21 by 21 and 24 high, one
-  /// doorway in the south wall 3 wide and 4 high, and an open crown with
-  /// fire cells on top (design 7.1). The inside is carved with the
-  /// shaft.
+  /// The tower: its rows from the plaza to the top of the plan's box, as
+  /// `GatehouseTower` has them, queued as details, and the names of the
+  /// doorway, 3 wide and 4 high in the south wall (design 7.1), and of the
+  /// parts that lie over the plan's box (R627). The rows over the box are
+  /// in no table: `StrongholdPlan::role_at` asks the tower for them.
   pub(crate) fn tower(&mut self) {
     let g = self.g;
-    let t = TOWER_HALF;
-    let walls = self.bx((-t, t), (g, g + TOWER_HEIGHT - 1), (-t, t));
-    self.fill(walls, StrongholdRole::Brick);
     let doorway = self.bx(
       (-DOOR_HALF, DOOR_HALF),
       (g, g + DOOR_HEIGHT - 1),
-      (t, t),
+      (DOOR_AT, DOOR_AT),
     );
-    self.air(doorway);
     self.name_box(PlanPart::Door, 0, 0, doorway, (g, 0));
-    self.name_point(PointKind::Door, (0, 0), (0, g, t));
-    let crown = g + TOWER_HEIGHT;
-    for (u, v) in [
-      (-t, -t),
-      (-t, 0),
-      (-t, t),
-      (0, -t),
-      (0, t),
-      (t, -t),
-      (t, 0),
-      (t, t),
-    ] {
-      self.detail_cell((u, crown, v), StrongholdRole::Fire);
+    self.name_point(PointKind::Door, (0, 0), (0, g, DOOR_AT));
+    let tower = GatehouseTower::of(&self.site);
+    let whole = tower.bounds();
+    for y in g..=g + TOP_RISE {
+      for z in whole.lo[2]..=whole.hi[2] {
+        let role_at = |x: i32| {
+          tower
+            .role_at(BlockPos::new(x, y, z))
+            .expect("a cell of the tower's box")
+        };
+        let mut x = whole.lo[0];
+        while x <= whole.hi[0] {
+          // A run of cells of one role is one fill.
+          let (from, role) = (x, role_at(x));
+          while x <= whole.hi[0] && role_at(x) == role {
+            x += 1;
+          }
+          if role != StrongholdRole::Air {
+            let run = CellBox::new([from, y, z], [x - 1, y, z]);
+            self.detail(run, role);
+          }
+        }
+      }
     }
+    let (feet, top) = (tower.deck() + 1, whole.hi[1]);
+    let shaft = self.bx((-9, 9), (g + TOP_RISE, top), (-9, 9));
+    self.name_box(PlanPart::Tower, 0, 0, shaft, (0, 0));
+    let mut deck = whole;
+    deck.lo[1] = feet;
+    self.name_box(PlanPart::Tower, 0, 1, deck, (feet, 0));
   }
 }
 

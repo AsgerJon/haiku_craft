@@ -91,21 +91,25 @@ pub(crate) fn push_dropped_item(
   atlas: &TextureAtlas,
   (world, needle): (&World, &NeedleView),
 ) -> bool {
+  let place = dropped_place(entity, partial);
+  let light = light_at(world, BlockPos::containing(place.0));
+  let view = (world.content(), needle);
+  push_floating_stack(batch, stack, place, light, atlas, view)
+}
+
+/// Where the dropped item `entity` is drawn at `partial` of the way to the
+/// next tick: its middle, which bobs, its turn in radians, and its size,
+/// which is 1 for a dropped item (R156).
+pub(crate) fn dropped_place(
+  entity: &Entity,
+  partial: f32,
+) -> (Vec3, f64, f64) {
   let feet = entity.body.lerp_pos(partial);
   let age = f64::from(entity.age);
   let bob =
     DROP_BOB_SHARE * DROP_CUBE + DROP_BOB_AMPLITUDE * (age * 0.1).sin();
   let centre = feet + Vec3::new(0.0, bob, 0.0);
-  let spin = age * DROP_SPIN_PER_TICK;
-  let light = light_at(world, BlockPos::containing(centre));
-  push_floating_stack(
-    batch,
-    stack,
-    (centre, spin, 1.0),
-    light,
-    atlas,
-    (world.content(), needle),
-  )
+  (centre, age * DROP_SPIN_PER_TICK, 1.0)
 }
 
 /// Adds the item of `stack` to `batch` as textured geometry, floating at
@@ -116,8 +120,24 @@ pub(crate) fn push_dropped_item(
 /// sprite model. Returns false for an item with no block or sprite to
 /// show, which the caller then draws as a flat cube.
 ///
-/// A dropped item and the item on a pedestal are both drawn with this.
+/// A dropped item and the item on a pedestal are both drawn with this. The
+/// shimmer lies over an enchanted one (R590).
 pub(crate) fn push_floating_stack(
+  batch: &mut TexturedBatch,
+  stack: &ItemStack,
+  place: (Vec3, f64, f64),
+  light: (f32, f32),
+  atlas: &TextureAtlas,
+  view: (&Content, &NeedleView),
+) -> bool {
+  let start = batch.triangles().len();
+  let drawn = push_floating_shape(batch, stack, place, light, atlas, view);
+  batch.shimmer_from(start, stack, view.0);
+  drawn
+}
+
+/// Adds what `push_floating_stack` adds, without the shimmer.
+fn push_floating_shape(
   batch: &mut TexturedBatch,
   stack: &ItemStack,
   place: (Vec3, f64, f64),
@@ -168,8 +188,13 @@ pub(crate) fn push_floating_stack(
 }
 
 /// Adds the destroy overlay of stage `stage` on the block at `pos` to
-/// `batch`: a box around the block with the stage's tile on every face
-/// (R155).
+/// `batch`: the stage's tile on every face of the shape that the aim meets
+/// and the outline shows (R155, R631). Nothing is added where the block is
+/// not loaded.
+///
+/// The owner (28 December 2026), who dug a layer of snow: "the breaking
+/// graphic is showing the full block, but should be using the hitbox"
+/// (R708).
 pub(crate) fn push_crack(
   batch: &mut TexturedBatch,
   pos: BlockPos,
@@ -177,20 +202,36 @@ pub(crate) fn push_crack(
   atlas: &TextureAtlas,
   world: &World,
 ) {
+  let Some(state) = world.block(pos) else {
+    return;
+  };
   let tile = atlas.destroy_tile(stage).index() as u32;
-  let min = Vec3::new(
-    f64::from(pos.x) - CRACK_GROW,
-    f64::from(pos.y) - CRACK_GROW,
-    f64::from(pos.z) - CRACK_GROW,
-  );
-  let max = min
-    + Vec3::new(
-      1.0 + 2.0 * CRACK_GROW,
-      1.0 + 2.0 * CRACK_GROW,
-      1.0 + 2.0 * CRACK_GROW,
-    );
+  let blocks = &world.content().blocks;
+  let shape = blocks.shape(blocks.info(state).outline);
   let light = light_at(world, pos);
-  batch.push_cube(min, max, [tile; 6], light, NO_TINT);
+  push_crack_boxes(batch, pos, shape, tile, light);
+}
+
+/// Adds the tile `tile` on every face of the boxes `shape`, in cell units,
+/// of the block at `pos`, a little before the faces of the block itself.
+/// Each face shows the part of the tile that lies on it in the cell, so the
+/// cracks are as large on a slab as on a cube (R708).
+fn push_crack_boxes(
+  batch: &mut TexturedBatch,
+  pos: BlockPos,
+  shape: &[Aabb],
+  tile: u32,
+  light: (f32, f32),
+) {
+  let corner =
+    Vec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+  let grow = Vec3::new(CRACK_GROW, CRACK_GROW, CRACK_GROW);
+  for cell in shape {
+    let low = corner + cell.min - grow;
+    let high = corner + cell.max + grow;
+    let corners = box_corners(low, high);
+    batch.push_cell_box(corners, *cell, [tile; 6], light, NO_TINT);
+  }
 }
 
 /// The atlas tiles of the six faces of `block`, in the order the batch
@@ -333,6 +374,7 @@ fn is_shaped(model: BlockModel) -> bool {
       | BlockModel::Chest
       | BlockModel::Anvil
       | BlockModel::EnchantingTable
+      | BlockModel::EndPortalFrame
       | BlockModel::Composter
       | BlockModel::Pedestal
       | BlockModel::StandingBanner
@@ -355,7 +397,7 @@ pub(crate) fn block_boxes(content: &Content, block: BlockId) -> &[Aabb] {
   );
   if is_shaped(def.model) {
     let info = content.blocks.info(def.default_state);
-    content.blocks.shape(info.outline)
+    content.blocks.shape(info.drawn)
   } else {
     std::slice::from_ref(&UNIT_BOX)
   }
@@ -382,6 +424,53 @@ mod tests {
   fn placed_per_corner(p: Vec3, spin: f64, centre: Vec3) -> Vec3 {
     let placed = GROUND_FLAT.apply(p);
     turn_y(placed, Vec3::ZERO, spin) + centre
+  }
+
+  #[test]
+  fn r708_the_cracks_lie_on_the_shape_of_the_block() {
+    // A layer of snow, and a stair of two boxes.
+    let snow = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.125, 1.0));
+    let step = Aabb::new(Vec3::new(0.5, 0.5, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    let slab = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.5, 1.0));
+    let pos = BlockPos::new(-3, 70, 12);
+    let corner = Vec3::new(-3.0, 70.0, 12.0);
+    for shape in [vec![snow], vec![slab, step], Vec::new()] {
+      let mut batch = TexturedBatch::new();
+      push_crack_boxes(&mut batch, pos, &shape, 7, (15.0, 15.0));
+      let faces = batch.triangles();
+      assert_eq!(faces.len(), 12 * shape.len());
+      for (own, cell) in faces.chunks(12).zip(&shape) {
+        for at in own.iter().flat_map(|tri| tri.corners) {
+          let low = at - corner - cell.min;
+          let high = cell.max - (at - corner);
+          for off in [low.x, low.y, low.z, high.x, high.y, high.z] {
+            assert!(off >= -CRACK_GROW - 1e-9, "{at:?} of {cell:?}");
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r708_cracks_are_as_large_on_a_thin_block_as_on_a_cube() {
+    // The side of a layer of two sixteenths shows two sixteenths of the
+    // tile, and its top all of it.
+    let snow = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 0.125, 1.0));
+    let mut batch = TexturedBatch::new();
+    let pos = BlockPos::new(0, 0, 0);
+    push_crack_boxes(&mut batch, pos, &[snow], 7, (15.0, 15.0));
+    let spread = |face: usize, lane: usize| {
+      let own = &batch.triangles()[2 * face..2 * face + 2];
+      let all = || own.iter().flat_map(|t| t.uv).map(|uv| uv[lane]);
+      let most = all().fold(f32::MIN, f32::max);
+      most - all().fold(f32::MAX, f32::min)
+    };
+    assert!((spread(0, 0) - 1.0).abs() < 1e-6);
+    assert!((spread(0, 1) - 1.0).abs() < 1e-6);
+    for side in 2..6 {
+      assert!((spread(side, 0) - 1.0).abs() < 1e-6, "side {side}");
+      assert!((spread(side, 1) - 0.125).abs() < 1e-6, "side {side}");
+    }
   }
 
   /// A viewer in the Overworld at the origin, facing +Z, at time 0.
@@ -670,6 +759,43 @@ mod tests {
     for tri in batch.triangles() {
       assert_eq!(tri.tile, glow);
       assert_eq!((tri.block_light, tri.sky_light), (15.0, 15.0));
+    }
+  }
+
+  #[test]
+  fn r590_the_shimmer_lies_over_a_floating_item_that_is_enchanted() {
+    use haiku_content::Enchantment;
+    let content = Content::get();
+    let files = vec![("stick.png".to_string(), flat_png([0x20; 3]))];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), files).expect("loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let drawn = |stack: &ItemStack| {
+      let mut batch = TexturedBatch::new();
+      // What is in the batch already keeps its look.
+      batch.push_quad([Vec3::ZERO; 4], 0, (0.0, 0.0), 1.0, NO_TINT);
+      assert!(push_floating_stack(
+        &mut batch,
+        stack,
+        (Vec3::ZERO, 0.0, 1.0),
+        (0.0, 0.0),
+        &atlas,
+        (content, &view())
+      ));
+      batch
+    };
+    // A sprite, and a block that is drawn as its boxes.
+    let planks = ItemKind::Block(BlockKind::Planks(WoodType::Oak));
+    for kind in [ItemKind::Stick, planks] {
+      let plain = ItemStack::of(kind, 1, content);
+      let mut cursed = plain.clone();
+      cursed.enchants.push((Enchantment::CurseOfVanishing, 1));
+      let (still, lit) = (drawn(&plain), drawn(&cursed));
+      assert!(still.triangles().iter().all(|tri| !tri.shimmers));
+      let (before, item) = lit.triangles().split_at(2);
+      assert!(before.iter().all(|tri| !tri.shimmers), "{kind:?}");
+      assert!(!item.is_empty() && item.iter().all(|tri| tri.shimmers));
+      assert_eq!(lit.triangles().len(), still.triangles().len());
     }
   }
 

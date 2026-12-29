@@ -20,14 +20,14 @@ pub(crate) const SHOT_FORMAT: wgpu::TextureFormat =
   wgpu::TextureFormat::Rgba8Unorm;
 
 /// The bytes per pixel of a shot, in either of its formats.
-const PIXEL_BYTES: u32 = 4;
+pub(crate) const PIXEL_BYTES: u32 = 4;
 
 /// The place of the green byte in a pixel of either format.
 const GREEN: usize = 1;
 
 /// The row alignment that buffer copies require (wgpu's
 /// COPY_BYTES_PER_ROW_ALIGNMENT).
-const ROW_ALIGN: u32 = 256;
+pub(crate) const ROW_ALIGN: u32 = 256;
 
 // --------------------------------------------------------------------------
 // Types
@@ -211,7 +211,7 @@ impl GpuShot {
 }
 
 /// `value` rounded up to a multiple of `align`.
-fn align_up(value: u32, align: u32) -> u32 {
+pub(crate) fn align_up(value: u32, align: u32) -> u32 {
   value.div_ceil(align) * align
 }
 
@@ -221,7 +221,7 @@ fn align_up(value: u32, align: u32) -> u32 {
 ///
 /// When `format` is neither `Rgba8Unorm` nor `Bgra8Unorm`: the readback
 /// knows the byte order of these two only.
-fn red_and_blue(format: wgpu::TextureFormat) -> (usize, usize) {
+pub(crate) fn red_and_blue(format: wgpu::TextureFormat) -> (usize, usize) {
   match format {
     wgpu::TextureFormat::Rgba8Unorm => (0, 2),
     wgpu::TextureFormat::Bgra8Unorm => (2, 0),
@@ -234,7 +234,7 @@ fn red_and_blue(format: wgpu::TextureFormat) -> (usize, usize) {
 /// The colour `0x00RRGGBB` of the four bytes `px` of one pixel, whose
 /// red and blue bytes are at the places `red_blue`. The alpha byte is
 /// left out.
-fn pixel(px: &[u8; 4], red_blue: (usize, usize)) -> u32 {
+pub(crate) fn pixel(px: &[u8; 4], red_blue: (usize, usize)) -> u32 {
   let (red, blue) = red_blue;
   (u32::from(px[red]) << 16)
     | (u32::from(px[GREEN]) << 8)

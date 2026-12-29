@@ -521,6 +521,28 @@ pub(crate) const DAMAGE_TYPES: &[DamageTypeDef] = &[
     // APPROX: the spec gives no death message text.
     death_message: "{victim} flew into a wall too fast",
   },
+  // Rammed: she hits him straight on (docs/dragon_design.md, 6.5; R640).
+  // APPROX, a type of our own and every value of it: armour, shield,
+  // effects and the difficulty do not count. A player in Creative and a
+  // totem survive it, since it does not bypass invulnerability.
+  DamageTypeDef {
+    kind: DamageType::Rammed,
+    exhaustion: 0.1,
+    scaling: DamageScaling::Never,
+    fixed_amount: None,
+    ignores_armor: true,
+    pierces_shield: true,
+    no_knockback: true,
+    bypasses_invulnerability: false,
+    bypasses_effects: true,
+    is_fire: false,
+    is_explosion: false,
+    is_projectile: false,
+    is_fall: false,
+    hurts_helmet: false,
+    is_player_attack: false,
+    death_message: "{victim} stood in the way of the dragon",
+  },
 ];
 
 // --------------------------------------------------------------------------

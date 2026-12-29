@@ -6,7 +6,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_audio::Sound;
+use haiku_audio::{Sound, VoicePlace};
 use haiku_core::{BlockPos, DimensionId, Vec3};
 use haiku_gen::CellBox;
 use haiku_save::{RecordChange, StrongholdEntry, STRONGHOLD_LEVELS};
@@ -111,8 +111,9 @@ impl Session {
 
   /// Plays the sound of the sinking for a player whose ear is in
   /// `bounds`, the box of the stronghold: at the ear itself, so at its
-  /// full level wherever in the box he stands. A player outside the box
-  /// hears nothing (design 13.2: "heard throughout the Well"; R549).
+  /// full level wherever in the box he stands or goes (R608). A player
+  /// outside the box hears nothing (design 13.2: "heard throughout the
+  /// Well"; R549).
   ///
   /// APPROX: the design names the Well and no cells. The box of the plan
   /// holds the Well from the Gatehouse to the deep hall and every room
@@ -122,9 +123,8 @@ impl Session {
   /// later hears nothing. The full level is that of a sound at its
   /// source, centred, as the hurt and the bites are played.
   fn play_reveal(&mut self, bounds: CellBox) {
-    let ear = self.player.eye_pos();
-    if let Some(at) = reveal_source(bounds, ear) {
-      self.play_sound(Sound::Reveal, at);
+    if hears_reveal(bounds, self.player.eye_pos()) {
+      self.play_sound(Sound::Reveal, VoicePlace::Own(0.0));
     }
   }
 
@@ -195,14 +195,10 @@ impl Session {
   }
 }
 
-/// Where the sinking of a shrine sounds for a listener whose ear is at
-/// `ear`: at the ear itself when it lies in `bounds`, the box of the
-/// stronghold, and nowhere when it lies outside (R549).
-///
-/// A sound at the ear has no distance to fall off over, so it plays at
-/// the full level of its clip, centred (`Listener::gains_within`).
-fn reveal_source(bounds: CellBox, ear: Vec3) -> Option<Vec3> {
-  bounds.contains(BlockPos::containing(ear)).then_some(ear)
+/// Whether a listener whose ear is at `ear` hears the sinking of a shrine:
+/// when it lies in `bounds`, the box of the stronghold (R549).
+fn hears_reveal(bounds: CellBox, ear: Vec3) -> bool {
+  bounds.contains(BlockPos::containing(ear))
 }
 
 // --------------------------------------------------------------------------
@@ -564,15 +560,15 @@ mod tests {
     // The top of the box lies far beyond the 16 cells of the clip.
     assert!(b.hi[1] - shrine.hi[1] > 16, "the box is high");
     for ear in [mid(b.lo), mid(b.hi), mid(shrine.lo)] {
-      assert_eq!(reveal_source(b, ear), Some(ear), "{ear:?}");
+      assert!(hears_reveal(b, ear), "{ear:?}");
     }
     // One cell past any face of the box nothing sounds.
     for axis in 0..3 {
       let (mut under, mut over) = (b.lo, b.hi);
       under[axis] -= 1;
       over[axis] += 1;
-      assert_eq!(reveal_source(b, mid(under)), None, "axis {axis}");
-      assert_eq!(reveal_source(b, mid(over)), None, "axis {axis}");
+      assert!(!hears_reveal(b, mid(under)), "axis {axis}");
+      assert!(!hears_reveal(b, mid(over)), "axis {axis}");
     }
   }
 

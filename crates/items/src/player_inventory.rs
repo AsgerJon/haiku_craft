@@ -1,4 +1,5 @@
-//! PlayerInventory: the 41 player slots.
+//! PlayerInventory: the 41 player slots, and the one that is made for the
+//! Super Ender Pearl (R694).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -8,6 +9,7 @@ use std::ops::Range;
 
 use haiku_content::{
   ArmorPiece, Content, ContentCodec, DecodeContext, Enchantment, ItemId,
+  ItemKind,
 };
 use haiku_core::{BinReader, BinWriter, CodecError};
 
@@ -26,8 +28,14 @@ const MAIN_SLOTS: usize = 27;
 /// Armor slots, head to feet (L5518, Spec 6.5.1).
 const ARMOR_SLOTS: usize = 4;
 
-/// Every slot: hotbar, main, armor, and the off-hand (L5518).
-const SLOT_COUNT: usize = HOTBAR_SLOTS + MAIN_SLOTS + ARMOR_SLOTS + 1;
+/// The slots of the record on the disk: hotbar, main, armor, and the
+/// off-hand (L5518).
+const RECORD_SLOTS: usize = HOTBAR_SLOTS + MAIN_SLOTS + ARMOR_SLOTS + 1;
+
+/// Every slot: those of the record, and the one of the Super Ender Pearl
+/// (the owner: "a special new storage slot next to the off hand slot that is
+/// made for it"; R694).
+const SLOT_COUNT: usize = RECORD_SLOTS + 1;
 
 /// Field name for a selected slot outside the hotbar (crate README,
 /// Disk layout; decision R83).
@@ -37,7 +45,12 @@ const SELECTED_FIELD: &str = "selected hotbar slot";
 // Types
 // --------------------------------------------------------------------------
 
-/// The player's slots: hotbar, main, armor, off-hand (Spec 12.4).
+/// The player's slots: hotbar, main, armor, off-hand (Spec 12.4), and that
+/// of the Super Ender Pearl (R694).
+///
+/// The `ContentCodec` writes the 41 slots of old. What lies in the 42nd is
+/// not among them: it stands in the tail of the player's record
+/// (`player_codec.rs` of haiku_player), which older records lack.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerInventory {
   /// The selected hotbar slot, 0 to 8: the main hand.
@@ -59,7 +72,10 @@ impl PlayerInventory {
   pub const ARMOR: Range<usize> =
     HOTBAR_SLOTS + MAIN_SLOTS..HOTBAR_SLOTS + MAIN_SLOTS + ARMOR_SLOTS;
   /// The off-hand slot, 40 (architecture section 3.5).
-  pub const OFFHAND: usize = SLOT_COUNT - 1;
+  pub const OFFHAND: usize = RECORD_SLOTS - 1;
+  /// The slot made for the Super Ender Pearl, 41, which takes nothing else
+  /// (R694). It is storage: what lies in it is in no hand.
+  pub const PEARL: usize = RECORD_SLOTS;
 
   /// An empty inventory with hotbar slot 0 selected.
   pub fn new() -> PlayerInventory {
@@ -73,7 +89,7 @@ impl PlayerInventory {
   ///
   /// # Panics
   ///
-  /// When `i` is 41 or more.
+  /// When `i` is 42 or more.
   pub fn slot(&self, i: usize) -> Option<&ItemStack> {
     self.cell(i).as_ref()
   }
@@ -82,7 +98,7 @@ impl PlayerInventory {
   ///
   /// # Panics
   ///
-  /// When `i` is 41 or more.
+  /// When `i` is 42 or more.
   pub fn slot_mut(&mut self, i: usize) -> &mut Option<ItemStack> {
     assert!(i < SLOT_COUNT, "player slot {i} is not below {SLOT_COUNT}");
     &mut self.slots[i]
@@ -142,6 +158,10 @@ impl PlayerInventory {
   /// then the off-hand, then slots 0 to 35), then fills the first
   /// empty slot of 0 to 35, hotbar first. Armor slots never fill.
   ///
+  /// The Super Ender Pearl goes into its own slot when there is no other
+  /// room. As there is one for a player, that slot is empty while the pearl
+  /// is on its way, so it never comes back from here (R693).
+  ///
   /// # Panics
   ///
   /// When the item is not registered, or `selected` is not a hotbar
@@ -175,10 +195,93 @@ impl PlayerInventory {
         return None;
       }
     }
+    let own = &mut self.slots[PlayerInventory::PEARL];
+    if own.is_none() && rest.is_super_pearl(c) {
+      *own = Some(rest);
+      return None;
+    }
     Some(rest)
   }
 
-  /// How many of `item` the inventory holds, over all 41 slots.
+  /// The gift of the End (the owner: a special pearl that "replaces all
+  /// ender pearls in the player's hotbar"; R693): every Ender Pearl in the
+  /// hotbar goes, and the Super Ender Pearl takes the first of their places.
+  /// Without one there it is laid into the hotbar as `ready_super_pearl` has
+  /// it. Ender Pearls elsewhere stay.
+  ///
+  /// # Panics
+  ///
+  /// When he has a Super Ender Pearl already: there is one for a player.
+  pub fn receive_super_pearl(&mut self, c: &Content) {
+    let plain = c.items.id(ItemKind::EnderPearl);
+    let pearl = ItemStack::of(ItemKind::SuperEnderPearl, 1, c);
+    assert!(
+      self.count(pearl.item) == 0,
+      "there is one Super Ender Pearl for a player"
+    );
+    let mut place = None;
+    for i in PlayerInventory::HOTBAR {
+      let goes = self.slots[i].as_ref().is_some_and(|s| s.item == plain);
+      if goes {
+        self.slots[i] = None;
+        place.get_or_insert(i);
+      }
+    }
+    let place = place.unwrap_or(PlayerInventory::PEARL);
+    self.slots[place] = Some(pearl);
+    self.ready_super_pearl(c);
+  }
+
+  /// Lays the Super Ender Pearl into the hotbar when it is in no hand and
+  /// not there yet (the owner: "it must be placed in the hotbar"; R725),
+  /// since from its own slot and from the bag it cannot be thrown.
+  ///
+  /// It takes the first empty place. In a full hotbar it takes the place of
+  /// what he holds there farthest to the right and not in his hand: of a
+  /// stack of blocks or the like rather than of a tool. That goes to where
+  /// the pearl was in the bag, or into the first empty place of the bag.
+  /// Nothing is lost: when his bag is full too, the pearl stays where it is.
+  /// Returns whether it is at hand now; false too when he has none.
+  pub fn ready_super_pearl(&mut self, c: &Content) -> bool {
+    let item = c.items.id(ItemKind::SuperEnderPearl);
+    let Some(lies) = self.find(item) else {
+      return false;
+    };
+    let hotbar = PlayerInventory::HOTBAR;
+    if hotbar.contains(&lies) || lies == PlayerInventory::OFFHAND {
+      return true;
+    }
+    let free = hotbar.clone().find(|&i| self.slots[i].is_none());
+    if let Some(place) = free {
+      self.slots.swap(place, lies);
+      return true;
+    }
+    let held = usize::from(self.selected);
+    let stacks = |i: &usize| {
+      self.slots[*i].as_ref().is_some_and(|s| s.def(c).max_stack > 1)
+    };
+    let place = hotbar
+      .clone()
+      .rev()
+      .filter(|i| *i != held)
+      .find(stacks)
+      .or(hotbar.rev().find(|i| *i != held))
+      .expect("the hotbar has more places than the one in his hand");
+    let room = if PlayerInventory::MAIN.contains(&lies) {
+      Some(lies)
+    } else {
+      let mut main = PlayerInventory::MAIN;
+      main.find(|&i| self.slots[i].is_none())
+    };
+    let Some(room) = room else {
+      return false;
+    };
+    let pearl = self.slots[lies].take();
+    self.slots[room] = std::mem::replace(&mut self.slots[place], pearl);
+    true
+  }
+
+  /// How many of `item` the inventory holds, over all 42 slots.
   pub fn count(&self, item: ItemId) -> u32 {
     self
       .slots
@@ -197,14 +300,16 @@ impl PlayerInventory {
       .position(|s| s.as_ref().is_some_and(|s| s.item == item))
   }
 
-  /// Brings `item` into the selected hotbar slot for a pick (R217). A
-  /// hotbar slot holding it is selected. Otherwise a main slot holding it
-  /// swaps with the selected slot. Returns false, and changes nothing,
-  /// when neither holds it.
-  pub fn select_item(&mut self, item: ItemId) -> bool {
-    let holds = |inv: &PlayerInventory, i: usize| {
-      inv.slot(i).is_some_and(|s| s.item == item)
-    };
+  /// Brings the first stack that `wanted` picks into the selected hotbar
+  /// slot, for a pick (R217). A hotbar slot holding one is selected.
+  /// Otherwise a main slot holding one swaps with the selected slot. Returns
+  /// false, and changes nothing, when neither holds one.
+  pub fn select_where(
+    &mut self,
+    wanted: impl Fn(&ItemStack) -> bool,
+  ) -> bool {
+    let holds =
+      |inv: &PlayerInventory, i: usize| inv.slot(i).is_some_and(&wanted);
     if let Some(i) = Self::HOTBAR.clone().find(|&i| holds(self, i)) {
       self.selected = u8::try_from(i).expect("a hotbar index fits in u8");
       return true;
@@ -255,11 +360,22 @@ impl PlayerInventory {
     self.slots.iter_mut().filter_map(Option::take).collect()
   }
 
-  /// Destroys every issued stack in every slot: hotbar, main, armor and
-  /// off-hand, and the issued stacks inside carried shulker boxes.
-  /// Returns how many were destroyed (design 10.4; R535).
-  pub fn destroy_issued(&mut self) -> u32 {
-    self.slots.iter_mut().map(ItemStack::strike_issued).sum()
+  /// Takes out what a death takes from the player, in slot order: every
+  /// stack but the Super Ender Pearl, which stays where it lies (the owner:
+  /// "You keep it forever"; R693).
+  ///
+  /// # Panics
+  ///
+  /// When an item is not registered.
+  pub fn take_drops(&mut self, c: &Content) -> Vec<ItemStack> {
+    let mut drops = Vec::new();
+    for slot in self.slots.iter_mut() {
+      let stays = slot.as_ref().is_some_and(|s| s.is_super_pearl(c));
+      if !stays {
+        drops.extend(slot.take());
+      }
+    }
+    drops
   }
 
   /// The slot index of hand `h`.
@@ -293,7 +409,7 @@ impl Default for PlayerInventory {
 impl ContentCodec for PlayerInventory {
   fn encode(&self, w: &mut BinWriter, content: &Content) {
     w.u8(self.selected);
-    for slot in &self.slots {
+    for slot in &self.slots[..RECORD_SLOTS] {
       ItemStack::encode_slot(slot, w, content);
     }
   }
@@ -311,7 +427,7 @@ impl ContentCodec for PlayerInventory {
     }
     let mut inv = PlayerInventory::new();
     inv.selected = selected;
-    for slot in inv.slots.iter_mut() {
+    for slot in &mut inv.slots[..RECORD_SLOTS] {
       *slot = ItemStack::decode_slot(r, ctx)?;
     }
     Ok(inv)
@@ -336,7 +452,7 @@ fn storage() -> Range<usize> {
 mod tests {
   use super::*;
   use haiku_content::{
-    ArmorMaterial, BlockKind, ItemKind, RockKind, ToolKind, ToolMaterial,
+    ArmorMaterial, BlockKind, RockKind, ToolKind, ToolMaterial,
   };
 
   fn content() -> &'static Content {
@@ -356,7 +472,7 @@ mod tests {
     let mut inv = PlayerInventory::new();
     let stone = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
     *inv.slot_mut(4) = Some(stack(stone, 3));
-    assert!(inv.select_item(id(stone)));
+    assert!(inv.select_where(|s| s.item == id(stone)));
     assert_eq!(inv.selected, 4);
   }
 
@@ -367,7 +483,7 @@ mod tests {
     let hoe = ItemKind::Tool(ToolKind::Hoe, ToolMaterial::Wood);
     *inv.hand_mut(Hand::Main) = Some(stack(hoe, 1));
     *inv.slot_mut(20) = Some(stack(stone, 9));
-    assert!(inv.select_item(id(stone)));
+    assert!(inv.select_where(|s| s.item == id(stone)));
     let held = inv.hand(Hand::Main).map(|s| s.item);
     assert_eq!(held, Some(id(stone)));
     let moved = inv.slot(20).map(|s| s.item);
@@ -380,7 +496,7 @@ mod tests {
     *inv.slot_mut(2) = Some(stack(ItemKind::Block(BlockKind::Dirt), 5));
     let before = inv.clone();
     let stone = id(ItemKind::Block(BlockKind::Rock(RockKind::Stone)));
-    assert!(!inv.select_item(stone));
+    assert!(!inv.select_where(|s| s.item == stone));
     assert_eq!(inv, before);
   }
 
@@ -396,9 +512,166 @@ mod tests {
   }
 
   #[test]
-  #[should_panic(expected = "player slot 41 is not below 41")]
-  fn slot_41_does_not_exist() {
-    PlayerInventory::new().slot(41);
+  #[should_panic(expected = "player slot 42 is not below 42")]
+  fn slot_42_does_not_exist() {
+    PlayerInventory::new().slot(42);
+  }
+
+  /// The Super Ender Pearl.
+  fn super_pearl() -> ItemStack {
+    stack(ItemKind::SuperEnderPearl, 1)
+  }
+
+  /// The slots in which a Super Ender Pearl lies.
+  fn pearl_places(inv: &PlayerInventory) -> Vec<usize> {
+    let c = content();
+    (0..SLOT_COUNT)
+      .filter(|&i| inv.slot(i).is_some_and(|s| s.is_super_pearl(c)))
+      .collect()
+  }
+
+  #[test]
+  fn r693_the_gift_takes_the_first_place_of_the_pearls_in_the_hotbar() {
+    let c = content();
+    let mut inv = PlayerInventory::new();
+    let pearls = |n: u8| Some(stack(ItemKind::EnderPearl, n));
+    *inv.slot_mut(0) = Some(stack(ItemKind::Stick, 3));
+    *inv.slot_mut(2) = pearls(16);
+    *inv.slot_mut(7) = pearls(1);
+    // Those outside of the hotbar stay, in the off hand too.
+    *inv.slot_mut(9) = pearls(5);
+    *inv.slot_mut(40) = pearls(4);
+    inv.receive_super_pearl(c);
+    assert_eq!(pearl_places(&inv), [2]);
+    assert_eq!(inv.slot(2), Some(&super_pearl()));
+    assert!(inv.slot(7).is_none(), "the second stack goes as well");
+    assert_eq!(inv.slot(0).map(|s| s.count), Some(3));
+    assert_eq!(inv.count(id(ItemKind::EnderPearl)), 9);
+  }
+
+  #[test]
+  fn r725_the_gift_without_pearls_always_goes_into_the_hotbar() {
+    let c = content();
+    let mut inv = PlayerInventory::new();
+    *inv.slot_mut(0) = Some(stack(ItemKind::Stick, 3));
+    inv.receive_super_pearl(c);
+    assert_eq!(pearl_places(&inv), [1], "the first free place");
+    let mut full = PlayerInventory::new();
+    for i in PlayerInventory::HOTBAR {
+      *full.slot_mut(i) = Some(stack(ItemKind::Flint, 64));
+    }
+    full.receive_super_pearl(c);
+    // The last stack makes room and goes into the bag.
+    assert_eq!(pearl_places(&full), [8]);
+    assert_eq!(full.slot(9).map(|s| s.count), Some(64));
+    assert_eq!(full.count(id(ItemKind::Flint)), 9 * 64, "nothing is lost");
+  }
+
+  #[test]
+  fn r725_a_pearl_out_of_reach_comes_into_the_hotbar() {
+    let c = content();
+    let own = PlayerInventory::PEARL;
+    let mut none = PlayerInventory::new();
+    assert!(!none.ready_super_pearl(c), "he has none");
+    // Out of its own slot and out of the bag, into the first free place.
+    for lies in [own, 20] {
+      let mut inv = PlayerInventory::new();
+      *inv.slot_mut(0) = Some(stack(ItemKind::Stick, 3));
+      *inv.slot_mut(lies) = Some(super_pearl());
+      assert!(inv.ready_super_pearl(c));
+      assert_eq!(pearl_places(&inv), [1]);
+    }
+    // In the hotbar and in the off hand it stays.
+    for lies in [6, PlayerInventory::OFFHAND] {
+      let mut inv = PlayerInventory::new();
+      *inv.slot_mut(lies) = Some(super_pearl());
+      assert!(inv.ready_super_pearl(c));
+      assert_eq!(pearl_places(&inv), [lies]);
+    }
+    // A full hotbar: neither what is in his hand nor a tool goes, as long
+    // as there is something else.
+    let full = |lies: usize| {
+      let mut inv = PlayerInventory::new();
+      for i in PlayerInventory::HOTBAR {
+        *inv.slot_mut(i) = Some(stack(ItemKind::Flint, 64));
+      }
+      *inv.slot_mut(8) = Some(stack(ItemKind::Bow, 1));
+      *inv.slot_mut(6) = Some(stack(ItemKind::Stick, 5));
+      inv.selected = 7;
+      *inv.slot_mut(lies) = Some(super_pearl());
+      inv
+    };
+    let sticks = Some(stack(ItemKind::Stick, 5));
+    let mut inv = full(20);
+    assert!(inv.ready_super_pearl(c));
+    assert_eq!(pearl_places(&inv), [6]);
+    assert_eq!(inv.slot(20), sticks.as_ref(), "where the pearl was");
+    let mut inv = full(own);
+    *inv.slot_mut(9) = Some(stack(ItemKind::Stick, 1));
+    assert!(inv.ready_super_pearl(c));
+    assert_eq!(pearl_places(&inv), [6]);
+    assert_eq!(inv.slot(10), sticks.as_ref(), "the first free place");
+    // A bag that is full too: nothing moves and nothing is lost.
+    let mut inv = full(own);
+    for i in PlayerInventory::MAIN {
+      *inv.slot_mut(i) = Some(stack(ItemKind::Flint, 64));
+    }
+    let before = inv.clone();
+    assert!(!inv.ready_super_pearl(c));
+    assert_eq!(inv, before);
+  }
+
+  #[test]
+  #[should_panic(expected = "there is one Super Ender Pearl for a player")]
+  fn r693_there_is_no_second_gift() {
+    let mut inv = PlayerInventory::new();
+    inv.receive_super_pearl(content());
+    inv.receive_super_pearl(content());
+  }
+
+  #[test]
+  fn r693_the_super_pearl_finds_room_in_a_full_inventory() {
+    let c = content();
+    let mut inv = PlayerInventory::new();
+    for i in storage() {
+      *inv.slot_mut(i) = Some(stack(ItemKind::Flint, 64));
+    }
+    assert_eq!(inv.insert(super_pearl(), c), None);
+    assert_eq!(pearl_places(&inv), [PlayerInventory::PEARL]);
+    // Nothing else goes there.
+    *inv.slot_mut(PlayerInventory::PEARL) = None;
+    let plain = stack(ItemKind::EnderPearl, 1);
+    assert_eq!(inv.insert(plain.clone(), c), Some(plain));
+  }
+
+  #[test]
+  fn r693_a_death_takes_all_but_the_super_pearl_from_any_slot() {
+    let c = content();
+    for place in [0, 20, PlayerInventory::OFFHAND, PlayerInventory::PEARL] {
+      let mut inv = PlayerInventory::new();
+      *inv.slot_mut(5) = Some(stack(ItemKind::EnderPearl, 3));
+      *inv.slot_mut(place) = Some(super_pearl());
+      let drops = inv.take_drops(c);
+      assert_eq!(drops, [stack(ItemKind::EnderPearl, 3)], "slot {place}");
+      assert_eq!(pearl_places(&inv), [place]);
+      assert_eq!(inv.count(id(ItemKind::EnderPearl)), 0);
+    }
+  }
+
+  #[test]
+  fn r694_the_record_has_the_41_slots_of_old() {
+    // What lies in the 42nd is up to the tail of the player's record.
+    let c = content();
+    let written = |inv: &PlayerInventory| {
+      let mut w = BinWriter::new();
+      inv.encode(&mut w, c);
+      w.into_bytes()
+    };
+    let empty = written(&PlayerInventory::new());
+    assert_eq!(empty.len(), 1 + 41, "the selection, and a tag for each");
+    let mut inv = PlayerInventory::new();
+    *inv.slot_mut(PlayerInventory::PEARL) = Some(super_pearl());
+    assert_eq!(written(&inv), empty);
   }
 
   #[test]
@@ -566,22 +839,5 @@ mod tests {
         value: 9,
       })
     );
-  }
-
-  #[test]
-  fn r535_destroy_issued_clears_every_slot_form_and_keeps_the_rest() {
-    let mut inv = PlayerInventory::new();
-    let issued = |kind: ItemKind| stack(kind, 1).with_issued();
-    *inv.slot_mut(0) = Some(issued(ItemKind::Bow));
-    *inv.slot_mut(12) = Some(issued(ItemKind::Stick));
-    let helmet = ItemKind::Armor(
-      haiku_content::ArmorPiece::Helmet,
-      ArmorMaterial::Iron,
-    );
-    *inv.slot_mut(PlayerInventory::ARMOR.start) = Some(issued(helmet));
-    *inv.slot_mut(PlayerInventory::OFFHAND) = Some(issued(ItemKind::Stick));
-    *inv.slot_mut(5) = Some(stack(ItemKind::Coal, 4));
-    assert_eq!(inv.destroy_issued(), 4);
-    assert_eq!(inv.take_all().len(), 1, "only the coal is left");
   }
 }

@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_mobs::BossBar;
+
 use crate::chat_line_view::ChatLineView;
 
 // --------------------------------------------------------------------------
@@ -20,8 +22,12 @@ use crate::chat_line_view::ChatLineView;
 /// is passed here by the game.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HudState {
-  /// Chat lines, oldest first, as the game has faded them (12.7.2).
+  /// The rows of the closed chat, oldest first, as the game has faded and
+  /// placed them (12.7.2).
   pub chat: Vec<ChatLineView>,
+  /// The pixels of a unit of those rows, which may be more than those of
+  /// the rest of the HUD (R592). It says nothing while there are no rows.
+  pub chat_scale: u32,
   /// The name of the selected item and its alpha from 0 to 1, while it
   /// fades out after a change (12.5.2).
   pub held_name: Option<(String, f32)>,
@@ -34,6 +40,17 @@ pub struct HudState {
   pub target_lines: Vec<String>,
   /// Whether the whole HUD is hidden by the Toggle GUI key, F1 (12.5).
   pub hidden: bool,
+  /// Whether the screen on top lists the status effects, as the inventory
+  /// does. The HUD leaves their icons out then (L5608; R597).
+  pub effects_listed: bool,
+  /// The bars at the top of the picture, the uppermost first (R640).
+  pub boss_bars: Vec<BossBar>,
+  /// The pixels of a unit of those bars, which may be more than those of
+  /// the rest of the HUD. It says nothing while there are none (R640).
+  pub boss_scale: u32,
+  /// How far the arm of the player has rested, 0 to 1, while the dragon
+  /// passes him, and None at any other time (R640).
+  pub arm: Option<f32>,
 }
 
 // --------------------------------------------------------------------------
@@ -55,5 +72,8 @@ mod tests {
     assert!(hud.chat.is_empty());
     assert!(hud.held_name.is_none());
     assert!(hud.target_lines.is_empty());
+    assert!(!hud.effects_listed);
+    assert!(hud.boss_bars.is_empty());
+    assert!(hud.arm.is_none());
   }
 }

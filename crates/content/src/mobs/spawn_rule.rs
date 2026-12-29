@@ -40,6 +40,10 @@ pub enum SpawnRule {
   /// suspicious sand (Spec 8.2.4 table "any sand block", L1609, R445).
   /// Only the camel uses it.
   SandFloor,
+  /// Animals on mycelium with the animal light (Spec 8.2.4 table, L3368:
+  /// "needs a mycelium floor", which the spec marks as inferred; R596).
+  /// Only the mooshroom uses it.
+  MyceliumFloor,
   /// Monster light, with the End's lifting of the light-level-0 rule
   /// (Spec 1.2.3 (L104 to L113), R393, user ruling R390 item 2). Only
   /// endermen use it, and the enderman is not built yet (Spec 8.3.3,

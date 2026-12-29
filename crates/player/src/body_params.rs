@@ -32,7 +32,9 @@ pub struct BodyParams {
   pub height: f64,
   /// Height of the eyes above the feet, in blocks.
   pub eye_height: f64,
-  /// Gravity, in blocks per tick squared (Spec 5.3.1).
+  /// Gravity, in blocks per tick squared (Spec 5.3.1). It is the body's
+  /// own figure in every dimension: `DimensionType::pull` takes the share
+  /// that a dimension leaves of it, as the body moves (R626).
   pub gravity: f64,
   /// The ledge height walked up without jumping, in blocks (Spec 5.3.1).
   pub step_height: f64,

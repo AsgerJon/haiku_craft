@@ -17,8 +17,10 @@ use crate::site_fit::levels_that_fit;
 /// footprint of design 8.2 has half side 29.
 pub(crate) const MASS_HALF: i32 = 29;
 
-/// Cells the Gatehouse stands above its plaza at most: the tower is 24
-/// high and its crown fires stand on top (design 7.1).
+/// Cells the Gatehouse stands above its plaza at least (design 7.1), which
+/// the fit of a site keeps free under the top of the world, and the rows of
+/// the tower that lie in the table of the plan. The tower itself reaches the
+/// top layer at every site (R627, `gatehouse_tower.rs`).
 pub(crate) const TOP_RISE: i32 = 24;
 
 /// Cells from the axis, south, that the boat landing of a plaza on piers
@@ -201,7 +203,8 @@ impl StrongholdSite {
     )
   }
 
-  /// Every cell the plan of this site covers, in world coordinates.
+  /// Every cell the table of the plan of this site covers, in world
+  /// coordinates. The rows of the tower over it are not in it (R627).
   pub fn bounds(&self) -> CellBox {
     let (ax, az) = self.axis;
     let south = if self.on_piers { LANDING_REACH } else { MASS_HALF };

@@ -1,19 +1,34 @@
-//! SignFace: the text of a sign drawn on the front face of its board
-//! (Spec 12.6.2, L5638 to L5640; R439). The text is flat-coloured
+//! SignFace: the text of a sign drawn on the faces of its board (Spec
+//! 12.6.2, L5638 to L5640; R439). The text is flat-coloured
 //! quads, one per run of lit cells of the built-in bitmap font, put in
 //! the world batch each frame.
+//!
+//! Both sides are drawn, but for the one that a wall hides, and each stands
+//! where `sign_side` of the player crate has him write it (R668). Until then
+//! the front alone was drawn, and for a standing or ceiling sign on the far
+//! side, so that he never saw what he had written on one.
+//!
+//! The flat batch takes no light. So a dyed text is darkened here by the
+//! light at its sign, and one that glows (R668) is not: its letters are as
+//! bright as their colour can be, with a dark line of the same colour round
+//! them. Until R686 the letters were dark and the line was bright, and from
+//! a few blocks away nothing of the letters was left.
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockModel, BlockStateId, Content, PropertyKey};
+use haiku_content::{
+  BlockModel, BlockStateId, Content, DyeColor, PropertyKey,
+};
 use haiku_core::{Aabb, BlockPos, Direction, Rgb, Vec3, GLYPH_ADVANCE};
 use haiku_items::{BlockEntity, SignSide, SIGN_LINES, SIGN_LINE_UNITS};
+use haiku_world::World;
 
 use crate::bitmap_font::{BitmapFont, GLYPH_COLUMNS, GLYPH_ROWS};
 use crate::flat_batch::FlatBatch;
 use crate::scene::Scene;
+use crate::textured_items::light_at;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -34,23 +49,47 @@ const UNITS_PER_BLOCK: f64 = SIGN_LINE_UNITS as f64;
 /// (APPROX, R439: keeps the text from sharing the board's depth).
 const FACE_LIFT: f64 = 0.004;
 
-/// The colour of sign text, black (APPROX, R439: L5638 to L5640 name no
-/// colour; dyes change it, L5728, and that is not built here).
-const TEXT_COLOUR: u32 = 0x00_00_00;
+/// The colour of a text that no dye was used on, black (APPROX, R439: L5638
+/// to L5640 name no colour).
+const TEXT_COLOUR: Rgb = Rgb::from_hex(0x00_00_00);
+
+/// The letters of a black text that glows: a warm white, since black gives
+/// no light (APPROX, R668, R686).
+const GLOW_COLOUR: Rgb = Rgb::from_hex(0xFF_F1_C8);
+
+/// The share of white in the letters of a dyed text that glows (APPROX,
+/// R686).
+const GLOW_WHITE: f32 = 0.15;
+
+/// The brightness of the line round such letters, as a share of theirs
+/// (APPROX, R686).
+const OUTLINE_SHARE: f32 = 0.26;
+
+/// The brightness of a dyed text in the dark, as a share of its colour in
+/// full light (APPROX, R686).
+const DARKEST: f32 = 0.2;
+
+/// The highest light level (Spec 1.6).
+const FULL_LIGHT: f32 = 15.0;
+
+/// The rows of a line with its outline: one more above and one below.
+const OUTLINE_ROWS: usize = GLYPH_ROWS + 2;
 
 /// The front of a standing sign for each quarter turn of its rotation,
-/// from the rotation divided by 4 (APPROX, R439: the spec names no front).
-/// Rotations 0 to 3 face south, 4 to 7 west, 8 to 11 north, 12 to 15 east.
+/// from the rotation divided by 4, as the player crate has it: step 0 faces
+/// north and the steps turn clockwise (R374, R424, R668). The board turns by
+/// quarters too, so rotations 0 to 3 face north, 4 to 7 east, 8 to 11 south
+/// and 12 to 15 west.
 const STANDING_FRONTS: [Direction; 4] = [
-  Direction::South,
-  Direction::West,
   Direction::North,
   Direction::East,
+  Direction::South,
+  Direction::West,
 ];
 
-/// The front of a ceiling hanging sign, which has no rotation (APPROX,
-/// R439: the spec names no front).
-const HANGING_FRONT: Direction = Direction::South;
+/// The front of a ceiling hanging sign, which has no rotation, as the player
+/// crate has it (APPROX, R424, R668).
+const HANGING_FRONT: Direction = Direction::North;
 
 // --------------------------------------------------------------------------
 // Types
@@ -62,13 +101,17 @@ const HANGING_FRONT: Direction = Direction::South;
 pub(crate) struct Run {
   /// The column of the first lit cell.
   pub(crate) x: i32,
-  /// The row of the cells, from 0 at the top of the line.
+  /// The row of the cells, from 0 at the top of the line; -1 and 7 are the
+  /// rows of the outline above and below it (R668).
   pub(crate) row: i32,
   /// The number of lit cells in the run.
   pub(crate) len: i32,
 }
 
-/// The front face of a sign board in world space (R439).
+/// One row of cells across a board, lit or not.
+type Row = [bool; SIGN_LINE_UNITS as usize];
+
+/// One face of a sign board in world space (R439).
 ///
 /// The face is the board's side towards `normal`, lifted by `FACE_LIFT`.
 /// Text reads from left to right for a reader who faces the face, with
@@ -86,8 +129,8 @@ pub(crate) struct SignFace {
 // --------------------------------------------------------------------------
 
 impl SignFace {
-  /// The front face of `board`, which sits at `origin` in its block, and
-  /// looks towards the horizontal direction `front`.
+  /// The face of `board`, which sits at `origin` in its block, that looks
+  /// towards the horizontal direction `front`.
   pub(crate) fn new(
     board: Aabb,
     origin: Vec3,
@@ -124,7 +167,7 @@ fn direction_vec(d: Direction) -> Vec3 {
   Vec3::new(f64::from(x), f64::from(y), f64::from(z))
 }
 
-/// The front of a standing sign with `rotation`, 0 to 15 (APPROX, R439).
+/// The front of a standing sign with `rotation`, 0 to 15 (R668).
 pub(crate) fn standing_front(rotation: u8) -> Direction {
   STANDING_FRONTS[usize::from(rotation / 4)]
 }
@@ -156,13 +199,18 @@ fn front_direction(
   }
 }
 
-/// The runs of lit cells of one sign line, in units (R439).
+/// Whether the back of a sign of `model` can be seen: a wall hides that of
+/// the forms that hang on one (R668).
+fn shows_back(model: BlockModel) -> bool {
+  matches!(model, BlockModel::StandingSign | BlockModel::HangingSign)
+}
+
+/// The lit cells of one sign line, in units (R439).
 ///
 /// The glyph at character `i` starts at column `i * GLYPH_ADVANCE`. A
 /// glyph, or a column of one, that starts at or past `SIGN_LINE_UNITS` is
 /// cut off, so a long line shows only the part that fits (L5639).
-pub(crate) fn line_runs(line: &str) -> Vec<Run> {
-  let width = SIGN_LINE_UNITS as usize;
+fn lit_cells(line: &str) -> [Row; GLYPH_ROWS] {
   let mut lit = [[false; SIGN_LINE_UNITS as usize]; GLYPH_ROWS];
   for (index, ch) in line.chars().enumerate() {
     let start = index as i32 * GLYPH_ADVANCE;
@@ -178,57 +226,144 @@ pub(crate) fn line_runs(line: &str) -> Vec<Run> {
       }
     }
   }
+  lit
+}
+
+/// The cells round the letters of one sign line: every dark cell that
+/// touches a lit one, at a corner too, from the row above the line to the
+/// row below it (R668). None lies beside the board, so the outline of a
+/// letter at its edge is open there.
+fn outline_cells(line: &str) -> [Row; OUTLINE_ROWS] {
+  let lit = lit_cells(line);
+  let width = SIGN_LINE_UNITS as usize;
+  // The cell `x` of the row `y` of the outline, whose row 1 is the first of
+  // the letters.
+  let is_lit = |x: usize, y: usize| {
+    (1..=GLYPH_ROWS).contains(&y) && x < width && lit[y - 1][x]
+  };
+  std::array::from_fn(|y| {
+    std::array::from_fn(|x| {
+      let rows = y.saturating_sub(1)..=y + 1;
+      let near = rows
+        .flat_map(|v| (x.saturating_sub(1)..=x + 1).map(move |u| (u, v)))
+        .any(|(u, v)| is_lit(u, v));
+      near && !is_lit(x, y)
+    })
+  })
+}
+
+/// The runs of lit cells of one sign line, in units (R439).
+pub(crate) fn line_runs(line: &str) -> Vec<Run> {
+  runs_of(&lit_cells(line), 0)
+}
+
+/// The runs of the outline of one sign line, in units (R668).
+pub(crate) fn outline_runs(line: &str) -> Vec<Run> {
+  runs_of(&outline_cells(line), -1)
+}
+
+/// The runs of the lit cells of `rows`, of which the first is the row
+/// `first` of its line.
+fn runs_of(rows: &[Row], first: i32) -> Vec<Run> {
+  let width = SIGN_LINE_UNITS as usize;
   let mut runs = Vec::new();
-  for (row, cells) in lit.iter().enumerate() {
+  for (row, cells) in rows.iter().enumerate() {
     let mut x = 0;
     while x < width {
       if !cells[x] {
         x += 1;
         continue;
       }
-      let first = x;
+      let start = x;
       while x < width && cells[x] {
         x += 1;
       }
       runs.push(Run {
-        x: first as i32,
-        row: row as i32,
-        len: (x - first) as i32,
+        x: start as i32,
+        row: first + row as i32,
+        len: (x - start) as i32,
       });
     }
   }
   runs
 }
 
-/// Records the four lines of text on `face` into `batch` (R439).
+/// The colour of the letters of a text in the colour `dye`, and that of the
+/// line round them when it `glows` (R668, R686). `light` is the share of the
+/// full light at the sign, from 0 to 1, which a text that glows does not
+/// need.
+fn inks(dye: DyeColor, glows: bool, light: f32) -> (Rgb, Option<Rgb>) {
+  let black = dye == DyeColor::Black;
+  let colour = dye.diffuse();
+  if !glows {
+    let lit = DARKEST + (1.0 - DARKEST) * light;
+    let text = if black { TEXT_COLOUR } else { colour.scale(lit) };
+    return (text, None);
+  }
+  let bright = if black {
+    GLOW_COLOUR
+  } else {
+    let most = colour.r.max(colour.g).max(colour.b);
+    let full = colour.scale(f32::from(u8::MAX) / f32::from(most));
+    full.lerp(Rgb::from_hex(0xFF_FF_FF), GLOW_WHITE)
+  };
+  (bright, Some(bright.scale(OUTLINE_SHARE)))
+}
+
+/// The light at `pos` as a share of the full one, by lamps or by the sky at
+/// this hour (R686).
+fn light_share(world: &World, pos: BlockPos) -> f32 {
+  let (block, sky) = light_at(world, pos);
+  let day = sky - f32::from(world.sky_darkening());
+  block.max(day).clamp(0.0, FULL_LIGHT) / FULL_LIGHT
+}
+
+/// Records the four lines of text on `face` into `batch` (R439), in the
+/// colours that `inks` gives.
 ///
-/// Each run of lit cells becomes two triangles in `TEXT_COLOUR`. An empty
+/// Each run of lit cells becomes two triangles, and so does each of the
+/// outline. No cell is in both, so neither lies over the other. An empty
 /// line records nothing.
 pub(crate) fn push_text(
   batch: &mut FlatBatch,
   face: &SignFace,
   lines: &[String; SIGN_LINES],
+  (letters, outline): (Rgb, Option<Rgb>),
 ) {
-  let colour = Rgb::from_hex(TEXT_COLOUR);
   for (index, line) in lines.iter().enumerate() {
     let top = index as i32 * LINE_HEIGHT;
-    for run in line_runs(line) {
-      let upper = top + run.row;
-      let lower = upper + 1;
-      let x0 = run.x;
-      let x1 = run.x + run.len;
-      let tl = face.point(x0, upper);
-      let tr = face.point(x1, upper);
-      let bl = face.point(x0, lower);
-      let br = face.point(x1, lower);
-      batch.push_triangle([tl, bl, tr], colour);
-      batch.push_triangle([tr, bl, br], colour);
+    push_runs(batch, face, top, &line_runs(line), letters);
+    if let Some(colour) = outline {
+      push_runs(batch, face, top, &outline_runs(line), colour);
     }
   }
 }
 
-/// Records the text on the front face of the sign at `pos` into `batch`
-/// (R439). Nothing is recorded where no sign stands, or where the sign
+/// Records `runs` of a line that begins at the row `top` of `face`, two
+/// triangles of `colour` for each.
+fn push_runs(
+  batch: &mut FlatBatch,
+  face: &SignFace,
+  top: i32,
+  runs: &[Run],
+  colour: Rgb,
+) {
+  for run in runs {
+    let upper = top + run.row;
+    let lower = upper + 1;
+    let x0 = run.x;
+    let x1 = run.x + run.len;
+    let tl = face.point(x0, upper);
+    let tr = face.point(x1, upper);
+    let bl = face.point(x0, lower);
+    let br = face.point(x1, lower);
+    batch.push_triangle([tl, bl, tr], colour);
+    batch.push_triangle([tr, bl, br], colour);
+  }
+}
+
+/// Records the text on the faces of the sign at `pos` into `batch` (R439,
+/// R668). Nothing is recorded where no sign stands, or where the sign
 /// has no block entity, so an empty sign draws no text.
 ///
 /// The text is drawn every frame and not cached: it lives in the block
@@ -257,8 +392,13 @@ pub(crate) fn push_sign_text(
   };
   let origin =
     Vec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
-  let face = SignFace::new(*board, origin, front);
-  push_text(batch, &face, text.lines(SignSide::Front));
+  let light = light_share(world, pos);
+  let back = shows_back(model).then(|| (SignSide::Back, front.opposite()));
+  for (side, towards) in [(SignSide::Front, front)].into_iter().chain(back) {
+    let face = SignFace::new(*board, origin, towards);
+    let colours = inks(text.dye(side), text.glows(side), light);
+    push_text(batch, &face, text.lines(side), colours);
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -298,7 +438,8 @@ mod tests {
     let mut lines = blank();
     lines[0] = "Spawn".to_string();
     let mut batch = FlatBatch::new();
-    push_text(&mut batch, &oak_face(Direction::South), &lines);
+    let ink = (TEXT_COLOUR, None);
+    push_text(&mut batch, &oak_face(Direction::South), &lines, ink);
     assert!(!batch.triangles().is_empty(), "the text draws");
     // The south face of the board is at z = 9 / 16 (L1667 layout), and
     // the text stands FACE_LIFT in front of it.
@@ -315,7 +456,8 @@ mod tests {
   #[test]
   fn r439_an_empty_sign_draws_no_text() {
     let mut batch = FlatBatch::new();
-    push_text(&mut batch, &oak_face(Direction::South), &blank());
+    let ink = (GLOW_COLOUR, Some(TEXT_COLOUR));
+    push_text(&mut batch, &oak_face(Direction::South), &blank(), ink);
     assert!(batch.triangles().is_empty(), "no text, no quads");
     assert!(line_runs("").is_empty());
     assert!(line_runs("   ").is_empty(), "spaces are dark");
@@ -342,16 +484,102 @@ mod tests {
   }
 
   #[test]
-  fn r439_a_standing_sign_faces_the_quarter_its_rotation_names() {
-    assert_eq!(standing_front(0), Direction::South);
-    assert_eq!(standing_front(3), Direction::South);
-    assert_eq!(standing_front(4), Direction::West);
-    assert_eq!(standing_front(8), Direction::North);
-    assert_eq!(standing_front(15), Direction::East);
+  fn r668_a_standing_sign_faces_the_quarter_its_rotation_names() {
+    // R374: step 0 is north, and the steps turn clockwise. Until R668 the
+    // text stood on the other side of the board.
+    assert_eq!(standing_front(0), Direction::North);
+    assert_eq!(standing_front(3), Direction::North);
+    assert_eq!(standing_front(4), Direction::East);
+    assert_eq!(standing_front(8), Direction::South);
+    assert_eq!(standing_front(15), Direction::West);
   }
 
   #[test]
-  fn r439_a_wall_sign_faces_its_facing_and_a_hanging_sign_south() {
+  fn r668_a_wall_hides_the_back_of_a_sign_that_hangs_on_it() {
+    assert!(shows_back(BlockModel::StandingSign));
+    assert!(shows_back(BlockModel::HangingSign));
+    assert!(!shows_back(BlockModel::WallSign));
+    assert!(!shows_back(BlockModel::WallHangingSign));
+  }
+
+  #[test]
+  fn r668_the_outline_goes_round_the_letters_and_covers_none() {
+    let line = "Spawn";
+    let cells = |runs: Vec<Run>| -> std::collections::HashSet<(i32, i32)> {
+      runs
+        .iter()
+        .flat_map(|r| (r.x..r.x + r.len).map(move |x| (x, r.row)))
+        .collect()
+    };
+    let text = cells(line_runs(line));
+    let outline = cells(outline_runs(line));
+    assert!(text.is_disjoint(&outline));
+    let round = |(x, y): (i32, i32)| {
+      (-1..=1).flat_map(move |v| (-1..=1).map(move |u| (x + u, y + v)))
+    };
+    for &cell in &text {
+      for near in round(cell).filter(|(x, _)| (0..90).contains(x)) {
+        let there = text.contains(&near) || outline.contains(&near);
+        assert!(there, "{near:?} beside {cell:?}");
+      }
+    }
+    for &cell in &outline {
+      assert!(round(cell).any(|near| text.contains(&near)), "{cell:?}");
+    }
+    assert!(outline_runs("").is_empty() && outline_runs("  ").is_empty());
+  }
+
+  #[test]
+  fn r686_a_text_that_glows_is_bright_with_a_dark_line_round_it() {
+    let sum = |c: Rgb| u32::from(c.r) + u32::from(c.g) + u32::from(c.b);
+    for dye in DyeColor::ALL {
+      // As bright in the dark as in the light, and brighter than its line.
+      let (letters, outline) = inks(dye, true, 0.0);
+      assert_eq!(inks(dye, true, 1.0), (letters, outline), "{dye:?}");
+      let most = letters.r.max(letters.g).max(letters.b);
+      assert_eq!(most, 255, "{dye:?}");
+      let line = outline.expect("a text that glows has a line round it");
+      assert!(sum(line) * 3 < sum(letters), "{dye:?}");
+      // Without the glow it has no line and goes by the light.
+      let (day, none) = inks(dye, false, 1.0);
+      assert_eq!(none, None);
+      let (night, _) = inks(dye, false, 0.0);
+      let black = dye == DyeColor::Black;
+      assert_eq!(sum(night) < sum(day), !black, "{dye:?}");
+    }
+    let (cyan, _) = inks(DyeColor::Cyan, true, 0.0);
+    assert!(cyan.g == cyan.b && cyan.r < 90, "{cyan:?}");
+  }
+
+  #[test]
+  fn r668_a_text_that_glows_has_an_outline_on_the_board() {
+    let mut lines = blank();
+    lines[0] = "First".to_string();
+    lines[3] = "Last".to_string();
+    let face = oak_face(Direction::South);
+    let mut plain = FlatBatch::new();
+    let (letters, outline) = inks(DyeColor::Cyan, true, 1.0);
+    push_text(&mut plain, &face, &lines, (letters, None));
+    let mut glowing = FlatBatch::new();
+    push_text(&mut glowing, &face, &lines, (letters, outline));
+    let count = |batch: &FlatBatch| {
+      let all = batch.triangles().iter();
+      all.filter(|t| Some(t.colour) == outline).count()
+    };
+    assert_eq!(count(&plain), 0);
+    let more = glowing.triangles().len() - plain.triangles().len();
+    assert_eq!(count(&glowing), more, "the letters stay as they are");
+    assert!(more > 0);
+    for tri in glowing.triangles() {
+      for c in tri.corners {
+        assert!((0.0..=1.0).contains(&c.x), "{c:?} leaves the board");
+        assert!((0.5..=1.0).contains(&c.y), "{c:?} leaves the board");
+      }
+    }
+  }
+
+  #[test]
+  fn r439_a_wall_sign_faces_its_facing_and_a_hanging_sign_north() {
     let content = Content::get();
     let oak = WoodType::Oak;
     let wall = content.blocks.default_state(BlockKind::WoodWallSign(oak));

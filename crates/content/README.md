@@ -1,12 +1,16 @@
 # haiku_content
 
-The static catalogs, counted as the tests pin them after R576: 1188
-block rows, 286 items that are no blocks, 284 stonecutting recipes, 26
-fuel rows, 21 mobs (the last three, of R576, are the Iron Golem, the
-Zombie Villager and the Witch), 24 status effects, 39 block tags and 12
-item tags; crafting recipes, five of them for dyes (R565), cooking
-recipes, tool conversions, biomes and damage types are not recounted
-here. The trades of the villagers (R573) are in `catalog/trades/`.
+The static catalogs, counted as the tests pin them after R695: 1194
+block rows, 298 items that are no blocks, 284 stonecutting recipes, 26
+fuel rows, 22 mobs (the last are the Iron Golem, the Zombie Villager and
+the Witch of R576 and the Mooshroom of R596), 28 status effects, 39
+block tags and 12 item tags; crafting recipes, five of them for dyes
+(R565) and 17 for the arms of banners and shields (R652, `BannerArms`,
+`ArmsRecipe`), cooking recipes, tool conversions, biomes and damage types are
+not recounted here. The trades of the villagers (R573) are in `catalog/trades/`.
+What the creatures are heard doing (`MobCue`) and the numbers of their voices
+(`VOICE_PLAN`, `catalog/mobs/voices.rs`, for the owner to tune) are here too
+(R608).
 Tests: `cargo test -p haiku_content`.
 Contract:
 `docs/architecture.md` section 3.2 (decisions R75 to R81).
@@ -28,7 +32,8 @@ All MUST, owned by this crate alone (`docs/coverage.md`):
   6.11: items, tool materials and mining speed, weapons, food.
 - 7.1, 7.2.2, 7.2.3, 7.3, 7.4.2, 7.4.3: recipes, stonecutting, fuels,
   smelting.
-- 10.1.1 to 10.1.3: damage types of the v1 sources (R37).
+- 10.1.1 to 10.1.3: damage types of the v1 sources (R37), and `Rammed` of our
+  own for the straight hit of the dragon (R640).
 
 The data parts of the shared rows (6.5.1 to 6.5.4 armor, 8.2.10 spawn
 eggs) are built here too; those rows are done when their other owners
@@ -62,7 +67,7 @@ One file per family, one `pub(crate) const` table per file:
 | Folder | Files (spec) |
 |---|---|
 | `catalog/blocks/` | `banners` (4.4.5, 6.10.1), `technical_and_fluids` (4.4.16, 5.2, 5.5), `stone_and_rock` (4.4.1, the exemplar), `stairs_slabs_walls` (4.4.2), `soil_sand_snow_ice` (4.4.3), `ores_and_minerals` (4.4.4), `wood_families` (4.4.5), `leaves_and_saplings` (4.4.6), `plants_and_crops` (4.4.7), `glass` (4.4.8), `dyed_blocks` (4.4.9), `metal_and_copper` (4.4.10), `lighting` (4.4.11), `containers_and_stations` (4.4.12, 4.4.13), `decorative_and_misc` (4.4.14), `tool_conversions` (6.2.5) |
-| `catalog/items/` | `tools`, `armor`, `shield_and_bow`, `food`, `materials`, `utility`, `tool_materials`, `armor_materials` |
+| `catalog/items/` | `tools`, `armor`, `shield_and_bow`, `food`, `materials`, `utility`, `tool_materials`, `armor_materials`, `super_pearl` (the owner's, R693) |
 | `catalog/recipes/` | `tool_and_armor_recipes`, `building_recipes`, `smelting`, `blasting_and_smoking`, `stonecutting_recipes` (7.3), `fuels` |
 | `catalog/mobs/`, `combat/`, `biomes/`, `tags/` | `roster`; `damage_types`, `status_effects`; `overworld_biomes`; `block_tags`, `item_tags` |
 | `catalog/enchantments.rs` | the 43 enchantments (7.7, 10.8; R330) |
@@ -148,6 +153,7 @@ reject the following:
   in all;
 - a loot rule that does not fit its block (for example `Slab` without
   `SlabType`, or a block that drops itself but has no item);
+- a `fortune` rule that the loot has no use for (R675);
 - an item with durability that stacks above 1;
 - food or tool values that do not match the item kind;
 - a derived tag (`BlockTag::is_derived`) listed in a tag table;
@@ -161,6 +167,23 @@ the block always holds a water source and has no `Waterlogged` key
 drops one of the block's item per unit of an integer key (Wildflowers,
 Leaf Litter). `BlockLoot::Potted` drops the flower pot and the plant it
 holds (Potted kinds, R377; the set of 38 pottable plants is APPROX).
+`BlockLoot::ToolOr` gives one thing to the tools it names and another to
+every other break (Amethyst Cluster, Decorated Pot, R675).
+
+Silk Touch and Fortune (R675) are two fields beside `loot`, and a row
+sets them only where it is an exception:
+
+- `silk`: by default (`SilkRule::ByLoot`) Silk Touch gives the block's own
+  item in place of the loot, also where the loot is `Nothing`. A block
+  without an item, and a plant with `ShearsOr`, keep their loot.
+  `SilkRule::NoDifference` is for a block that must never drop itself, as a
+  Spawner or an infested block.
+- `fortune`: by default (`FortuneRule::NoDifference`) nothing. `Multiplies`
+  is the formula of the ores, `Adds` the bonus count with a limit,
+  `Chances` the raised chance of a rare drop, and `Leaves` the table of
+  the leaves.
+
+With Silk Touch no block gives experience, whatever its `xp` says.
 
 Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
 `IngredientRow`) is now used by a table, so none carries
@@ -168,12 +191,21 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
 
 ## APPROX (our own values)
 
+- Tally Gate (R695, docs/challenge_gates_design.md): one block for the
+  gates before the challenge rooms of a stronghold, all of it our own. Its
+  states are the side of the arena, the cell in the gate (0 to 11), the
+  number of its marks (1 to 5) and `Open`, 480 in all. It has the values of
+  Bedrock, no item and no drop, lets light through and gives none. Shut it
+  is a pane 8 thick, open it is nothing. It stands in the last table, so
+  that no earlier state has another number.
 - Opacity: 15 for opaque cubes; leaves, water, and ice use small
   values of our own ([L406]). Slabs and stairs that are not full, and
   snow below 8 layers, have opacity 0.
 - Shapes: the plant outline is 12 high, the torch 10 high, and the
   wall torch runs from 3 to 13 high. Fence and wall collision is 24
-  high, as for fence gates. An in-wall gate is lowered by 3 pixels.
+  high, as for fence gates. An in-wall gate is lowered by 3 pixels. An
+  open gate has two leaves on the side it faces, each 8 long and 3 thick
+  at its end of the cell, and no collision (R625).
   "Left" on stairs is the facing turned counter-clockwise. The partner
   of a Left chest lies clockwise of its facing.
 - Default property values where the spec states none (leaf distance
@@ -274,9 +306,10 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
   itself. The stored items are copied onto the dropped box (L1712), so
   they ride on the item and a placed box restores them (R247, APPROX
   for the placement); chests and furnaces still spill when broken.
-  Six facings, default up (APPROX: the spec gives no facing). The model
-  is a base over the lower half with a lid drawn apart from the mesh
-  (APPROX: no shape is given). Opacity 0 and the Cutout layer (APPROX), so
+  Six facings, default up: the lid opens away from what the box was set
+  against (R681). The model is a base over the half behind the facing with
+  a lid drawn apart from the mesh (`StateInfo::drawn`), and the box is met
+  as a whole cell. Opacity 0 and the Cutout layer (APPROX), so
   the box does not hide the faces it touches while its lid is up. No
   waterlogged key, no flammability, and no tool requirement (APPROX; the
   spec names pickaxe speed only, L2432). Stacks to 1 (L2367). The open
@@ -307,8 +340,10 @@ Every row helper (`BlockRow::PLANT`, `ItemRow::BASE`, `RecipeRow`,
 - Glowstone (L1725 for light 15): recipe 4 glowstone dust for 1 block,
   yield 1 APPROX (L2843 names no yield), no reverse.
 - Glowstone, Sea Lantern, Ochre, Verdant, and Pearlescent Froglight
-  (L1725): hardness and resistance 0.3 (no value given), any tool, and
-  each drops itself (no drop rule given). None has a recipe, since the
+  (L1725): hardness and resistance 0.3 (no value given), any tool.
+  Glowstone breaks into 2 to 4 dust (R674) and a Sea Lantern into 2 to 3
+  Prismarine Crystals (R675, a figure of our own); each Froglight drops
+  itself (no drop rule given). None has a recipe, since the
   spec names none for them. The pack has no bottom file for the three
   froglights, so their bottoms draw the procedural tile.
 
@@ -370,9 +405,9 @@ Petals, Eyeblossoms, Pale Moss, Sea Pickle), blocks of mobs outside
 the roster (Torchflower and Pitcher crops, Wither Rose, eggs,
 Frogspawn, Froglights), Nether and End materials (Glowstone, End
 Rod, Fire Charge), Tinted Glass, Sea Lantern, Conduit, Beacon, Bell,
-Candles, Cake, Glow Lichen, and the Wither damage type. Silk touch and fortune are DEFER too, so every drop uses
-the fortune 0 value. R81 removes Soul Fire (L2012), which R80 had
-added: the scope's 5.5 MUST is ordinary fire, and only Nether
+Candles, Cake, Glow Lichen, and the Wither damage type. Silk Touch and
+Fortune were DEFER too until R675. R81 removes Soul Fire (L2012), which
+R80 had added: the scope's 5.5 MUST is ordinary fire, and only Nether
 generation (DEFER) places it.
 
 ## R81 change

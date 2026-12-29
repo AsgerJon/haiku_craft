@@ -51,8 +51,29 @@ impl ToolKind {
       ToolKind::Sword => "sword",
     }
   }
+
+  /// Whether a blow with it puts a raised shield out of use for a while
+  /// (L2546: an axe, and no other weapon of this game). It holds for the
+  /// swing of a player and for the blow of a creature alike (R650).
+  pub fn disables_shield(self) -> bool {
+    self == ToolKind::Axe
+  }
 }
 
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn r650_an_axe_disables_a_shield_and_no_other_tool() {
+    // [L2546]: "Other melee weapons do not disable it."
+    for kind in ToolKind::ALL {
+      let want = matches!(kind, ToolKind::Axe);
+      assert_eq!(kind.disables_shield(), want, "{kind:?}");
+    }
+  }
+}

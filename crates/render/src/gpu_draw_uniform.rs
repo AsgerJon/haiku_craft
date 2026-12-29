@@ -1,5 +1,6 @@
 //! GpuDrawUniform: the per-draw data of a GPU pass, read at a dynamic
-//! offset so one buffer serves every section and batch of a frame.
+//! offset so one buffer serves every batch of a frame. The sections have
+//! their place in an instance instead (`GpuSections`, R583).
 
 // --------------------------------------------------------------------------
 // Imports

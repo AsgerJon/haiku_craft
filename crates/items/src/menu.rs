@@ -18,7 +18,7 @@ use crate::{
   ClickAction, ClickResult, Container, CraftMatch, CraftingGrid,
   EnchantState, Furnace, ItemStack, MenuKind, OfferPlan, PairState,
   PlayerInventory, SlotRef, SmithState, StonecutState, TradeList,
-  TradeTerms, TradeVisit,
+  TradeTerms, TradeVisit, WeaveState, WingLoom,
 };
 use haiku_content::PotionForm;
 use haiku_content::TrimMaterial;
@@ -78,6 +78,8 @@ pub struct Menu {
   /// The two inputs of a Grindstone or a Cartography Table (R403).
   pair: Option<PairState>,
   trade: Option<TradeVisit>,
+  /// The slots of a Loom and the pattern chosen in it (R652).
+  weave: Option<WeaveState>,
   /// The boat whose chest the screen shows, with a working copy of its
   /// slots (R568). The game writes the copy back to the boat after each
   /// click. `None` on every other menu.
@@ -106,6 +108,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -125,6 +128,7 @@ impl Menu {
       smith: Some(SmithState::default()),
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -144,6 +148,7 @@ impl Menu {
       smith: None,
       pair: Some(PairState::default()),
       trade: None,
+      weave: None,
     }
   }
 
@@ -163,6 +168,7 @@ impl Menu {
       smith: None,
       pair: Some(PairState::default()),
       trade: None,
+      weave: None,
     }
   }
 
@@ -188,6 +194,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -212,6 +219,16 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
+    }
+  }
+
+  /// The Loom screen with its three slots empty (L5529; R652).
+  pub fn loom() -> Menu {
+    Menu {
+      kind: MenuKind::Loom,
+      weave: Some(WeaveState::default()),
+      ..Menu::creative()
     }
   }
 
@@ -231,6 +248,27 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
+    }
+  }
+
+  /// The Wing Loom screen of the loom at `pos`, with its slots as the loom
+  /// holds them (the End ship design, 7.6; R601).
+  pub fn wing_loom(pos: BlockPos) -> Menu {
+    Menu {
+      kind: MenuKind::WingLoom,
+      targets: vec![pos],
+      cursor: None,
+      boat: None,
+      grid: None,
+      result: None,
+      stonecut: None,
+      enchant: None,
+      anvil: None,
+      smith: None,
+      pair: None,
+      trade: None,
+      weave: None,
     }
   }
 
@@ -255,6 +293,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -281,6 +320,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: Some(TradeVisit::new(trader, list, terms)),
+      weave: None,
     }
   }
 
@@ -299,6 +339,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -329,6 +370,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -347,6 +389,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -367,6 +410,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -386,6 +430,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -415,6 +460,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -434,6 +480,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -469,6 +516,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -491,9 +539,10 @@ impl Menu {
   /// Every slot in screen order: the block's slots (crafting output
   /// first; then armor in the inventory; the stonecutter's input and
   /// output; the enchanting table's item and Lapis), the 27 main
-  /// slots, the 9 hotbar slots, and last the
-  /// inventory's off-hand (L5516). The Item Selection screen has the 9
-  /// hotbar slots only (R561).
+  /// slots, the 9 hotbar slots, and last the inventory's off-hand
+  /// (L5516) and the slot of the Super Ender Pearl beside it, which no
+  /// other menu has (R694). The Item Selection screen has the 9 hotbar
+  /// slots only (R561).
   pub fn slots(&self) -> Vec<SlotRef> {
     let mut out = Vec::new();
     match self.kind {
@@ -523,6 +572,15 @@ impl Menu {
         SlotRef::BrewBottle(2),
         SlotRef::BrewIngredient,
         SlotRef::BrewFuel,
+      ]),
+      MenuKind::WingLoom => {
+        out.extend([SlotRef::LoomFruit, SlotRef::LoomWings]);
+      }
+      MenuKind::Loom => out.extend([
+        SlotRef::WeaveBanner,
+        SlotRef::WeaveDye,
+        SlotRef::WeavePattern,
+        SlotRef::WeaveResult,
       ]),
       MenuKind::Grindstone => out.extend([
         SlotRef::GrindTop,
@@ -579,6 +637,7 @@ impl Menu {
     out.extend(PlayerInventory::HOTBAR.map(SlotRef::Player));
     if self.kind == MenuKind::Inventory {
       out.push(SlotRef::Player(PlayerInventory::OFFHAND));
+      out.push(SlotRef::Player(PlayerInventory::PEARL));
     }
     out
   }
@@ -635,11 +694,13 @@ impl Menu {
   ///
   /// The slot rules: armor slots take one piece of their own kind,
   /// the fuel slot takes fuel only, and the crafting and furnace
-  /// outputs are take only. Taking furnace output releases the
-  /// furnace's experience (Spec 7.4.1); clicking the crafting output
-  /// crafts once, and shift-clicking it repeats the craft while the
-  /// whole result fits in the player slots (Spec 7.2.1 (L2809)).
-  /// crates/items/README.md lists where each gesture moves stacks.
+  /// outputs are take only. The Super Ender Pearl does not leave the
+  /// player (`accepts`), and no gesture throws it out (R693). Taking
+  /// furnace output releases the furnace's experience (Spec 7.4.1);
+  /// clicking the crafting output crafts once, and shift-clicking it
+  /// repeats the craft while the whole result fits in the player slots
+  /// (Spec 7.2.1 (L2809)). crates/items/README.md lists where each gesture
+  /// moves stacks.
   ///
   /// # Panics
   ///
@@ -658,7 +719,8 @@ impl Menu {
 
   /// Closes the menu: the cursor stack, the grid contents, the
   /// stonecutter input, and the enchanting table's item and Lapis go
-  /// back into the inventory; returns what did not fit, for dropping.
+  /// back into the inventory; returns what did not fit, for dropping. The
+  /// Super Ender Pearl on the cursor always fits (R693).
   ///
   /// # Panics
   ///
@@ -688,65 +750,14 @@ impl Menu {
     if let Some(pair) = &mut self.pair {
       back.extend(pair.take_all());
     }
+    if let Some(weave) = &mut self.weave {
+      back.extend(weave.take_inputs());
+    }
     self.result = None;
     back
       .into_iter()
       .filter_map(|stack| inv.insert(stack, c))
       .collect()
-  }
-
-  /// Destroys every issued stack that the menu itself holds: the cursor
-  /// stack, the crafting grid, and the inputs of the stonecutter, the
-  /// enchanting table, the anvil, the smithing table, the grindstone and
-  /// the cartography table. Returns how many were destroyed. The stacks
-  /// of a container the menu shows belong to the container, not to the
-  /// holder, and are not touched (design 10.4; R535).
-  pub fn destroy_issued(&mut self, c: &Content) -> u32 {
-    let mut n = ItemStack::strike_issued(&mut self.cursor);
-    if let Some(grid) = &mut self.grid {
-      for i in 0..usize::from(grid.width).pow(2) {
-        n += ItemStack::strike_issued(grid.cell_mut(i));
-      }
-    }
-    if let Some(stonecut) = &mut self.stonecut {
-      let mut input = stonecut.input();
-      let struck = ItemStack::strike_issued(&mut input);
-      if struck > 0 {
-        stonecut.set_input(input);
-        n += struck;
-      }
-    }
-    if let Some(enchant) = &mut self.enchant {
-      let mut item = enchant.item();
-      let struck = ItemStack::strike_issued(&mut item);
-      if struck > 0 {
-        enchant.set_item(item);
-        n += struck;
-      }
-      let mut lapis = enchant.lapis();
-      let struck = ItemStack::strike_issued(&mut lapis);
-      if struck > 0 {
-        enchant.set_lapis(lapis);
-        n += struck;
-      }
-    }
-    if let Some(anvil) = &mut self.anvil {
-      n += ItemStack::strike_issued(anvil.left_mut());
-      n += ItemStack::strike_issued(anvil.right_mut());
-    }
-    if let Some(smith) = &mut self.smith {
-      for slot in
-        [SlotRef::SmithTemplate, SlotRef::SmithBase, SlotRef::SmithAddition]
-      {
-        n += ItemStack::strike_issued(smith.slot_mut(slot));
-      }
-    }
-    if let Some(pair) = &mut self.pair {
-      n += ItemStack::strike_issued(pair.first_mut());
-      n += ItemStack::strike_issued(pair.second_mut());
-    }
-    self.refresh(c);
-    n
   }
 
   /// A crafting menu with an empty grid of side `width`.
@@ -764,6 +775,7 @@ impl Menu {
       smith: None,
       pair: None,
       trade: None,
+      weave: None,
     }
   }
 
@@ -795,7 +807,7 @@ impl Menu {
   /// Panics unless `s` is a slot of this menu.
   pub(crate) fn check(&self, s: SlotRef) {
     let player_slots = match self.kind {
-      MenuKind::Inventory => PlayerInventory::OFFHAND + 1,
+      MenuKind::Inventory => PlayerInventory::PEARL + 1,
       // R561: a main slot is no slot of the Item Selection screen.
       MenuKind::Creative => PlayerInventory::HOTBAR.end,
       _ => PlayerInventory::MAIN.end,
@@ -823,6 +835,13 @@ impl Menu {
       SlotRef::BrewIngredient | SlotRef::BrewFuel => {
         self.kind == MenuKind::BrewingStand
       }
+      SlotRef::LoomFruit | SlotRef::LoomWings => {
+        self.kind == MenuKind::WingLoom
+      }
+      SlotRef::WeaveBanner
+      | SlotRef::WeaveDye
+      | SlotRef::WeavePattern
+      | SlotRef::WeaveResult => self.kind == MenuKind::Loom,
       SlotRef::AnvilLeft | SlotRef::AnvilRight | SlotRef::AnvilResult => {
         self.kind == MenuKind::Anvil
       }
@@ -873,6 +892,12 @@ impl Menu {
       SlotRef::BrewBottle(i) => self.brewing_ref(e).bottles[i].clone(),
       SlotRef::BrewIngredient => self.brewing_ref(e).ingredient.clone(),
       SlotRef::BrewFuel => self.brewing_ref(e).fuel.clone(),
+      SlotRef::LoomFruit => self.loom_ref(e).fruit.clone(),
+      SlotRef::LoomWings => self.loom_ref(e).wings.clone(),
+      SlotRef::WeaveBanner | SlotRef::WeaveDye | SlotRef::WeavePattern => {
+        self.weave_ref().slot(s).cloned()
+      }
+      SlotRef::WeaveResult => self.weave_ref().result(c),
       SlotRef::AnvilLeft => self.anvil_ref().left().cloned(),
       SlotRef::AnvilRight => self.anvil_ref().right().cloned(),
       SlotRef::AnvilResult => self.anvil_result(c),
@@ -934,6 +959,14 @@ impl Menu {
       SlotRef::BrewBottle(i) => self.brewing_mut(e).bottles[i] = v,
       SlotRef::BrewIngredient => self.brewing_mut(e).ingredient = v,
       SlotRef::BrewFuel => self.brewing_mut(e).fuel = v,
+      SlotRef::LoomFruit => self.loom_mut(e).fruit = v,
+      SlotRef::LoomWings => self.loom_mut(e).wings = v,
+      SlotRef::WeaveBanner | SlotRef::WeaveDye | SlotRef::WeavePattern => {
+        *self.weave_mut().slot_mut(s) = v;
+      }
+      SlotRef::WeaveResult => {
+        panic!("the result of the Loom is changed only by taking it")
+      }
       SlotRef::AnvilLeft => *self.anvil_mut().left_mut() = v,
       SlotRef::AnvilRight => *self.anvil_mut().right_mut() = v,
       SlotRef::AnvilResult => {
@@ -951,13 +984,28 @@ impl Menu {
   }
 
   /// Whether `stack` may be put into slot `s` (Spec 12.4 slot rules).
+  ///
+  /// The Super Ender Pearl goes into every slot of the player but those of
+  /// his armour, and into no slot of a block or a station, since what lies
+  /// there has left him. Its own slot takes nothing else (R693, R694).
   pub(crate) fn accepts(
     &self,
     s: SlotRef,
     stack: &ItemStack,
     c: &Content,
   ) -> bool {
+    if stack.is_super_pearl(c) {
+      return matches!(
+        s,
+        SlotRef::Player(i) if !PlayerInventory::ARMOR.contains(&i)
+      );
+    }
     match s {
+      // R733: no shulker box in a shulker box.
+      SlotRef::Container { .. } if self.kind == MenuKind::ShulkerBox => {
+        stack.may_lie_in(BlockKind::ShulkerBox, c)
+      }
+      SlotRef::Player(PlayerInventory::PEARL) => false,
       // A creature's head is worn in the head slot (R530).
       SlotRef::Player(i) if PlayerInventory::ARMOR.contains(&i) => stack
         .def(c)
@@ -974,7 +1022,15 @@ impl Menu {
       | SlotRef::AnvilResult
       | SlotRef::SmithResult
       | SlotRef::GrindResult
-      | SlotRef::CartResult => false,
+      | SlotRef::CartResult
+      | SlotRef::LoomWings
+      | SlotRef::WeaveResult => false,
+      SlotRef::LoomFruit => WingLoom::is_fruit(stack, c),
+      SlotRef::WeaveBanner => stack.banner_field(c).is_some(),
+      SlotRef::WeaveDye => matches!(stack.def(c).kind, ItemKind::Dye(_)),
+      SlotRef::WeavePattern => {
+        matches!(stack.def(c).kind, ItemKind::BannerPattern(_))
+      }
       SlotRef::CartMap => stack.def(c).kind == ItemKind::FilledMap,
       SlotRef::FurnaceFuel => stack.def(c).fuel_ticks > 0,
       SlotRef::BrewBottle(_) => {
@@ -1027,7 +1083,48 @@ impl Menu {
         | SlotRef::SmithResult
         | SlotRef::GrindResult
         | SlotRef::CartResult
+        | SlotRef::LoomWings
+        | SlotRef::WeaveResult
     )
+  }
+
+  /// What lies in the Loom and the pattern chosen in it, or None on another
+  /// menu (R652).
+  pub fn weave(&self) -> Option<&WeaveState> {
+    self.weave.as_ref()
+  }
+
+  /// Has the window of a Loom begin with the row `row` of its patterns, or
+  /// with the last that it can. Another menu stays as it is (R652).
+  pub fn scroll_weave(&mut self, row: usize, c: &Content) {
+    if let Some(weave) = &mut self.weave {
+      weave.scroll_to(row, c);
+    }
+  }
+
+  /// What lies in the Loom.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not a Loom.
+  fn weave_ref(&self) -> &WeaveState {
+    match &self.weave {
+      Some(state) => state,
+      None => panic!("a {:?} menu weaves nothing", self.kind),
+    }
+  }
+
+  /// What lies in the Loom, for writing.
+  ///
+  /// # Panics
+  ///
+  /// When the menu is not a Loom.
+  pub(crate) fn weave_mut(&mut self) -> &mut WeaveState {
+    let kind = self.kind;
+    match &mut self.weave {
+      Some(state) => state,
+      None => panic!("a {kind:?} menu weaves nothing"),
+    }
   }
 
   /// The conversion the stonecutter offers: one use of the chosen
@@ -1357,6 +1454,44 @@ impl Menu {
     }
   }
 
+  /// The Wing Loom this menu shows, for writing (R601).
+  ///
+  /// # Panics
+  ///
+  /// When this is not a Wing Loom menu or its block holds no loom.
+  fn loom_mut<'e>(&self, e: &'e mut BlockEntities) -> &'e mut WingLoom {
+    let pos = self.loom_target();
+    match e.get_mut(pos) {
+      Some(BlockEntity::WingLoom(loom)) => loom,
+      _ => panic!("no wing loom block entity at {pos:?}"),
+    }
+  }
+
+  /// The Wing Loom this menu shows, read only (R601).
+  ///
+  /// # Panics
+  ///
+  /// When this is not a Wing Loom menu or its block holds no loom.
+  fn loom_ref<'e>(&self, e: &'e BlockEntities) -> &'e WingLoom {
+    let pos = self.loom_target();
+    match e.get(pos) {
+      Some(BlockEntity::WingLoom(loom)) => loom,
+      _ => panic!("no wing loom block entity at {pos:?}"),
+    }
+  }
+
+  /// The position of the Wing Loom this menu shows (R601).
+  ///
+  /// # Panics
+  ///
+  /// When this is not a Wing Loom menu.
+  fn loom_target(&self) -> BlockPos {
+    match self.kind {
+      MenuKind::WingLoom => self.targets[0],
+      kind => panic!("a {kind:?} menu shows no wing loom"),
+    }
+  }
+
   /// The furnace this menu shows, for writing.
   ///
   /// # Panics
@@ -1448,13 +1583,103 @@ mod tests {
   #[test]
   fn spec_12_4_inventory_menu_slots() {
     let slots = Menu::inventory().slots();
-    assert_eq!(slots.len(), 1 + 4 + 4 + 27 + 9 + 1);
+    assert_eq!(slots.len(), 1 + 4 + 4 + 27 + 9 + 2);
     assert_eq!(slots[0], SlotRef::GridResult);
     assert_eq!(slots[1], SlotRef::Grid(0));
     assert_eq!(slots[5], SlotRef::Player(36));
     assert_eq!(slots[9], SlotRef::Player(9));
     assert_eq!(slots[36], SlotRef::Player(0));
     assert_eq!(slots[45], SlotRef::Player(40));
+    assert_eq!(slots[46], SlotRef::Player(41), "beside it (R694)");
+  }
+
+  /// The Super Ender Pearl.
+  fn super_pearl() -> ItemStack {
+    ItemStack::of(ItemKind::SuperEnderPearl, 1, content())
+  }
+
+  #[test]
+  fn r694_only_the_inventory_has_the_slot_of_the_super_pearl() {
+    let own = SlotRef::Player(PlayerInventory::PEARL);
+    let at = BlockPos::new(0, 64, 0);
+    assert!(Menu::inventory().slots().contains(&own));
+    let others = [
+      Menu::creative(),
+      Menu::crafting_table(),
+      Menu::chest(vec![at]),
+      Menu::shulker_box(at),
+      Menu::anvil(at),
+      Menu::hopper(at),
+    ];
+    for menu in others {
+      assert!(!menu.slots().contains(&own), "{:?}", menu.kind);
+    }
+  }
+
+  #[test]
+  fn r694_its_slot_takes_the_super_pearl_and_nothing_else() {
+    let c = content();
+    let m = Menu::inventory();
+    let own = SlotRef::Player(PlayerInventory::PEARL);
+    assert!(m.accepts(own, &super_pearl(), c));
+    assert_eq!(m.limit(own, &super_pearl(), c), 1);
+    for kind in [ItemKind::EnderPearl, ItemKind::Stick, ItemKind::Shield] {
+      assert!(!m.accepts(own, &ItemStack::of(kind, 1, c), c), "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn r693_no_slot_but_those_of_the_player_takes_the_super_pearl() {
+    let c = content();
+    let at = BlockPos::new(0, 64, 0);
+    let pearl = super_pearl();
+    let menus = [
+      Menu::inventory(),
+      Menu::creative(),
+      Menu::crafting_table(),
+      Menu::stonecutter(),
+      Menu::loom(),
+      Menu::brewing_stand(at),
+      Menu::wing_loom(at),
+      Menu::enchanting(15, 1),
+      Menu::furnace(CookingStation::Furnace, at),
+      Menu::chest(vec![at, at]),
+      Menu::barrel(at),
+      Menu::provisions(at),
+      Menu::shulker_box(at),
+      Menu::boat_chest(EntityId(7), Container::new(CHEST_SLOTS)),
+      Menu::block_grid(BlockKind::Dispenser, at),
+      Menu::block_grid(BlockKind::Dropper, at),
+      Menu::block_grid(BlockKind::Crafter, at),
+      Menu::hopper(at),
+      Menu::anvil(at),
+      Menu::smithing_table(at),
+      Menu::grindstone(),
+      Menu::cartography_table(),
+    ];
+    for menu in menus {
+      for slot in menu.slots() {
+        let his = match slot {
+          SlotRef::Player(i) => !PlayerInventory::ARMOR.contains(&i),
+          _ => false,
+        };
+        let takes = menu.accepts(slot, &pearl, c);
+        assert_eq!(takes, his, "{slot:?} of {:?}", menu.kind);
+      }
+    }
+  }
+
+  #[test]
+  fn r693_closing_a_screen_never_drops_the_super_pearl() {
+    let c = content();
+    let mut inv = PlayerInventory::new();
+    for i in 0..PlayerInventory::MAIN.end {
+      *inv.slot_mut(i) = Some(ItemStack::of(ItemKind::Bone, 64, c));
+    }
+    let mut m = Menu::crafting_table();
+    m.cursor = Some(super_pearl());
+    assert!(m.close(&mut inv, c).is_empty());
+    assert_eq!(inv.slot(PlayerInventory::PEARL), Some(&super_pearl()));
   }
 
   #[test]
@@ -1495,6 +1720,25 @@ mod tests {
     assert_eq!(slots.len(), 27 + 36);
     assert_eq!(slots[0], SlotRef::Container { target: 0, index: 0 });
     assert_eq!(slots[26], SlotRef::Container { target: 0, index: 26 });
+  }
+
+  #[test]
+  fn r733_a_shulker_box_takes_no_shulker_box() {
+    let c = Content::get();
+    let at = BlockPos::new(0, 64, 0);
+    let plain = ItemKind::Block(BlockKind::ShulkerBox);
+    let dyed = BlockKind::DyedShulkerBox(haiku_content::DyeColor::Lime);
+    let inside = SlotRef::Container { target: 0, index: 3 };
+    let of = |kind: ItemKind| ItemStack::of(kind, 1, c);
+    for kind in [plain, ItemKind::Block(dyed)] {
+      let menu = Menu::shulker_box(at);
+      assert!(!menu.accepts(inside, &of(kind), c), "{kind:?}");
+      // His own slots take it, and so does a chest.
+      assert!(menu.accepts(SlotRef::Player(4), &of(kind), c));
+      assert!(Menu::chest(vec![at]).accepts(inside, &of(kind), c));
+    }
+    let stick = of(ItemKind::Stick);
+    assert!(Menu::shulker_box(at).accepts(inside, &stick, c));
   }
 
   #[test]
@@ -1625,6 +1869,29 @@ mod tests {
     let powder = ItemStack::of(ItemKind::BlazePowder, 1, c);
     assert!(m.accepts(SlotRef::BrewFuel, &powder, c));
     assert!(!m.accepts(SlotRef::BrewFuel, &sugar, c), "fuel is powder");
+  }
+
+  #[test]
+  fn r601_the_loom_has_a_fruit_slot_and_a_wings_slot_that_only_gives() {
+    use haiku_content::FoodKind;
+    let c = content();
+    let pos = BlockPos::new(3, 64, 3);
+    let m = Menu::wing_loom(pos);
+    assert_eq!(m.kind, MenuKind::WingLoom);
+    assert_eq!(m.targets, vec![pos]);
+    let slots = m.slots();
+    assert_eq!(slots.len(), 2 + 36, "the fruit, the wings");
+    assert_eq!(slots[..2], [SlotRef::LoomFruit, SlotRef::LoomWings]);
+    let fruit =
+      ItemStack::of(ItemKind::Food(FoodKind::ChorusFruit), 64, c);
+    assert!(m.accepts(SlotRef::LoomFruit, &fruit, c));
+    assert_eq!(m.limit(SlotRef::LoomFruit, &fruit, c), 64);
+    let wings = ItemStack::of(ItemKind::Elytra, 1, c);
+    assert!(!m.accepts(SlotRef::LoomFruit, &wings, c), "fruit only");
+    assert!(!m.accepts(SlotRef::LoomWings, &wings, c), "it only gives");
+    assert!(!m.accepts(SlotRef::LoomWings, &fruit, c));
+    assert!(m.is_output(SlotRef::LoomWings));
+    assert!(!m.is_output(SlotRef::LoomFruit));
   }
 
   #[test]
@@ -1835,42 +2102,6 @@ mod tests {
     assert_eq!(menu.take_trade(), Some(visit));
     assert!(menu.trade_list().is_none());
     assert_eq!(menu.take_trade(), None);
-  }
-
-  #[test]
-  fn r535_a_menu_destroys_the_issued_stacks_it_holds_and_no_others() {
-    let c = content();
-    let mut m = Menu::crafting_table();
-    m.cursor = Some(ItemStack::of(ItemKind::Stick, 1, c).with_issued());
-    *m.grid_mut().cell_mut(0) =
-      Some(ItemStack::of(ItemKind::Stick, 2, c).with_issued());
-    *m.grid_mut().cell_mut(4) = Some(ItemStack::of(ItemKind::Coal, 3, c));
-    assert_eq!(m.destroy_issued(c), 2);
-    assert!(m.cursor.is_none());
-    assert!(m.grid_mut().cell(0).is_none());
-    assert_eq!(m.grid_mut().cell(4).map(|s| s.count), Some(3));
-    assert_eq!(m.destroy_issued(c), 0, "nothing is left to destroy");
-  }
-
-  #[test]
-  fn r535_the_anvil_and_smithing_inputs_are_destroyed_too() {
-    let c = content();
-    let mut anvil = Menu::anvil(BlockPos::new(0, 64, 0));
-    let helmet = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron);
-    *anvil.anvil_mut().left_mut() =
-      Some(ItemStack::of(helmet, 1, c).with_issued());
-    *anvil.anvil_mut().right_mut() = Some(ItemStack::of(helmet, 1, c));
-    assert_eq!(anvil.destroy_issued(c), 1);
-    assert!(anvil.anvil_mut().left().is_none());
-    assert!(anvil.anvil_mut().right().is_some());
-    let mut smith = Menu::smithing_table(BlockPos::new(0, 64, 0));
-    *smith.smith_mut().slot_mut(SlotRef::SmithBase) =
-      Some(ItemStack::of(helmet, 1, c).with_issued());
-    assert_eq!(smith.destroy_issued(c), 1);
-    let mut grind = Menu::grindstone();
-    *grind.pair_mut().first_mut() =
-      Some(ItemStack::of(helmet, 1, c).with_issued());
-    assert_eq!(grind.destroy_issued(c), 1);
   }
 
   #[test]

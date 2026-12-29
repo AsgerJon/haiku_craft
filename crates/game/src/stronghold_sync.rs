@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use haiku_content::Content;
-use haiku_gen::StrongholdPlan;
+use haiku_gen::{HallMend, StrongholdPlan};
 
 use crate::stronghold_cells::StrongholdCells;
 
@@ -51,6 +51,12 @@ pub struct StrongholdSync {
   asked: bool,
   /// The passes made, for the cost figures.
   passes: u64,
+  /// The parts of the plan near the player that may have been written
+  /// before R629 and are not looked at yet, or have to wait
+  /// (`session/halls.rs`).
+  halls: Vec<HallMend>,
+  /// The game time from which on they are looked at.
+  halls_from: u64,
 }
 
 // --------------------------------------------------------------------------
@@ -78,6 +84,8 @@ impl StrongholdSync {
       self.cells = Some(Arc::new(StrongholdCells::of(plan, content)));
       self.mask = 0;
       self.asked = true;
+      self.halls = HallMend::of(plan);
+      self.halls_from = 0;
     }
     Arc::clone(self.cells.as_ref().expect("cells were just made"))
   }
@@ -88,6 +96,25 @@ impl StrongholdSync {
     self.cells = None;
     self.mask = 0;
     self.asked = false;
+    self.halls.clear();
+  }
+
+  /// Takes the parts of the plan that may still have to be mended, when
+  /// they are due at game time `now`; else, and when none is left, none
+  /// (R629). Whoever gets some gives those back that are not done, with
+  /// `keep_halls`.
+  pub(crate) fn take_halls(&mut self, now: u64) -> Vec<HallMend> {
+    if now < self.halls_from {
+      return Vec::new();
+    }
+    std::mem::take(&mut self.halls)
+  }
+
+  /// Keeps the parts `halls` that are not done, to be looked at again from
+  /// the game time `from` on (R629).
+  pub(crate) fn keep_halls(&mut self, halls: Vec<HallMend>, from: u64) {
+    self.halls = halls;
+    self.halls_from = from;
   }
 
   /// Asks for a pass at the next chance.
@@ -147,6 +174,8 @@ impl StrongholdSync {
 
 #[cfg(test)]
 mod tests {
+  use haiku_gen::StrongholdSite;
+
   use super::*;
 
   #[test]
@@ -163,6 +192,25 @@ mod tests {
     sync.made(0b101, 101);
     assert!(!sync.is_due(0b101, false, 102), "the request is spent");
     assert_eq!(sync.passes(), 2);
+  }
+
+  #[test]
+  fn r629_the_parts_that_may_be_old_are_looked_at_when_they_are_due() {
+    // Three levels: four rooms each, the Well stair and the deep hall.
+    let site = StrongholdSite::new(1, 0, (0, 0), 20);
+    let plan = StrongholdPlan::stronghold(&site);
+    let mut sync = StrongholdSync::new();
+    sync.follow(0, &plan, Content::get());
+    let halls = sync.take_halls(0);
+    assert_eq!(halls.len(), 3 * 4 + 2);
+    assert!(sync.take_halls(0).is_empty(), "they are taken");
+    sync.keep_halls(halls, 20);
+    assert!(sync.take_halls(19).is_empty(), "they rest");
+    let halls = sync.take_halls(20);
+    assert_eq!(halls.len(), 3 * 4 + 2);
+    sync.keep_halls(halls, 20);
+    sync.clear();
+    assert!(sync.take_halls(20).is_empty(), "no plan is near");
   }
 
   #[test]

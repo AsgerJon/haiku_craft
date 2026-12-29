@@ -8,7 +8,9 @@
 //! Cat, and Horse eggs of R433, the Rabbit egg of R440, the Fox egg of
 //! R441, the Armadillo egg of R442, the Llama egg of R444, and the Camel
 //! egg of R445 included; TotemOfUndying (stack 1, Uncommon); Saddle
-//! (stack 1, R433); and the Ender Compass (stack 1, R528).
+//! (stack 1, R433); the Ender Compass (stack 1, R528); and the Ship Book
+//! (stack 1, R600). The eggs of the later kinds follow, that of the
+//! Mooshroom last (R596).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -309,13 +311,33 @@ pub(crate) const UTILITY: &[ItemRow] = &[
     use_kind: ItemUse::SpawnEgg(MobKind::ZombieVillager),
     ..ItemRow::BASE
   },
-  // [L3462] Witch Spawn Egg (R576), the last egg. The Faithful pack has
+  // [L3462] Witch Spawn Egg (R576). The Faithful pack has
   // item/witch_spawn_egg.png (checked with ls).
   ItemRow {
     kind: ItemKind::SpawnEgg(MobKind::Witch),
     name: "witch_spawn_egg",
     display_name: "Witch Spawn Egg",
     use_kind: ItemUse::SpawnEgg(MobKind::Witch),
+    ..ItemRow::BASE
+  },
+  // [L3462] Mooshroom Spawn Egg (R596), the last egg. Both packs have
+  // item/mooshroom_spawn_egg.png (checked with find).
+  ItemRow {
+    kind: ItemKind::SpawnEgg(MobKind::Mooshroom),
+    name: "mooshroom_spawn_egg",
+    display_name: "Mooshroom Spawn Egg",
+    use_kind: ItemUse::SpawnEgg(MobKind::Mooshroom),
+    ..ItemRow::BASE
+  },
+  // End ship design 7.1 (R600, APPROX): the book "To Steer Her" of the
+  // master's cabin. Stack 1, as the Enchanted Book. It has no recipe: each
+  // great End ship holds one.
+  ItemRow {
+    kind: ItemKind::ShipBook,
+    name: "ship_book",
+    display_name: "To Steer Her",
+    max_stack: 1,
+    use_kind: ItemUse::ReadBook,
     ..ItemRow::BASE
   },
 ];

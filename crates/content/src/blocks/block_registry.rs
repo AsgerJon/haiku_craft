@@ -9,11 +9,11 @@ use std::collections::{HashMap, HashSet};
 use haiku_core::{Aabb, Vec3};
 
 use crate::blocks::block_row::BlockRow;
-use crate::blocks::block_shapes::state_shapes;
+use crate::blocks::block_shapes::{drawn_shape, state_shapes};
 use crate::{
   BlockDef, BlockId, BlockKind, BlockLoot, BlockModel, BlockStateId,
-  FluidKind, FluidState, PropertyKey, PropertySpec, ShapeId, SlabType,
-  StateFlags, StateInfo, StateParseError, UnknownBlockName,
+  FluidKind, FluidState, FortuneRule, PropertyKey, PropertySpec, ShapeId,
+  SlabType, StateFlags, StateInfo, StateParseError, UnknownBlockName,
 };
 
 // --------------------------------------------------------------------------
@@ -113,6 +113,7 @@ impl BlockRegistry {
     );
     validate_schema(row);
     validate_loot(row);
+    validate_fortune(row);
     assert!(
       row.light <= MAX_LIGHT && row.opacity <= MAX_LIGHT,
       "{kind:?}: light and opacity must be 0..=15"
@@ -155,6 +156,8 @@ impl BlockRegistry {
       requires_tool: row.requires_tool,
       harvest_tier: row.harvest_tier,
       loot: row.loot,
+      silk: row.silk,
+      fortune: row.fortune,
       xp: row.xp,
       flammability: row.flammability,
       ignited_by_lava: row.ignited_by_lava,
@@ -247,6 +250,10 @@ impl BlockRegistry {
       state_shapes(row.model, row.collision, row.properties, values);
     let collision = self.intern(collision_px);
     let outline = self.intern(outline_px);
+    let drawn = match drawn_shape(row.model, row.properties, values) {
+      Some(drawn_px) => self.intern(drawn_px),
+      None => outline,
+    };
     let fluid = match (row.model, row.fluid) {
       (BlockModel::Fluid, Some(kind)) => {
         let level = get(PropertyKey::Level)
@@ -280,6 +287,7 @@ impl BlockRegistry {
       flags,
       collision,
       outline,
+      drawn,
       fluid,
       render_layer: row.render_layer,
       tint: row.tint,
@@ -644,6 +652,7 @@ fn validate_loot(row: &BlockRow) {
   let drops_itself = matches!(
     row.loot,
     BlockLoot::Itself
+      | BlockLoot::ItemChance { .. }
       | BlockLoot::Slab
       | BlockLoot::LowerHalf
       | BlockLoot::BedHead
@@ -723,11 +732,64 @@ fn validate_loot(row: &BlockRow) {
         "{name}: Amount needs the integer property {key:?}"
       );
     }
+    BlockLoot::ToolOr { tools, .. } => {
+      assert!(!tools.is_empty(), "{name}: ToolOr names no tool");
+    }
     BlockLoot::Itself | BlockLoot::Nothing | BlockLoot::Potted { .. } => {}
   }
   if let Some((lo, hi)) = row.xp {
     assert!(lo <= hi, "{name}: experience {lo}..={hi} is reversed");
   }
+}
+
+/// Checks that a row's Fortune rule fits its loot rule (R675).
+///
+/// # Panics
+///
+/// When the loot has nothing the rule could change, a chance lies outside
+/// 0..=1, or the limit of `Adds` is below what the block gives anyway.
+fn validate_fortune(row: &BlockRow) {
+  let name = row.name;
+  let chances_ok =
+    |all: &[f32]| all.iter().all(|c| (0.0..=1.0).contains(c));
+  let counted = matches!(
+    row.loot,
+    BlockLoot::Item { .. }
+      | BlockLoot::ShearsOr { .. }
+      | BlockLoot::ToolOr { .. }
+      | BlockLoot::Crop { .. }
+  );
+  let fits = match row.fortune {
+    FortuneRule::NoDifference => true,
+    FortuneRule::Multiplies | FortuneRule::Adds { most: None } => counted,
+    FortuneRule::Adds { most: Some(most) } => match row.loot {
+      BlockLoot::Item { max, .. } => max <= most,
+      _ => counted,
+    },
+    FortuneRule::Chances(raised) => {
+      let rare = matches!(
+        row.loot,
+        BlockLoot::Chance { .. } | BlockLoot::ItemChance { .. }
+      );
+      rare && chances_ok(&raised)
+    }
+    FortuneRule::Leaves {
+      sapling,
+      stick,
+      apple,
+    } => {
+      matches!(row.loot, BlockLoot::Leaves { .. })
+        && chances_ok(&sapling)
+        && chances_ok(&stick)
+        && chances_ok(&apple)
+    }
+  };
+  assert!(
+    fits,
+    "{name}: {:?} does not fit the loot {:?}",
+    row.fortune,
+    row.loot
+  );
 }
 
 // --------------------------------------------------------------------------

@@ -25,8 +25,9 @@ use crate::creature_model::{sheet_units, ModelBox};
 /// The grown creature in the temperate coat is the plain look, whose
 /// picture is the one of its kind (R437) and whose boxes are those of
 /// `creature_model.rs` (R557). Every other look has a sheet of its own in
-/// a resource pack: the baby sheets, and the cold and the warm coats of
-/// the pig, the cow and the chicken.
+/// a resource pack: the baby sheets, the cold and the warm coats of the
+/// pig, the cow and the chicken, and the brown mooshroom (R596), whose
+/// plain look is the red one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MobLook {
   /// The kind of the creature.
@@ -57,8 +58,9 @@ impl MobLook {
   }
 
   /// Every look but the plain ones that has a model: the baby of each
-  /// friendly kind, and the grown and the baby pig, cow and chicken in the
-  /// cold and in the warm coat. They are in the order of `MobKind::ALL`,
+  /// friendly kind, the grown and the baby pig, cow and chicken in the
+  /// cold and in the warm coat, and the grown and the baby mooshroom in the
+  /// brown one (R596). They are in the order of `MobKind::ALL`,
   /// the grown looks of a kind before its babies, and in the order of
   /// `Coat::ALL` within an age.
   pub fn all() -> Vec<MobLook> {
@@ -81,12 +83,12 @@ impl MobLook {
   /// baby of a kind without a baby sheet, and every look of a kind whose
   /// model is elsewhere.
   pub(crate) fn model(self) -> Option<(u32, Vec<ModelBox>)> {
-    if self.coat != Coat::Temperate && !Coat::worn_by(self.kind) {
+    if !self.coat.fits(self.kind) {
       return None;
     }
     if self.baby {
       let (width, _) = baby_sheet(self.kind)?;
-      // The baby sheets of the three coats are laid out alike.
+      // The baby sheets of the coats are laid out alike.
       return Some((width, baby_boxes(self.kind)?));
     }
     let boxes = coat_boxes(self.kind, self.coat)?;
@@ -119,11 +121,11 @@ mod tests {
   use super::*;
 
   #[test]
-  fn r571_there_are_twenty_five_looks_with_a_sheet_of_their_own() {
+  fn r571_there_are_twenty_eight_looks_with_a_sheet_of_their_own() {
     let looks = MobLook::all();
-    // Thirteen babies, and the cold and the warm coat of three kinds at
-    // two ages.
-    assert_eq!(looks.len(), 13 + 3 * 2 * 2);
+    // Fourteen babies, the cold and the warm coat of three kinds at two
+    // ages, and the brown mooshroom at two ages (R596).
+    assert_eq!(looks.len(), 14 + 3 * 2 * 2 + 2);
     assert!(looks.iter().all(|look| !look.is_plain()));
     let first = MobLook {
       kind: MobKind::Pig,
@@ -165,6 +167,26 @@ mod tests {
       coat: Coat::Temperate,
     };
     assert_eq!(zombie.model(), None);
+  }
+
+  #[test]
+  fn r596_a_brown_mooshroom_falls_back_on_the_red_one_of_its_age() {
+    let calf = MobLook {
+      kind: MobKind::Mooshroom,
+      baby: true,
+      coat: Coat::Brown,
+    };
+    let looks = MobLook::all();
+    for look in calf.nearest() {
+      assert!(looks.contains(&look), "{look:?}");
+    }
+    assert_eq!(calf.nearest()[1].coat, Coat::Temperate, "the red calf");
+    // No picture of a brown cow is looked for.
+    let cow = MobLook {
+      kind: MobKind::Cow,
+      ..calf
+    };
+    assert_eq!(cow.model(), None);
   }
 
   #[test]

@@ -16,8 +16,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SlotRef {
   /// A `PlayerInventory` slot: 0 to 35 in every menu but the Item
-  /// Selection screen, which has 0 to 8 only (R561); 36 to 40 (armor,
-  /// off-hand) in the inventory menu only.
+  /// Selection screen, which has 0 to 8 only (R561); 36 to 41 (armor,
+  /// off-hand, and the slot of the Super Ender Pearl, R694) in the
+  /// inventory menu only.
   Player(usize),
   /// A crafting grid cell, row-major from the top left.
   Grid(usize),
@@ -86,6 +87,19 @@ pub enum SlotRef {
   CartOther,
   /// The cartography table's result; take only (Spec L5530; R403).
   CartResult,
+  /// The Wing Loom's fruit slot: Chorus Fruit only (the End ship design,
+  /// 7.6; R601).
+  LoomFruit,
+  /// The Wing Loom's wings slot; take only (R601).
+  LoomWings,
+  /// The Loom's banner slot (L5529; R652).
+  WeaveBanner,
+  /// The Loom's dye slot (L5529; R652).
+  WeaveDye,
+  /// The Loom's slot for a banner pattern item (L5529; R652).
+  WeavePattern,
+  /// The Loom's result; take only (R652).
+  WeaveResult,
 }
 
 // --------------------------------------------------------------------------

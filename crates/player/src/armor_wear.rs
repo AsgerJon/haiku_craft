@@ -79,6 +79,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::effect_instance::EffectInstance;
   use crate::game_mode::GameMode;
   use crate::item_use_state::ItemUseState;
   use crate::player_input::PlayerInput;
@@ -86,7 +87,7 @@ mod tests {
   use haiku_content::{
     ArmorMaterial, BlockKind, BlockStateId, Content, DamageSource,
     DamageType, Enchantment, HeadKind, ItemKind, ItemUse, PropertyKey,
-    RockKind,
+    RockKind, StatusEffect,
   };
   use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Vec3};
   use haiku_items::{BlockEntities, Hand, ItemStack, PlayerInventory};
@@ -244,6 +245,39 @@ mod tests {
   }
 
   #[test]
+  fn r703_against_the_blast_of_a_crystal_only_resistance_helps() {
+    // The owner: magic, against which armour does nothing, "Only the
+    // resistance status effect will". Protection takes its part of any
+    // other magic (L4682), and none of this one.
+    let mut w = world();
+    let warded = || {
+      let mut p = player(GameMode::Survival);
+      for piece in ArmorPiece::ALL {
+        let ward = vec![(Enchantment::Protection, 4)];
+        dress(&mut p, piece, ArmorMaterial::Netherite, ward);
+      }
+      p
+    };
+    let magic = DamageSource::new(DamageType::Magic);
+    let mut rng = Rng::new(0);
+    let mut p = warded();
+    let dealt = p.hurt(&magic, 10.0, &mut w, &mut rng).dealt;
+    assert!((dealt - 3.6).abs() < 1e-4, "16 of 25 points: {dealt}");
+    let blast = magic.past_enchantments();
+    let mut p = warded();
+    let dealt = p.hurt(&blast, 10.0, &mut w, &mut rng).dealt;
+    assert!((dealt - 10.0).abs() < 1e-4, "{dealt}");
+    for piece in ArmorPiece::ALL {
+      assert_eq!(damage(&p, piece), Some(0), "{piece:?} does not wear");
+    }
+    let mut p = warded();
+    let two = EffectInstance::timed(StatusEffect::Resistance, 1, 200);
+    p.effects.add(two);
+    let dealt = p.hurt(&blast, 10.0, &mut w, &mut rng).dealt;
+    assert!((dealt - 6.0).abs() < 1e-4, "Resistance II: {dealt}");
+  }
+
+  #[test]
   fn r560_a_piece_on_its_last_point_breaks_and_leaves_its_slot() {
     // [L2575]: a leather helmet has 55 points; the 55th breaks it.
     let mut w = world();
@@ -348,19 +382,18 @@ mod tests {
   }
 
   #[test]
-  fn r560_issued_armour_wears_like_any_other() {
-    // Design 10.4: issued armour cannot be repaired, so it does wear.
+  fn r560_the_armour_of_a_kit_wears_like_any_other() {
     let c = Content::get();
     let mut w = world();
     let mut p = player(GameMode::Survival);
     let helmet = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron);
     *p.inventory.worn_mut(ArmorPiece::Helmet) =
-      Some(ItemStack::of(helmet, 1, c).with_issued());
+      Some(ItemStack::of(helmet, 1, c).with_vanishing(c));
     hit(&mut p, &mut w, DamageType::PlayerAttack, 4.0);
     let head = PlayerInventory::ARMOR.start;
     let worn = p.inventory.slot(head).expect("still worn");
     assert_eq!(worn.damage, 1);
-    assert!(worn.issued, "the mark stays");
+    assert!(worn.vanishes_on_death(), "the curse stays (R666)");
   }
 
   #[test]

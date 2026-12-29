@@ -14,6 +14,15 @@ use crate::gpu_target::{COLOUR_FORMAT, DEPTH_FORMAT};
 // Constants
 // --------------------------------------------------------------------------
 
+/// The corner of a quad that each of the six vertices of its instance
+/// takes, of the corners top left, top right, bottom right, and bottom
+/// left: the triangles 0, 1, 2 and 0, 2, 3, as the CPU path splits a quad.
+/// `skin.wgsl` and `terrain.wgsl` hold the same list (R648).
+pub(crate) const CORNER_ORDER: [u32; 6] = [0, 1, 2, 0, 2, 3];
+
+/// The vertices that the instance of a quad is drawn with (R648).
+pub(crate) const QUAD_VERTICES: u32 = CORNER_ORDER.len() as u32;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -30,7 +39,7 @@ pub(crate) struct PipelineDesc<'a> {
   pub(crate) vertex_entry: &'a str,
   /// The name of the fragment entry point.
   pub(crate) fragment_entry: &'a str,
-  /// The layout of one vertex in the vertex buffer.
+  /// The layout of one vertex in the first vertex buffer.
   pub(crate) vertex: wgpu::VertexBufferLayout<'a>,
   /// Triangles for solid geometry, lines for the overlays.
   pub(crate) topology: wgpu::PrimitiveTopology,
@@ -51,7 +60,28 @@ pub(crate) fn create_pipeline(
   device: &wgpu::Device,
   desc: &PipelineDesc<'_>,
 ) -> wgpu::RenderPipeline {
-  let buffers = [Some(desc.vertex.clone())];
+  build_pipeline(device, desc, &[Some(desc.vertex.clone())])
+}
+
+/// The render pipeline described by `desc` on `device`, which reads what
+/// the vertices of one instance share from a second vertex buffer with the
+/// layout `instance` (R583).
+pub(crate) fn create_instanced_pipeline(
+  device: &wgpu::Device,
+  desc: &PipelineDesc<'_>,
+  instance: &wgpu::VertexBufferLayout<'_>,
+) -> wgpu::RenderPipeline {
+  let buffers = [Some(desc.vertex.clone()), Some(instance.clone())];
+  build_pipeline(device, desc, &buffers)
+}
+
+/// The render pipeline described by `desc` on `device`, whose vertex
+/// buffers have the layouts `buffers`.
+fn build_pipeline(
+  device: &wgpu::Device,
+  desc: &PipelineDesc<'_>,
+  buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+) -> wgpu::RenderPipeline {
   let targets = [Some(wgpu::ColorTargetState {
     format: COLOUR_FORMAT,
     blend: desc.blend,
@@ -63,7 +93,7 @@ pub(crate) fn create_pipeline(
     vertex: wgpu::VertexState {
       module: desc.module,
       entry_point: Some(desc.vertex_entry),
-      buffers: &buffers,
+      buffers,
       compilation_options: wgpu::PipelineCompilationOptions::default(),
     },
     primitive: wgpu::PrimitiveState {
@@ -92,6 +122,13 @@ pub(crate) fn create_pipeline(
     multiview_mask: None,
     cache: None,
   })
+}
+
+/// `CORNER_ORDER` as the shaders that draw quads hold it (R648).
+#[cfg(test)]
+pub(crate) fn corner_order_wgsl() -> String {
+  let corners = CORNER_ORDER.map(|corner| format!("{corner}u")).join(", ");
+  format!("var order = array<u32, {QUAD_VERTICES}>({corners});")
 }
 
 /// Parses and validates the WGSL `source`, as a device does when it

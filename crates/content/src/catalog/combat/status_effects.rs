@@ -1,5 +1,5 @@
-//! Spec 10.9.2 (L4907-L4953): expected rows 24 (16, the 7 of R547 and the
-//! 1 of R575).
+//! Spec 10.9.2 (L4907-L4953): expected rows 28 (16, the 7 of R547, the 1
+//! of R575, the 3 of R596 and the 1 of R678).
 //!
 //! One `StatusEffectDef` per `StatusEffect`; colours are ours (R21).
 //!
@@ -206,6 +206,38 @@ pub(crate) const STATUS_EFFECTS: &[StatusEffectDef] = &[
     category: EffectCategory::Beneficial,
     color: Rgb::from_hex(0x3FB04A),
     display_name: "Hero of the Village",
+  },
+  // [R596] Saturation: helpful (suspicious stew document, 5). APPROX
+  // colour, own palette.
+  StatusEffectDef {
+    effect: StatusEffect::Saturation,
+    category: EffectCategory::Beneficial,
+    color: Rgb::from_hex(0xE39A2D),
+    display_name: "Saturation",
+  },
+  // [R596] Blindness: harmful (suspicious stew document, 5). APPROX
+  // colour, own palette.
+  StatusEffectDef {
+    effect: StatusEffect::Blindness,
+    category: EffectCategory::Harmful,
+    color: Rgb::from_hex(0x26262E),
+    display_name: "Blindness",
+  },
+  // [R596] Wither: harmful (suspicious stew document, 5). APPROX colour,
+  // own palette.
+  StatusEffectDef {
+    effect: StatusEffect::Wither,
+    category: EffectCategory::Harmful,
+    color: Rgb::from_hex(0x4A3A3C),
+    display_name: "Wither",
+  },
+  // [L4915] [R678] Haste: beneficial, attack speed +10 percent and mining
+  // speed +20 percent per level. APPROX colour, own palette.
+  StatusEffectDef {
+    effect: StatusEffect::Haste,
+    category: EffectCategory::Beneficial,
+    color: Rgb::from_hex(0xD9B24A),
+    display_name: "Haste",
   },
 ];
 

@@ -64,14 +64,23 @@ mod trade_done;
 mod trade_error;
 mod trade_list;
 mod village_loot_tables;
+mod stack_arms;
 mod stack_look;
 
 // The chest of an End ship (R567).
 mod end_city_loot_tables;
 mod book_draw;
+// The loom and the books of an End ship (R601).
+mod book_id;
+mod book_text;
+mod lectern;
+mod loom_step;
+mod weave_state;
+mod wing_loom;
 mod restock_clock;
 mod restock_step;
 mod shown_price;
+mod stew_draw;
 mod trade_draw;
 mod trade_terms;
 mod trade_visit;
@@ -117,9 +126,10 @@ pub use loot_tables::{
   ABANDONED_CAMP_BARREL, ABANDONED_CAMP_CHEST, ABANDONED_CAMP_SECRET_CHEST,
   ANCIENT_CITY_CHEST, ANCIENT_CITY_ICE_BOX_CHEST, BASTION_BRIDGE_CHEST,
   BASTION_HOGLIN_STABLE_CHEST, BASTION_OTHER_CHEST, BASTION_TREASURE_CHEST,
-  BURIED_TREASURE_CHEST, DESERT_PYRAMID_CHEST, IGLOO_CHEST,
-  JUNGLE_TEMPLE_CHEST, MINESHAFT_CHEST, NETHER_BRIDGE_CHEST,
-  OCEAN_RUIN_BIG_CHEST, OCEAN_RUIN_SMALL_CHEST, PILLAGER_OUTPOST_CHEST,
+  BURIED_TREASURE_CHEST, DESERT_PYRAMID_CHEST, DESERT_WELL_SAND,
+  IGLOO_CHEST, JUNGLE_TEMPLE_CHEST, MINESHAFT_CHEST, MONSTER_ROOM_CHEST,
+  NETHER_BRIDGE_CHEST, OCEAN_RUIN_BIG_CHEST, OCEAN_RUIN_SMALL_CHEST,
+  PILLAGER_OUTPOST_CHEST,
   RUINED_PORTAL_CHEST, SHIPWRECK_MAP_CHEST, SHIPWRECK_SUPPLY_CHEST,
   SHIPWRECK_TREASURE_CHEST, STRONGHOLD_CORRIDOR_CHEST,
   STRONGHOLD_CROSSING_CHEST, STRONGHOLD_LIBRARY_CHEST,
@@ -167,15 +177,23 @@ pub use trade_list::{
   career_level, level_name, TradeList, RISE_DELAY_TICKS,
 };
 pub use book_draw::BookDraw;
+// The loom and the books of an End ship (R601).
+pub use book_id::BookId;
+pub use book_text::BookText;
+pub use lectern::Lectern;
+pub use loom_step::LoomStep;
+pub use weave_state::{WeaveState, WEAVE_COLUMNS, WEAVE_ROWS};
+pub use wing_loom::{WingLoom, FRUIT_PER_PAIR, LOOM_TICKS};
 pub use restock_clock::RestockClock;
 pub use restock_step::RestockStep;
 pub use shown_price::shown_price;
+pub use stew_draw::StewDraw;
 pub use trade_draw::{draw_offers, MASTER_LIBRARIAN_PICKS, PICKS};
 pub use trade_terms::TradeTerms;
 pub use trade_visit::{TradeVisit, BUSINESS_PER_TRADE};
 
 // The chest of an End ship (R567).
-pub use end_city_loot_tables::END_SHIP_CHEST;
+pub use end_city_loot_tables::{END_SHIP_CHEST, SHIP_CHART_CHEST};
 
 // --------------------------------------------------------------------------
 // Constants

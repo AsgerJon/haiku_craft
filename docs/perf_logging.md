@@ -75,6 +75,9 @@ The header names no world, no player, and no path.
 - `tick_avg_ms` and `tick_max_ms`: the average and the longest tick. A
   tick should stay under 50 ms.
 - `frames` and `fps_avg`: the frames drawn and their average frame rate.
+  With VSync they cannot pass the rate of the screen, and with Max
+  Framerate not the limit. The wait for that limit is in no phase, so it
+  shows here alone (R586).
 - `fps_min`: the lowest frame rate in the 5 seconds, from the longest gap
   between two frames.
 - `lagged`: the ticks longer than 50 ms.
@@ -140,8 +143,28 @@ counts over the 5 seconds.
     gives it its first light, and places its animals.
   - `ChunkRead`: reading chunks from the save for ground that was visited
     before, and asking the background threads for ground that is new.
-  - `ChunkUnload`: packing the chunks that are too far away, so that they
-    can be saved.
+  - `ChunkUnload`: taking the chunks that are too far away out of the
+    world and handing them to the save thread, which packs them (R585).
+
+- `Travel` is a change of dimension: through a portal, into the dream or home
+  from it, or to life again in another dimension (R720). It is in no other
+  phase. `TravelClose`, `TravelLand`, `TravelWrite`, and `TravelOpen` are its
+  four steps, in the order they run. They are a share of `Travel` and must
+  not be added to it:
+  - `TravelClose`: ending what belongs to the old dimension, with the last of
+    its light.
+  - `TravelLand`: taking all land out of the old world.
+  - `TravelWrite`: handing that land to the save thread, which writes it
+    while the game goes on.
+  - `TravelOpen`: the new dimension, with its workers and its ships.
+
+  A trip waits, with the picture going on, until no save is under way, the
+  light is nearly done, and the plans of the End are drawn. So a trip should
+  write no `SLOW_TICK` line at all. By reckoning `Travel` is 10 ms with 1,764
+  chunks loaded and 30 ms with 4,900. If a line with a large `Travel` comes,
+  its largest step is what to look at. The answer of the save thread comes
+  some ticks later, and what the land behind him held goes to a thread of its
+  own then: `Save` stays small in that tick too.
 
 ### The chunk work limit
 
@@ -149,11 +172,17 @@ In the window the game limits the chunk work of one tick, so that crossing
 a chunk border does not freeze a frame. `ChunkDecorate`, `ChunkFinish`,
 `ChunkRead`, and `ChunkUnload` each handle one waiting chunk per tick in
 any case, the nearest first, and then go on only while the chunk work of
-the tick has used less than 4 ms. What is left waits for the next tick. So
-after a border crossing these steps should each stay near the time of one
-chunk, and the work shows up over more ticks instead of in one.
+the tick has used less than 6 ms (R584). What is left waits for the next
+tick. `ChunkUnload` goes on to an eighth of what waits, and to 16 chunks at
+the most. So after a border crossing these steps should each stay near the
+time of one chunk, and the work shows up over more ticks instead of in one.
 
-The limit is off in three cases, where the chunks are needed at once:
+Since R584 the terrain workers decorate all land but that beside the
+player, and decode the saved chunks. Their time is not in the log, so
+`ChunkDecorate` should be near zero in flight. `ChunkPoll` takes in new and
+saved chunks, and `loaded` and `live` count chunks that are with a worker.
+
+The limit is 20 ms in three cases, where the chunks are needed soon:
 while the loading screen is up, while a respawn or a portal trip waits for
 its chunks, and while the chunk the player stands in or one of the eight
 around it is not fully built. A slow `ChunkLoad` in those moments is
@@ -200,12 +229,24 @@ Every phase the log can write, in the order of the summary's list:
   `ChunkLoad`. Large: lighting one chunk is slow.
 - `ChunkRead`: reading chunks from the save and asking for new terrain,
   inside `ChunkLoad`. Large: a slow disk or a big save.
-- `ChunkUnload`: packing far chunks for the save, inside `ChunkLoad`.
-  Large: many chunks left at once.
-- `Save`: the unload queue and the autosave. Large: a slow disk or a big
-  save.
+- `ChunkUnload`: taking far chunks out of the world for the save, inside
+  `ChunkLoad`. Large: many chunks left at once.
+- `Save`: the main thread's share of the saves, which is copying changed
+  chunks for about 2 ms a tick (R585). The save thread, which packs and
+  writes, is not in the log. While a save runs behind a menu there is one
+  sample a frame. Large: much changed between two saves.
 - `Redstone`: pressure plates and tripwires. Large: many entities on
   plates.
+- `Travel`: a change of dimension. Large: much land was loaded. Read its
+  four steps below to see which part.
+- `TravelClose`: ending what belongs to the old dimension, inside `Travel`.
+  Large: much light was left, or a worker was slow to give its land back.
+- `TravelLand`: taking all land out of the old world, inside `Travel`. Large:
+  many chunks, entities, or waiting block ticks.
+- `TravelWrite`: handing the land to the save thread, inside `Travel`. Large:
+  many chunks. The writing itself is not in the log.
+- `TravelOpen`: opening the new dimension, inside `Travel`. Large: something
+  of the new dimension is worked out at its first use.
 - `Other`: clock, weather, light, portals, and events. Large: much light
   or weather work.
 - `TickTotal`: the whole tick, input included. Large: over 50 ms lags.
@@ -254,7 +295,7 @@ Three points about the phases:
   `EntityTick` minus its five parts is the time of projectiles, primed
   TNT, falling blocks, and lightning bolts. `ChunkLoad` minus its five
   steps is the time of completing a respawn or a portal trip once its
-  chunks are ready.
+  chunks are ready. `Travel` minus its four steps is next to nothing.
 - `MeshBuild` is only the main thread's share. The mesh workers build the
   meshes on their own threads, and that build time is not in the log.
 - The render phases come from drawn frames, not from ticks.

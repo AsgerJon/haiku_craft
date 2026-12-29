@@ -2,6 +2,10 @@
 //! twelve eyed frames lights its opening, which carries the player to the
 //! End's arrival platform, and an End Portal there returns them to the
 //! Overworld at its spawn point.
+//!
+//! While the dragon lives it leads to her stage instead, high over the
+//! harbour (docs/dragon_design.md, 4.4; R644). The tests of the platform run
+//! in a world in which the way of old is the only one left.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -14,11 +18,13 @@ use std::time::{Duration, Instant};
 
 use haiku_audio::Audio;
 use haiku_content::{BlockKind, Content};
-use haiku_core::{BlockPos, DimensionId, DimensionType, Vec3};
+use haiku_core::{
+  BlockPos, ChunkRect, DimensionId, DimensionType, DragonAct, Vec3,
+};
 use haiku_game::{CreateWorldOptions, Game, GameConfig, Session};
 use haiku_player::PlayerInput;
 use haiku_player::world_spawn_spot;
-use haiku_world::SetBlockFlags;
+use haiku_world::{ChunkStatus, SetBlockFlags};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -157,25 +163,64 @@ fn near_column(a: Vec3, b: Vec3) -> bool {
     && (a.y - b.y).abs() < 1.0
 }
 
-/// Lights a ring near the player, steps the player into its opening, and
-/// waits until the player stands in the End.
+/// Ends the story of the dragon in a world whose player had been in the End
+/// before it, and whose harbour had no room for a gate. There an End Portal
+/// leads to the platform of old (docs/dragon_design.md, 9.1; R644).
+fn end_her_story(session: &mut Session) {
+  let story = &mut session.level.dragon;
+  story.act = DragonAct::Gone;
+  story.old_way = Some(true);
+  story.town.gates = [4, 4];
+}
+
+/// Steps the player into the End over the platform of old, and waits until
+/// he stands on it.
 fn travel_into_the_end(game: &mut Game) {
   wait_until(game, "the spawn to load", |s| s.spawn_ready());
-  {
-    let session = game.session_mut().expect("world");
-    let feet = BlockPos::containing(session.player.body.pos);
-    let c = BlockPos::new(feet.x + 2, feet.y, feet.z + 2);
-    assert!(light_ring(session, c), "the twelfth eye lights the opening");
-    let inside = Vec3::new(
-      f64::from(c.x) + 0.5,
-      f64::from(c.y),
-      f64::from(c.z) + 0.5,
-    );
-    place(session, inside);
-  }
+  end_her_story(game.session_mut().expect("world"));
+  step_into_a_ring(game);
   wait_until(game, "the arrival in the End", |s| {
     s.dimension() == DimensionId::End && !s.arriving() && s.spawn_ready()
   });
+}
+
+/// Lights a ring near the player, whose land is loaded, and steps him into
+/// its opening.
+fn step_into_a_ring(game: &mut Game) {
+  let session = game.session_mut().expect("world");
+  let feet = BlockPos::containing(session.player.body.pos);
+  let c = BlockPos::new(feet.x + 2, feet.y, feet.z + 2);
+  assert!(light_ring(session, c), "the twelfth eye lights the opening");
+  let inside = Vec3::new(
+    f64::from(c.x) + 0.5,
+    f64::from(c.y),
+    f64::from(c.z) + 0.5,
+  );
+  place(session, inside);
+}
+
+/// Steps the player into the End of a new world, and waits until he stands
+/// on the stage of the dragon and no loading screen hides it.
+fn travel_onto_the_stage(game: &mut Game) {
+  wait_until(game, "the spawn to load", |s| s.spawn_ready());
+  step_into_a_ring(game);
+  wait_until(game, "the arrival on the stage", |s| {
+    s.dimension() == DimensionId::End && !s.arriving() && s.spawn_ready()
+  });
+  // The loading screen goes, behind which no clock of the story runs.
+  for _ in 0..5 {
+    game.tick().expect("the game ticks");
+  }
+  let session = game.session_mut().expect("world");
+  session.world.rules.spawn_mobs = false;
+}
+
+/// Whether the nine chunks round the one of `at` are ready.
+fn land_is_there(session: &Session, at: BlockPos) -> bool {
+  ChunkRect::around(at.chunk(), 1).positions().all(|pos| {
+    let chunk = session.world.chunk(pos);
+    chunk.is_some_and(|chunk| chunk.status == ChunkStatus::Full)
+  })
 }
 
 // --------------------------------------------------------------------------
@@ -268,4 +313,77 @@ fn r549_after_a_real_trip_the_player_walks_to_the_exit_and_leaves() {
       && !s.arriving()
       && s.spawn_ready()
   });
+}
+
+#[test]
+fn r644_an_end_portal_leads_to_the_stage_and_the_first_step_is_a_drop() {
+  let mut game = open("onto_the_stage");
+  travel_onto_the_stage(&mut game);
+  let session = game.session_mut().expect("world");
+  let arrival = session.generator.stage_plan().arrival();
+  let feet = arrival.center() - Vec3::new(0.0, 0.5, 0.0);
+  assert!(near(session.player.body.pos, feet), "on the stump");
+  let floor = kind_at(session, arrival.add(0, -1, 0));
+  assert_eq!(floor, Some(BlockKind::Obsidian));
+  assert_eq!(session.level.dragon.act, DragonAct::Unmet, "it is quiet");
+  // He steps off it to the north, falls eight blocks, and is not hurt.
+  let full = session.player.health;
+  place(session, feet - Vec3::new(0.0, 0.0, 6.0));
+  for _ in 0..60 {
+    session.tick(&PlayerInput::default()).expect("the session ticks");
+  }
+  let at = session.player.body.pos;
+  assert!((at.y - 200.0).abs() < NEAR, "on the ground, at {at:?}");
+  assert_eq!(session.player.health, full);
+  assert_eq!(session.level.dragon.act, DragonAct::Coming, "she comes");
+}
+
+#[test]
+fn r644_when_she_is_gone_he_falls_from_the_stage_to_the_harbour() {
+  let mut game = open("down_to_the_harbour");
+  travel_onto_the_stage(&mut game);
+  let session = game.session_mut().expect("world");
+  let cloth = session.generator.harbour_town().cloth();
+  let middle = session.generator.stage_plan().middle();
+  // The cloth lies under the stage, whose land is kept loaded in every act.
+  wait_until(&mut game, "the land of the cloth", |s| {
+    land_is_there(s, cloth)
+  });
+  let session = game.session_mut().expect("world");
+  let full = session.player.health;
+  session.level.dragon.act = DragonAct::Falling;
+  session.level.dragon.clock = 0;
+  let started = Instant::now();
+  let mut top = session.player.body.pos.y;
+  loop {
+    session.tick(&PlayerInput::default()).expect("the session ticks");
+    let body = &session.player.body;
+    top = top.max(body.pos.y);
+    if body.on_ground && body.pos.y < 100.0 {
+      break;
+    }
+    assert!(
+      started.elapsed() < Duration::from_secs(WAIT_SECS),
+      "he never comes down: he is at {:?}",
+      body.pos
+    );
+    // He hangs in the air while the land under him is not there.
+    thread::sleep(Duration::from_millis(1));
+  }
+  assert!(top > 250.0, "she has thrown him up, to {top}");
+  let feet = cloth.center() - Vec3::new(0.0, 0.5, 0.0);
+  let away = session.player.body.pos - feet;
+  assert!(away.horizontal_length() < 4.0, "{away:?} from the cloth");
+  assert!(away.y.abs() < NEAR, "{away:?} from the cloth");
+  assert_eq!(session.player.health, full);
+  for _ in 0..3 {
+    session.tick(&PlayerInput::default()).expect("the session ticks");
+  }
+  assert_eq!(session.level.dragon.act, DragonAct::Gone);
+  assert_eq!(session.dimension(), DimensionId::End);
+  let island = kind_at(session, middle.add(0, -1, 0));
+  assert!(
+    matches!(island, None | Some(BlockKind::Air)),
+    "{island:?} hangs in the sky"
+  );
 }

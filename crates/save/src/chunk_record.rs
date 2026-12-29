@@ -187,7 +187,7 @@ fn count_of(n: usize) -> u32 {
 /// # Panics
 ///
 /// When the difference does not fit in an `i64`.
-fn relative_due(due: u64, game_time: u64) -> i64 {
+pub(crate) fn relative_due(due: u64, game_time: u64) -> i64 {
   i64::try_from(i128::from(due) - i128::from(game_time))
     .expect("a tick delay fits in an i64")
 }
@@ -203,7 +203,10 @@ fn relative_due(due: u64, game_time: u64) -> i64 {
 /// # Errors
 ///
 /// `CodecError::InvalidValue` when the result does not fit in a `u64`.
-fn absolute_due(stored: i64, game_time: u64) -> Result<u64, CodecError> {
+pub(crate) fn absolute_due(
+  stored: i64,
+  game_time: u64,
+) -> Result<u64, CodecError> {
   let due = (i128::from(game_time) + i128::from(stored)).max(0);
   u64::try_from(due).map_err(|_| CodecError::InvalidValue {
     what: "scheduled tick due",

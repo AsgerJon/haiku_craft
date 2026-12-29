@@ -44,7 +44,7 @@ pub(crate) const MODEL_REACH: f64 = 2.5;
 // --------------------------------------------------------------------------
 
 /// Whether the box `aabb` reaches the chunk square of `radius` chunks
-/// around the chunk `eye`, the square that `in_range_sections` draws.
+/// around the chunk `eye`, the square that `TerrainGrid` draws.
 ///
 /// APPROX: the box is tested by its chunk range rather than by its feet,
 /// so an entity that straddles the edge of the square is kept.
@@ -82,7 +82,7 @@ pub(crate) fn behind_eye(aabb: &Aabb, eye: Vec3, forward: Vec3) -> bool {
 }
 
 /// The end of a box along one axis that lies farther along `dir`.
-fn far_coord(dir: f64, low: f64, high: f64) -> f64 {
+pub(crate) fn far_coord(dir: f64, low: f64, high: f64) -> f64 {
   if dir >= 0.0 { high } else { low }
 }
 

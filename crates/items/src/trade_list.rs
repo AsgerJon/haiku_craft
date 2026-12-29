@@ -179,7 +179,7 @@ impl TradeList {
     }
     let mut after = inv.clone();
     for wanted in offer.payment(terms, c) {
-      if !take_payment(&mut after, &wanted, c) {
+      if !take_payment(&mut after, &wanted) {
         return Err(TradeError::NotPaid);
       }
     }
@@ -335,13 +335,9 @@ impl ContentCodec for TradeList {
 /// The hotbar, the main slots and the off-hand pay, never the armour that
 /// is worn: an armorer wants pieces of armour (12.2). A stack pays when it
 /// is the wanted item at any wear, without an enchantment, a dye or a trim,
-/// since the document speaks of plain pieces (12.2). APPROX: an armour piece
-/// that a kit issued does not pay, as no station takes it either (R535).
-fn take_payment(
-  inv: &mut PlayerInventory,
-  wanted: &ItemStack,
-  c: &Content,
-) -> bool {
+/// since the document speaks of plain pieces (12.2). So the gear of a kit
+/// of the stronghold does not pay, for its curse (R666).
+fn take_payment(inv: &mut PlayerInventory, wanted: &ItemStack) -> bool {
   let mut due = wanted.count;
   let slots = PlayerInventory::HOTBAR
     .chain(PlayerInventory::MAIN)
@@ -354,8 +350,7 @@ fn take_payment(
     let pays = stack.item == wanted.item
       && stack.enchants.is_empty()
       && stack.dyed.is_none()
-      && stack.trim.is_none()
-      && !stack.is_issued_armour(c);
+      && stack.trim.is_none();
     if !pays {
       continue;
     }
@@ -583,25 +578,25 @@ mod tests {
       .with_enchants(vec![(Enchantment::Protection, 1)], c);
     *inv.slot_mut(0) = Some(magic.clone());
     let wanted = ItemStack::of(boots, 1, c);
-    assert!(!take_payment(&mut inv, &wanted, c));
+    assert!(!take_payment(&mut inv, &wanted));
     assert_eq!(inv.count(boots_id), 2, "nothing was taken");
     let mut used = ItemStack::of(boots, 1, c);
     used.damage = 100;
     *inv.slot_mut(20) = Some(used);
-    assert!(take_payment(&mut inv, &wanted, c));
+    assert!(take_payment(&mut inv, &wanted));
     assert!(inv.slot(20).is_none(), "the worn pair pays");
     assert_eq!(inv.slot(0), Some(&magic));
     assert_eq!(inv.count(boots_id), 2);
   }
 
   #[test]
-  fn r573_issued_armour_does_not_pay() {
+  fn r666_the_armour_of_a_kit_does_not_pay() {
     let c = Content::get();
     let boots = ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Diamond);
     let mut inv = PlayerInventory::new();
-    *inv.slot_mut(3) = Some(ItemStack::of(boots, 1, c).with_issued());
+    *inv.slot_mut(3) = Some(ItemStack::of(boots, 1, c).with_vanishing(c));
     let wanted = ItemStack::of(boots, 1, c);
-    assert!(!take_payment(&mut inv, &wanted, c));
+    assert!(!take_payment(&mut inv, &wanted));
   }
 
   #[test]
@@ -615,7 +610,7 @@ mod tests {
     let mut inv = PlayerInventory::new();
     *inv.slot_mut(3) = Some(ItemStack::of(boots, 1, c).with_trim(trim, c));
     let wanted = ItemStack::of(boots, 1, c);
-    assert!(!take_payment(&mut inv, &wanted, c));
+    assert!(!take_payment(&mut inv, &wanted));
   }
 
   #[test]
@@ -626,7 +621,7 @@ mod tests {
       *inv.slot_mut(slot) = Some(ItemStack::of(ItemKind::Coal, 6, c));
     }
     let wanted = ItemStack::of(ItemKind::Coal, 15, c);
-    assert!(take_payment(&mut inv, &wanted, c));
+    assert!(take_payment(&mut inv, &wanted));
     assert!(inv.slot(2).is_none() && inv.slot(30).is_none());
     let rest = inv.slot(PlayerInventory::OFFHAND).map(|s| s.count);
     assert_eq!(rest, Some(3));

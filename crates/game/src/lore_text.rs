@@ -1,8 +1,9 @@
 //! LoreText: the five fragments of lore of the stronghold reward rooms
 //! (design 12, R536).
 //!
-//! The text is original. Each fragment fits one sign: four lines of at
-//! most 15 characters on the front and four on the back. The five
+//! The text is original. Each fragment fits two signs that hang on a wall
+//! one over the other, with four lines of at most 15 characters each (R668:
+//! until then it stood on the front and the back of one sign). The five
 //! together tell why the place exists and what waits beyond the portal.
 //! A site with fewer than five levels holds only the fragments of the
 //! levels it builds, so each fragment can be read alone.
@@ -11,13 +12,24 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_content::DyeColor;
 use haiku_items::{SignSide, SignText};
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The fragments, front lines then back lines, for levels 1 to 5.
+/// The signs that a fragment takes (R668).
+pub(crate) const LORE_SIGNS: u8 = 2;
+
+/// The colour of the fragments (the owner: "Give it cyan colour"; R686).
+const LORE_DYE: DyeColor = DyeColor::Cyan;
+
+/// The second line of level 3 before R669, when every level had a vault with
+/// a reward of its own. The signs of older land still have it.
+const FORMER_LINE: &str = "for our vaults.";
+
+/// The fragments, the upper sign and then the lower, for levels 1 to 5.
 const FRAGMENTS: [[[&str; 4]; 2]; 5] = [
   // 1, the Night: why the place exists.
   [
@@ -31,7 +43,7 @@ const FRAGMENTS: [[[&str; 4]; 2]; 5] = [
   ],
   // 3, the Raid: how the keep was held.
   [
-    ["Raiders came", "for our vaults.", "We barred the", "halls and held."],
+    ["Raiders came", "for our vault.", "We barred the", "halls and held."],
     ["Our champions", "stood in each", "gap until the", "last one fled."],
   ],
   // 4, the Deep: the water and its guard.
@@ -59,8 +71,8 @@ pub struct LoreText;
 // --------------------------------------------------------------------------
 
 impl LoreText {
-  /// The fragment of `level` as the lines of the front and then of the
-  /// back of its sign.
+  /// The fragment of `level` as the lines of its upper and then of its lower
+  /// sign.
   ///
   /// # Panics
   ///
@@ -73,21 +85,56 @@ impl LoreText {
     FRAGMENTS[usize::from(level - 1)]
   }
 
-  /// The sign text of the fragment of `level`.
+  /// The text of the sign `part` of the fragment of `level`, 0 the upper one
+  /// and 1 the lower. It glows, so that it is read in the dark (the owner;
+  /// R668), in cyan, and wax keeps it as it is (the owner; R686).
   ///
   /// # Panics
   ///
-  /// When `level` is not 1 to 5, or a line is too wide for a sign, which
-  /// `r536_every_line_of_every_fragment_fits_a_sign` rules out.
-  pub fn sign_text(level: u8) -> SignText {
-    let [front, back] = LoreText::lines(level);
+  /// When `level` is not 1 to 5, `part` is not 0 or 1, or a line is too wide
+  /// for a sign, which `r536_every_line_of_every_fragment_fits_a_sign` rules
+  /// out.
+  pub fn sign_text(level: u8, part: u8) -> SignText {
+    assert!(part < LORE_SIGNS, "a fragment has two signs, not {part}");
     let mut text = SignText::default();
-    for (side, lines) in [(SignSide::Front, front), (SignSide::Back, back)] {
-      for (i, line) in lines.iter().enumerate() {
-        text.set_line(side, i, line);
-      }
+    let lines = LoreText::lines(level)[usize::from(part)];
+    for (i, line) in lines.iter().enumerate() {
+      text.set_line(SignSide::Front, i, line);
     }
+    text.set_glow(SignSide::Front, true);
+    text.set_dye(SignSide::Front, LORE_DYE);
+    text.wax();
     text
+  }
+
+  /// Whether `text` is the sign `part` of the fragment of `level` as it was
+  /// written before R686: the same lines, and no wax on it. A sign on which
+  /// a player has written is none.
+  ///
+  /// # Panics
+  ///
+  /// As `sign_text`.
+  pub fn is_unwaxed_sign(level: u8, part: u8, text: &SignText) -> bool {
+    let ours = LoreText::sign_text(level, part);
+    let sides = [SignSide::Front, SignSide::Back];
+    !text.is_waxed()
+      && sides.iter().all(|&side| text.lines(side) == ours.lines(side))
+  }
+
+  /// Whether `text` is the fragment of `level` as the one sign of before
+  /// R668 had it, on its front and its back, and no player has changed it.
+  ///
+  /// # Panics
+  ///
+  /// When `level` is not 1 to 5.
+  pub fn is_former_sign(level: u8, text: &SignText) -> bool {
+    let halves = LoreText::lines(level);
+    let sides = [SignSide::Front, SignSide::Back];
+    sides.into_iter().zip(halves).all(|(side, lines)| {
+      text.lines(side).iter().zip(lines).all(|(line, ours)| {
+        line == ours || (level == 3 && line == FORMER_LINE)
+      })
+    })
   }
 }
 
@@ -111,14 +158,58 @@ mod tests {
   }
 
   #[test]
-  fn r536_the_sign_text_holds_the_fragment_on_both_sides() {
+  fn r668_two_signs_hold_the_fragment_on_their_fronts_and_glow() {
     for level in 1..=5 {
-      let text = LoreText::sign_text(level);
-      let [front, back] = LoreText::lines(level);
-      for i in 0..4 {
-        assert_eq!(text.line(SignSide::Front, i), front[i]);
-        assert_eq!(text.line(SignSide::Back, i), back[i]);
+      let halves = LoreText::lines(level);
+      for (part, lines) in (0..LORE_SIGNS).zip(halves) {
+        let text = LoreText::sign_text(level, part);
+        for (i, line) in lines.iter().enumerate() {
+          assert_eq!(text.line(SignSide::Front, i), *line);
+        }
+        assert!(text.glows(SignSide::Front));
+        assert!(!text.is_written(SignSide::Back), "a wall hides it");
       }
+    }
+  }
+
+  #[test]
+  fn r686_the_signs_are_cyan_and_waxed_and_those_of_before_are_known() {
+    for level in 1..=5 {
+      for part in 0..LORE_SIGNS {
+        let now = LoreText::sign_text(level, part);
+        assert_eq!(now.dye(SignSide::Front), DyeColor::Cyan);
+        assert!(now.is_waxed());
+        assert!(!LoreText::is_unwaxed_sign(level, part, &now));
+        let mut old = SignText::default();
+        for (i, line) in now.lines(SignSide::Front).iter().enumerate() {
+          old.set_line(SignSide::Front, i, line);
+        }
+        old.set_glow(SignSide::Front, true);
+        assert!(LoreText::is_unwaxed_sign(level, part, &old));
+        old.pop_char(SignSide::Front, 0);
+        assert!(!LoreText::is_unwaxed_sign(level, part, &old), "changed");
+      }
+    }
+  }
+
+  #[test]
+  fn r668_the_sign_of_before_is_known_until_a_player_writes_on_it() {
+    for level in 1..=5 {
+      let mut old = SignText::default();
+      let sides = [SignSide::Front, SignSide::Back];
+      for (side, lines) in sides.into_iter().zip(LoreText::lines(level)) {
+        for (i, line) in lines.iter().enumerate() {
+          old.set_line(side, i, line);
+        }
+      }
+      if level == 3 {
+        old.set_line(SignSide::Front, 1, "for our vaults.");
+      }
+      assert!(LoreText::is_former_sign(level, &old), "level {level}");
+      let other = level % 5 + 1;
+      assert!(!LoreText::is_former_sign(other, &old), "level {level}");
+      old.set_line(SignSide::Back, 3, "mine");
+      assert!(!LoreText::is_former_sign(level, &old), "level {level}");
     }
   }
 

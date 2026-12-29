@@ -1,6 +1,6 @@
 //! GpuPresent: the composite pass of a GPU frame, which takes the world's
-//! picture to its target, applies the screen effects, and lays the HUD
-//! and the screens over it.
+//! picture to its target, applies the screen effects, lays the HUD and the
+//! screens over it, and moves the shimmer over their enchanted items.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -8,6 +8,7 @@
 
 use haiku_core::Rgb;
 
+use crate::glint_art::{GlintArt, GLINT_SIDE};
 use crate::gpu_device::GpuDevice;
 use crate::gpu_grow_buffer::GpuGrowBuffer;
 use crate::gpu_present_uniform::{PresentUniform, PRESENT_BYTES};
@@ -29,8 +30,21 @@ const OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// `ScreenEffects::tint_texels`, red, green, blue, alpha.
 const TINT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// The bytes of one texel of the overlay and of the tint table.
+/// The format of the marks of the shimmer: one byte a texel, read as a
+/// whole number (R590).
+const MARKS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Uint;
+
+/// The format of the light of the shimmer: the byte order of
+/// `GlintArt::bytes`, red, green, blue, alpha (R590).
+const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// The bytes of one texel of the overlay, of the tint table and of the
+/// light of the shimmer.
 const TEXEL_BYTES: u32 = 4;
+
+/// The kind of the textures whose channels are read as 0 to 1.
+const FLOATS: wgpu::TextureSampleType =
+  wgpu::TextureSampleType::Float { filterable: false };
 
 /// The width of the tint table in texels: one texel per channel value.
 const TINT_WIDTH: u32 = CHANNEL_VALUES as u32;
@@ -55,6 +69,16 @@ const ROW_GAP: u32 = 8;
 /// world shows a background colour under the overlay instead. Every step
 /// is in whole numbers, so the picture is the CPU path's, value for
 /// value.
+///
+/// The overlay may have fewer texels than the world. Its texel is found by
+/// the same map from its own size, so that in a window of twice its size
+/// each one lies over a square of 2 by 2 pixels (R706).
+///
+/// Last it adds the light of the shimmer where the overlay has marks for
+/// it, as `Overlay::shimmer_over` does (R590). The rows of marks that
+/// changed are sent when an overlay is painted, and the light when a
+/// resource pack is loaded, so a frame in which the shimmer moves writes
+/// four words of the uniform for it and nothing else.
 ///
 /// Each target format has its own pipeline, made when the format is
 /// first drawn into. The bind group is made for every pass from the
@@ -81,7 +105,7 @@ pub(crate) struct GpuPresent {
   /// The shifts of the ripple and the wobble, as words. They are written
   /// only for a frame with one of the two, and read only then.
   shifts: GpuGrowBuffer,
-  /// The overlay texture and its view, at the size of the frame it was
+  /// The overlay texture and its view, at the size of the overlay it was
   /// last written for, or None before the first write.
   overlay: Option<(wgpu::Texture, wgpu::TextureView)>,
   /// The overlay bytes the texture holds, or empty when the texture is
@@ -90,6 +114,24 @@ pub(crate) struct GpuPresent {
   /// cost 2.8 ms in the frame bench, while most frames change no HUD
   /// texel at all.
   sent: Vec<u8>,
+  /// The stamp of the overlay in `sent`, or None when the texture is new.
+  /// An overlay with this stamp is not even compared (R586): a frame of
+  /// 1920 by 1080 is 8 MiB, read twice.
+  sent_stamp: Option<u64>,
+  /// The marks of the shimmer and their view, at the size of the overlay
+  /// they were last written for, or one texel before the first write
+  /// (R590).
+  marks: (wgpu::Texture, wgpu::TextureView),
+  /// The rows of `marks` that may hold a mark, the first one and the one
+  /// after the last, or None while there is none.
+  marked: Option<(u32, u32)>,
+  /// The strengths that the texture `marks` holds, row by row: zero while
+  /// it is new. A write sends only the rows that differ from them, as for
+  /// `sent` (R518, R590).
+  sent_marks: Vec<u8>,
+  /// The light of the shimmer and its view, or one texel before the first
+  /// `set_glint` (R590).
+  light: (wgpu::Texture, wgpu::TextureView),
 }
 
 // --------------------------------------------------------------------------
@@ -97,7 +139,8 @@ pub(crate) struct GpuPresent {
 // --------------------------------------------------------------------------
 
 impl GpuPresent {
-  /// The pass on `device`, with no pipeline and no overlay texture yet.
+  /// The pass on `device`, with no pipeline and no overlay texture yet, and
+  /// with no picture for the shimmer (`set_glint`).
   pub(crate) fn new(device: &wgpu::Device) -> GpuPresent {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
       label: Some("present shader"),
@@ -118,9 +161,9 @@ impl GpuPresent {
             },
             count: None,
           },
-          texel_entry(1),
-          texel_entry(2),
-          texel_entry(3),
+          texel_entry(1, FLOATS),
+          texel_entry(2, FLOATS),
+          texel_entry(3, FLOATS),
           wgpu::BindGroupLayoutEntry {
             binding: 4,
             visibility: fragment,
@@ -131,6 +174,8 @@ impl GpuPresent {
             },
             count: None,
           },
+          texel_entry(5, wgpu::TextureSampleType::Uint),
+          texel_entry(6, FLOATS),
         ],
       });
     let pipeline_layout =
@@ -178,7 +223,22 @@ impl GpuPresent {
       shifts,
       overlay: None,
       sent: Vec::new(),
+      sent_stamp: None,
+      marks: new_texture(device, "shimmer marks", (1, 1), MARKS_FORMAT),
+      marked: None,
+      sent_marks: vec![0],
+      light: new_texture(device, "shimmer light", (1, 1), LIGHT_FORMAT),
     }
+  }
+
+  /// Takes the light of the shimmer from `art`, once for each resource pack
+  /// that is loaded (R590).
+  pub(crate) fn set_glint(&mut self, gpu: &GpuDevice, art: &GlintArt) {
+    let size = (GLINT_SIDE, GLINT_SIDE);
+    self.light =
+      new_texture(&gpu.device, "shimmer light", size, LIGHT_FORMAT);
+    let texels = art.bytes();
+    write_rows(gpu, &self.light.0, &texels, (0, GLINT_SIDE), TEXEL_BYTES);
   }
 
   /// Sends the inputs of one composite to the queue of `gpu`: the rows
@@ -192,8 +252,8 @@ impl GpuPresent {
   ///
   /// # Panics
   ///
-  /// When `window` has a zero side, or `effects` were made for a frame of
-  /// another size than `overlay`.
+  /// When `window` has a zero side, or `effects` were made for a frame with
+  /// fewer pixels than `overlay`.
   pub(crate) fn write(
     &mut self,
     gpu: &GpuDevice,
@@ -234,11 +294,16 @@ impl GpuPresent {
       }
       self.shifts.write(device, queue, &bytes);
     }
-    let (width, height) = uniform.frame;
-    self.ensure_overlay(device, uniform.frame);
+    let (width, height) = uniform.gui;
+    self.ensure_overlay(device, uniform.gui);
+    if self.sent_stamp != Some(overlay.stamp()) {
+      self.write_marks(gpu, overlay);
+    }
     let bytes = overlay.bytes();
     let stride = (width * TEXEL_BYTES) as usize;
-    let runs = if self.sent.len() == bytes.len() {
+    let runs = if self.sent_stamp == Some(overlay.stamp()) {
+      Vec::new()
+    } else if self.sent.len() == bytes.len() {
       changed_rows(&self.sent, bytes, stride)
     } else {
       vec![(0, height)]
@@ -284,11 +349,13 @@ impl GpuPresent {
       self.sent.clear();
       self.sent.extend_from_slice(bytes);
     }
+    self.sent_stamp = Some(overlay.stamp());
   }
 
   /// Records the composite pass into `encoder`: `world` is the view of
-  /// the world's colour at frame size, and `target` the view drawn into
-  /// with its format. Call `write` first, for the same frame.
+  /// the world's colour, at the size of the effects given to `write`, and
+  /// `target` the view drawn into with its format. Call `write` first, for
+  /// the same frame.
   ///
   /// # Panics
   ///
@@ -329,6 +396,14 @@ impl GpuPresent {
         wgpu::BindGroupEntry {
           binding: 4,
           resource: self.shifts.buffer().as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+          binding: 5,
+          resource: wgpu::BindingResource::TextureView(&self.marks.1),
+        },
+        wgpu::BindGroupEntry {
+          binding: 6,
+          resource: wgpu::BindingResource::TextureView(&self.light.1),
         },
       ],
     });
@@ -400,9 +475,45 @@ impl GpuPresent {
     self.pipelines.push((format, pipeline));
   }
 
-  /// Makes sure the overlay texture is that of a frame of `size`: it is
-  /// made again when the frame size changed, and a new texture holds no
-  /// bytes yet, so the next write sends every row.
+  /// Sends the marks of the shimmer of a new `overlay`: of the rows that
+  /// hold some or held some of the overlay before, those that changed
+  /// (R590). So an overlay that was painted again with the same marks, as
+  /// under a pointer that moves, sends none of them. An overlay without a
+  /// mark sends nothing either, since the pass does not read the texture
+  /// then.
+  fn write_marks(&mut self, gpu: &GpuDevice, overlay: &Overlay) {
+    let marks = overlay.marks();
+    let Some((first, end)) = marks.rows() else {
+      return;
+    };
+    let size = (overlay.width(), overlay.height());
+    let held = &self.marks.0;
+    if (held.width(), held.height()) != size {
+      self.marks =
+        new_texture(&gpu.device, "shimmer marks", size, MARKS_FORMAT);
+      self.marked = None;
+      self.sent_marks = vec![0; size.0 as usize * size.1 as usize];
+    }
+    let (from, to) = match self.marked {
+      Some((old, old_end)) => (first.min(old), end.max(old_end)),
+      None => (first, end),
+    };
+    let wide = size.0 as usize;
+    let now = marks.strengths(from, to);
+    let held = from as usize * wide..to as usize * wide;
+    let sent = &mut self.sent_marks[held];
+    for (row, count) in changed_rows(sent, now, wide) {
+      let span = row as usize * wide..(row + count) as usize * wide;
+      let rows = (from + row, from + row + count);
+      write_rows(gpu, &self.marks.0, &now[span.clone()], rows, 1);
+      sent[span.clone()].copy_from_slice(&now[span]);
+    }
+    self.marked = Some((first, end));
+  }
+
+  /// Makes sure the overlay texture is that of an overlay of `size`: it is
+  /// made again when that size changed, and a new texture holds no bytes
+  /// yet, so the next write sends every row.
   fn ensure_overlay(&mut self, device: &wgpu::Device, size: (u32, u32)) {
     let fits = self.overlay.as_ref().is_some_and(|(texture, _)| {
       (texture.width(), texture.height()) == size
@@ -427,6 +538,7 @@ impl GpuPresent {
         texture.create_view(&wgpu::TextureViewDescriptor::default());
       self.overlay = Some((texture, view));
       self.sent.clear();
+      self.sent_stamp = None;
     }
   }
 }
@@ -461,14 +573,79 @@ fn changed_rows(sent: &[u8], now: &[u8], stride: usize) -> Vec<(u32, u32)> {
   runs
 }
 
+/// A new texture of `size` texels in `format` that shaders read, and
+/// its view. Its texels are zero until they are written.
+pub(crate) fn new_texture(
+  device: &wgpu::Device,
+  label: &str,
+  size: (u32, u32),
+  format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+  let texture = device.create_texture(&wgpu::TextureDescriptor {
+    label: Some(label),
+    size: wgpu::Extent3d {
+      width: size.0,
+      height: size.1,
+      depth_or_array_layers: 1,
+    },
+    mip_level_count: 1,
+    sample_count: 1,
+    dimension: wgpu::TextureDimension::D2,
+    format,
+    usage: wgpu::TextureUsages::TEXTURE_BINDING
+      | wgpu::TextureUsages::COPY_DST,
+    view_formats: &[],
+  });
+  let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+  (texture, view)
+}
+
+/// Sends `bytes`, whole rows of texels of `texel` bytes, to the rows of
+/// `texture` from the first of `rows` to before the second.
+pub(crate) fn write_rows(
+  gpu: &GpuDevice,
+  texture: &wgpu::Texture,
+  bytes: &[u8],
+  rows: (u32, u32),
+  texel: u32,
+) {
+  let (width, count) = (texture.width(), rows.1 - rows.0);
+  gpu.queue.write_texture(
+    wgpu::TexelCopyTextureInfo {
+      texture,
+      mip_level: 0,
+      origin: wgpu::Origin3d {
+        x: 0,
+        y: rows.0,
+        z: 0,
+      },
+      aspect: wgpu::TextureAspect::All,
+    },
+    bytes,
+    wgpu::TexelCopyBufferLayout {
+      offset: 0,
+      bytes_per_row: Some(width * texel),
+      rows_per_image: Some(count),
+    },
+    wgpu::Extent3d {
+      width,
+      height: count,
+      depth_or_array_layers: 1,
+    },
+  );
+}
+
 /// A layout entry at `binding` for a texture whose texels the fragment
 /// shader reads one by one with `textureLoad`, never through a sampler.
-fn texel_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn texel_entry(
+  binding: u32,
+  sample_type: wgpu::TextureSampleType,
+) -> wgpu::BindGroupLayoutEntry {
   wgpu::BindGroupLayoutEntry {
     binding,
     visibility: wgpu::ShaderStages::FRAGMENT,
     ty: wgpu::BindingType::Texture {
-      sample_type: wgpu::TextureSampleType::Float { filterable: false },
+      sample_type,
       view_dimension: wgpu::TextureViewDimension::D2,
       multisampled: false,
     },
@@ -478,12 +655,13 @@ fn texel_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 /// The uniform of a composite of `overlay` and `effects` into a target
 /// of `window` pixels, over the world or over `background` when the frame
-/// drew none.
+/// drew none. The world has the size that `effects` were made for.
 ///
 /// # Panics
 ///
-/// When `window` has a zero side, or `effects` were made for a frame of
-/// another size than `overlay`.
+/// When `window` has a zero side, or `effects` were made for a frame with
+/// fewer pixels than `overlay`, across or down: a texel of the overlay
+/// covers one of the world at least (R706).
 fn uniform_of(
   overlay: &Overlay,
   effects: &ScreenEffects,
@@ -494,14 +672,15 @@ fn uniform_of(
     window.0 > 0 && window.1 > 0,
     "the target of the composite must not be empty"
   );
-  let frame = (overlay.width(), overlay.height());
+  let frame = effects.size();
+  let gui = (overlay.width(), overlay.height());
   assert!(
-    effects.size() == frame,
+    frame.0 >= gui.0 && frame.1 >= gui.1,
     "the effects of a {} by {} frame do not fit an overlay of {} by {}",
-    effects.size().0,
-    effects.size().1,
     frame.0,
-    frame.1
+    frame.1,
+    gui.0,
+    gui.1
   );
   PresentUniform {
     frame,
@@ -509,21 +688,24 @@ fn uniform_of(
     warps: effects.warps(),
     tint: effects.tints(),
     background,
+    glint: overlay.scroll(),
+    gui,
   }
 }
 
 /// The picture that the composite pass makes on a target of `window`
 /// pixels, worked out on the CPU: the model of present.wgsl that the
 /// tests hold against the CPU path. `world` is the world's picture as
-/// `0x00RRGGBB`, at the size of `overlay`.
+/// `0x00RRGGBB`, at the size that `effects` were made for.
 ///
-/// The model is given what `GpuPresent::write` sends, in the same bytes:
-/// the uniform, the overlay, the tint texels, and the shift words.
+/// The model is given what `GpuPresent::write` and `set_glint` send, in the
+/// same bytes: the uniform, the overlay, the tint texels, the shift words,
+/// and the marks and the light of the shimmer, which is the built-in one.
 ///
 /// # Panics
 ///
 /// As for `uniform_of`, and when `world` does not have the size of
-/// `overlay`.
+/// `effects`.
 #[cfg(test)]
 pub(crate) fn composed_model(
   world: &[u32],
@@ -533,20 +715,28 @@ pub(crate) fn composed_model(
   background: Option<Rgb>,
 ) -> Vec<u32> {
   let uniform = uniform_of(overlay, effects, window, background).to_bytes();
-  let texels = overlay.width() as usize * overlay.height() as usize;
+  let (wide, high) = effects.size();
+  let texels = wide as usize * high as usize;
   assert!(
     world.len() == texels,
-    "the world holds {} texels, not the {texels} of the overlay",
+    "the world holds {} texels, not the {texels} of the effects",
     world.len()
   );
   let world = world_bytes(world);
   let tint = effects.tint_texels();
   let shift = effects.shift_words();
   let textures = (world.as_slice(), overlay.bytes(), tint.as_slice());
+  let marks: &[u8] = match overlay.marks().rows() {
+    Some(_) => overlay.marks().strengths(0, overlay.height()),
+    None => &[],
+  };
+  let light = GlintArt::default().bytes();
+  let glint = (marks, light.as_slice());
   let mut out = Vec::with_capacity(window.0 as usize * window.1 as usize);
   for y in 0..window.1 {
     for x in 0..window.0 {
-      out.push(model_fragment(&uniform, textures, &shift, (x, y)));
+      let at = (x, y);
+      out.push(model_fragment(&uniform, textures, &shift, glint, at));
     }
   }
   out
@@ -565,13 +755,14 @@ fn world_bytes(world: &[u32]) -> Vec<u8> {
 /// The colour (`0x00RRGGBB`) that `fs_main` of present.wgsl gives the
 /// target pixel `at`, in the shader's own whole-number steps and in its
 /// order. `uniform` holds the bytes of `Present`, `textures` the bytes of
-/// the world, the overlay and the tint table, and `shift` the shift
-/// words.
+/// the world, the overlay and the tint table, `shift` the shift words, and
+/// `glint` the bytes of the marks and of the light of the shimmer.
 #[cfg(test)]
 fn model_fragment(
   uniform: &[u8; PRESENT_BYTES],
   textures: (&[u8], &[u8], &[u8]),
   shift: &[i32],
+  glint: (&[u8], &[u8]),
   at: (u32, u32),
 ) -> u32 {
   let (world, overlay, tint) = textures;
@@ -581,6 +772,7 @@ fn model_fragment(
   let window = (word(2), word(3));
   let flags = [word(4), word(5), word(6), word(7)];
   let background = [word(8), word(9), word(10), word(11)];
+  let gui = (word(16), word(17));
   // textureLoad, as the four bytes of the texel at (x, y).
   let load = |bytes: &[u8], x: i32, y: i32, width: u32| -> [u32; 4] {
     let first = (y as usize * width as usize + x as usize) * 4;
@@ -588,6 +780,8 @@ fn model_fragment(
   };
   // let src = out_px * present.frame / present.window;
   let src = (at.0 * frame.0 / window.0, at.1 * frame.1 / window.1);
+  // let cell = out_px * present.gui / present.window;
+  let cell = (at.0 * gui.0 / window.0, at.1 * gui.1 / window.1);
   let size = (frame.0 as i32, frame.1 as i32);
   let mut p = (src.0 as i32, src.1 as i32);
   if flags[1] != 0 {
@@ -610,7 +804,7 @@ fn model_fragment(
   // The overlay is a Bgra8Unorm texture: its bytes are blue, green, red,
   // alpha, and the shader reads them as red, green, blue, alpha.
   let [blue, green, red, alpha] =
-    load(overlay, src.0 as i32, src.1 as i32, frame.0);
+    load(overlay, cell.0 as i32, cell.1 as i32, gui.0);
   let over = [red, green, blue];
   let keep = 255 - alpha;
   let laid =
@@ -619,7 +813,18 @@ fn model_fragment(
     laid.iter().all(|&channel| channel <= 255),
     "the overlay texel {over:?} with alpha {alpha} is not premultiplied"
   );
-  (laid[0] << 16) | (laid[1] << 8) | laid[2]
+  let (span, side) = (word(12), word(15));
+  let mut shown = laid;
+  if span != 0 {
+    let (marks, light) = glint;
+    let mark = u32::from(marks[(cell.1 * gui.0 + cell.0) as usize]);
+    let column = (cell.0 % span * side / span + word(13)) % side;
+    let row = (cell.1 % span * side / span + word(14)) % side;
+    let light = load(light, column as i32, row as i32, side);
+    shown =
+      [0, 1, 2].map(|k| (laid[k] + (light[k] * mark + 127) / 255).min(255));
+  }
+  (shown[0] << 16) | (shown[1] << 8) | shown[2]
 }
 
 // --------------------------------------------------------------------------
@@ -704,8 +909,9 @@ mod tests {
   }
 
   /// The picture of the CPU path in a window of `window` pixels: the
-  /// effects applied to the frame `world`, the overlay laid over it, and
-  /// the frame scaled with the map of `Renderer::present`.
+  /// effects applied to the frame `world`, the overlay laid over it, the
+  /// shimmer added, and the frame scaled with the map of
+  /// `Renderer::present`.
   fn reference(
     world: &[u32],
     overlay: &Overlay,
@@ -716,6 +922,7 @@ mod tests {
     frame.color.copy_from_slice(world);
     effects.apply(&mut frame);
     overlay.lay_over(&mut frame);
+    overlay.shimmer_over(&mut frame, &GlintArt::default());
     let (w, h) = (window.0 as usize, window.1 as usize);
     let (fw, fh) = (FRAME.0 as usize, FRAME.1 as usize);
     let mut out = Vec::with_capacity(w * h);
@@ -767,6 +974,8 @@ mod tests {
       (Some("window"), 8),
       (Some("flags"), 16),
       (Some("background"), 32),
+      (Some("glint"), 48),
+      (Some("gui"), 64),
     ];
     assert_eq!(fields, expected);
   }
@@ -779,6 +988,10 @@ mod tests {
       SHADER.contains("let src = out_px * present.frame / present.window;")
     );
     assert!(SHADER.contains("let out_px = vec2<u32>(at.xy);"));
+    // The overlay has the same map over its own size (R706).
+    assert!(
+      SHADER.contains("let cell = out_px * present.gui / present.window;")
+    );
   }
 
   #[test]
@@ -860,7 +1073,12 @@ mod tests {
       "var seen = present.background;",
       "if (present.flags.w != 0u) {",
       "seen = bytes(textureLoad(world, p, 0));",
-      "let over = bytes(textureLoad(overlay, vec2<i32>(src), 0));",
+      "let over = bytes(textureLoad(overlay, vec2<i32>(cell), 0));",
+      "let mark = textureLoad(marks, vec2<i32>(cell), 0).r;",
+      "let place = (cell % span * side / span + present.glint.yz) % side;",
+      "bytes(textureLoad(light, vec2<i32>(place), 0)).rgb * mark;",
+      "let sum_lit = laid + (add + vec3<u32>(127u)) / 255u;",
+      "shown = min(sum_lit, vec3<u32>(255u));",
     ] {
       assert!(SHADER.contains(line), "the shader holds: {line}");
     }
@@ -869,14 +1087,16 @@ mod tests {
   #[test]
   fn the_shader_keeps_the_order_of_the_cpu_path() {
     // The ripple map, the wobble map, the world read, the tint table,
-    // then the overlay, read at the texel the effects did not move.
+    // then the overlay, read at the texel the effects did not move, and
+    // the shimmer on top.
     let steps = [
       "if (present.flags.y != 0u)",
       "if (present.flags.x != 0u)",
       "textureLoad(world, p, 0)",
       "textureLoad(tint,",
-      "textureLoad(overlay, vec2<i32>(src), 0)",
+      "textureLoad(overlay, vec2<i32>(cell), 0)",
       "let sum =",
+      "textureLoad(marks, vec2<i32>(cell), 0)",
     ];
     let places: Vec<usize> = steps
       .iter()
@@ -943,6 +1163,158 @@ mod tests {
     }
   }
 
+  /// The overlay of `painted` with a mark at two of three texels, some of
+  /// them weakened, as a painter at two pixels to a canvas unit leaves
+  /// them, at `seconds`.
+  fn enchanted(seconds: f64) -> Overlay {
+    let mut overlay = painted();
+    for y in 5..FRAME.1 {
+      for x in (0..FRAME.0).filter(|x| x % 3 != 0) {
+        overlay.mark(x, y, 2, 0xFF);
+        if x % 3 == 2 {
+          let at = (y * FRAME.0 + x) as usize;
+          overlay.blend(at, 0x40_80_90_A0);
+        }
+      }
+    }
+    overlay.set_seconds(seconds);
+    overlay
+  }
+
+  #[test]
+  fn r590_the_model_adds_the_shimmer_as_the_cpu_path_does() {
+    let world = numbered();
+    for seconds in [0.0, 0.7, 13.3] {
+      let overlay = enchanted(seconds);
+      for (name, effects) in effect_cases() {
+        for window in [FRAME, UPSCALES[0], UPSCALES[1], UPSCALES[2]] {
+          let got = composed_model(&world, &overlay, &effects, window, None);
+          let want = reference(&world, &overlay, &effects, window);
+          let wrong = differing(&got, &want);
+          assert_eq!(wrong, 0, "{name} into {window:?} at {seconds}");
+        }
+      }
+    }
+  }
+
+  /// A world picture with twice the texels of `FRAME` on each side, which
+  /// all differ, and its size (R706).
+  fn fine_world() -> (Vec<u32>, (u32, u32)) {
+    let size = (2 * FRAME.0, 2 * FRAME.1);
+    let world = (0..size.0 * size.1)
+      .map(|i| i.wrapping_mul(2_654_435_761) & 0x00FF_FFFF)
+      .collect();
+    (world, size)
+  }
+
+  /// The effects of `effect_cases` for the world of `fine_world`, in which
+  /// two pixels lie side by side under one of the GUI (R706).
+  fn fine_cases(size: (u32, u32)) -> Vec<(&'static str, ScreenEffects)> {
+    let violet = [(Rgb::from_hex(0x8E_3C_FF), 0.25)];
+    let warps = (Some(12.0), Some(10.0));
+    let build = ScreenEffects::at_grain;
+    vec![
+      ("no effect", ScreenEffects::none(size)),
+      ("every effect", build(&violet, warps, 3.25, size, 2.0)),
+    ]
+  }
+
+  /// The picture of the world of `fine_world` under `overlay` in a window of
+  /// as many pixels, by the steps of the CPU path: the effects are applied
+  /// to the world, and each of the four pixels under a texel of the overlay
+  /// is composed in a frame of its own (R706).
+  fn fine_reference(
+    world: &[u32],
+    overlay: &Overlay,
+    effects: &ScreenEffects,
+  ) -> Vec<u32> {
+    let wide = FRAME.0 as usize;
+    let mut fine = Framebuffer::new(2 * FRAME.0, 2 * FRAME.1);
+    fine.color.copy_from_slice(world);
+    effects.apply(&mut fine);
+    let mut out = vec![0_u32; world.len()];
+    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+      let place = |texel: usize| {
+        let (x, y) = (texel % wide, texel / wide);
+        (2 * y + dy) * 2 * wide + 2 * x + dx
+      };
+      let mut part = Framebuffer::new(FRAME.0, FRAME.1);
+      for (texel, colour) in part.color.iter_mut().enumerate() {
+        *colour = fine.color[place(texel)];
+      }
+      overlay.lay_over(&mut part);
+      overlay.shimmer_over(&mut part, &GlintArt::default());
+      for (texel, &colour) in part.color.iter().enumerate() {
+        out[place(texel)] = colour;
+      }
+    }
+    out
+  }
+
+  #[test]
+  fn r706_the_overlay_lies_in_whole_squares_over_a_finer_world() {
+    let (world, size) = fine_world();
+    for overlay in [painted(), enchanted(0.7)] {
+      for (name, effects) in fine_cases(size) {
+        let got = composed_model(&world, &overlay, &effects, size, None);
+        let want = fine_reference(&world, &overlay, &effects);
+        assert_eq!(differing(&got, &want), 0, "{name}");
+      }
+    }
+  }
+
+  #[test]
+  fn r706_an_empty_overlay_shows_every_pixel_of_a_finer_world() {
+    let (world, size) = fine_world();
+    let overlay = Overlay::new(FRAME.0, FRAME.1);
+    let plain = ScreenEffects::none(size);
+    let got = composed_model(&world, &overlay, &plain, size, None);
+    assert_eq!(differing(&got, &world), 0);
+    // The pass is told both sizes, and sends an overlay of its own size.
+    let uniform = uniform_of(&overlay, &plain, size, None);
+    assert_eq!((uniform.frame, uniform.gui), (size, FRAME));
+  }
+
+  #[test]
+  fn r590_the_shimmer_moves_with_nothing_but_the_uniform() {
+    // The bytes that are uploaded are the same at both moments.
+    let (world, plain) = (numbered(), ScreenEffects::none(FRAME));
+    let mut overlay = enchanted(0.0);
+    let (bytes, stamp) = (overlay.bytes().to_vec(), overlay.stamp());
+    let first = composed_model(&world, &overlay, &plain, FRAME, None);
+    overlay.set_seconds(1.5);
+    let second = composed_model(&world, &overlay, &plain, FRAME, None);
+    assert!(differing(&first, &second) > 100, "it moves");
+    assert_eq!((overlay.bytes(), overlay.stamp()), (&bytes[..], stamp));
+    let still = uniform_of(&painted(), &plain, FRAME, None);
+    assert_eq!(still.glint, None, "without a mark the pass reads none");
+  }
+
+  /// The overlay of `enchanted` with an opaque box over its rows 20 to 24,
+  /// as a tooltip that has moved there leaves it.
+  fn covered() -> Overlay {
+    let mut overlay = enchanted(0.7);
+    for at in 20 * FRAME.0..25 * FRAME.0 {
+      overlay.put(at as usize, 0x10_10_10);
+    }
+    overlay
+  }
+
+  #[test]
+  fn r590_only_the_rows_of_marks_that_changed_are_sent() {
+    let runs = |sent: &Overlay, now: &Overlay| {
+      let [sent, now] =
+        [sent, now].map(|one| one.marks().strengths(0, FRAME.1));
+      changed_rows(sent, now, FRAME.0 as usize)
+    };
+    let first = enchanted(0.7);
+    // The same icons painted again, at another moment.
+    assert!(runs(&first, &enchanted(13.3)).is_empty());
+    // A box over them, and then away again.
+    assert_eq!(runs(&first, &covered()), [(20, 5)]);
+    assert_eq!(runs(&covered(), &first), [(20, 5)]);
+  }
+
   #[test]
   fn the_effects_change_the_picture_the_model_makes() {
     // The comparison above would pass on effects that do nothing.
@@ -995,12 +1367,16 @@ mod tests {
     uniform_of(&overlay, &ScreenEffects::none((8, 8)), (8, 0), None);
   }
 
-  /// A texture of `FRAME` that holds the world picture `world`, as the
-  /// world target holds it after the world's passes, and its view.
-  fn world_texture(gpu: &GpuDevice, world: &[u32]) -> wgpu::TextureView {
+  /// The view of a texture of `size` that holds the world picture `world`,
+  /// as the world target holds it after the world's passes.
+  fn world_texture(
+    gpu: &GpuDevice,
+    world: &[u32],
+    size: (u32, u32),
+  ) -> wgpu::TextureView {
     let extent = wgpu::Extent3d {
-      width: FRAME.0,
-      height: FRAME.1,
+      width: size.0,
+      height: size.1,
       depth_or_array_layers: 1,
     };
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -1024,8 +1400,8 @@ mod tests {
       &world_bytes(world),
       wgpu::TexelCopyBufferLayout {
         offset: 0,
-        bytes_per_row: Some(FRAME.0 * TEXEL_BYTES),
-        rows_per_image: Some(FRAME.1),
+        bytes_per_row: Some(size.0 * TEXEL_BYTES),
+        rows_per_image: Some(size.1),
       },
       extent,
     );
@@ -1065,8 +1441,9 @@ mod tests {
   fn the_gpu_composite_is_the_cpu_path() -> Result<(), GpuError> {
     let gpu = GpuDevice::new()?;
     let mut present = GpuPresent::new(&gpu.device);
+    present.set_glint(&gpu, &GlintArt::default());
     let world = numbered();
-    let view = world_texture(&gpu, &world);
+    let view = world_texture(&gpu, &world, FRAME);
     let overlay = painted();
     // Every size in each format: the frame as it is, and the upscales,
     // two of which are no whole multiple of the frame.
@@ -1085,8 +1462,26 @@ mod tests {
         assert_eq!(wrong, 0, "{name} into {target:?}: {wrong} texels");
       }
     }
-    // A frame with no world: the background shows, not the texture.
+    // The shimmer at two moments, then with a box over some of its rows and
+    // without it again, and last an overlay with no mark over it.
     let plain = ScreenEffects::none(FRAME);
+    let overlays = [
+      enchanted(0.7),
+      enchanted(13.3),
+      covered(),
+      enchanted(0.7),
+      painted(),
+    ];
+    for overlay in overlays {
+      for &target in &targets {
+        let inputs = (&overlay, &plain, None);
+        let got =
+          composed_on_the_gpu(&gpu, &mut present, &view, inputs, target)?;
+        let want = reference(&world, &overlay, &plain, target.0);
+        assert_eq!(differing(&got, &want), 0, "shimmer, {target:?}");
+      }
+    }
+    // A frame with no world: the background shows, not the texture.
     let cleared = vec![BACKGROUND.to_u32(); world.len()];
     for &target in &targets {
       let inputs = (&overlay, &plain, Some(BACKGROUND));
@@ -1095,6 +1490,31 @@ mod tests {
       let want = reference(&cleared, &overlay, &plain, target.0);
       let wrong = differing(&got, &want);
       assert_eq!(wrong, 0, "no world into {target:?}: {wrong} texels");
+    }
+    Ok(())
+  }
+
+  #[test]
+  #[ignore = "needs a GPU; run with --ignored"]
+  fn r706_the_gpu_lays_the_overlay_over_a_finer_world(
+  ) -> Result<(), GpuError> {
+    let gpu = GpuDevice::new()?;
+    let mut present = GpuPresent::new(&gpu.device);
+    present.set_glint(&gpu, &GlintArt::default());
+    let (world, size) = fine_world();
+    let view = world_texture(&gpu, &world, size);
+    for overlay in [painted(), enchanted(0.7)] {
+      for (name, effects) in fine_cases(size) {
+        for format in TARGET_FORMATS {
+          let inputs = (&overlay, &effects, None);
+          let target = (size, format);
+          let got =
+            composed_on_the_gpu(&gpu, &mut present, &view, inputs, target)?;
+          let want = fine_reference(&world, &overlay, &effects);
+          let wrong = differing(&got, &want);
+          assert_eq!(wrong, 0, "{name} in {format:?}: {wrong} texels");
+        }
+      }
     }
     Ok(())
   }

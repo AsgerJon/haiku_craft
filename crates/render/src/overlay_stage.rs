@@ -32,6 +32,10 @@ pub(crate) enum OverlayStage {
   /// A painter was handed out, and the overlay has not been laid over
   /// the frame since. The frame must not be read.
   Painted,
+  /// The frame shows what the frame before it showed, so the overlay
+  /// keeps its picture and nothing is painted (R586). It has not been laid
+  /// over the frame, which must not be read.
+  Kept,
   /// The overlay was laid over the frame. The frame may be read, and no
   /// painter is handed out until the next frame begins.
   Composed,

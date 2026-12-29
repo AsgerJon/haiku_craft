@@ -180,6 +180,10 @@ mod tests {
       dimension: DimensionId::Overworld,
       portals: Vec::new(),
       strongholds: StrongholdRecord::new(),
+      end: haiku_save::EndRecord::default(),
+      dream: haiku_save::DreamRecord::default(),
+      world_type: haiku_world::WorldType::Normal,
+      dragon: haiku_core::DragonRecord::default(),
     };
     let layout = SaveLayout::new(dir.join("saves"), dir.join("backups"));
     let save = WorldSave::create(&layout, "world", &level, c)

@@ -6,7 +6,8 @@
 
 use haiku_content::{
   ArmorMaterial, ArmorPiece, BlockKind, DyeColor, FoodKind, ItemKind,
-  MineralKind, RockKind, SeedKind, ToolKind, ToolMaterial, WoodType,
+  MineralKind, PatternItem, RockKind, SeedKind, ToolKind, ToolMaterial,
+  WoodType,
 };
 
 use crate::loot_entry::LootEntry;
@@ -440,27 +441,35 @@ const SHIPWRECK_SUPPLY_POOLS: [LootPool; 3] = [
   },
 ];
 
-/// The supply picks [L1380] (R354). The spec gives no weights, so each
-/// entry weighs 1 (APPROX), and each pick gives one item (APPROX). The
-/// spec names "enchanted Leather armor" with no piece, so it is drawn as a
-/// Leather Chestplate (APPROX), without its enchantment (a gap). Bamboo
-/// is a gap (R353), so it is dropped.
+/// The weight of the stew among the supply picks: 60 of 504, which is the
+/// 10 of 84 of the suspicious stew document (6.4; R596).
+const SUPPLY_STEW: u32 = 60;
+
+/// The weight of each other supply pick. APPROX: the documents give none
+/// for them, so the twelve share what the stew leaves in equal parts.
+const SUPPLY_OTHER: u32 = 37;
+
+/// The supply picks [L1380] (R354, R596). Each pick gives one item
+/// (APPROX). The spec names "enchanted Leather armor" with no piece, so it
+/// is drawn as a Leather Chestplate (APPROX), without its enchantment (a
+/// gap). Bamboo is a gap (R353), so it is dropped. The stew gets its
+/// effect from `StewDraw::SHIPWRECK`.
 const SHIPWRECK_SUPPLY_PICKS: [LootEntry; 13] = [
-  pick(ItemKind::Paper, 1),
-  pick(ItemKind::Food(FoodKind::Potato), 1),
-  pick(ItemKind::Block(BlockKind::MossBlock), 1),
-  pick(ItemKind::Food(FoodKind::PoisonousPotato), 1),
-  pick(ItemKind::Food(FoodKind::Carrot), 1),
-  pick(ItemKind::Wheat, 1),
-  pick(ItemKind::Food(FoodKind::SuspiciousStew), 1),
-  pick(ItemKind::Coal, 1),
-  pick(ItemKind::Food(FoodKind::RottenFlesh), 1),
-  pick(ItemKind::Block(BlockKind::Pumpkin), 1),
-  pick(ItemKind::Gunpowder, 1),
-  pick(ItemKind::Block(BlockKind::Tnt), 1),
+  pick(ItemKind::Paper, SUPPLY_OTHER),
+  pick(ItemKind::Food(FoodKind::Potato), SUPPLY_OTHER),
+  pick(ItemKind::Block(BlockKind::MossBlock), SUPPLY_OTHER),
+  pick(ItemKind::Food(FoodKind::PoisonousPotato), SUPPLY_OTHER),
+  pick(ItemKind::Food(FoodKind::Carrot), SUPPLY_OTHER),
+  pick(ItemKind::Wheat, SUPPLY_OTHER),
+  pick(ItemKind::Food(FoodKind::SuspiciousStew), SUPPLY_STEW),
+  pick(ItemKind::Coal, SUPPLY_OTHER),
+  pick(ItemKind::Food(FoodKind::RottenFlesh), SUPPLY_OTHER),
+  pick(ItemKind::Block(BlockKind::Pumpkin), SUPPLY_OTHER),
+  pick(ItemKind::Gunpowder, SUPPLY_OTHER),
+  pick(ItemKind::Block(BlockKind::Tnt), SUPPLY_OTHER),
   pick(
     ItemKind::Armor(ArmorPiece::Chestplate, ArmorMaterial::Leather),
-    1,
+    SUPPLY_OTHER,
   ),
 ];
 
@@ -960,9 +969,10 @@ const NETHER_BRIDGE_TEMPLATE_ROLL: [LootEntry; 2] = [
 /// The Bastion Remnant chest of the housing layout, from the Other table:
 /// one pick, then two picks, then 3 to 4 picks, then two rolls of nothing
 /// [L1333] (R356). Dropped as gaps: the Crossbow, the Spectral Arrow, the
-/// Piglin Banner Pattern, the Music Disc Pigstep and the Enchanted Book, the
-/// Snout Armor Trim and the Netherite Upgrade Template. The spec gives no
-/// weights in these lists, so each pick takes weight 1 (APPROX).
+/// Music Disc Pigstep and the Enchanted Book, the Snout Armor Trim and the
+/// Netherite Upgrade Template. The spec gives no weights in these lists, so
+/// each pick takes weight 1 (APPROX). The Piglin Banner Pattern, which is
+/// the Snout, came with R652.
 pub const BASTION_OTHER_CHEST: LootTable = LootTable {
   pools: &BASTION_OTHER_POOLS,
   guaranteed: &[],
@@ -993,14 +1003,16 @@ const BASTION_OTHER_POOLS: [LootPool; 5] = [
 ];
 
 /// The Other table's single pick (R356): Diamond Pickaxe, Diamond Shovel,
-/// Ancient Debris, Netherite Scrap, Golden Carrot and Golden Apple.
-const BASTION_OTHER_ONE: [LootEntry; 6] = [
+/// Ancient Debris, Netherite Scrap, Golden Carrot, Golden Apple and the
+/// Piglin Banner Pattern (R652).
+const BASTION_OTHER_ONE: [LootEntry; 7] = [
   pick(ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Diamond), 1),
   pick(ItemKind::Tool(ToolKind::Shovel, ToolMaterial::Diamond), 1),
   pick(ItemKind::Block(BlockKind::AncientDebris), 1),
   pick(ItemKind::NetheriteScrap, 1),
   pick(ItemKind::Food(FoodKind::GoldenCarrot), 1),
   pick(ItemKind::Food(FoodKind::GoldenApple), 1),
+  pick(ItemKind::BannerPattern(PatternItem::Snout), 1),
 ];
 
 /// The Other table's two picks of iron and gold tools and armour, the
@@ -1572,17 +1584,36 @@ pub const ANCIENT_CITY_CHEST: LootTable = LootTable {
 };
 
 /// The Ancient City's ice box chest: 4 to 10 picks by weight [L1223]
-/// (R358). Suspicious Stew stacks to 1 here, so each pick gives one stew,
-/// and the spec's count of 2 to 6 is a gap.
+/// (R358). A stew has a chance of 1 in 9 in each draw, and a hit gives 2
+/// to 6 of them, each a stack of its own (suspicious stew document, 6.4;
+/// R596). They get their effects from `StewDraw::ICE_BOX`.
 pub const ANCIENT_CITY_ICE_BOX_CHEST: LootTable = LootTable {
   pools: &[LootPool {
     picks: (4, 10),
     entries: &[
-      pick(ItemKind::Food(FoodKind::SuspiciousStew), 1),
+      ranged(ItemKind::Food(FoodKind::SuspiciousStew), 1, 2, 6),
       ranged(ItemKind::Food(FoodKind::GoldenCarrot), 1, 1, 10),
       ranged(ItemKind::Food(FoodKind::BakedPotato), 1, 1, 10),
       ranged(ItemKind::Block(BlockKind::PackedIce), 2, 2, 6),
       ranged(ItemKind::Snowball, 4, 2, 6),
+    ],
+  }],
+  guaranteed: &[],
+};
+
+/// The suspicious sand of a desert well: a single draw, one stew in 1 case
+/// of 8, which is 12.5% (suspicious stew document, 6.4; R596). The stew
+/// gets its effect from `StewDraw::SHIPWRECK`.
+///
+/// Nothing rolls it yet: no desert well is generated (L878), and there is
+/// no Brush to dig the sand with (L1609, L2453). APPROX: no document says
+/// what else lies in the sand, so the other 7 cases give nothing.
+pub const DESERT_WELL_SAND: LootTable = LootTable {
+  pools: &[LootPool {
+    picks: (1, 1),
+    entries: &[
+      pick(ItemKind::Food(FoodKind::SuspiciousStew), 1),
+      LootEntry::nothing(7),
     ],
   }],
   guaranteed: &[],
@@ -1630,6 +1661,53 @@ pub const WOODLAND_MANSION_CHEST: LootTable = LootTable {
         pick(ItemKind::Gunpowder, 1),
         pick(ItemKind::Food(FoodKind::RottenFlesh), 1),
         pick(ItemKind::String, 1),
+      ],
+    },
+  ],
+  guaranteed: &[],
+};
+
+/// The monster room chest: one pick of the prizes, 2 to 4 picks of the
+/// stock, then 2 or 3 picks of what the creatures of the room leave
+/// (R578).
+///
+/// APPROX, the whole table: the spec gives the room "chests" [L884] and
+/// names no items for them, so the items, the weights and the counts are
+/// our own. A room is far more common than a mineshaft or a pyramid and
+/// has two chests, so one chest holds fewer golden apples and diamonds on
+/// average than a chest of either. The last two pools have no nothing
+/// option, so a chest holds at least four stacks, and at most eight.
+pub const MONSTER_ROOM_CHEST: LootTable = LootTable {
+  pools: &[
+    LootPool {
+      picks: (1, 1),
+      entries: &[
+        pick(ItemKind::Food(FoodKind::GoldenApple), 8),
+        pick(ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron), 10),
+        pick(ItemKind::Bow, 10),
+        ranged(ItemKind::Diamond, 2, 1, 2),
+        LootEntry::nothing(30),
+      ],
+    },
+    LootPool {
+      picks: (2, 4),
+      entries: &[
+        ranged(ItemKind::IronIngot, 8, 1, 3),
+        pick(ItemKind::GoldIngot, 4),
+        ranged(ItemKind::Coal, 12, 1, 4),
+        ranged(ItemKind::Redstone, 6, 1, 4),
+        ranged(ItemKind::Food(FoodKind::Bread), 10, 1, 2),
+        ranged(ItemKind::Block(BlockKind::Torch), 10, 2, 6),
+        ranged(ItemKind::Arrow, 10, 2, 8),
+      ],
+    },
+    LootPool {
+      picks: (2, 3),
+      entries: &[
+        ranged(ItemKind::Food(FoodKind::RottenFlesh), 10, 1, 4),
+        ranged(ItemKind::Bone, 10, 1, 4),
+        ranged(ItemKind::String, 10, 1, 4),
+        ranged(ItemKind::Gunpowder, 10, 1, 4),
       ],
     },
   ],
@@ -2437,5 +2515,104 @@ mod tests {
     assert_eq!(last.picks, (1, 1), "L1214");
     assert_eq!(last.entries.len(), 1, "the Bundle and the rod are gaps");
     assert_eq!(last.entries[0].item, Some(axe));
+  }
+
+  #[test]
+  fn r578_a_monster_room_chest_is_never_empty_and_holds_only_its_list() {
+    let c = Content::get();
+    let listed = listed_items(&MONSTER_ROOM_CHEST);
+    let mut seen: Vec<ItemKind> = Vec::new();
+    for seed in 0..2_000_u64 {
+      let stacks = MONSTER_ROOM_CHEST.roll(&mut Rng::new(seed), c);
+      // 0 or 1 prize, 2 to 4 of the stock, 2 or 3 of the leavings.
+      let n = stacks.len();
+      assert!((4..=8).contains(&n), "seed {seed} gave {n} stacks");
+      for stack in &stacks {
+        let kind = stack.def(c).kind;
+        assert!(listed.contains(&kind), "seed {seed} rolled {kind:?}");
+        assert!(stack.count >= 1, "seed {seed} has a stack of nothing");
+        if !seen.contains(&kind) {
+          seen.push(kind);
+        }
+      }
+    }
+    // The rarest pick, the Diamond, comes in one chest of thirty.
+    assert_eq!(seen.len(), listed.len(), "a listed item never comes");
+  }
+
+  /// The chance that the first pool of `table` gives a suspicious stew at
+  /// least once, in tenths of a percent, worked out from its weights
+  /// (R596).
+  fn r596_chance_of_a_stew(table: &LootTable) -> u32 {
+    let stew = Some(ItemKind::Food(FoodKind::SuspiciousStew));
+    let pool = &table.pools[0];
+    let total: u32 = pool.entries.iter().map(|e| e.weight).sum();
+    let hits = pool.entries.iter().filter(|e| e.item == stew);
+    let hit: u32 = hits.map(|e| e.weight).sum();
+    let miss = 1.0 - f64::from(hit) / f64::from(total);
+    let (low, high) = pool.picks;
+    let sum: f64 = (low..=high).map(|n| miss.powi(i32::from(n))).sum();
+    let without = sum / f64::from(high - low + 1);
+    ((1.0 - without) * 1000.0).round() as u32
+  }
+
+  #[test]
+  fn r596_the_three_sources_have_the_chances_of_the_table() {
+    // Suspicious stew document, 6.4: 54.3%, 54.9% and 12.5%.
+    let chances = [
+      &SHIPWRECK_SUPPLY_CHEST,
+      &ANCIENT_CITY_ICE_BOX_CHEST,
+      &DESERT_WELL_SAND,
+    ]
+    .map(r596_chance_of_a_stew);
+    assert_eq!(chances, [543, 549, 125]);
+  }
+
+  #[test]
+  fn r596_the_stews_of_a_roll_come_as_often_as_the_table_says() {
+    let c = Content::get();
+    let stew = c.items.id(ItemKind::Food(FoodKind::SuspiciousStew));
+    let rows = [
+      (&SHIPWRECK_SUPPLY_CHEST, 5_425_u32),
+      (&ANCIENT_CITY_ICE_BOX_CHEST, 5_493),
+      (&DESERT_WELL_SAND, 1_250),
+    ];
+    let mut rng = Rng::new(596);
+    for (table, expected) in rows {
+      let mut with = 0_u32;
+      for _ in 0..10_000 {
+        let stacks = table.roll(&mut rng, c);
+        with += u32::from(stacks.iter().any(|s| s.item == stew));
+      }
+      // The standard deviation is 50 at most.
+      assert!(with.abs_diff(expected) < 300, "{with} of {expected}");
+    }
+  }
+
+  /// The mean number of `item` in one chest of `table`, its guarantees
+  /// left out (R578).
+  fn r578_mean_of(table: &LootTable, item: ItemKind) -> f64 {
+    let of_pool = |pool: &LootPool| {
+      let picks = f64::from(pool.picks.0 + pool.picks.1) / 2.0;
+      let total: u32 = pool.entries.iter().map(|e| e.weight).sum();
+      let of_item = pool.entries.iter().filter(|e| e.item == Some(item));
+      let sum: f64 = of_item
+        .map(|e| f64::from(e.weight) * f64::from(e.min + e.max) / 2.0)
+        .sum();
+      picks * sum / f64::from(total)
+    };
+    table.pools.iter().map(of_pool).sum()
+  }
+
+  #[test]
+  fn r578_a_monster_room_chest_is_worth_less_than_the_rare_ones() {
+    for item in [ItemKind::Food(FoodKind::GoldenApple), ItemKind::Diamond] {
+      let room = r578_mean_of(&MONSTER_ROOM_CHEST, item);
+      assert!(room > 0.0, "a monster room holds no {item:?}");
+      for rare in [&MINESHAFT_CHEST, &DESERT_PYRAMID_CHEST] {
+        let there = r578_mean_of(rare, item);
+        assert!(room < there, "{item:?}: {room} here and {there} there");
+      }
+    }
   }
 }

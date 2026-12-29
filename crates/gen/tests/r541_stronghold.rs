@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use haiku_content::Content;
 use haiku_core::{BlockPos, Direction};
 use haiku_gen::{
-  CellBox, Generator, PlanBox, PlanPart, PointKind, StrongholdPlan,
-  StrongholdRole, StrongholdSite, ARENA_PLACE_SLOTS,
+  crown_cells, CellBox, Generator, PlanBox, PlanPart, PointKind,
+  StrongholdPlan, StrongholdRole, StrongholdSite, ARENA_PLACE_SLOTS,
 };
 
 // --------------------------------------------------------------------------
@@ -106,6 +106,16 @@ fn is_wall(r: Option<R>) -> bool {
 
 /// The longest flat run of the faces of the room `b`, with where it is.
 fn longest_flat(plan: &StrongholdPlan, b: &PlanBox) -> (i32, String) {
+  longest_flat_but(plan, b, &HashSet::new())
+}
+
+/// As `longest_flat`, where the cells `broken` before a wall break its face
+/// too: something stands there that is no cell of the plan.
+fn longest_flat_but(
+  plan: &StrongholdPlan,
+  b: &PlanBox,
+  broken: &HashSet<BlockPos>,
+) -> (i32, String) {
   let mut best = (0, String::new());
   for (axis, out) in [(0_usize, -1), (0, 1), (2, -1), (2, 1)] {
     let edge = if out < 0 { b.area.lo[axis] } else { b.area.hi[axis] };
@@ -116,7 +126,8 @@ fn longest_flat(plan: &StrongholdPlan, b: &PlanBox) -> (i32, String) {
         let behind = wall_cell(axis, edge + out, t, y);
         // A ward is a gate across the stair: it breaks a face as a door.
         let open = !role(plan, inside).is_solid()
-          && !role(plan, inside).is_closeable();
+          && !role(plan, inside).is_closeable()
+          && !broken.contains(&inside);
         let face = open && is_wall(plan.role_at(behind));
         run = if face { run + 1 } else { 0 };
         if run > best.0 {
@@ -134,7 +145,10 @@ fn longest_flat(plan: &StrongholdPlan, b: &PlanBox) -> (i32, String) {
   best
 }
 
-/// The longest flat run on the outside of the tower of the Gatehouse.
+/// The longest flat run on the outside of the tower of the Gatehouse, in
+/// the rows of the plan's table. R627: the wall has a foot, arms, strips and
+/// recesses, so each column counts by the first cell that one meets from
+/// afar, by its distance from the axis and by whether it is a window.
 fn longest_flat_outside(plan: &StrongholdPlan) -> (i32, String) {
   let g = plan.site().g;
   let (ax, az) = plan.site().axis;
@@ -144,12 +158,19 @@ fn longest_flat_outside(plan: &StrongholdPlan) -> (i32, String) {
     let along = if axis == 0 { az } else { ax };
     for y in g..g + 24 {
       let mut run = 0;
-      for t in -10..=10 {
-        let outside = wall_cell(axis, c + 11 * out, along + t, y);
-        let wall = wall_cell(axis, c + 10 * out, along + t, y);
-        let face =
-          role(plan, outside) == R::Air && role(plan, wall) == R::Brick;
-        run = if face { run + 1 } else { 0 };
+      let mut last = None;
+      for t in -18..=18 {
+        let met = (10..=18).rev().find_map(|n| {
+          let r = role(plan, wall_cell(axis, c + n * out, along + t, y));
+          let window = matches!(r, R::Lamp | R::Grate);
+          (r != R::Air).then_some((n, window))
+        });
+        run = match met {
+          None => 0,
+          Some(_) if met == last => run + 1,
+          Some(_) => 1,
+        };
+        last = met;
         if run > best.0 {
           best = (run, format!("tower side {axis},{out} y {y} t {t}"));
         }
@@ -365,8 +386,12 @@ fn r541_t10_the_sanctuary_has_no_flat_wall_either() {
 #[test]
 fn r541_t10_every_wall_of_an_arena_or_a_hall_breaks_at_least_every_4() {
   // The walls of the rooms with the long faces (design 14.2: "at least
-  // every 4 cells"): a break is a pilaster, a door or a window.
+  // every 4 cells"): a break is a pilaster, a door or a window. R698: over
+  // a gate of an arena the crown of its frame is the break, where a corbel
+  // hung before. Without it 8 plain cells lie there between two pilasters.
   for plan in plans() {
+    let crowns: HashSet<BlockPos> =
+      crown_cells(&plan).into_iter().collect();
     for b in plan.boxes() {
       let scope = matches!(
         b.part,
@@ -377,7 +402,7 @@ fn r541_t10_every_wall_of_an_arena_or_a_hall_breaks_at_least_every_4() {
           | PlanPart::DeepHall
       );
       if scope {
-        let (run, whence) = longest_flat(&plan, b);
+        let (run, whence) = longest_flat_but(&plan, b, &crowns);
         assert!(run <= 6, "{run} flat cells in a main room: {whence}");
       }
     }

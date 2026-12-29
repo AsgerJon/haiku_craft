@@ -1,12 +1,15 @@
-//! Coats: the coat a creature takes where it comes into being, and the
-//! coats in the tail of a chunk's entity blob (L3594; R571).
+//! Coats: the coat a creature takes where it comes into being, the colour
+//! of a mooshroom (R596), and the coats in the tail of a chunk's entity
+//! blob (L3594; R571).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
 use haiku_content::{Coat, MobKind};
-use haiku_core::{BinReader, BinWriter, BlockPos, CodecError, DimensionType};
+use haiku_core::{
+  BinReader, BinWriter, BlockPos, CodecError, DimensionType, Rng,
+};
 use haiku_world::World;
 
 use crate::entity::{decode_index, encode_index, Entity};
@@ -16,6 +19,12 @@ use crate::entity_kind::EntityKind;
 // Constants
 // --------------------------------------------------------------------------
 
+/// The chance that a new mooshroom is brown and not red. APPROX: the
+/// description names both colours (L3603) and gives no odds, so 1 in 4 is
+/// our own figure: a herd of 4 has a brown one more often than not, and
+/// only a brown one makes stews of flowers (stew document, 6.2; R596).
+const BROWN_CHANCE: f64 = 0.25;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -23,6 +32,33 @@ use crate::entity_kind::EntityKind;
 // --------------------------------------------------------------------------
 // Implementation
 // --------------------------------------------------------------------------
+
+/// The coat of a new creature of `kind` at `at` in `world`: the colour that
+/// a mooshroom draws from `rng` (L3603; R596), and for every other kind,
+/// which draws nothing, the coat of the place (`coat_at`).
+///
+/// A calf draws its colour too, whatever its parents wear (APPROX: the stew
+/// document leaves breeding out, section 1, and the description names no
+/// rule of descent).
+///
+/// # Panics
+///
+/// As `coat_at`.
+pub(crate) fn first_coat(
+  kind: MobKind,
+  world: &World,
+  at: BlockPos,
+  rng: &mut Rng,
+) -> Coat {
+  if kind != MobKind::Mooshroom {
+    return coat_at(kind, world, at);
+  }
+  if rng.chance(BROWN_CHANCE) {
+    Coat::Brown
+  } else {
+    Coat::Temperate
+  }
+}
 
 /// The coat of a creature of `kind` that comes into being at `at` in
 /// `world` (L3594): the one of the biome there, or of the End, for a pig,
@@ -36,7 +72,7 @@ use crate::entity_kind::EntityKind;
 ///
 /// When the chunk of `at` is not loaded, which a summon rules out before
 /// it asks.
-pub(crate) fn coat_at(kind: MobKind, world: &World, at: BlockPos) -> Coat {
+fn coat_at(kind: MobKind, world: &World, at: BlockPos) -> Coat {
   if !Coat::worn_by(kind) {
     return Coat::Temperate;
   }
@@ -103,7 +139,7 @@ pub(crate) fn encode_coats(records: &[&Entity], w: &mut BinWriter) {
 ///
 /// `CodecError` for truncated data, a coat index past `Coat::ALL`, and a
 /// coat that is the temperate one, or is given to a record that was not
-/// kept, is no creature, or is a creature of a kind without coats.
+/// kept, is no creature, or is a creature of a kind that cannot wear it.
 pub(crate) fn decode_coats(
   r: &mut BinReader<'_>,
   loaded: &mut [Entity],
@@ -126,7 +162,7 @@ pub(crate) fn decode_coats(
     let EntityKind::Mob(mob) = &mut loaded[place].kind else {
       return Err(refused);
     };
-    if coat == Coat::Temperate || !Coat::worn_by(mob.kind) {
+    if coat == Coat::Temperate || !coat.fits(mob.kind) {
       return Err(refused);
     }
     mob.set_coat(coat);
@@ -291,12 +327,14 @@ mod tests {
     summon_all(&mut store, &world, &[MobKind::Sheep, MobKind::Cow]);
     let blob = store.encode_chunk(HOME);
     // A sheep has no coat, record 2 does not exist, a temperate coat is
-    // never written, and coat 3 is none.
+    // never written, no cow wears coat 3, the brown one of R596, and coat 4
+    // is none.
     for tail in [
       [0_u8, 0, 0, 1, 0, 0, 0, 0, 2],
       [0, 0, 0, 1, 0, 0, 0, 2, 2],
       [0, 0, 0, 1, 0, 0, 0, 1, 0],
       [0, 0, 0, 1, 0, 0, 0, 1, 3],
+      [0, 0, 0, 1, 0, 0, 0, 1, 4],
     ] {
       let mut bad = blob.clone();
       bad.extend_from_slice(&tail);
@@ -307,5 +345,54 @@ mod tests {
     good.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 1]);
     let back = loaded(&good).expect("a coat on the cow loads");
     assert_eq!(coats_of(&back)[1], (MobKind::Cow, Coat::Cold));
+  }
+
+  #[test]
+  fn r596_one_mooshroom_in_four_is_brown_in_any_climate() {
+    // APPROX: the odds are ours. 4,000 draws give 1,000 with a deviation
+    // of about 27, so the bounds are over five deviations away.
+    let mut rng = Rng::new(596);
+    for biome in [Biome::MushroomFields, Biome::Taiga] {
+      let world = world_of(biome);
+      let at = BlockPos::new(2, 70, 8);
+      let mut brown = 0;
+      for _ in 0..4_000 {
+        let coat = first_coat(MobKind::Mooshroom, &world, at, &mut rng);
+        match coat {
+          Coat::Brown => brown += 1,
+          other => assert_eq!(other, Coat::Temperate, "{biome:?}"),
+        }
+      }
+      assert!((850..=1_150).contains(&brown), "{brown} in {biome:?}");
+    }
+    // The others draw nothing and take the coat of the place.
+    let taiga = world_of(Biome::Taiga);
+    let at = BlockPos::new(2, 70, 8);
+    let mut same = Rng::new(596);
+    let mut rng = Rng::new(596);
+    let cow = first_coat(MobKind::Cow, &taiga, at, &mut rng);
+    assert_eq!(cow, Coat::Cold);
+    assert_eq!(rng.next_f64(), same.next_f64());
+  }
+
+  #[test]
+  fn r596_the_colour_of_a_mooshroom_survives_a_save_and_a_reload() {
+    let world = world_of(Biome::MushroomFields);
+    let mut store = EntityStore::new(Content::get());
+    summon_all(&mut store, &world, &[MobKind::Mooshroom; 2]);
+    let ids = store.ids();
+    for (id, coat) in ids.into_iter().zip([Coat::Brown, Coat::Temperate]) {
+      let entity = store.get_mut(id).expect("a listed id is live");
+      let EntityKind::Mob(mob) = &mut entity.kind else {
+        panic!("a mooshroom is a creature");
+      };
+      mob.set_coat(coat);
+    }
+    let back = loaded(&store.encode_chunk(HOME)).expect("the blob loads");
+    let want = [
+      (MobKind::Mooshroom, Coat::Brown),
+      (MobKind::Mooshroom, Coat::Temperate),
+    ];
+    assert_eq!(coats_of(&back), want);
   }
 }

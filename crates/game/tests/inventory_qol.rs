@@ -12,11 +12,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use haiku_audio::Audio;
-use haiku_content::{Content, ItemKind};
+use haiku_content::{
+  BlockKind, Content, ItemKind, RockKind, ToolKind, ToolMaterial,
+};
+use haiku_core::{BlockPos, Vec3};
 use haiku_game::{
   CreateWorldOptions, Game, GameConfig, InputEvent, Key, UiPrim,
 };
 use haiku_items::{ItemStack, SlotRef};
+use haiku_mobs::EntityKind;
+use haiku_world::SetBlockFlags;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -27,6 +32,9 @@ const CANVAS: (i32, i32) = (640, 360);
 
 /// The window size the tests report, in framebuffer pixels.
 const WINDOW: (u32, u32) = (1280, 720);
+
+/// The top of the floor that `stand_in_the_air` lays, far over the land.
+const FLOOR_TOP: i32 = 200;
 
 // --------------------------------------------------------------------------
 // Types
@@ -380,6 +388,51 @@ fn ctrl_q_drops_the_whole_stack_under_the_cursor() {
 }
 
 #[test]
+fn r595_a_tool_leaves_its_slot_with_control_only() {
+  let mut game = open("drop_tool");
+  let pickaxe = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Iron);
+  let stack = ItemStack::of(pickaxe, 1, Content::get());
+  {
+    let session = game.session_mut().expect("world");
+    *session.player.inventory.slot_mut(9) = Some(stack);
+  }
+  open_inventory(&mut game);
+  let at = slot_point(&game, SlotRef::Player(9));
+  point_at(&mut game, at);
+  press(&mut game, Key::Q);
+  release(&mut game, Key::Q);
+  assert_eq!(inventory_count(&game, 9), Some(1), "the key alone took it");
+  press(&mut game, Key::LeftControl);
+  press(&mut game, Key::Q);
+  release(&mut game, Key::Q);
+  release(&mut game, Key::LeftControl);
+  assert_eq!(inventory_count(&game, 9), None, "Control did not drop it");
+}
+
+#[test]
+fn r595_control_and_the_drop_key_drop_the_held_stack_in_the_world() {
+  let mut game = open("drop_world");
+  let fill = |game: &mut Game| {
+    let session = game.session_mut().expect("world");
+    session.player.inventory.selected = 0;
+    *session.player.inventory.slot_mut(0) = Some(stone(64));
+  };
+  fill(&mut game);
+  press(&mut game, Key::Q);
+  release(&mut game, Key::Q);
+  game.tick().expect("tick");
+  assert_eq!(inventory_count(&game, 0), Some(63), "one item");
+  fill(&mut game);
+  // Both keys are up again before the tick.
+  press(&mut game, Key::LeftControl);
+  press(&mut game, Key::Q);
+  release(&mut game, Key::Q);
+  release(&mut game, Key::LeftControl);
+  game.tick().expect("tick");
+  assert_eq!(inventory_count(&game, 0), None, "the whole stack");
+}
+
+#[test]
 fn a_click_outside_the_window_drops_the_carried_stack() {
   let mut game = open("outside");
   *game
@@ -434,4 +487,105 @@ fn r569_a_click_inside_the_window_beside_the_slots_keeps_the_stack() {
   press(&mut game, Key::MouseLeft);
   release(&mut game, Key::MouseLeft);
   assert_eq!(cursor_count(&game), Some(64), "the stack was dropped");
+}
+
+/// Sets the player down in the middle of a Stone floor high in the air,
+/// looking along `yaw` straight at the ground, and returns his feet. The
+/// floor fills his chunk but for its rim, so that what lies on it ticks.
+fn stand_in_the_air(game: &mut Game, yaw: f32) -> Vec3 {
+  let kind = BlockKind::Rock(RockKind::Stone);
+  let state = Content::get().blocks.default_state(kind);
+  let session = game.session_mut().expect("world");
+  let chunk = BlockPos::containing(session.player.body.pos).chunk();
+  let (x, z) = (16 * chunk.x + 8, 16 * chunk.z + 8);
+  for dx in -7..=7 {
+    for dz in -7..=7 {
+      let cell = BlockPos::new(x + dx, FLOOR_TOP - 1, z + dz);
+      session
+        .world
+        .set_block(cell, state, SetBlockFlags::RAW)
+        .expect("the chunk of the player is loaded");
+    }
+  }
+  let top = BlockPos::new(x, FLOOR_TOP, z);
+  let feet = top.center() - Vec3::new(0.0, 0.5, 0.0);
+  session.player.body.pos = feet;
+  session.player.body.yaw = yaw;
+  session.player.body.pitch = 90.0;
+  feet
+}
+
+/// Where the stacks of `kind` lie on that floor, with their counts.
+fn lying(game: &Game, kind: ItemKind) -> Vec<(Vec3, u8)> {
+  let wanted = Content::get().items.id(kind);
+  let floor = f64::from(FLOOR_TOP - 1);
+  let entities = &game.session().expect("world").entities;
+  entities
+    .ids()
+    .into_iter()
+    .filter_map(|id| {
+      let entity = entities.get(id)?;
+      let at = entity.body.pos;
+      match &entity.kind {
+        EntityKind::Item(item)
+          if item.stack.item == wanted && at.y > floor =>
+        {
+          Some((at, item.stack.count))
+        }
+        _ => None,
+      }
+    })
+    .collect()
+}
+
+#[test]
+fn r579_what_is_thrown_out_of_the_inventory_stays_out() {
+  // The owner: a stack clicked outside the inventory came back while the
+  // inventory was still open.
+  let mut game = open("throw_out");
+  let feet = stand_in_the_air(&mut game, 30.0);
+  {
+    let session = game.session_mut().expect("world");
+    *session.player.inventory.slot_mut(9) = Some(stone(64));
+    *session.player.inventory.slot_mut(10) = Some(dirt(5));
+  }
+  open_inventory(&mut game);
+  let at = slot_point(&game, SlotRef::Player(9));
+  point_at(&mut game, at);
+  press(&mut game, Key::MouseLeft);
+  release(&mut game, Key::MouseLeft);
+  // Outside the window, the right button throws one and the left the rest.
+  point_at(&mut game, (2, 2));
+  press(&mut game, Key::MouseRight);
+  release(&mut game, Key::MouseRight);
+  assert_eq!(cursor_count(&game), Some(63));
+  press(&mut game, Key::MouseLeft);
+  release(&mut game, Key::MouseLeft);
+  assert_eq!(cursor_count(&game), None);
+  // The drop key throws out one item of the slot under the cursor.
+  let at = slot_point(&game, SlotRef::Player(10));
+  point_at(&mut game, at);
+  press(&mut game, Key::Q);
+  release(&mut game, Key::Q);
+  assert_eq!(inventory_count(&game, 10), Some(4));
+  for _ in 0..200 {
+    game.tick().expect("tick");
+  }
+  assert!(!game.mouse_grabbed(), "the inventory is still open");
+  assert_eq!(inventory_count(&game, 10), Some(4), "the Dirt came back");
+  let session = game.session().expect("world");
+  let block = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
+  let stone_id = Content::get().items.id(block);
+  assert_eq!(session.player.inventory.count(stone_id), 0, "it came back");
+  let earth = ItemKind::Block(BlockKind::Dirt);
+  for (kind, count) in [(block, 64_u8), (earth, 1)] {
+    let stacks = lying(&game, kind);
+    let total: u8 = stacks.iter().map(|(_, n)| n).sum();
+    assert_eq!(total, count, "{stacks:?}");
+    for (at, _) in stacks {
+      let off = at - feet;
+      // The reach ends 1.425 from the player on both axes (R151).
+      assert!(off.x.abs().max(off.z.abs()) >= 2.425, "it lies at {off:?}");
+    }
+  }
 }

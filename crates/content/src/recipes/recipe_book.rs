@@ -10,7 +10,7 @@ use crate::{
   Ingredient, ItemKind, ItemRegistry, Recipe, RecipeId, ShapedRecipe,
   ShapelessRecipe, TagRegistry,
 };
-use crate::DyeRecipe;
+use crate::{ArmsRecipe, DyeRecipe};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -152,6 +152,21 @@ fn resolve(
         target: item,
         base: Ingredient::new(vec![item]),
         dye,
+      })
+    }
+    RecipeRow::Arms {
+      target,
+      count,
+      banner,
+    } => {
+      assert!(count > 0, "{target:?}: a recipe crafts at least one");
+      let item = items.id(target);
+      Recipe::Arms(ArmsRecipe {
+        id,
+        target: item,
+        count,
+        base: Ingredient::new(vec![item]),
+        banner: banner.resolve(items, tags),
       })
     }
   }

@@ -19,13 +19,15 @@ use haiku_game::{RewardTier, VaultTable};
 
 /// The files that may name the totem, relative to `crates`: the item row
 /// and its kind, the player's use of it at death, a test of the stack
-/// size, and the vault table.
-const MAY_NAME_IT: [&str; 5] = [
+/// size, the vault table, and the painter of a pop, which shows the
+/// picture of the item (R580).
+const MAY_NAME_IT: [&str; 6] = [
   "content/src/catalog/items/utility.rs",
   "content/src/items/item_kind.rs",
   "items/src/item_stack.rs",
   "player/src/player.rs",
   "game/src/vault_table.rs",
+  "render/src/totem_painter.rs",
 ];
 
 // --------------------------------------------------------------------------
@@ -83,7 +85,7 @@ fn r536_nothing_but_the_vault_gives_the_totem_of_undying() {
     assert!(
       MAY_NAME_IT.iter().any(|ok| rel.ends_with(ok)),
       "{rel} names the Totem of Undying: it is no longer unique, so the \
-level 5 reward needs another item (R536)"
+reward of the challenge needs another item (R536)"
     );
   }
   assert!(found.len() >= 3, "the scan sees the item itself: {found:?}");
@@ -92,7 +94,7 @@ level 5 reward needs another item (R536)"
 #[test]
 fn r536_the_unique_reward_is_that_totem() {
   let c = Content::get();
-  let list = VaultTable::candidates(5, RewardTier::Unique, c);
+  let list = VaultTable::candidates(RewardTier::Unique, c);
   assert_eq!(list.len(), 1);
   assert_eq!(list[0].def(c).kind, ItemKind::TotemOfUndying);
 }

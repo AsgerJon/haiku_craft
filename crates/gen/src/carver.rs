@@ -6,9 +6,10 @@
 //! on the seed, the centre position and the blocks of the centre chunk.
 //!
 //! Carved blocks: stone (the overworld base stone tag, Spec 2.8), dirt,
-//! grass block and gravel. Gap: the spec does not list the carvable
-//! blocks, so sand, sandstone, clay, snow, ice and the other dirt-like
-//! blocks are left solid (APPROX, R368). Bedrock is never carved [L426].
+//! grass block, mycelium and gravel. Gap: the spec does not list the
+//! carvable blocks, so sand, sandstone, clay, snow, ice and the other
+//! dirt-like blocks are left solid (APPROX, R368). Bedrock is never carved
+//! [L426].
 //!
 //! Carved space takes the fluid that the aquifers give an empty block at
 //! that position (Spec 2.4): air, water, or lava below Y -54 [L499]. A
@@ -187,12 +188,16 @@ fn carve_cell(
 /// Whether a carver may cut the block `state` (Spec 2.9.2, APPROX).
 ///
 /// Overworld base stone (the tag of Spec 2.8, which covers stone, granite,
-/// diorite, andesite, tuff and deepslate), dirt, grass block and gravel.
+/// diorite, andesite, tuff and deepslate), dirt, grass block, mycelium (the
+/// floor of the Mushroom Fields, which was grass before R596) and gravel.
 fn is_carvable(content: &Content, state: BlockStateId) -> bool {
   let kind = content.blocks.kind_of(state);
   let dirt_like = matches!(
     kind,
-    BlockKind::Dirt | BlockKind::GrassBlock | BlockKind::Gravel
+    BlockKind::Dirt
+      | BlockKind::GrassBlock
+      | BlockKind::Mycelium
+      | BlockKind::Gravel
   );
   let base_id = content.blocks.block_of(state);
   dirt_like || content.tags.block_has(BlockTag::BaseStoneOverworld, base_id)

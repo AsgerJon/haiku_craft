@@ -31,7 +31,8 @@ const CONNECTED_KEYS: [PropertyKey; 5] = [
   PropertyKey::Waterlogged,
 ];
 
-/// Keys of a fence gate (L1659).
+/// Keys of the shape of a fence gate (L1659). Its powered state is no shape
+/// input (R625).
 const GATE_KEYS: [PropertyKey; 3] = [
   PropertyKey::HorizontalFacing,
   PropertyKey::Open,
@@ -81,6 +82,17 @@ const VINE_KEYS: [PropertyKey; 5] = [
   PropertyKey::East,
   PropertyKey::South,
   PropertyKey::West,
+];
+
+/// Keys of a sculk vein: the faces it covers, the floor among them (L6081;
+/// R680).
+const MULTIFACE_KEYS: [PropertyKey; 6] = [
+  PropertyKey::Up,
+  PropertyKey::North,
+  PropertyKey::East,
+  PropertyKey::South,
+  PropertyKey::West,
+  PropertyKey::Down,
 ];
 
 /// Keys of a cocoa pod: the side its log is on, and its age (L1687).
@@ -173,6 +185,9 @@ pub enum BlockModel {
   Rod,
   /// A vine: thin panels on the faces it covers, no collision (L1687).
   Vine,
+  /// A sculk vein: the panels of a vine, and one on the floor of its cell
+  /// too, no collision (L6081; R680, APPROX: the spec gives no size).
+  Multiface,
   /// Crossed planes of a standing twisting vine or a big dripleaf stem: a
   /// 12 wide cross from the floor to the top of its cell (R251, R252,
   /// APPROX shape: the spec gives no size). Its collision is none.
@@ -201,9 +216,9 @@ pub enum BlockModel {
   /// One to four candles: a 2 by 6 by 2 box each, at fixed offsets in the
   /// cell (L1561 sizes; the layout is APPROX, R235). Its collision is none.
   Candle,
-  /// A shulker box: a base box over the lower half of its cell, with its
-  /// lid drawn apart from the mesh (APPROX, R237: the spec gives no shape).
-  /// Its collision is the whole cell.
+  /// A shulker box: a base over the half of its cell that its `Facing`
+  /// points away from, with its lid drawn apart from the mesh (R681). Its
+  /// collision and its outline are the whole cell.
   ShulkerBox,
   /// A cake: a box 14 by 14 and 8 high, shrunk on its +X side by 2 pixels
   /// per bite (L1564 sizes; the bite width is APPROX, R239). Its outline
@@ -246,8 +261,9 @@ pub enum BlockModel {
   /// A Nether Portal: a pane 4 thick in the middle of its cell, across its
   /// `HorizontalAxis`, with no collision (Spec 1.3.2, 1.3.6 (L166), R249).
   NetherPortal,
-  /// An End Portal: a full cube, read as its surface, with no collision.
-  /// The spec gives no shape, so the cube is ours (APPROX, R392).
+  /// An End Portal: a flat surface 12 high with nothing under it and no
+  /// sides, and with no collision. The spec gives no shape, so the height is
+  /// ours (APPROX, R392, R662).
   EndPortal,
   /// A pointed dripstone or sulfur spike: four bands of 4 pixels stacked
   /// from its attached face, each narrower than the one below, turned by
@@ -366,6 +382,31 @@ pub enum BlockModel {
   /// with a low wall, centred in its cell. The sizes are APPROX (the spec
   /// gives no shape). Its collision is the same boxes.
   Brazier,
+  /// A wing mount (end ship design 7.1; R600): a plate and a peg on the
+  /// wall behind its `HorizontalFacing`. The sizes are APPROX. Its
+  /// collision is none.
+  WingMount,
+  /// A helm (end ship design 7.1; R600): a foot and a post, and before the
+  /// post, on the side of its `HorizontalFacing`, a wheel of four bars and
+  /// four spokes, 14 pixels across. The sizes are APPROX. Its collision is
+  /// the foot and the post.
+  Helm,
+  /// A cell of a wing gate (R632): shut a pane 4 thick in the middle of the
+  /// wall, along its `HorizontalAxis`, and nothing at all while it is
+  /// `Open`. The sizes are APPROX. The gate itself is drawn apart from the
+  /// mesh, as one piece.
+  WingGate,
+  /// A cell of a tally gate (R695): shut a pane 8 thick in the middle of the
+  /// wall, which runs across its `HorizontalFacing`, and nothing at all
+  /// while it is `Open`. The sizes are APPROX. No cell of it is in the mesh:
+  /// the session lists the gates that a frame draws
+  /// (`haiku_core::TallySight`).
+  TallyGate,
+  /// An End Portal Frame: one box 13 high across its whole cell, and with
+  /// its `Eye` in, the eye as a box 8 wide and 3 high in the middle of its
+  /// top (APPROX, R662: the spec gives no sizes; these are what the pictures
+  /// of the resource packs leave room for). Its collision is the same boxes.
+  EndPortalFrame,
 }
 
 // --------------------------------------------------------------------------
@@ -410,13 +451,27 @@ impl BlockModel {
       BlockModel::Chain => &[PropertyKey::Axis],
       BlockModel::Rod => &[PropertyKey::Facing],
       BlockModel::Vine => &VINE_KEYS,
+      BlockModel::Multiface => &MULTIFACE_KEYS,
       BlockModel::Cocoa => &COCOA_KEYS,
       BlockModel::Composter => &[PropertyKey::Level],
       BlockModel::Cake => &[PropertyKey::Bites],
       BlockModel::NetherPortal => &[PropertyKey::HorizontalAxis],
-      BlockModel::PistonHead => &[PropertyKey::Facing],
+      BlockModel::PistonHead | BlockModel::ShulkerBox => {
+        &[PropertyKey::Facing]
+      }
       BlockModel::Rail => &[PropertyKey::RailShape],
       BlockModel::Tripwire => &[PropertyKey::HorizontalAxis],
+      BlockModel::WingGate => &[
+        PropertyKey::HorizontalAxis,
+        PropertyKey::GateCell,
+        PropertyKey::Open,
+      ],
+      BlockModel::TallyGate => &[
+        PropertyKey::HorizontalFacing,
+        PropertyKey::TallyCell,
+        PropertyKey::Marks,
+        PropertyKey::Open,
+      ],
       BlockModel::TripwireHook => &[
         PropertyKey::AttachFace,
         PropertyKey::HorizontalFacing,
@@ -437,7 +492,10 @@ impl BlockModel {
       BlockModel::WallSign
       | BlockModel::WallHangingSign
       | BlockModel::WallBanner
+      | BlockModel::WingMount
+      | BlockModel::Helm
       | BlockModel::CoralWallFan => &[PropertyKey::HorizontalFacing],
+      BlockModel::EndPortalFrame => &[PropertyKey::Eye],
       BlockModel::Pointed => &SPELEOTHEM_KEYS,
       BlockModel::Invisible
       | BlockModel::CoralPlant
@@ -460,7 +518,6 @@ impl BlockModel {
       | BlockModel::Farmland
       | BlockModel::Fire
       | BlockModel::SculkSensor
-      | BlockModel::ShulkerBox
       | BlockModel::CandleCake
       | BlockModel::Frogspawn
       | BlockModel::FlowerPot
@@ -499,6 +556,7 @@ mod tests {
     assert_eq!(BlockModel::Chain.required_keys(), &[PropertyKey::Axis]);
     assert_eq!(BlockModel::Rod.required_keys(), &[PropertyKey::Facing]);
     assert_eq!(BlockModel::Vine.required_keys().len(), 5);
+    assert_eq!(BlockModel::Multiface.required_keys().len(), 6, "R680");
     assert_eq!(BlockModel::Cocoa.required_keys().len(), 2);
     assert!(BlockModel::Fire.required_keys().is_empty());
   }
@@ -522,8 +580,9 @@ mod tests {
   }
 
   #[test]
-  fn r237_a_shulker_box_reads_no_key_for_its_shape() {
-    assert!(BlockModel::ShulkerBox.required_keys().is_empty());
+  fn r681_a_shulker_box_reads_its_facing_for_its_shape() {
+    let keys = BlockModel::ShulkerBox.required_keys();
+    assert_eq!(keys, &[PropertyKey::Facing]);
   }
 
   #[test]
@@ -591,6 +650,31 @@ mod tests {
   fn r528_a_pedestal_and_a_brazier_read_no_key_for_their_shape() {
     assert!(BlockModel::Pedestal.required_keys().is_empty());
     assert!(BlockModel::Brazier.required_keys().is_empty());
+  }
+
+  #[test]
+  fn r600_a_wing_mount_and_a_helm_read_their_facing() {
+    let facing = &[PropertyKey::HorizontalFacing];
+    assert_eq!(BlockModel::WingMount.required_keys(), facing);
+    assert_eq!(BlockModel::Helm.required_keys(), facing);
+  }
+
+  #[test]
+  fn r632_a_wing_gate_reads_its_axis_its_cell_and_whether_it_is_open() {
+    let keys = BlockModel::WingGate.required_keys();
+    let (axis, cell) = (PropertyKey::HorizontalAxis, PropertyKey::GateCell);
+    assert_eq!(keys, &[axis, cell, PropertyKey::Open]);
+  }
+
+  #[test]
+  fn r695_a_tally_gate_needs_its_side_its_cell_its_marks_and_open() {
+    let want = [
+      PropertyKey::HorizontalFacing,
+      PropertyKey::TallyCell,
+      PropertyKey::Marks,
+      PropertyKey::Open,
+    ];
+    assert_eq!(BlockModel::TallyGate.required_keys(), &want);
   }
 
   #[test]

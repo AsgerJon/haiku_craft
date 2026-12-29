@@ -1,12 +1,16 @@
 //! SpawnerEntity: the block entity of a Spawner, the creature kind it
 //! makes and its clock (R540).
 //!
-//! The game description names the monster spawner and the creatures that
-//! stand in a monster room, and the spawner of the sanctuary ring of the
-//! stronghold design (13.4), but it gives no figure for a spawner's
-//! range, delay, count or cap. Every figure here is APPROX and labelled.
-//! What the design does give is the rule: a spawner wakes only when a
-//! player comes within its usual range.
+//! The game description puts a monster spawner in a monster room (2.11,
+//! L884) and says that spawners do not ask for darkness (1.7.2), and the
+//! stronghold design has the ring of spawners of the sanctuary (13.4).
+//! Neither gives a figure for a spawner's range, delay, count or cap, and
+//! the description does not name the creatures of a monster room. Every
+//! figure here is APPROX and labelled. What the design does give is the
+//! rule: a spawner wakes only when a player comes within its usual range.
+//!
+//! The session makes these for the ring (R540) and for the monster rooms
+//! (R578).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -67,7 +71,8 @@ const RANGE_FIELD: &str = "spawner range";
 ///
 /// The clock runs only while a player is within range (`wakes_for`), and
 /// it is saved, so a reload keeps the wait. A Spawner block with no such
-/// entity does nothing.
+/// entity does nothing: that is still so in a mineshaft, a Nether fortress
+/// and a woodland mansion, whose creatures do not exist (R578).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpawnerEntity {
   /// The creature it makes.

@@ -4,17 +4,23 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Content, CookingStation};
-use haiku_core::{text_width, Rgb};
+use haiku_content::{
+  Content, CookingStation, Dose, EffectCategory, Enchantment, PotionEffect,
+  PotionForm,
+};
+use haiku_core::{text_width, Rgb, GLYPH_ADVANCE, TICKS_PER_SECOND};
 use haiku_items::{
-  level_name, BlockEntities, BlockEntity, BrewingStand, Furnace, ItemStack,
-  Menu, MenuKind, PlayerInventory, SlotRef, TradeList, TradeVisit,
-  BREW_TICKS, FUEL_USES_PER_POWDER, SIGN_LINES, SIGN_LINE_UNITS,
+  level_name, BlockEntities, BlockEntity, BookText, BrewingStand, Furnace,
+  ItemStack, Menu, MenuKind, PlayerInventory, SlotRef, TradeList,
+  TradeVisit, WingLoom, BREW_TICKS, FRUIT_PER_PAIR, FUEL_USES_PER_POWDER,
+  LOOM_TICKS, SIGN_LINES, SIGN_LINE_UNITS,
 };
 use haiku_player::{GameMode, MainHand};
 use haiku_world::Difficulty;
 
 use crate::action::Action;
+use crate::chat_place::ChatPlace;
+use crate::chat_row::ChatRow;
 use crate::create_world_options::CreateWorldOptions;
 use crate::creative_list::{CreativeList, CREATIVE_COLUMNS, CREATIVE_ROWS};
 use crate::debug_option::DebugOption;
@@ -22,14 +28,22 @@ use crate::debug_options::DebugOptions;
 use crate::key::Key;
 use crate::key_bindings::KeyBindings;
 use crate::settings::{
-  fov_effects_fraction, Settings, MAX_FOV, MAX_RENDER_DISTANCE,
-  MAX_SIMULATION_DISTANCE, MIN_FOV, MIN_RENDER_DISTANCE,
-  MIN_SIMULATION_DISTANCE, SENSITIVITY_PERCENT,
+  fov_effects_fraction, Settings, MAX_FOV, MAX_FRAMERATE,
+  MAX_RENDER_DISTANCE, MAX_SIMULATION_DISTANCE, MIN_FOV, MIN_FRAMERATE,
+  MIN_RENDER_DISTANCE, MIN_SIMULATION_DISTANCE, SENSITIVITY_PERCENT,
 };
 use crate::text_edit::TextEdit;
 use crate::ui_frame::UiFrame;
 use crate::ui_prim::UiPrim;
 use crate::ui_rect::UiRect;
+
+mod cooling;
+mod effect_list;
+mod sounds;
+mod wake;
+mod weave;
+
+pub(crate) use cooling::veil_cooling;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -44,6 +58,17 @@ const MIN_CANVAS_H: i32 = 240;
 /// The colour of the splash line, yellow (L5435).
 const SPLASH: Rgb = Rgb::from_hex(0xFFFF00);
 
+/// The colour toward which the line on the cover of a sleep goes, so that it
+/// is a little darker than a white cover and a little lighter than a black
+/// one (APPROX, R618).
+const COVER_LINE_TONE: Rgb = Rgb::from_hex(0x808080);
+
+/// How far that line goes toward `COVER_LINE_TONE` (APPROX, R618).
+const COVER_LINE_SHARE: f32 = 0.2;
+
+/// The alpha bits of a colour that lets nothing through.
+const OPAQUE: u32 = 0xFF00_0000;
+
 /// The colour of a key that another action also uses, red (L5804).
 const CONFLICT: Rgb = Rgb::from_hex(0xFF5555);
 
@@ -52,6 +77,10 @@ const TEXT: Rgb = Rgb::from_hex(0xFFFFFF);
 
 /// The colour of secondary text (R113).
 const MUTED: Rgb = Rgb::from_hex(0xAAAAAA);
+
+/// The colour of a curse in a tooltip: Red of the table of 12.8.1 (L5713;
+/// R590).
+const CURSE: Rgb = Rgb::from_hex(0xFF5555);
 
 /// Why the Game Mode button of World Options is disabled. Own text: the
 /// document names the reason and not the words (L5475, R572).
@@ -117,19 +146,58 @@ const DEBUG_TOP: i32 = 64;
 /// The pitch of a line of text (R113).
 const LINE_H: i32 = 12;
 
-/// The width of a list, a search box, and a dialog column (own
-/// tunable, R113).
+/// The width of a search box, and the least width of the list of worlds
+/// (own tunable, R113).
 const LIST_W: i32 = 300;
 
-/// The height of one world row (R113).
-const ROW_H: i32 = 40;
+/// The greatest width of the list of worlds, on a canvas that has room for
+/// it (APPROX, R606).
+const LIST_MAX_W: i32 = 400;
+
+/// The least room beside the list of worlds (APPROX, R606).
+const LIST_SIDE: i32 = 10;
+
+/// The height of one world row: its picture and the two lines about it
+/// (R113, R606).
+const ROW_H: i32 = PICTURE_H + 2 * PICTURE_INSET;
+
+/// The gap between two world rows (APPROX, R606).
+const ROW_GAP: i32 = 3;
+
+/// The pitch of the world rows (R606).
+const ROW_STEP: i32 = ROW_H + ROW_GAP;
+
+/// The width of the picture of a world in its row, 16 to 9 with the height
+/// (APPROX, R606).
+const PICTURE_W: i32 = 64;
+
+/// The height of the picture of a world in its row (APPROX, R606).
+const PICTURE_H: i32 = 36;
+
+/// The space between the edge of a world row and its picture, for the line
+/// about the row and the dark frame of the picture (R606).
+const PICTURE_INSET: i32 = 2;
+
+/// By how much the ground behind the list of worlds reaches past the rows
+/// at the sides (APPROX, R606).
+const LIST_GROUND_SIDE: i32 = 4;
+
+/// By how much the ground reaches past the rows above and below (APPROX,
+/// R606).
+const LIST_GROUND_END: i32 = 3;
+
+/// The ground behind the list of worlds, black at half opacity (the owner,
+/// 27 December 2026, R606).
+const LIST_GROUND_ARGB: u32 = 0x8000_0000;
 
 /// The top of the world details on the Edit World screen, under its
 /// buttons (R550). Own value.
 const DETAILS_TOP: i32 = 126;
 
-/// The top of the world list (R113).
-const LIST_TOP: i32 = 52;
+/// The top of the world list (R113). The ground behind it begins between
+/// the search box and the first row, and three rows fit the smallest canvas
+/// (R606).
+const LIST_TOP: i32 = 50;
 
 /// The room kept under the world list for its buttons (R113).
 const LIST_RESERVE: i32 = 64;
@@ -186,14 +254,8 @@ const FOOTER_Y: i32 = 28;
 /// says only "a short delay" (L5479), so this is our own value (R114).
 const DEATH_DELAY_TICKS: u32 = 20;
 
-/// The height of one line of chat history (R113).
-pub(crate) const CHAT_LINE_H: i32 = 10;
-
-/// The margin around the chat (R113).
-const CHAT_MARGIN: i32 = 2;
-
 /// The height of the chat input (R113).
-const CHAT_INPUT_H: i32 = 12;
+pub(crate) const CHAT_INPUT_H: i32 = 12;
 
 /// The height of one suggestion (R113).
 const SUGGESTION_H: i32 = 10;
@@ -429,6 +491,11 @@ const OFFHAND_X: i32 = 77;
 /// The place of the off-hand slot in the inventory window (R113).
 const OFFHAND_Y: i32 = 62;
 
+/// The place of the slot of the Super Ender Pearl in the inventory window:
+/// right of the off-hand slot, in its row (the owner: "next to the off hand
+/// slot"; R694).
+const PEARL_X: i32 = OFFHAND_X + SLOT_PITCH;
+
 /// The left edge of the player model in the inventory window (own
 /// tunable, R113).
 const PREVIEW_X: i32 = 26;
@@ -442,9 +509,6 @@ const PREVIEW_W: i32 = 50;
 
 /// The height of the player model (R113).
 const PREVIEW_H: i32 = 70;
-
-/// The second line of the tooltip of an issued item (design 10.4; R535).
-const ISSUED_LINE: &str = "Issued";
 
 /// The distance of a tooltip from the cursor (R113).
 const TOOLTIP_OFFSET: i32 = 8;
@@ -486,6 +550,54 @@ const BREW_FUEL_X: i32 = 17;
 
 /// The brewing fuel gauge's top in its window (R402). APPROX.
 const BREW_FUEL_Y: i32 = 36;
+
+/// The Wing Loom's fruit slot place in its window (the End ship design, 9;
+/// APPROX, R601).
+const LOOM_FRUIT_OFFSET: (i32, i32) = (47, 35);
+
+/// The Wing Loom's wings slot place in its window. The furnace arrow lies
+/// between the two (the End ship design, 9; APPROX, R601).
+const LOOM_WINGS_OFFSET: (i32, i32) = (119, 35);
+
+/// The top of the fruit count in its window, under the fruit slot (APPROX,
+/// R601).
+const LOOM_COUNT_Y: i32 = 55;
+
+/// The height of a line of a book (APPROX, R601).
+const BOOK_LINE_H: i32 = 10;
+
+/// The margin of the text on the page of a book (APPROX, R601).
+const BOOK_PAD: i32 = 8;
+
+/// The height of the line that counts the pages of a book, over the text
+/// (APPROX, R601).
+const BOOK_COUNT_H: i32 = 12;
+
+/// The width of the page of a book: its longest line and the margins.
+const BOOK_W: i32 =
+  BookText::LINE_CHARS as i32 * GLYPH_ADVANCE + 2 * BOOK_PAD;
+
+/// The height of the page of a book: its lines, the page count and the
+/// margins.
+const BOOK_H: i32 =
+  BookText::PAGE_LINES as i32 * BOOK_LINE_H + BOOK_COUNT_H + 2 * BOOK_PAD;
+
+/// The top of the page of a book, under the title. From here down to the
+/// Done button the screen fits the shortest canvas, above the line of a
+/// notice (APPROX, R601).
+const BOOK_TOP: i32 = 20;
+
+/// The width of the two arrow buttons under a page (APPROX, R601).
+const BOOK_ARROW_W: i32 = 20;
+
+/// The colour of the page of a book (APPROX, R601).
+const BOOK_PAPER_ARGB: u32 = 0xFFF0_E6CE;
+
+/// The colour of the text of a book (APPROX, R601).
+const BOOK_INK: Rgb = Rgb::from_hex(0x2A2018);
+
+/// The colour of the page count of a book (APPROX, R601).
+const BOOK_FAINT_INK: Rgb = Rgb::from_hex(0x8A7A5C);
 
 /// The title of the item panel of the Creative inventory (L5545).
 const CREATIVE_TITLE: &str = "Item Selection";
@@ -610,7 +722,9 @@ impl ScreenLayout {
   ///
   /// Never: `new` keeps the canvas at least 240 units high.
   pub fn world_rows_visible(&self) -> usize {
-    rows_in(self.canvas_h - LIST_RESERVE - LIST_TOP, ROW_H)
+    // The last row has no gap under it.
+    let space = self.canvas_h - LIST_RESERVE - LIST_TOP + ROW_GAP;
+    rows_in(space, ROW_STEP)
   }
 
   /// How many key bind rows the Controls screen shows at once.
@@ -653,27 +767,48 @@ impl ScreenLayout {
 
   /// The list of worlds with its search box and footer (12.2.3).
   ///
-  /// `rows` holds one entry of lines per world, already filtered by
-  /// `search`; `selected` and `scroll` index that filtered list.
+  /// `rows` holds the folder and the lines of each world, already filtered
+  /// by `search`; `selected` and `scroll` index that filtered list.
+  ///
+  /// A ground of black at half opacity lies behind all places of the list,
+  /// also those that no world takes (R606).
   pub fn select_world(
     &self,
     search: &TextEdit,
     selected: Option<usize>,
     scroll: usize,
-    rows: &[Vec<String>],
+    rows: &[(String, Vec<String>)],
   ) -> UiFrame {
     let mut frame = UiFrame::new();
     self.background(&mut frame);
     self.centered(&mut frame, HEADING_Y, "Select World", TEXT, 1);
-    let list_x = self.column_x(LIST_W);
-    let search_rect = UiRect::new(list_x, SEARCH_Y, LIST_W, BUTTON_H);
+    let search_rect =
+      UiRect::new(self.column_x(LIST_W), SEARCH_Y, LIST_W, BUTTON_H);
     self.text_box(&mut frame, search_rect, search, "Search...");
     let visible = self.world_rows_visible();
-    for (index, lines) in rows.iter().enumerate().skip(scroll).take(visible)
-    {
-      let top = LIST_TOP + (index - scroll) as i32 * ROW_H;
+    let width = (self.canvas_w - 2 * LIST_SIDE).clamp(LIST_W, LIST_MAX_W);
+    let left = self.column_x(width);
+    frame.push(UiPrim::Fill {
+      rect: UiRect::new(
+        left - LIST_GROUND_SIDE,
+        LIST_TOP - LIST_GROUND_END,
+        width + 2 * LIST_GROUND_SIDE,
+        visible as i32 * ROW_STEP - ROW_GAP + 2 * LIST_GROUND_END,
+      ),
+      argb: LIST_GROUND_ARGB,
+    });
+    let shown = rows.iter().enumerate().skip(scroll).take(visible);
+    for (index, (folder, lines)) in shown {
+      let top = LIST_TOP + (index - scroll) as i32 * ROW_STEP;
       frame.push(UiPrim::ListRow {
-        rect: UiRect::new(list_x, top, LIST_W, ROW_H),
+        rect: UiRect::new(left, top, width, ROW_H),
+        picture: UiRect::new(
+          left + PICTURE_INSET,
+          top + PICTURE_INSET,
+          PICTURE_W,
+          PICTURE_H,
+        ),
+        folder: folder.clone(),
         lines: lines.clone(),
         selected: selected == Some(index),
       });
@@ -692,9 +827,9 @@ impl ScreenLayout {
   /// The Create World screen on tab `tab` (12.2.4).
   ///
   /// Tab 0 is Game (name, game mode, difficulty, commands) and tab 1 is
-  /// World (seed). The active tab is drawn disabled. The More tab is
-  /// absent: coverage.md gives 12.2.4 only the seed, game mode, and
-  /// difficulty as MUST.
+  /// World (seed, world type, and the preset of a superflat world; R665).
+  /// The active tab is drawn disabled. The More tab is absent: coverage.md
+  /// gives 12.2.4 only the seed, game mode, and difficulty as MUST.
   ///
   /// # Panics
   ///
@@ -720,7 +855,7 @@ impl ScreenLayout {
     if tab == 0 {
       self.create_game_tab(&mut frame, options, name);
     } else {
-      self.create_seed_tab(&mut frame, seed);
+      self.create_land_tab(&mut frame, options, seed);
     }
     let footer = self.button_row(self.canvas_h - FOOTER_Y, WIDE_W, 2);
     self.button(&mut frame, footer[0], "Create New World", true);
@@ -829,9 +964,103 @@ impl ScreenLayout {
     frame
   }
 
+  /// The reading screen (12.6.1; the End ship design, 9; R601): the title,
+  /// the page `page` of `text` counted from 0, and the buttons. They come in
+  /// this order: the two arrows, of which the one at an end of the book is
+  /// disabled, Done, and "Take the book" where `loose` says that the lectern
+  /// lets it go. APPROX: the look is our own.
+  ///
+  /// # Panics
+  ///
+  /// When `text` has no page `page`.
+  pub fn book(&self, text: &BookText, page: usize, loose: bool) -> UiFrame {
+    let count = text.pages().len();
+    let lines = text.pages().get(page).unwrap_or_else(|| {
+      panic!("the book {} has {count} pages, not {page}", text.title())
+    });
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    // The height of the shortest canvas, in the middle of this one.
+    let top = (self.canvas_h - MIN_CANVAS_H) / 2;
+    self.centered(&mut frame, top + HEADING_Y, text.title(), TEXT, 1);
+    let left = self.column_x(BOOK_W);
+    let paper = UiRect::new(left, top + BOOK_TOP, BOOK_W, BOOK_H);
+    frame.push(UiPrim::Fill {
+      rect: paper,
+      argb: BOOK_PAPER_ARGB,
+    });
+    // Dark on a light page, so without the shadow of the other labels.
+    let mut ink = |x: i32, y: i32, text: &str, color: Rgb| {
+      frame.push(UiPrim::Label {
+        x,
+        y,
+        text: text.to_string(),
+        color,
+        shadow: false,
+        scale: 1,
+      });
+    };
+    let number = format!("Page {} of {count}", page + 1);
+    let middle = left + (BOOK_W - text_width(&number)) / 2;
+    let first = paper.y + BOOK_PAD;
+    ink(middle, first, &number, BOOK_FAINT_INK);
+    for (row, line) in lines.iter().enumerate() {
+      let y = first + BOOK_COUNT_H + row as i32 * BOOK_LINE_H;
+      ink(left + BOOK_PAD, y, line, BOOK_INK);
+    }
+    let under = paper.y + BOOK_H + BUTTON_GAP;
+    let arrow = |x: i32| UiRect::new(x, under, BOOK_ARROW_W, BUTTON_H);
+    self.button(&mut frame, arrow(left), "<", page > 0);
+    let right = left + BOOK_W - BOOK_ARROW_W;
+    self.button(&mut frame, arrow(right), ">", page + 1 < count);
+    let done = self.column_rect(under + BUTTON_STEP, 0);
+    self.button(&mut frame, done, "Done", true);
+    if loose {
+      let inset = BOOK_ARROW_W + BUTTON_GAP;
+      let take =
+        UiRect::new(left + inset, under, BOOK_W - 2 * inset, BUTTON_H);
+      self.button(&mut frame, take, "Take the book", true);
+    }
+    frame
+  }
+
+  /// The loading screen of a trip into the dream or home from it: nothing
+  /// but `over`, the colour of the sleep, so that the picture before it goes
+  /// over into it and the one after it comes out of it. A line one unit high
+  /// at the lower edge, a little darker or lighter, is as long as
+  /// `progress`, from 0 to 1 (docs/aether_design.md, 12; APPROX, R618).
+  fn sleep_cover(&self, over: Rgb, progress: f32) -> UiFrame {
+    let mut frame = UiFrame::new();
+    let opaque = |colour: Rgb| OPAQUE | colour.to_u32();
+    let whole = UiRect::new(0, 0, self.canvas_w, self.canvas_h);
+    frame.push(UiPrim::Fill {
+      rect: whole,
+      argb: opaque(over),
+    });
+    let share = progress.clamp(0.0, 1.0);
+    let filled = (self.canvas_w as f32 * share).round() as i32;
+    if filled > 0 {
+      let line = over.lerp(COVER_LINE_TONE, COVER_LINE_SHARE);
+      frame.push(UiPrim::Fill {
+        rect: UiRect::new(0, self.canvas_h - 1, filled, 1),
+        argb: opaque(line),
+      });
+    }
+    frame
+  }
+
   /// The loading overlay with its status line (12.2.6) and the bar of the
-  /// share of terrain meshed, from 0 to 1 (R143).
-  pub fn loading(&self, status: &str, progress: f32) -> UiFrame {
+  /// share of terrain meshed, from 0 to 1 (R143). With a colour in `over` it
+  /// is the cover of a sleep and says nothing (`sleep_cover`; R618).
+  pub fn loading(
+    &self,
+    status: &str,
+    progress: f32,
+    over: Option<Rgb>,
+  ) -> UiFrame {
+    if let Some(over) = over {
+      return self.sleep_cover(over, progress);
+    }
     let mut frame = UiFrame::new();
     let whole = UiRect::new(0, 0, self.canvas_w, self.canvas_h);
     frame.push(UiPrim::Fill {
@@ -998,11 +1227,15 @@ impl ScreenLayout {
     let gui_rect = self.column_rect(OPTIONS_TOP, row);
     self.slider(&mut frame, gui_rect, gui_label, gui_fraction);
     row += 1;
-    let controls = self.column_rect(OPTIONS_TOP, row);
-    self.button(&mut frame, controls, "Controls...", true);
-    row += 1;
-    let skin = self.column_rect(OPTIONS_TOP, row);
-    self.button(&mut frame, skin, "Skin...", true);
+    // Two buttons share each of the last two rows, since the smallest
+    // canvas has no room for another one over Done (R586, R609).
+    let controls_y = OPTIONS_TOP + row * BUTTON_STEP;
+    let upper = self.button_row(controls_y, WIDE_W, 2);
+    let lower = self.button_row(controls_y + BUTTON_STEP, WIDE_W, 2);
+    self.button(&mut frame, upper[0], "Controls...", true);
+    self.button(&mut frame, lower[0], "Skin...", true);
+    self.button(&mut frame, lower[1], "Video Settings...", true);
+    self.button(&mut frame, upper[1], "Sounds...", true);
     let done = self.button_row(self.canvas_h - FOOTER_Y, BUTTON_W, 1);
     self.button(&mut frame, done[0], "Done", true);
     frame
@@ -1051,6 +1284,37 @@ impl ScreenLayout {
     let hand = format!("Main Hand: {}", hand_label(settings.main_hand));
     let hand_rect = self.column_rect(OPTIONS_TOP, 0);
     self.button(&mut frame, hand_rect, &hand, true);
+    let done = self.button_row(self.canvas_h - FOOTER_Y, BUTTON_W, 1);
+    self.button(&mut frame, done[0], "Done", true);
+    frame
+  }
+
+  /// The Video Settings screen: VSync, the frame rate limit, the switch of
+  /// the lingering effect indicator, and Done (L5769, L5770, R586; SS 2,
+  /// R597).
+  ///
+  /// The other options of 12.9.3 that the game has stay on the Options
+  /// screen (R63).
+  pub fn video(&self, settings: &Settings) -> UiFrame {
+    let mut frame = UiFrame::new();
+    self.background(&mut frame);
+    self.centered(&mut frame, HEADING_Y, "Video Settings", TEXT, 1);
+    let vsync = format!("VSync: {}", on_off(settings.vsync));
+    let vsync_rect = self.column_rect(OPTIONS_TOP, 0);
+    self.button(&mut frame, vsync_rect, &vsync, true);
+    let limit = match settings.frame_limit() {
+      Some(limit) => format!("Max Framerate: {limit} fps"),
+      None => "Max Framerate: Unlimited".to_string(),
+    };
+    let part = settings.max_framerate as f32 - MIN_FRAMERATE as f32;
+    let limit_fraction =
+      fraction(part, (MAX_FRAMERATE - MIN_FRAMERATE) as f32);
+    let limit_rect = self.column_rect(OPTIONS_TOP, 1);
+    self.slider(&mut frame, limit_rect, limit, limit_fraction);
+    let state = on_off(settings.lingering_effects);
+    let lingering = format!("Lingering effect indicator: {state}");
+    let lingering_rect = self.column_rect(OPTIONS_TOP, 2);
+    self.button(&mut frame, lingering_rect, &lingering, true);
     let done = self.button_row(self.canvas_h - FOOTER_Y, BUTTON_W, 1);
     self.button(&mut frame, done[0], "Done", true);
     frame
@@ -1145,19 +1409,21 @@ impl ScreenLayout {
 
   /// The chat screen: history, the input, and the suggestions (12.7).
   ///
-  /// `history` holds the rows to show, oldest first. All are white: the
-  /// replies of commands were grey, which the owner found hard to read
-  /// (issue chat_font; R552). `highlight` indexes `suggestions`.
+  /// `rows` are the lines as `place` lays them out, `input` is the text of
+  /// the input line with its cursor and its selection, and `highlight`
+  /// indexes `suggestions`. The suggestions take the place of the lowest
+  /// lines, since no text can be read through another (APPROX). They are
+  /// as many as there is room for over the input line, the highlighted one
+  /// among them (R592).
   ///
   /// # Panics
   ///
   /// When `highlight` is past the last suggestion.
-  pub fn chat(
+  pub(crate) fn chat(
     &self,
-    input: &str,
-    cursor: usize,
-    selection: Option<(usize, usize)>,
-    history: &[String],
+    place: &ChatPlace,
+    rows: Vec<ChatRow>,
+    input: (&str, usize, Option<(usize, usize)>),
     suggestions: &[(String, Rgb)],
     highlight: Option<usize>,
   ) -> UiFrame {
@@ -1168,52 +1434,39 @@ impl ScreenLayout {
       );
     }
     let mut frame = UiFrame::new();
-    let input_y = self.canvas_h - CHAT_MARGIN - CHAT_INPUT_H;
-    let width = self.canvas_w - 2 * CHAT_MARGIN;
-    let above = input_y - CHAT_MARGIN;
-    let visible = rows_in(above, CHAT_LINE_H);
-    let start = history.len().saturating_sub(visible);
-    let shown = &history[start..];
-    let count = shown.len() as i32;
-    if count > 0 {
-      let rect = UiRect::new(
-        CHAT_MARGIN,
-        input_y - count * CHAT_LINE_H,
-        width,
-        count * CHAT_LINE_H,
-      );
+    let (left, bottom, width) = (place.input.x, place.input.y, place.width);
+    let fit = rows_in(bottom, SUGGESTION_H);
+    let first = highlight.map_or(0, |at| (at + 1).saturating_sub(fit));
+    let end = suggestions.len().min(first + fit);
+    let shown = &suggestions[first..end];
+    let popup_h = shown.len() as i32 * SUGGESTION_H;
+    for row in rows {
+      if row.rect.y + row.rect.h <= bottom - popup_h {
+        frame.push(UiPrim::ChatRow(row));
+      }
+    }
+    if !shown.is_empty() {
+      let rect = UiRect::new(left, bottom - popup_h, width, popup_h);
       frame.push(UiPrim::Fill {
         rect,
         argb: CHAT_BACKGROUND_ARGB,
       });
     }
-    for (index, text) in shown.iter().enumerate() {
-      let y = input_y - (count - index as i32) * CHAT_LINE_H;
-      self.label(&mut frame, CHAT_MARGIN + 2, y, text, TEXT, 1);
-    }
-    let popup_h = suggestions.len() as i32 * SUGGESTION_H;
-    if !suggestions.is_empty() {
-      let rect = UiRect::new(CHAT_MARGIN, input_y - popup_h, width, popup_h);
-      frame.push(UiPrim::Fill {
-        rect,
-        argb: CHAT_BACKGROUND_ARGB,
-      });
-    }
-    for (index, (text, color)) in suggestions.iter().enumerate() {
-      let y = input_y - popup_h + index as i32 * SUGGESTION_H;
-      if highlight == Some(index) {
-        let rect = UiRect::new(CHAT_MARGIN, y, width, SUGGESTION_H);
+    for (index, (text, color)) in shown.iter().enumerate() {
+      let y = bottom - popup_h + index as i32 * SUGGESTION_H;
+      if highlight == Some(first + index) {
+        let rect = UiRect::new(left, y, width, SUGGESTION_H);
         frame.push(UiPrim::Fill {
           rect,
           argb: HIGHLIGHT_ARGB,
         });
       }
-      self.label(&mut frame, CHAT_MARGIN + 2, y + 1, text, *color, 1);
+      self.label(&mut frame, left + 2, y + 1, text, *color, 1);
     }
-    let input_rect = UiRect::new(CHAT_MARGIN, input_y, width, CHAT_INPUT_H);
+    let (text, cursor, selection) = input;
     frame.push(UiPrim::TextField {
-      rect: input_rect,
-      text: input.to_string(),
+      rect: place.input,
+      text: text.to_string(),
       hint: String::new(),
       focused: true,
       cursor,
@@ -1256,8 +1509,7 @@ impl ScreenLayout {
       self.label(&mut frame, x0 + LEFT, y0 + 6, &title, TEXT, 1);
       hovered_goods = self.trade_buttons(&mut frame, (x0, y0), visit, c);
     }
-    let mut hovered_name: Option<&str> = None;
-    let mut hovered_issued = false;
+    let mut hovered_item: Option<Vec<(String, Rgb)>> = None;
     for slot in menu.slots() {
       let (dx, dy) = slot_offset(kind, slot);
       let (x, y) = (x0 + dx, y0 + dy);
@@ -1265,8 +1517,11 @@ impl ScreenLayout {
       let item_rect = UiRect::new(x, y, ITEM_SIZE, ITEM_SIZE);
       let hovered = item_rect.contains(self.cursor_x, self.cursor_y);
       if let Some(item) = stack.as_ref().filter(|_| hovered) {
-        hovered_name = Some(item.def(c).display_name);
-        hovered_issued = item.issued;
+        hovered_item = Some(item_lines(item, c));
+      }
+      if slot == SlotRef::Player(PlayerInventory::PEARL) {
+        // R694: no pack has this slot in its picture of the window.
+        frame.push(UiPrim::PearlPlace { x, y });
       }
       frame.push(UiPrim::Slot {
         x,
@@ -1305,6 +1560,9 @@ impl ScreenLayout {
         ),
       });
     }
+    if kind == MenuKind::WingLoom {
+      self.loom_gauges(&mut frame, (x0, y0), loom_of(menu, e));
+    }
     if kind == MenuKind::Stonecutter {
       let input = menu.stack(SlotRef::StonecutterInput, inv, e, c);
       let chosen = menu.stonecut_choice();
@@ -1318,6 +1576,9 @@ impl ScreenLayout {
     }
     if kind == MenuKind::EnchantingTable {
       self.enchant_buttons(&mut frame, (x0, y0), menu);
+    }
+    if let Some(state) = menu.weave() {
+      hovered_goods = self.weave_window(&mut frame, (x0, y0), state, c);
     }
     if kind == MenuKind::Inventory {
       let rect =
@@ -1334,18 +1595,7 @@ impl ScreenLayout {
       let x = self.cursor_x - ITEM_SIZE / 2;
       let y = self.cursor_y - ITEM_SIZE / 2;
       frame.push(UiPrim::Item { x, y, stack: held });
-    } else if let Some(name) = hovered_name {
-      let mut lines = vec![(name.to_string(), TEXT)];
-      if hovered_issued {
-        // R535 (design 10.4): the tooltip of an issued item says so.
-        lines.push((ISSUED_LINE.to_string(), MUTED));
-      }
-      frame.push(UiPrim::Tooltip {
-        x: self.cursor_x + TOOLTIP_OFFSET,
-        y: self.cursor_y - TOOLTIP_OFFSET,
-        lines,
-      });
-    } else if let Some(lines) = hovered_goods {
+    } else if let Some(lines) = hovered_item.or(hovered_goods) {
       frame.push(UiPrim::Tooltip {
         x: self.cursor_x + TOOLTIP_OFFSET,
         y: self.cursor_y - TOOLTIP_OFFSET,
@@ -1388,7 +1638,7 @@ impl ScreenLayout {
       frame.push(tab);
     }
     let window = UiRect::new(x0, y0, CREATIVE_W, CREATIVE_H);
-    frame.push(UiPrim::Panel { rect: window });
+    frame.push(UiPrim::SolidPanel { rect: window });
     self.label(&mut frame, x0 + LEFT, y0 + 6, CREATIVE_TITLE, TEXT, 1);
     let search_rect = UiRect::new(
       x0 + LEFT,
@@ -1411,10 +1661,9 @@ impl ScreenLayout {
       SLOT_PITCH,
     );
     self.button(&mut frame, destroy, CREATIVE_DESTROY_MARK, true);
-    let mut hovered_name: Option<&str> = None;
-    let mut hovered_issued = false;
+    let mut hovered_item: Option<Vec<(String, Rgb)>> = None;
     if destroy.contains(self.cursor_x, self.cursor_y) {
-      hovered_name = Some(CREATIVE_DESTROY_NAME);
+      hovered_item = Some(vec![(CREATIVE_DESTROY_NAME.to_string(), TEXT)]);
     }
     for cell in 0..CREATIVE_COLUMNS * CREATIVE_ROWS {
       let column = (cell % CREATIVE_COLUMNS) as i32;
@@ -1432,7 +1681,7 @@ impl ScreenLayout {
       };
       let stack = ItemStack::new(item, 1, c);
       if rect.contains(self.cursor_x, self.cursor_y) {
-        hovered_name = Some(stack.def(c).display_name);
+        hovered_item = Some(item_lines(&stack, c));
       }
       let (x, y) = (rect.x + 1, rect.y + 1);
       frame.push(UiPrim::Item { x, y, stack });
@@ -1449,8 +1698,7 @@ impl ScreenLayout {
       let item_rect = UiRect::new(x, y, ITEM_SIZE, ITEM_SIZE);
       let hovered = item_rect.contains(self.cursor_x, self.cursor_y);
       if let Some(item) = stack.as_ref().filter(|_| hovered) {
-        hovered_name = Some(item.def(c).display_name);
-        hovered_issued = item.issued;
+        hovered_item = Some(item_lines(item, c));
       }
       frame.push(UiPrim::Slot {
         x,
@@ -1463,12 +1711,7 @@ impl ScreenLayout {
       let x = self.cursor_x - ITEM_SIZE / 2;
       let y = self.cursor_y - ITEM_SIZE / 2;
       frame.push(UiPrim::Item { x, y, stack: held });
-    } else if let Some(name) = hovered_name {
-      let mut lines = vec![(name.to_string(), TEXT)];
-      if hovered_issued {
-        // R535 (design 10.4): the tooltip of an issued item says so.
-        lines.push((ISSUED_LINE.to_string(), MUTED));
-      }
+    } else if let Some(lines) = hovered_item {
       frame.push(UiPrim::Tooltip {
         x: self.cursor_x + TOOLTIP_OFFSET,
         y: self.cursor_y - TOOLTIP_OFFSET,
@@ -1521,6 +1764,30 @@ impl ScreenLayout {
     let last = i32::try_from(max_scroll).expect("a row count fits an i32");
     let row = (along * last + span / 2) / span;
     Some(usize::try_from(row).expect("a row on the bar is 0 or more"))
+  }
+
+  /// The gauges of a Wing Loom window at `origin` (the End ship design, 9;
+  /// R601): the arrow, which fills with the work, and under the fruit slot
+  /// how much of the fruit of a pair lies there, while it is short.
+  fn loom_gauges(
+    &self,
+    frame: &mut UiFrame,
+    origin: (i32, i32),
+    loom: &WingLoom,
+  ) {
+    let (x0, y0) = origin;
+    frame.push(UiPrim::FurnaceArrow {
+      x: x0 + ARROW_X,
+      y: y0 + ARROW_Y,
+      fraction: ratio(loom.progress_ticks(), LOOM_TICKS),
+    });
+    let fruit = loom.fruit.as_ref().map_or(0, |stack| stack.count);
+    if fruit < FRUIT_PER_PAIR {
+      let text = format!("{fruit} / {FRUIT_PER_PAIR}");
+      let slot = x0 + LOOM_FRUIT_OFFSET.0;
+      let x = slot + (ITEM_SIZE - text_width(&text)) / 2;
+      self.label(frame, x, y0 + LOOM_COUNT_Y, &text, TEXT, 1);
+    }
   }
 
   /// The recipe buttons of a Stonecutter window at `origin`: one per
@@ -1614,7 +1881,7 @@ impl ScreenLayout {
         stack: offer.gives().clone(),
       });
       if rect.contains(self.cursor_x, self.cursor_y) {
-        hovered = Some(goods_lines(offer.gives(), c));
+        hovered = Some(item_lines(offer.gives(), c));
       }
     }
     hovered
@@ -1846,13 +2113,25 @@ impl ScreenLayout {
     self.button(frame, commands_rect, &commands, true);
   }
 
-  /// The World tab of Create World: the seed (blank means random).
-  fn create_seed_tab(&self, frame: &mut UiFrame, seed: &TextEdit) {
+  /// The World tab of Create World: the seed (blank means random), the
+  /// world type, and in a superflat world its preset (R665).
+  fn create_land_tab(
+    &self,
+    frame: &mut UiFrame,
+    options: &CreateWorldOptions,
+    seed: &TextEdit,
+  ) {
     let left = self.column_x(BUTTON_W);
     let label = "Seed for the world generator";
     self.label(frame, left, 56, label, TEXT, 1);
     let rect = UiRect::new(left, 66, BUTTON_W, BUTTON_H);
     self.text_box(frame, rect, seed, "Random");
+    let world_type = format!("World Type: {}", options.world_type.name());
+    self.button(frame, self.column_rect(96, 0), &world_type, true);
+    if let Some(preset) = options.world_type.flat() {
+      let preset = format!("Preset: {}", preset.name);
+      self.button(frame, self.column_rect(96, 1), &preset, true);
+    }
   }
 
   /// A dialog: a panel with lines of text, then a stack of buttons.
@@ -2024,6 +2303,8 @@ fn container_title(kind: MenuKind) -> Option<&'static str> {
     MenuKind::SmithingTable => Some("Upgrade Gear"),
     MenuKind::Grindstone => Some("Repair & Disenchant"),
     MenuKind::CartographyTable => Some("Cartography Table"),
+    MenuKind::WingLoom => Some("Wing Loom"),
+    MenuKind::Loom => Some("Loom"),
   }
 }
 
@@ -2034,24 +2315,105 @@ fn trade_title(list: &TradeList) -> String {
   format!("{:?} - {}", list.profession(), level_name(list.level()))
 }
 
-/// The tooltip of the goods of an offer: the item's name, then each of its
-/// enchantments and potion effects with the level (R573). Without it one
-/// enchanted book could not be told from another. A suspicious stew names
-/// its effect (L2393).
-fn goods_lines(goods: &ItemStack, c: &Content) -> Vec<(String, Rgb)> {
-  let mut lines = vec![(goods.def(c).display_name.to_string(), TEXT)];
-  for &(enchantment, level) in &goods.enchants {
-    let name = enchantment.display_name();
-    lines.push((format!("{name} {}", level_text(level)), MUTED));
+/// The tooltip of an item (L2393, R590): its name in the colour of its
+/// rarity (L2371), then what a potion or a tipped arrow does (R628), then
+/// the layers of a banner or a shield from the lowest up, a line each and in
+/// grey (R652), and last its enchantments, or those that a book holds, in
+/// the order of L4890, curses in red and the others in grey. The documents
+/// give an enchantment no say in the colour of the name. The Super Ender
+/// Pearl names Infinity in the same way, though no enchantment lies on the
+/// stack (the owner: "It is enchanted with infinity"; R693). A suspicious
+/// stew has its name alone: nothing on it tells its effect in survival
+/// (suspicious stew document, 4, which is newer than L2393; R596).
+fn item_lines(stack: &ItemStack, c: &Content) -> Vec<(String, Rgb)> {
+  let def = stack.def(c);
+  let mut lines = vec![(stack.shown_name(c), def.rarity.color())];
+  if let Some(form) = PotionForm::of_item(def.kind) {
+    let effects = stack.potion_effects();
+    lines.extend(effects.iter().map(|fx| effect_line(fx, form)));
   }
-  for fx in goods.potion_effects() {
-    let name = fx.effect.display_name();
-    lines.push((format!("{name} {}", level_text(fx.amplifier + 1)), MUTED));
+  if let Some(arms) = stack.arms {
+    lines.extend(arms.layers().map(|layer| (layer.describe(), MUTED)));
   }
-  if let Some((effect, _)) = goods.stew_effect {
-    lines.push((effect.display_name().to_string(), MUTED));
+  for enchantment in Enchantment::TOOLTIP_ORDER {
+    let level = stack.level_of(enchantment);
+    if level > 0 {
+      let color = if enchantment.is_curse() {
+        CURSE
+      } else {
+        MUTED
+      };
+      lines.push((enchant_text(enchantment, level), color));
+    }
+  }
+  if stack.is_super_pearl(c) {
+    lines.push((enchant_text(Enchantment::Infinity, 1), MUTED));
   }
   lines
+}
+
+/// An enchantment at `level` as a tooltip has it: the name, and the level
+/// as a numeral unless the enchantment has only one (R590).
+pub(crate) fn enchant_text(enchantment: Enchantment, level: u8) -> String {
+  let name = enchantment.display_name();
+  if enchantment.max_level() == 1 {
+    return name.to_string();
+  }
+  format!("{name} {}", level_text(level))
+}
+
+/// What one effect of a potion item of `form` does, as "Speed II (1:30)":
+/// its name, its level from II on, and how long it lasts in minutes and
+/// seconds, which a cloud and an arrow make shorter (potion spec, Forms).
+/// An effect that acts at once has no time. What harms is red (the owner:
+/// "potions still need to have their contents shown"; the form is APPROX,
+/// R628).
+fn effect_line(fx: &PotionEffect, form: PotionForm) -> (String, Rgb) {
+  let mut text = fx.effect.display_name().to_string();
+  if fx.amplifier > 0 {
+    text = format!("{text} {}", level_text(fx.amplifier + 1));
+  }
+  if !fx.is_instant() {
+    let ticks = Dose::scaled_ticks(fx.ticks, form.duration_scale());
+    let seconds = ticks / TICKS_PER_SECOND;
+    text = format!("{text} ({}:{:02})", seconds / 60, seconds % 60);
+  }
+  let harms = fx.effect.category() == EffectCategory::Harmful;
+  (text, if harms { CURSE } else { MUTED })
+}
+
+/// Adds the effects of the suspicious stew under the cursor, each with its
+/// duration, to the tooltip on top of `frame` (suspicious stew document, 4;
+/// R596). The game calls it for a player in Creative mode, and for no
+/// other: the layouts draw no more than the name.
+///
+/// APPROX: the document lists them "in the creative inventory"; here it is
+/// every screen with slots of a Creative player. The goods of an offer lie
+/// in no slot, so they stay a secret in every mode. The form, as in
+/// "Night Vision (5 s)", is our own; the 7 ticks of Saturation are 0.35 s.
+pub(crate) fn tell_stews(frame: &mut UiFrame) {
+  let hovered = frame.prims.iter().find_map(|prim| match prim {
+    UiPrim::Slot {
+      stack: Some(stack),
+      hovered: true,
+      ..
+    } => Some(stack),
+    _ => None,
+  });
+  let Some(stew) = hovered else {
+    return;
+  };
+  let told: Vec<(String, Rgb)> = stew
+    .stew_effects
+    .iter()
+    .map(|&(effect, ticks)| {
+      let seconds = f64::from(ticks) / f64::from(TICKS_PER_SECOND);
+      (format!("{} ({seconds} s)", effect.display_name()), MUTED)
+    })
+    .collect();
+  if let Some(UiPrim::Tooltip { lines, .. }) = frame.prims.last_mut() {
+    lines.extend(told);
+  }
 }
 
 /// The level of a clue as a Roman numeral from I to X, and as digits
@@ -2087,12 +2449,12 @@ fn grid_origin(kind: MenuKind) -> (usize, i32, i32) {
   }
 }
 
-/// The place of a player slot in a window: hotbar, main, armor, or the
-/// off-hand, given the rows of the window.
+/// The place of a player slot in a window: hotbar, main, armor, the
+/// off-hand, or that of the Super Ender Pearl, given the rows of the window.
 ///
 /// # Panics
 ///
-/// When `index` is above 40, the off-hand slot.
+/// When `index` is above 41, the slot of the pearl.
 fn player_offset(index: usize, main: i32, hotbar: i32) -> (i32, i32) {
   match index {
     0..=8 => (LEFT + index as i32 * SLOT_PITCH, hotbar),
@@ -2104,7 +2466,8 @@ fn player_offset(index: usize, main: i32, hotbar: i32) -> (i32, i32) {
     }
     36..=39 => (LEFT, ARMOR_TOP + (index - 36) as i32 * SLOT_PITCH),
     40 => (OFFHAND_X, OFFHAND_Y),
-    _ => panic!("the player inventory has slots 0 to 40, not {index}"),
+    41 => (PEARL_X, OFFHAND_Y),
+    _ => panic!("the player inventory has slots 0 to 41, not {index}"),
   }
 }
 
@@ -2177,6 +2540,29 @@ fn slot_offset(kind: MenuKind, slot: SlotRef) -> (i32, i32) {
     SlotRef::CartMap => (CART_MAP_X, CART_MAP_Y),
     SlotRef::CartOther => (CART_MAP_X, CART_OTHER_Y),
     SlotRef::CartResult => (CART_RESULT_X, CART_RESULT_Y),
+    SlotRef::LoomFruit => LOOM_FRUIT_OFFSET,
+    SlotRef::LoomWings => LOOM_WINGS_OFFSET,
+    SlotRef::WeaveBanner => weave::WEAVE_BANNER_OFFSET,
+    SlotRef::WeaveDye => weave::WEAVE_DYE_OFFSET,
+    SlotRef::WeavePattern => weave::WEAVE_PATTERN_OFFSET,
+    SlotRef::WeaveResult => weave::WEAVE_RESULT_OFFSET,
+  }
+}
+
+/// The Wing Loom block entity behind a Wing Loom menu (R601).
+///
+/// # Panics
+///
+/// When the menu has no block or its block holds no loom.
+fn loom_of<'e>(menu: &Menu, e: &'e BlockEntities) -> &'e WingLoom {
+  let pos = menu
+    .targets
+    .first()
+    .copied()
+    .expect("a wing loom menu names its block");
+  match e.get(pos) {
+    Some(BlockEntity::WingLoom(loom)) => loom,
+    _ => panic!("a wing loom menu needs its wing loom entity"),
   }
 }
 
@@ -2278,6 +2664,7 @@ fn on_off(flag: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::chat::Chat;
   use crate::text_edit::MAX_FIELD_CHARS;
 
   /// An empty edit box.
@@ -2294,8 +2681,8 @@ mod tests {
     )
   }
   use haiku_content::{
-    Enchantment, FoodKind, Profession, StatusEffect, TradeSwitches,
-    VillagerType,
+    FoodKind, PotionBase, PotionTier, PotionType, Profession, Rarity,
+    StatusEffect, TradeSwitches, VillagerType,
   };
   use haiku_core::EntityId;
   use haiku_content::{BlockKind, ItemKind, RockKind, ToolKind, ToolMaterial};
@@ -2305,7 +2692,7 @@ mod tests {
   #[test]
   fn loading_bar_fills_in_proportion_to_the_progress() {
     let fill_width = |share: f32| {
-      let frame = layout().loading("Building terrain...", share);
+      let frame = layout().loading("Building terrain...", share, None);
       frame
         .prims
         .iter()
@@ -2321,6 +2708,28 @@ mod tests {
     assert_eq!(fill_width(0.5), BAR_W / 2);
     assert_eq!(fill_width(1.0), BAR_W);
     assert_eq!(fill_width(2.0), BAR_W, "progress above one is one");
+  }
+
+  #[test]
+  fn r618_the_cover_of_a_sleep_is_its_colour_and_a_line() {
+    let whole = UiRect::new(0, 0, 320, 240);
+    for (over, line) in [
+      (Rgb::from_hex(0x000000), 0xFF1A_1A1A),
+      (Rgb::from_hex(0xFFFFFF), 0xFFE6_E6E6),
+    ] {
+      let cover = UiPrim::Fill {
+        rect: whole,
+        argb: OPAQUE | over.to_u32(),
+      };
+      let prims =
+        |share: f32| layout().loading("no words", share, Some(over)).prims;
+      assert_eq!(prims(0.0), [cover.clone()]);
+      let half = UiPrim::Fill {
+        rect: UiRect::new(0, 239, 160, 1),
+        argb: line,
+      };
+      assert_eq!(prims(0.5), [cover, half]);
+    }
   }
 
   /// A layout for a 320 by 240 canvas, out of a world.
@@ -2412,9 +2821,73 @@ mod tests {
     assert!(!tip(&closed), "the cursor is elsewhere");
   }
 
+  /// The row of a world with the name `name`, in a folder of that name.
+  fn world_row(name: &str) -> (String, Vec<String>) {
+    (name.to_string(), vec![name.to_string()])
+  }
+
+  #[test]
+  fn r606_a_half_black_ground_lies_behind_every_place_of_the_list() {
+    let worlds: Vec<(String, Vec<String>)> =
+      (0..40).map(|n| world_row(&format!("w{n}"))).collect();
+    for canvas in [(320, 240), (427, 240), (480, 270), (1920, 1080)] {
+      let screen = ScreenLayout::new(canvas, (0, 0), false, 0.0);
+      let list = |count: usize| {
+        screen.select_world(&blank(), Some(1), 0, &worlds[..count])
+      };
+      let (full, empty) = (list(40), list(0));
+      let ground = |frame: &UiFrame| {
+        let found = frame.prims.iter().position(|prim| {
+          matches!(prim, UiPrim::Fill { argb: 0x8000_0000, .. })
+        });
+        let at = found.expect("a ground of half black");
+        match &frame.prims[at] {
+          UiPrim::Fill { rect, .. } => (at, *rect),
+          other => panic!("a fill was found, not {other:?}"),
+        }
+      };
+      let (at, area) = ground(&full);
+      assert_eq!(ground(&empty).1, area, "also with no world");
+      let visible = screen.world_rows_visible();
+      assert!(visible >= 3, "three rows fit the smallest canvas");
+      let mut below = area.y;
+      let mut rows = 0;
+      for (index, prim) in full.prims.iter().enumerate() {
+        let UiPrim::ListRow { rect, picture, .. } = prim else {
+          continue;
+        };
+        assert!(index > at, "the ground is under the rows");
+        assert!(rect.y > below, "a gap lies above each row");
+        below = rect.y + rect.h;
+        assert!(rect.x > area.x && rect.x + rect.w < area.x + area.w);
+        assert!(rect.x >= 0 && rect.x + rect.w <= canvas.0);
+        assert_eq!(picture.w * 9, picture.h * 16, "16 to 9");
+        for (x, y) in [
+          (picture.x, picture.y),
+          (picture.x + picture.w - 1, picture.y + picture.h - 1),
+        ] {
+          assert!(rect.contains(x, y), "the picture is in its row");
+        }
+        // The click finds the row by its new place.
+        let middle = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+        assert_eq!(full.row_at(middle.0, middle.1), Some(rows));
+        assert_eq!(full.row_at(rect.x, rect.y - 1), None, "the gap");
+        rows += 1;
+      }
+      assert_eq!(rows, visible);
+      assert!(below < area.y + area.h, "the last place is on it too");
+      let clear = full.prims.iter().all(|prim| match prim {
+        UiPrim::Button { rect, .. } => rect.y >= area.y + area.h,
+        UiPrim::TextField { rect, .. } => rect.y + rect.h <= area.y,
+        _ => true,
+      });
+      assert!(clear, "the search box and the buttons are clear of it");
+    }
+  }
+
   #[test]
   fn spec_12_2_3_edit_and_delete_need_a_selection() {
-    let rows = vec![vec!["World".to_string()]];
+    let rows = vec![world_row("World")];
     let none = layout().select_world(&blank(), None, 0, &rows);
     assert!(!enabled(&none, "Edit"));
     assert!(!enabled(&none, "Delete"));
@@ -2426,8 +2899,8 @@ mod tests {
 
   #[test]
   fn spec_12_2_3_scroll_skips_the_rows_above_the_window() {
-    let rows: Vec<Vec<String>> =
-      (0..10).map(|n| vec![format!("row {n}")]).collect();
+    let rows: Vec<(String, Vec<String>)> =
+      (0..10).map(|n| world_row(&format!("row {n}"))).collect();
     let screen = layout();
     let frame = screen.select_world(&blank(), None, 4, &rows);
     let shown: Vec<String> = frame
@@ -2474,6 +2947,25 @@ mod tests {
     assert!(names.contains(&"Game Mode: Survival".to_string()));
     assert!(names.contains(&"Difficulty: Normal".to_string()));
     assert!(names.contains(&"Allow Commands: OFF".to_string()));
+  }
+
+  #[test]
+  fn r665_create_world_names_the_type_and_the_preset() {
+    let names = |options: &CreateWorldOptions| -> Vec<String> {
+      let (name, seed) = boxes(options);
+      let frame = layout().create_world(options, 1, &name, &seed);
+      buttons(&frame).into_iter().map(|(name, _)| name).collect()
+    };
+    let mut options = CreateWorldOptions::defaults();
+    let ends = ["Create New World", "Cancel"];
+    let normal = names(&options);
+    assert_eq!(normal[2], "World Type: Normal");
+    assert_eq!(normal[3..], ends);
+    options.toggle_flat();
+    let flat = names(&options);
+    assert_eq!(flat[2], "World Type: Superflat");
+    assert_eq!(flat[3], "Preset: Classic Flat");
+    assert_eq!(flat[4..], ends);
   }
 
   #[test]
@@ -2577,7 +3069,59 @@ mod tests {
   #[test]
   #[should_panic(expected = "past the suggestions")]
   fn spec_12_7_chat_highlight_must_be_a_suggestion() {
-    layout().chat("/t", 2, None, &[], &[], Some(0));
+    let place = ChatPlace::new((320, 240), 1, 1);
+    layout().chat(&place, Vec::new(), ("/t", 2, None), &[], Some(0));
+  }
+
+  #[test]
+  fn r592_no_line_lies_under_the_suggestions() {
+    let place = ChatPlace::new((320, 240), 1, 1);
+    let mut chat = Chat::new();
+    for i in 0..5 {
+      chat.push_line(i.to_string(), true);
+    }
+    let names: Vec<(String, Rgb)> =
+      ["/a ", "/b "].map(|name| (name.to_string(), TEXT)).to_vec();
+    let lines = |suggestions: &[(String, Rgb)]| -> Vec<String> {
+      let rows = place.rows(&chat, true);
+      let input = ("/", 1, None);
+      let frame = layout().chat(&place, rows, input, suggestions, None);
+      let row_text = |prim: UiPrim| match prim {
+        UiPrim::ChatRow(row) => Some(row.text),
+        _ => None,
+      };
+      frame.prims.into_iter().filter_map(row_text).collect()
+    };
+    assert_eq!(lines(&[]), ["0", "1", "2", "3", "4"]);
+    assert_eq!(lines(&names), ["0", "1", "2"], "two make room");
+  }
+
+  #[test]
+  fn r592_the_highlighted_suggestion_is_among_those_that_fit() {
+    // The input line begins at 240 - 62 - 12 = 166, so 16 rows fit.
+    let place = ChatPlace::new((320, 240), 1, 1);
+    let names: Vec<(String, Rgb)> =
+      (0..19).map(|i| (format!("/{i}"), TEXT)).collect();
+    let popup = |highlight: Option<usize>| {
+      let input = ("/", 1, None);
+      let frame =
+        layout().chat(&place, Vec::new(), input, &names, highlight);
+      let mut shown = Vec::new();
+      for prim in &frame.prims {
+        if let UiPrim::Label { text, y, .. } = prim {
+          shown.push((text.clone(), *y));
+        }
+      }
+      shown
+    };
+    let shown = popup(None);
+    assert_eq!(shown.len(), 16);
+    assert_eq!(shown[0], ("/0".to_string(), 7));
+    assert_eq!(shown[15], ("/15".to_string(), 157), "over the input line");
+    assert_eq!(popup(Some(3)), shown);
+    let last = popup(Some(18));
+    assert_eq!(last[0], ("/3".to_string(), 7));
+    assert_eq!(last[15], ("/18".to_string(), 157));
   }
 
   #[test]
@@ -2601,7 +3145,7 @@ mod tests {
     let e = BlockEntities::new();
     let frame = layout().container(&menu, &inv, &e, content);
     assert_eq!(slots(&frame), menu.slots().len());
-    assert_eq!(menu.slots().len(), 46);
+    assert_eq!(menu.slots().len(), 47);
   }
 
   #[test]
@@ -2691,6 +3235,61 @@ mod tests {
     assert_eq!(head, (8, 8));
     let offhand = slot_offset(inventory, SlotRef::Player(40));
     assert_eq!(offhand, (77, 62));
+    let pearl = slot_offset(inventory, SlotRef::Player(41));
+    assert_eq!(pearl, (95, 62), "right beside it (R694)");
+  }
+
+  #[test]
+  fn r694_the_place_of_the_pearl_is_told_before_its_slot() {
+    let c = Content::get();
+    let e = BlockEntities::new();
+    let inv = PlayerInventory::new();
+    let frame = layout().container(&Menu::inventory(), &inv, &e, c);
+    let (x, y) = ((320 - 176) / 2 + 95, (240 - 167) / 2 + 62);
+    let at = frame.prims.iter().position(|prim| {
+      matches!(prim, UiPrim::PearlPlace { .. })
+    });
+    let at = at.expect("the inventory has it");
+    assert_eq!(frame.prims[at], UiPrim::PearlPlace { x, y });
+    let slot = UiPrim::Slot {
+      x,
+      y,
+      stack: None,
+      hovered: false,
+    };
+    assert_eq!(frame.prims[at + 1], slot);
+    // The slot touches none of the others: each is 18 by 18 with its cell.
+    let places: Vec<(i32, i32)> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Slot { x, y, .. } => Some((*x, *y)),
+        _ => None,
+      })
+      .collect();
+    for (a, b) in places.iter().filter(|place| **place != (x, y)) {
+      let apart = (a - x).abs() >= SLOT_PITCH || (b - y).abs() >= SLOT_PITCH;
+      assert!(apart, "the slot at ({a}, {b})");
+    }
+    // No other window has the place.
+    let table = Menu::crafting_table();
+    let frame = layout().container(&table, &inv, &e, c);
+    let has = |prim: &UiPrim| matches!(prim, UiPrim::PearlPlace { .. });
+    assert!(!frame.prims.iter().any(has));
+  }
+
+  #[test]
+  fn r693_the_super_ender_pearl_says_infinity_under_its_name() {
+    let c = Content::get();
+    let pearl = ItemStack::of(ItemKind::SuperEnderPearl, 1, c);
+    let name = "Super Ender Pearl".to_string();
+    let wanted = vec![
+      (name, haiku_content::Rarity::Epic.color()),
+      ("Infinity".to_string(), MUTED),
+    ];
+    assert_eq!(tooltip_of(pearl), wanted);
+    let plain = ItemStack::of(ItemKind::EnderPearl, 1, c);
+    assert_eq!(tooltip_of(plain).len(), 1);
   }
 
   #[test]
@@ -3003,6 +3602,44 @@ mod tests {
   }
 
   #[test]
+  fn r586_the_video_settings_show_vsync_and_the_limit() {
+    let mut settings = Settings::defaults();
+    let options = layout().options(&settings, None, 4);
+    assert!(enabled(&options, "Video Settings..."));
+    let slider = |frame: &UiFrame| {
+      frame.prims.iter().find_map(|prim| match prim {
+        UiPrim::Slider {
+          label, fraction, ..
+        } => Some((label.clone(), *fraction)),
+        _ => None,
+      })
+    };
+    let video = layout().video(&settings);
+    assert!(enabled(&video, "VSync: ON"));
+    assert!(enabled(&video, "Done"));
+    let (label, fraction) = slider(&video).expect("a slider");
+    assert_eq!(label, "Max Framerate: 120 fps");
+    assert!((fraction - 0.44).abs() < 1e-6, "110 of 250: {fraction}");
+    settings.vsync = false;
+    settings.max_framerate = 260;
+    let video = layout().video(&settings);
+    assert!(enabled(&video, "VSync: OFF"));
+    let most = Some(("Max Framerate: Unlimited".to_string(), 1.0));
+    assert_eq!(slider(&video), most);
+  }
+
+  #[test]
+  fn r597_the_video_settings_have_the_switch_of_the_lingering_icons() {
+    let mut settings = Settings::defaults();
+    let label = "Lingering effect indicator";
+    assert!(enabled(&layout().video(&settings), &format!("{label}: ON")));
+    settings.lingering_effects = false;
+    let off = layout().video(&settings);
+    assert!(enabled(&off, &format!("{label}: OFF")));
+    assert!(text_width(&format!("{label}: OFF")) <= BUTTON_W);
+  }
+
+  #[test]
   fn r308_a_hopper_window_puts_its_five_slots_in_one_row() {
     let row: Vec<(i32, i32)> = (0..5)
       .map(|index| {
@@ -3053,6 +3690,92 @@ mod tests {
       .filter(|p| matches!(p, UiPrim::Slot { .. }))
       .count();
     assert_eq!(slots, 5 + 36, "three bottles, reagent, fuel, and 36");
+  }
+
+  #[test]
+  fn r601_the_loom_screen_counts_the_fruit_and_fills_its_arrow() {
+    let content = Content::get();
+    let pos = BlockPos::new(0, 0, 0);
+    let kind = ItemKind::Food(haiku_content::FoodKind::ChorusFruit);
+    for (count, work_left, short, done) in [
+      (0, 0, Some("0 / 32"), 0.0),
+      (12, 100, Some("12 / 32"), 0.75),
+      (32, 0, None, 0.0),
+    ] {
+      let fruit = (count > 0).then(|| ItemStack::of(kind, count, content));
+      let loom = WingLoom {
+        fruit,
+        wings: None,
+        work_left,
+      };
+      let mut e = BlockEntities::new();
+      e.insert(pos, BlockEntity::WingLoom(Box::new(loom)));
+      let menu = Menu::wing_loom(pos);
+      let inv = PlayerInventory::new();
+      let frame = layout().container(&menu, &inv, &e, content);
+      let texts = label_texts(&frame);
+      assert_eq!(texts[0], "Wing Loom", "its title");
+      let counted = texts.iter().find(|t| t.ends_with(" / 32"));
+      assert_eq!(counted.map(String::as_str), short);
+      let arrow = frame.prims.iter().find_map(|prim| match prim {
+        UiPrim::FurnaceArrow { fraction, .. } => Some(*fraction),
+        _ => None,
+      });
+      assert_eq!(arrow, Some(done), "{count} fruit");
+      assert_eq!(slots(&frame), 2 + 36, "the fruit, the wings, and 36");
+    }
+  }
+
+  #[test]
+  fn r601_a_page_of_a_book_fits_the_smallest_canvas() {
+    let line = "m".repeat(BookText::LINE_CHARS);
+    let page = vec![line.clone(); BookText::PAGE_LINES].join("\n");
+    let text = format!("A Book\n---\n{page}\n---\nlast\n");
+    let book = BookText::parse(&text).expect("a full page fits");
+    let frame = layout().book(&book, 0, true);
+    let paper = fills(&frame)[0].0;
+    let mut lines = 0;
+    for prim in &frame.prims {
+      match prim {
+        UiPrim::Label { x, y, text, .. } if *text == line => {
+          let right = x + text_width(text);
+          assert!(*x >= paper.x && right <= paper.x + paper.w);
+          assert!(*y >= paper.y && y + BOOK_LINE_H <= paper.y + paper.h);
+          lines += 1;
+        }
+        UiPrim::Button { rect, .. } => {
+          assert!(rect.y >= paper.y + paper.h, "under the page");
+          // A notice of the game takes the last 24 units.
+          assert!(rect.y + rect.h <= MIN_CANVAS_H - 24);
+        }
+        _ => {}
+      }
+    }
+    assert_eq!(lines, BookText::PAGE_LINES);
+  }
+
+  #[test]
+  fn r601_the_reading_screen_has_its_arrows_and_the_book_to_take() {
+    let book = BookText::parse("A Book\n---\none\n---\ntwo\n---\nthree\n")
+      .expect("the text fits");
+    let shown = |page: usize, loose: bool| {
+      let frame = layout().book(&book, page, loose);
+      let on: Vec<String> = buttons(&frame)
+        .into_iter()
+        .filter(|(_, enabled)| *enabled)
+        .map(|(label, _)| label)
+        .collect();
+      (label_texts(&frame), on)
+    };
+    let (texts, on) = shown(0, true);
+    assert_eq!(texts, ["A Book", "Page 1 of 3", "one"]);
+    assert_eq!(on, [">", "Done", "Take the book"]);
+    let (texts, on) = shown(1, false);
+    assert_eq!(texts, ["A Book", "Page 2 of 3", "two"]);
+    assert_eq!(on, ["<", ">", "Done"]);
+    let (texts, on) = shown(2, false);
+    assert_eq!(texts, ["A Book", "Page 3 of 3", "three"]);
+    assert_eq!(on, ["<", "Done"]);
   }
 
   #[test]
@@ -3114,24 +3837,172 @@ mod tests {
       .with_enchants(vec![(Enchantment::Unbreaking, 3)], c);
     let name = book.def(c).display_name.to_string();
     let texts = |goods: &ItemStack| -> Vec<String> {
-      goods_lines(goods, c).into_iter().map(|(text, _)| text).collect()
+      item_lines(goods, c).into_iter().map(|(text, _)| text).collect()
     };
     assert_eq!(texts(&book), [name, "Unbreaking III".to_string()]);
     let stick = ItemStack::of(ItemKind::Stick, 4, c);
     assert_eq!(texts(&stick).len(), 1, "a plain item has its name only");
   }
 
+  /// The tooltip on top of the inventory screen while the cursor lies over
+  /// `stack` in the first slot of the hotbar.
+  fn tooltip_of(stack: ItemStack) -> Vec<(String, Rgb)> {
+    let c = Content::get();
+    let menu = Menu::inventory();
+    let mut inv = PlayerInventory::new();
+    *inv.slot_mut(0) = Some(stack);
+    let e = BlockEntities::new();
+    let first = SlotRef::Player(0);
+    let index = menu.slots().iter().position(|slot| *slot == first);
+    let index = index.expect("the inventory has the hotbar");
+    let at = |cursor: (i32, i32)| {
+      let layout = ScreenLayout::new((320, 240), cursor, true, 0.0);
+      layout.container(&menu, &inv, &e, c)
+    };
+    let place = at((0, 0))
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Slot { x, y, .. } => Some((*x + 1, *y + 1)),
+        _ => None,
+      })
+      .nth(index)
+      .expect("each slot is drawn");
+    match at(place).prims.pop() {
+      Some(UiPrim::Tooltip { lines, .. }) => lines,
+      other => panic!("no tooltip is on top: {other:?}"),
+    }
+  }
+
   #[test]
-  fn r573_the_tooltip_of_an_offer_names_the_effect_of_a_stew() {
-    // [L2393] A tooltip shows the stew effects, so a stew with poison can
-    // be told from one with night vision before it is bought.
+  fn r590_a_tooltip_lists_the_enchantments_under_the_name() {
+    let c = Content::get();
+    let kind = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Diamond);
+    let sword = ItemStack::of(kind, 1, c);
+    let name = ("Diamond Sword".to_string(), TEXT);
+    assert_eq!(tooltip_of(sword.clone()), vec![name.clone()]);
+    let enchants = vec![
+      (Enchantment::Mending, 1),
+      (Enchantment::Unbreaking, 3),
+      (Enchantment::CurseOfVanishing, 1),
+      (Enchantment::Sharpness, 5),
+    ];
+    // [L4890] The curse first, then Sharpness, Unbreaking and Mending; no
+    // numeral for the two that have one level.
+    let wanted = vec![
+      name,
+      ("Curse of Vanishing".to_string(), CURSE),
+      ("Sharpness V".to_string(), MUTED),
+      ("Unbreaking III".to_string(), MUTED),
+      ("Mending".to_string(), MUTED),
+    ];
+    assert_eq!(tooltip_of(sword.with_enchants(enchants, c)), wanted);
+  }
+
+  #[test]
+  fn r628_the_tooltip_of_a_potion_tells_what_is_in_it() {
+    let c = Content::get();
+    let of = |kind: ItemKind, base: PotionBase, tier: PotionTier| {
+      let potion = PotionType::new(base, tier);
+      tooltip_of(ItemStack::of(kind, 1, c).with_potion(potion, c))
+    };
+    let line = |text: &str, colour: Rgb| (text.to_string(), colour);
+    let kind = ItemKind::Potion;
+    let lines = of(kind, PotionBase::Swiftness, PotionTier::Strong);
+    let wanted =
+      [line("Potion of Swiftness", TEXT), line("Speed II (1:30)", MUTED)];
+    assert_eq!(lines, wanted);
+    let lines = of(kind, PotionBase::Healing, PotionTier::Normal);
+    let wanted =
+      [line("Potion of Healing", TEXT), line("Instant Health", MUTED)];
+    assert_eq!(lines, wanted, "it acts at once");
+    // An eighth of 900 ticks is 5 seconds.
+    let arrow = ItemKind::TippedArrow;
+    let lines = of(arrow, PotionBase::Poison, PotionTier::Normal);
+    let wanted =
+      [line("Tipped Arrow of Poison", TEXT), line("Poison (0:05)", CURSE)];
+    assert_eq!(lines, wanted, "what harms is red");
+    let lines = of(kind, PotionBase::Water, PotionTier::Normal);
+    assert_eq!(lines, [line("Water Bottle", TEXT)]);
+  }
+
+  #[test]
+  fn r590_the_tooltip_of_a_book_names_what_it_holds() {
+    let c = Content::get();
+    let book = ItemStack::of(ItemKind::EnchantedBook, 1, c)
+      .with_enchants(vec![(Enchantment::Power, 4)], c);
+    // [L2374] An Enchanted Book is Rare, which gives its name a colour.
+    let wanted = vec![
+      ("Enchanted Book".to_string(), Rarity::Rare.color()),
+      ("Power IV".to_string(), MUTED),
+    ];
+    assert_eq!(tooltip_of(book), wanted);
+  }
+
+  #[test]
+  fn r666_the_gear_of_a_kit_shows_its_curse_and_no_other_word() {
+    let c = Content::get();
+    let kit = haiku_items::kit(1, c);
+    let bow = kit.iter().find(|s| s.def(c).kind == ItemKind::Bow);
+    let wanted = vec![
+      ("Bow".to_string(), TEXT),
+      ("Curse of Vanishing".to_string(), CURSE),
+    ];
+    assert_eq!(tooltip_of(bow.expect("a bow").clone()), wanted);
+    let arrows = kit.iter().find(|s| s.def(c).kind == ItemKind::Arrow);
+    let lines = tooltip_of(arrows.expect("arrows").clone());
+    assert_eq!(lines, [("Arrow".to_string(), TEXT)]);
+  }
+
+  #[test]
+  fn r596_the_tooltip_of_an_offer_keeps_the_effect_of_a_stew_secret() {
+    // Suspicious stew document, 4: in survival nothing on the item tells
+    // it. That is newer than L2393, by which R573 had named it here.
     let c = Content::get();
     let kind = ItemKind::Food(FoodKind::SuspiciousStew);
     let mut stew = ItemStack::of(kind, 1, c);
-    stew.stew_effect = Some((StatusEffect::Poison, 280));
-    let name = stew.def(c).display_name.to_string();
-    let lines = goods_lines(&stew, c);
-    assert_eq!(lines, [(name, TEXT), ("Poison".to_string(), MUTED)]);
+    stew.stew_effects = vec![(StatusEffect::Poison, 280)];
+    let lines = item_lines(&stew, c);
+    assert_eq!(lines, [("Suspicious Stew".to_string(), TEXT)]);
+  }
+
+  #[test]
+  fn r596_a_told_tooltip_lists_each_effect_with_its_seconds() {
+    let c = Content::get();
+    let kind = ItemKind::Food(FoodKind::SuspiciousStew);
+    let mut stew = ItemStack::of(kind, 1, c);
+    let name = || ("Suspicious Stew".to_string(), TEXT);
+    let frame_of = |stack: ItemStack, hovered: bool| {
+      let mut frame = UiFrame::new();
+      frame.push(UiPrim::Slot {
+        x: 0,
+        y: 0,
+        stack: Some(stack),
+        hovered,
+      });
+      frame.push(UiPrim::Tooltip {
+        x: 8,
+        y: 0,
+        lines: vec![name()],
+      });
+      tell_stews(&mut frame);
+      match frame.prims.pop() {
+        Some(UiPrim::Tooltip { lines, .. }) => lines,
+        other => panic!("no tooltip is on top: {other:?}"),
+      }
+    };
+    assert_eq!(frame_of(stew.clone(), true), [name()], "only food");
+    stew.stew_effects = vec![
+      (StatusEffect::NightVision, 100),
+      (StatusEffect::Saturation, 7),
+    ];
+    assert_eq!(frame_of(stew.clone(), false), [name()], "another slot");
+    let told = [
+      name(),
+      ("Night Vision (5 s)".to_string(), MUTED),
+      ("Saturation (0.35 s)".to_string(), MUTED),
+    ];
+    assert_eq!(frame_of(stew, true), told);
   }
 
   #[test]
@@ -3416,7 +4287,7 @@ mod tests {
       .prims
       .iter()
       .find_map(|prim| match prim {
-        UiPrim::Panel { rect } => Some(*rect),
+        UiPrim::SolidPanel { rect } => Some(*rect),
         _ => None,
       })
       .expect("the window has a panel");
@@ -3504,7 +4375,7 @@ mod tests {
     assert_eq!(drawn.len(), 2, "the tabs are the only buttons");
     assert_eq!(drawn[0], ("Search Items".to_string(), true));
     assert_eq!(drawn[1], ("Survival Inventory".to_string(), false));
-    assert_eq!(slots(&tabbed), 46, "the slots are the inventory's");
+    assert_eq!(slots(&tabbed), 47, "the slots are the inventory's");
     let top = (240 - window_height(MenuKind::Inventory)) / 2;
     for rect in button_rects(&tabbed) {
       assert!(rect.y >= 0 && rect.y + rect.h <= top, "{rect:?}");

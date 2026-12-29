@@ -5,7 +5,8 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BlockStateId, Content, ContentCodec, DecodeContext, ThrownKind, WoodType,
+  BlockStateId, Content, ContentCodec, DecodeContext, Enchantment,
+  ThrownKind, WoodType,
 };
 use haiku_core::{
   BinReader, BinWriter, BlockPos, ChunkPos, Codec, CodecError, EntityId,
@@ -72,7 +73,8 @@ const TAG_THROWN: u8 = 7;
 
 /// The tag of a mob with the breeding, taming, and saddle state
 /// (structural, R447). Every mob without gear is written with it, except
-/// a villager (`TAG_MOB_VILLAGER`). Its layout is the
+/// a villager (`TAG_MOB_VILLAGER`) and a mooshroom that remembers a flower
+/// (`TAG_MOB_FLOWER`). Its layout is the
 /// `TAG_MOB` fields, then `Mob::encode_state`. The data version is
 /// unchanged, so a build from before R447 refuses this tag with an
 /// unknown entity tag rather than reading the mob wrong.
@@ -133,6 +135,22 @@ const TAG_TIPPED_ARROW: u8 = 13;
 /// entity tag rather than reading the villager wrong.
 const TAG_MOB_VILLAGER: u8 = 15;
 
+/// The tag of a brown mooshroom that remembers a flower (structural; stew
+/// document, 6.2: "The memory is saved with the mooshroom"; R596). Its
+/// layout is the `TAG_MOB_STATE` fields, then `Mob::encode_flower`. One that
+/// remembers none has `TAG_MOB_STATE`. No older build knows the creature.
+const TAG_MOB_FLOWER: u8 = 16;
+
+/// The tag of an arrow that a creature shot (structural, R690). Its layout
+/// is the `TAG_ARROW` fields, then the damage number of its shot, its Power,
+/// its Punch, whether it hurts nobody any more, and the slot record of the
+/// Tipped Arrow that it is, which is empty for a plain one. An arrow of the
+/// player is written as before. A creature's arrow in an older save has
+/// `TAG_ARROW` and flies on as it did there, with the damage number 2. A
+/// build from before R690 refuses this tag with an unknown entity tag rather
+/// than reading the arrow wrong.
+const TAG_MOB_ARROW: u8 = 17;
+
 /// Field name for a thrown potion whose stack is missing or holds no
 /// potion type (R548).
 const THROWN_POTION_FIELD: &str = "thrown potion stack";
@@ -186,6 +204,8 @@ impl Entity {
           TAG_MOB_DEFENDER
         } else if mob.villager().is_some() {
           TAG_MOB_VILLAGER
+        } else if mob.remembered_flower().is_some() {
+          TAG_MOB_FLOWER
         } else if mob.has_gear() {
           TAG_MOB_GEAR
         } else {
@@ -199,6 +219,9 @@ impl Entity {
         }
         if let Some(tag) = mob.defender() {
           tag.encode(w);
+        } else if mob.remembered_flower().is_some() {
+          // R596: a mooshroom has no gear and is no villager.
+          mob.encode_flower(w);
         }
         // R574: never both, since a villager is no defender.
         if let Some(villager) = mob.villager() {
@@ -235,8 +258,10 @@ impl Entity {
       }
       EntityKind::Arrow(arrow) => {
         // R548: a tipped arrow has a tag of its own and adds its stack
-        // after the fields of a plain one.
-        w.u8(if arrow.tip.is_some() {
+        // after the fields of a plain one. So has a creature's (R690).
+        w.u8(if arrow.base.is_some() {
+          TAG_MOB_ARROW
+        } else if arrow.tip.is_some() {
           TAG_TIPPED_ARROW
         } else {
           TAG_ARROW
@@ -251,7 +276,13 @@ impl Entity {
         w.u32(arrow.stuck_ticks);
         w.bool(arrow.pickup);
         w.bool(arrow.burning);
-        if arrow.tip.is_some() {
+        if let Some(base) = arrow.base {
+          w.f64(base);
+          w.u8(arrow.power);
+          w.u8(arrow.punch);
+          w.bool(arrow.spent);
+        }
+        if arrow.base.is_some() || arrow.tip.is_some() {
           ItemStack::encode_slot(&arrow.tip, w, c);
         }
       }
@@ -314,7 +345,8 @@ impl Entity {
   /// Reads one entity from a chunk blob, with the fresh id `id`.
   ///
   /// Arrows owned by the player keep the player as owner; every other
-  /// owner becomes none, and a hunt target is reset to idle (R31).
+  /// owner becomes none, and a hunt target is reset to idle (R31). A
+  /// creature's arrow still hurts as one (`Arrow::base`; R690).
   ///
   /// A mob in a retired save slot (see `MobKind::SAVE_SLOTS`) is read
   /// in full, so the blob stays aligned, and `Ok(None)` is returned:
@@ -339,7 +371,8 @@ impl Entity {
       | TAG_MOB_STATE
       | TAG_MOB_GEAR
       | TAG_MOB_DEFENDER
-      | TAG_MOB_VILLAGER => {
+      | TAG_MOB_VILLAGER
+      | TAG_MOB_FLOWER => {
         let Some(mut mob) = Mob::decode(r)? else {
           // A retired slot: the record is read to its end, then dropped.
           // No defender was ever written in a retired slot.
@@ -353,6 +386,13 @@ impl Entity {
           if tag == TAG_MOB_VILLAGER {
             return Err(CodecError::InvalidValue {
               what: "villager in a retired slot",
+              value: u64::from(tag),
+            });
+          }
+          // R596: nor a mooshroom.
+          if tag == TAG_MOB_FLOWER {
+            return Err(CodecError::InvalidValue {
+              what: "mooshroom in a retired slot",
               value: u64::from(tag),
             });
           }
@@ -385,6 +425,9 @@ impl Entity {
         }
         if tag == TAG_MOB_VILLAGER {
           mob.decode_villager(r, ctx)?;
+        }
+        if tag == TAG_MOB_FLOWER {
+          mob.decode_flower(r)?;
         }
         let params =
           Mob::body_params(content.mob(mob.kind), mob.is_baby());
@@ -460,7 +503,7 @@ impl Entity {
         block.time = time;
         (EntityKind::FallingBlock(block), FallingBlock::body_params())
       }
-      TAG_ARROW | TAG_TIPPED_ARROW => {
+      TAG_ARROW | TAG_TIPPED_ARROW | TAG_MOB_ARROW => {
         let owner_is_player = r.bool()?;
         let critical = r.bool()?;
         let stuck = if r.bool()? {
@@ -482,6 +525,9 @@ impl Entity {
         arrow.stuck_ticks = stuck_ticks;
         if tag == TAG_TIPPED_ARROW {
           arrow.set_tip(potion_stack(r, ctx, ARROW_TIP_FIELD)?);
+        }
+        if tag == TAG_MOB_ARROW {
+          arrow = read_shot(arrow, r, ctx)?;
         }
         (EntityKind::Arrow(arrow), Arrow::body_params())
       }
@@ -551,6 +597,51 @@ impl Entity {
       age,
     }))
   }
+}
+
+/// Reads what the record of a creature's arrow adds to that of any arrow,
+/// onto `arrow` (`TAG_MOB_ARROW`; R690).
+///
+/// # Errors
+///
+/// `CodecError` for truncated data, a damage number that is negative or not
+/// finite, a level that Power or Punch does not have, or a stack that is no
+/// tipped arrow.
+fn read_shot(
+  arrow: Arrow,
+  r: &mut BinReader<'_>,
+  ctx: &mut DecodeContext,
+) -> Result<Arrow, CodecError> {
+  let base = r.f64()?;
+  if !base.is_finite() || base < 0.0 {
+    return Err(CodecError::InvalidValue {
+      what: "damage number of an arrow",
+      value: base.to_bits(),
+    });
+  }
+  let (power, punch) = (r.u8()?, r.u8()?);
+  for (level, of) in
+    [(power, Enchantment::Power), (punch, Enchantment::Punch)]
+  {
+    if level > of.max_level() {
+      return Err(CodecError::InvalidValue {
+        what: "enchantment level of an arrow",
+        value: u64::from(level),
+      });
+    }
+  }
+  let mut arrow = arrow.with_base(base).with_power(power).with_punch(punch);
+  arrow.spent = r.bool()?;
+  if let Some(tip) = ItemStack::decode_slot(r, ctx)? {
+    if tip.potion.is_none() {
+      return Err(CodecError::InvalidValue {
+        what: ARROW_TIP_FIELD,
+        value: 0,
+      });
+    }
+    arrow.set_tip(tip);
+  }
+  Ok(arrow)
 }
 
 /// Notes `name` as a block the catalog lacks, once (R13, R572).
@@ -707,8 +798,9 @@ mod tests {
   use crate::villager::tests::full_villager;
   use crate::villager::Villager;
   use haiku_content::{
-    ArmorMaterial, ArmorPiece, ItemKind, MobKind, PotionBase, PotionTier,
-    PotionType, ToolKind, ToolMaterial,
+    ArmorMaterial, ArmorPiece, BlockKind, ItemKind, MobKind, PotionBase,
+    PotionTier, PotionType, SmallFlower, StatusEffect, ToolKind,
+    ToolMaterial,
   };
   use haiku_core::{Rng, Vec3};
   use haiku_items::EquipmentSlot;
@@ -1235,7 +1327,8 @@ mod tests {
   fn r548_the_entity_tags_are_append_only() {
     // The tags a save may hold, in the order they were given out. The two
     // of R548 follow the boat's 11, the falling block by name of R572 has
-    // 14, the villager of R574 has 15, and no older tag moved.
+    // 14, the villager of R574 has 15, the mooshroom of R596 has 16, the
+    // creature's arrow of R690 has 17, and no older tag moved.
     let tags = [
       TAG_MOB,
       TAG_ITEM,
@@ -1253,8 +1346,10 @@ mod tests {
       TAG_TIPPED_ARROW,
       TAG_FALLING_NAMED,
       TAG_MOB_VILLAGER,
+      TAG_MOB_FLOWER,
+      TAG_MOB_ARROW,
     ];
-    let want: Vec<u8> = (0..16).collect();
+    let want: Vec<u8> = (0..18).collect();
     assert_eq!(tags.to_vec(), want);
   }
 
@@ -1349,6 +1444,77 @@ mod tests {
     match &loaded.kind {
       EntityKind::Arrow(a) => assert_eq!(a.tip, None),
       other => panic!("an arrow is expected, not {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r690_a_creatures_arrow_keeps_its_shot_through_the_blob() {
+    let content = Content::get();
+    let archer = Some(EntityId(40));
+    for tip in [None, Some(r548_poison(ItemKind::TippedArrow))] {
+      let mut arrow = Arrow::new(archer, false, false, false, true)
+        .with_base(2.625)
+        .with_power(3)
+        .with_punch(2);
+      arrow.tip = tip;
+      let kind = EntityKind::Arrow(arrow.clone());
+      let (bytes, entity) = r548_record(kind, Arrow::body_params());
+      assert_eq!(bytes[0], TAG_MOB_ARROW);
+      let loaded = load(&bytes, content);
+      // The ids of creatures are not saved (R31).
+      arrow.owner = None;
+      assert_eq!(loaded.kind, EntityKind::Arrow(arrow));
+      assert_eq!(loaded.body, entity.body);
+    }
+  }
+
+  #[test]
+  fn r690_a_creatures_arrow_of_an_older_save_loads_as_it_did() {
+    let content = Content::get();
+    let body = Body::new(Vec3::new(2.5, 64.0, 2.5), Arrow::body_params());
+    let mut w = BinWriter::new();
+    w.u8(TAG_ARROW);
+    w.u32(7);
+    for flag in [false, false, false] {
+      w.bool(flag);
+    }
+    w.u32(0);
+    w.bool(false);
+    w.bool(false);
+    write_body(&body, &mut w);
+    let loaded = load(&w.into_bytes(), content);
+    let want = Arrow::new(None, false, false, false, false);
+    assert_eq!(want.base, None);
+    assert_eq!(loaded.kind, EntityKind::Arrow(want));
+  }
+
+  #[test]
+  fn r690_a_creatures_arrow_with_a_bad_figure_is_refused() {
+    let content = Content::get();
+    let body = Body::new(Vec3::new(2.5, 64.0, 2.5), Arrow::body_params());
+    for (base, power, punch) in
+      [(-1.0, 0, 0), (f64::NAN, 0, 0), (2.0, 6, 0), (2.0, 0, 3)]
+    {
+      let mut w = BinWriter::new();
+      w.u8(TAG_MOB_ARROW);
+      w.u32(7);
+      for flag in [false, false, false] {
+        w.bool(flag);
+      }
+      w.u32(0);
+      w.bool(false);
+      w.bool(false);
+      w.f64(base);
+      w.u8(power);
+      w.u8(punch);
+      w.bool(false);
+      ItemStack::encode_slot(&None, &mut w, content);
+      write_body(&body, &mut w);
+      let bytes = w.into_bytes();
+      let mut r = BinReader::new(&bytes);
+      let mut ctx = DecodeContext::new(content);
+      let got = Entity::decode(&mut r, &mut ctx, EntityId(2));
+      assert!(got.is_err(), "{base}, Power {power}, Punch {punch}");
     }
   }
 
@@ -1509,6 +1675,41 @@ mod tests {
       let (bytes, entity) = record_of(mob, content);
       assert_eq!((bytes[0], bytes[5]), (TAG_MOB_STATE, slot), "{kind:?}");
       assert_eq!(load(&bytes, content).kind, entity.kind);
+    }
+  }
+
+  #[test]
+  fn r596_a_mooshroom_keeps_its_flower_through_the_blob() {
+    // Stew document 6.2: "The memory is saved with the mooshroom." The
+    // colour stands after the records of a chunk (`coats.rs`), so the one
+    // of this single record is red again.
+    let content = Content::get();
+    let kind = MobKind::Mooshroom;
+    let mut mob = Mob::new(kind, content, &mut Rng::new(5));
+    let (bytes, entity) = record_of(mob.clone(), content);
+    assert_eq!((bytes[0], bytes[5]), (TAG_MOB_STATE, 22));
+    assert_eq!(load(&bytes, content).kind, entity.kind);
+    mob.set_coat(haiku_content::Coat::Brown);
+    let allium = BlockKind::Flower(SmallFlower::Allium);
+    assert!(mob.offer_flower(allium).is_some(), "it eats the flower");
+    let (bytes, entity) = record_of(mob, content);
+    assert_eq!((bytes[0], bytes[5]), (TAG_MOB_FLOWER, 22));
+    let loaded = load(&bytes, content);
+    let EntityKind::Mob(back) = &loaded.kind else {
+      panic!("a mooshroom loads as a creature");
+    };
+    let effect = StatusEffect::FireResistance;
+    assert_eq!(back.remembered_flower(), Some((effect, 60)));
+    assert_eq!(loaded.body, entity.body, "the body follows the flower");
+    // The tag belongs to a mooshroom: slot 1 is the cow, and the slot of
+    // the Spider holds no kind.
+    for slot in [1, 7] {
+      let mut bad = bytes.clone();
+      bad[5] = slot;
+      let mut ctx = DecodeContext::new(content);
+      let mut r = BinReader::new(&bad);
+      let read = Entity::decode(&mut r, &mut ctx, EntityId(2));
+      assert!(read.is_err(), "slot {slot}");
     }
   }
 }

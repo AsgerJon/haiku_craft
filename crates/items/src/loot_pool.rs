@@ -36,8 +36,8 @@ pub struct LootPool {
 
 impl LootPool {
   /// The stacks of one roll of the pool: a number of picks drawn from the
-  /// picks range, each choosing an entry by weight, and the entry's stack
-  /// when it gives one. A nothing pick, or a zero count, adds no stack.
+  /// picks range, each choosing an entry by weight, and the entry's
+  /// stacks. A nothing pick, or a zero count, adds no stack.
   ///
   /// # Panics
   ///
@@ -61,9 +61,7 @@ impl LootPool {
         mark -= entry.weight;
       }
       let entry = chosen.expect("the marks cover the total weight");
-      if let Some(stack) = entry.roll(rng, c) {
-        out.push(stack);
-      }
+      out.extend(entry.roll(rng, c));
     }
     out
   }

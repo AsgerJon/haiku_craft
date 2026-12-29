@@ -16,10 +16,46 @@ Owned rows (`docs/coverage.md`):
 | Sections | Label | What is here |
 |---|---|---|
 | 1.1.1 | MUST | `HORIZONTAL_LIMIT` (30,000,000), `BlockPos` cubes [x, x+1) |
-| 1.1.2 | MUST | `DimensionHeights::OVERWORLD`, `NETHER`, and `END` (the End's height 256 is the R390 ruling) |
-| 1.2.1 | MUST | `DimensionType::OVERWORLD` (sea 63, sky, weather, clouds 192.33) |
+| 1.1.2 | MUST | `DimensionHeights::OVERWORLD`, `NETHER`, and `END` (the spec's 256 layers and 64 of our own on top, APPROX, R640) |
+| 1.2.1 | MUST | `DimensionType::OVERWORLD` (sea 63, sky, weather, clouds at 192, R587) |
 | 1.2.2 | MUST (R249) | `DimensionType::NETHER` (0 to 255, logical 128, sea 32, scale 8, ceiling, ultrawarm) |
-| 1.2.3 | MUST (R390) | `DimensionType::END` (0 to 255, skylight, no weather, fixed time, ambient 0.25, sea 0, scale 1; monster top 0 by R362, APPROX) and `DimensionId::End` (code 2 and folder `the_end` APPROX); terrain, portal travel, and sky are gaps |
+| 1.2.3 | MUST (R390) | `DimensionType::END` (0 to 319, R640, skylight, no weather, fixed time, ambient 0.25, sea 0, scale 1; monster top 0 by R362, APPROX) and `DimensionId::End` (code 2 and folder `the_end` APPROX); terrain, portal travel, and sky are gaps |
+
+From R626 a dimension also says how things fall in it, by the word of the
+owner of 27 December 2026 ("Slightly reduced gravity in the end dimension,
+*no fall damage* in the end dimension"). `DimensionType::gravity_share` is 1
+in the Overworld and the Nether and 0.8 in the End (APPROX, the one place to
+tune), and `DimensionType::falls_hurt` is false in the End and in the dream.
+`DimensionType::pull` gives what a dimension leaves of a gravity. Every crate
+that moves a body asks it with the world the body is in, and nobody writes
+the result into a body. A share of 1 changes no bit. Under a share of 0.797
+a plain jump would clear fences, walls and the rails of the End ship, which
+are 1.5 blocks high; at 0.8 it rises 1.495.
+
+From R616 there is a fourth dimension of our own, `DimensionId::Aether` (code
+3, folder `the_aether`), with `DimensionType::AETHER` (docs/aether_design.md,
+6.1; APPROX): layers 0 to 255, skylight without weather, clouds at 192, no
+harm by a fall, and the flag `dream`, on which every rule of the dream hangs.
+No other dimension has it. No two dimensions may have equal rules, since the
+game finds the id of a world by them.
+
+From R640 the story of the dragon lies here too (docs/dragon_design.md, 11.1
+and 14.1; APPROX, our own): `DragonRecord` with its acts, its towers, its
+patches of stone and its town, the one thing that knows where the story
+stands, with a `Codec` for the level. It knows no world: `StoryTick` tells it
+what it cannot know, `StoryNews` is what it answers. Beside it lie the values
+that the picture and the fight share: `Turn`, `Placement`, `segment_gap` and
+`EntityId::DRAGON`.
+
+From R695 the measures of the gates before the challenge rooms of a
+stronghold lie here (docs/challenge_gates_design.md, 5, 9 and 11; APPROX, our
+own), since the session, the renderer and the catalog share them.
+`tally_sight.rs` has the constants, one value for each gate from 1 to 5 where
+there are five (`tally_of` picks one), `tally_cells` and the `TallySight`, by
+which the session tells the renderer of a gate. `TallyMove` is what its
+leaves do and `TallyLight` how far it is awake. `tally_track` reads the
+tables of the design, where each part of a gate is at each tick, and
+`tally_ticks` how long a movement takes.
 
 Supporting data for rows other crates own (labels from coverage):
 
@@ -30,6 +66,7 @@ Supporting data for rows other crates own (labels from coverage):
 | 1.7.2 | MUST (Overworld and End draw top 0 by the R362 ruling, APPROX) | monster light limits of `DimensionType::OVERWORLD` and `END` | haiku_world |
 | 1.10.1 | MUST | `WorldSeed::from_text` | haiku_game |
 | 2.2 | MUST (APPROX) | `GradientNoise`, `OctaveNoise` | haiku_gen |
+| own (R587, R710) | APPROX | `RingNoise`, which joins itself at its edges | haiku_world, haiku_render |
 | 2.8.1 | MUST | `Rng::triangular` (inclusive, peaks at the midpoint) | haiku_gen |
 | 11.1 | MUST | `VersionInfo::CURRENT` (26.3, main, stable, 5024) | haiku_save, haiku_game |
 | 11.2.2 | MUST | `TICKS_PER_SECOND`, `TICK_MILLIS`, `TICKS_PER_MINUTE` | haiku_game |
@@ -78,7 +115,7 @@ Supporting data for rows other crates own (labels from coverage):
   `PartialOrd, Ord`.
 - `Clone, Copy, Debug, PartialEq`: `Vec3`, `Aabb` (R55 exception).
 - `Clone, Debug, PartialEq, Eq`: `Rng`, never `Copy` (R55).
-- `Clone, Debug, PartialEq`: `DimensionType` (40 bytes),
+- `Clone, Debug, PartialEq`: `DimensionType` (over 32 bytes),
   `VersionInfo` (over 32 bytes; `&'static str` fields are treated as
   owned static data, not borrows), `GradientNoise` (512-byte table),
   `OctaveNoise`, `BinWriter` (heap).
@@ -102,10 +139,11 @@ All items are re-exported from the crate root.
 - Dimensions: `DimensionHeights` (OVERWORLD, NETHER, END, max_y,
   section_count, min_section, contains_y), `DimensionType::OVERWORLD`
   and `NETHER` (R249), `DimensionId` (Overworld, Nether; code, folder,
-  portal target; R249).
+  portal target; R249), `DimensionType::AETHER` and `DimensionId::Aether`
+  (R616).
 - Randomness: `Rng` (new, fork, for_chunk, for_block, next_u64/u32,
   next_f64/f32, below, range_i32, triangular, chance), `mix64`,
-  `hash_block`, `GradientNoise`, `OctaveNoise`, `WorldSeed`.
+  `hash_block`, `GradientNoise`, `OctaveNoise`, `RingNoise`, `WorldSeed`.
 - Misc: `Rgb` (from_hex, to_u32, lerp, scale), `GLYPH_ADVANCE`,
   `text_width`, `EntityId::PLAYER`, `VersionInfo::CURRENT`.
 - Codec: `Codec` (implemented by `BlockPos`, `ChunkPos`, `Vec3`,
@@ -129,7 +167,7 @@ message documented under `# Panics`; decoding returns `CodecError`.
 
 ## Tests
 
-147 unit tests (`cargo test -p haiku_core`), in the Tests banner of
+148 unit tests (`cargo test -p haiku_core`), in the Tests banner of
 each file. Spec rules are named after their section, for example
 `spec_1_1_2_overworld_height_limits`. Reference vectors pin
 xoshiro256**, splitmix64, and FNV-1a; every `Codec` type has a

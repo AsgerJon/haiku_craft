@@ -9,13 +9,13 @@
 
 use haiku_content::{
   is_dyeable, mix_dye_colors, Content, DyeColor, Enchantment, PotionBase,
-  PotionType, Profession, StatusEffect, Trade, TradeGoods, TradeSwitches,
-  VillagerType, STANDARD_BOOKS, TOP_LEVEL,
+  PotionType, Profession, Trade, TradeGoods, TradeSwitches, VillagerType,
+  STANDARD_BOOKS, TOP_LEVEL,
 };
 use haiku_core::{Rgb, Rng};
 
 use crate::enchant_table::enchant_at;
-use crate::{ItemStack, OfferState};
+use crate::{ItemStack, OfferState, StewDraw};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -52,17 +52,6 @@ const RULE_B_SPREAD: u32 = 4;
 /// The same for a special book, whose random part runs from 0 to
 /// 5 + 10 x L (12.1).
 const SPECIAL_SPREAD: u32 = 5;
-
-/// The stew effects with their durations in ticks (10.2, Suspicious stew).
-/// The table has two more, which are no status effects of this game yet:
-/// blindness for 6 seconds and saturation for 7 seconds. The four that
-/// exist are equally likely.
-const STEWS: [(StatusEffect, u32); 4] = [
-  (StatusEffect::NightVision, 100),
-  (StatusEffect::JumpBoost, 160),
-  (StatusEffect::Weakness, 140),
-  (StatusEffect::Poison, 280),
-];
 
 /// The dyes mixed into a leather item for sale, by a roll out of 16: one
 /// dye below the first number, two below the second, three from there on,
@@ -162,8 +151,9 @@ fn roll_offer(
       (price, stack.with_enchants(vec![(enchantment, level)], c))
     }
     TradeGoods::Stew => {
+      // Rolled once, with the offer (suspicious stew document, 6.3; R596).
       let mut stew = stack;
-      stew.stew_effect = Some(STEWS[index_below(STEWS.len(), rng)]);
+      stew.stew_effects = vec![StewDraw::FARMER.roll(rng)];
       (base, stew)
     }
     TradeGoods::TippedArrows(_) => {
@@ -282,7 +272,7 @@ mod tests {
   use super::*;
   use haiku_content::{
     ArmorMaterial, ArmorPiece, BlockKind, DyeColor, ItemKind,
-    PriceMultiplier,
+    PriceMultiplier, StatusEffect,
   };
   use std::collections::BTreeSet;
 
@@ -606,10 +596,10 @@ mod tests {
         TradeSwitches::default(),
         seed,
       );
-      let (effect, ticks) =
-        farmer[1].gives().stew_effect.expect("a stew with an effect");
-      if !stews.contains(&(effect, ticks)) {
-        stews.push((effect, ticks));
+      let held = &farmer[1].gives().stew_effects;
+      assert_eq!(held.len(), 1, "a stew has one effect");
+      if !stews.contains(&held[0]) {
+        stews.push(held[0]);
       }
       let fletcher = draw(
         Profession::Fletcher,
@@ -624,8 +614,11 @@ mod tests {
       assert!(!arrow.potion_effects().is_empty());
       arrows.insert(arrow.potion.expect("a potion type").code());
     }
-    assert_eq!(stews.len(), STEWS.len(), "each stew effect comes up");
+    // The six effects of the suspicious stew document, 6.5 (R596).
+    assert_eq!(stews.len(), 6, "each stew effect comes up");
     assert!(stews.contains(&(StatusEffect::Poison, 280)), "14 seconds");
+    let fed = (StatusEffect::Saturation, 7);
+    assert!(stews.contains(&fed), "ticks, not seconds");
     assert_eq!(brewable_potions().len(), 41, "42 effect types less Luck");
     assert_eq!(arrows.len(), 41, "each brewable potion comes up");
   }

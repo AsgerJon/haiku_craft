@@ -19,6 +19,10 @@
 //! 2. The cells of the plan's ordered fills, clipped to the chunk and
 //!    painted into a scratch table, so that a later fill wins; then each
 //!    cell that the plan claims is written as the block of its role.
+//! 3. The cells of the tower over the plan's table, up to the top layer of
+//!    the world (R627). They are in no table: the writer asks the tower for
+//!    the role of each cell of its box in the chunk's columns, air included,
+//!    and writes the block where another one stands.
 //!
 //! The plan claims every cell of the underground box, air included, and
 //! every cell of the plaza's columns from the paving up, air included.
@@ -55,6 +59,13 @@
 //! takes about 90 ms (`r544_the_cost_of_the_lamps_and_of_the_writer`
 //! and `r531_the_cost_of_building_a_plan`): the central pass adds some
 //! 25 ms to the once-only plan, and the sanctuary plan stays at 4 ms.
+//!
+//! After R627 the plan's table is as large as before. A chunk that lies
+//! whole under the tower asks for the roles of 256 columns of some 225 rows
+//! more, of which it writes some 14,000 blocks; the box of the tower meets
+//! nine to sixteen chunks. NOT MEASURED YET: read the figures of
+//! `r531_the_cost_of_the_worst_chunk` and `r627_the_cost_of_the_tall_rows`
+//! on the build machine and write them here.
 //!
 //! Chests that another structure recorded as pending in a claimed cell
 //! are dropped: the cell is no longer a chest.
@@ -100,6 +111,11 @@ impl StrongholdWriter {
     StrongholdWriter {
       blocks: StrongholdBlocks::new(content),
     }
+  }
+
+  /// The blocks of the roles, for the towers that are raised (R627).
+  pub(crate) fn blocks(&self) -> &StrongholdBlocks {
+    &self.blocks
   }
 
   /// Writes the cells of `plan` that lie in the centre chunk of
@@ -157,18 +173,49 @@ impl StrongholdWriter {
           if role == StrongholdRole::Air && !claim.holds(p) {
             continue;
           }
-          let dark = match role {
-            StrongholdRole::Stair { .. } if plan.is_sanctuary() => 100,
-            StrongholdRole::Stair { .. } => plan.site().dark_at(y),
-            _ => 0,
-          };
-          let state = self.blocks.state(role, p, seed, dark);
+          let share = share_of(plan, role, y);
+          let state = self.blocks.state(role, p, seed, share);
           region.set_block(p, state);
           written += 1;
         }
       }
     }
+    written += self.write_tower(region, plan, &columns);
     drop_pending(region, &claim, &columns);
+    written
+  }
+
+  /// Writes the cells of the tower that lie over the plan's table and in
+  /// `columns`, the columns of this chunk, and returns how many blocks it
+  /// changed (R627). Whatever stands in the tower's box and is no part of it
+  /// becomes air, as over the plaza.
+  fn write_tower(
+    &self,
+    region: &mut ChunkRegion,
+    plan: &StrongholdPlan,
+    columns: &CellBox,
+  ) -> usize {
+    let (Some(tower), Some(over)) = (plan.tower(), plan.tower_over()) else {
+      return 0;
+    };
+    let tall = CellBox::new(
+      [columns.lo[0], over.lo[1], columns.lo[2]],
+      [columns.hi[0], over.hi[1], columns.hi[2]],
+    );
+    let Some(area) = over.clip(&tall) else {
+      return 0;
+    };
+    let seed = plan.site().seed;
+    let mut written = 0;
+    for p in area.cells() {
+      let role = tower.role_at(p).expect("a cell of the tower's box");
+      let share = share_of(plan, role, p.y);
+      let state = self.blocks.state(role, p, seed, share);
+      if region.block(p) != state {
+        region.set_block(p, state);
+        written += 1;
+      }
+    }
     written
   }
 
@@ -204,6 +251,22 @@ impl StrongholdWriter {
       }
     }
     cut
+  }
+}
+
+/// What the height `y` adds to a role that has no share of its own, in
+/// percent: of dark brick for a stair (R531), of worn brick for the tower
+/// (R627), see `StrongholdBlocks::state`.
+pub(crate) fn share_of(
+  plan: &StrongholdPlan,
+  role: StrongholdRole,
+  y: i32,
+) -> u8 {
+  match role {
+    StrongholdRole::Stair { .. } if plan.is_sanctuary() => 100,
+    StrongholdRole::Stair { .. } => plan.site().dark_at(y),
+    StrongholdRole::Brick => plan.tower().map_or(0, |t| t.worn_at(y)),
+    _ => 0,
   }
 }
 

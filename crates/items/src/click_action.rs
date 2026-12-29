@@ -53,9 +53,9 @@ pub enum ClickAction {
     whole: bool,
   },
   /// Stonecutter: choose the conversion at `index` of the input's
-  /// options, in table order (Spec 7.3). Takes no item. An index past
-  /// the input's options, with no input, or on another menu does
-  /// nothing.
+  /// options, in table order (Spec 7.3). Loom: choose the pattern at
+  /// `index` of those it offers (R652). Takes no item. An index past the
+  /// options, with no input, or on another menu does nothing.
   Choose {
     /// Index of the option, from 0 in table order.
     index: usize,

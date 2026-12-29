@@ -47,9 +47,9 @@ pub(crate) const WANDER_ARRIVE: f64 = 1.0;
 /// The goal a mob pursues (Spec 8.3.5).
 ///
 /// Passive animals use `Idle`, `Wander`, and `Panic`. Hostile mobs add
-/// `Hunt` and `Retreat`. A target is the player (`EntityId::PLAYER`) or,
-/// for a zombie, a zombie villager and an iron golem, another creature
-/// (R576).
+/// `Hunt`, and `Retreat` in old saves. A target is the player
+/// (`EntityId::PLAYER`) or another creature: for a zombie, a zombie villager
+/// and an iron golem (R576), and for who was hit by an arrow (R690).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MobBrain {
   /// Standing still until `cooldown` ticks have passed.
@@ -74,7 +74,10 @@ pub enum MobBrain {
     /// The creature hunted.
     target: EntityId,
   },
-  /// Backing away from a point the skeleton is too close to.
+  /// Backing away from a point the skeleton was too close to. Only a save
+  /// from before R689 has it: a skeleton now steps back as it circles
+  /// (`mob/archery.rs`), and one that is loaded with this hunts or idles
+  /// from its first tick on.
   Retreat {
     /// The point backed away from.
     from: Vec3,

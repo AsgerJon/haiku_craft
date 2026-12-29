@@ -22,7 +22,8 @@ use crate::defender::Defender;
 /// The creature is persistent, an adult, wears exactly `gear` (nothing
 /// else, whatever the difficulty would roll), has `max_health` points
 /// when that is set and the roster's figure otherwise, and carries the
-/// mark `tag`.
+/// mark `tag`. Every piece of the gear gets the Curse of Vanishing (the
+/// owner; R670).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DefenderSpec {
   /// The creature kind.
@@ -34,6 +35,8 @@ pub struct DefenderSpec {
   /// What it holds and wears. Only a zombie, a skeleton and a wither
   /// skeleton can carry things; a skeleton needs its bow listed.
   pub gear: Vec<(EquipmentSlot, ItemKind)>,
+  /// The level of Protection on each piece of armour, 0 for none (R670).
+  pub protection: u8,
 }
 
 // --------------------------------------------------------------------------

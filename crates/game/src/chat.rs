@@ -6,9 +6,13 @@
 
 use std::collections::VecDeque;
 
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
+
 use crate::chat_line::ChatLine;
 use crate::key::Key;
 use crate::text_edit::{Modifiers, TextEdit};
+use crate::world_info::now_ms;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -17,17 +21,23 @@ use crate::text_edit::{Modifiers, TextEdit};
 /// Lines kept in the chat window; older lines are dropped (L5663).
 const MAX_LINES: usize = 100;
 
-/// Sent lines kept for Up and Down recall (L5657).
-const MAX_HISTORY: usize = 50;
+/// Sent lines kept for Up and Down recall, in this session and from those
+/// before. The owner asked for "a thousand or something"
+/// (features/chat.md, R592), which wins over the 50 of L5657.
+pub(crate) const MAX_HISTORY: usize = 1_000;
 
 /// Characters the edit box accepts (L5655).
-const MAX_INPUT_CHARS: usize = 256;
+pub(crate) const MAX_INPUT_CHARS: usize = 256;
 
-/// Lines the mouse wheel scrolls per notch (L5657).
+/// Rows the mouse wheel scrolls per notch (L5657).
 pub const SCROLL_STEP: i32 = 7;
 
+/// How the time of day of a line is written: hours and minutes, as in
+/// `[14:07]` (R592).
+const STAMP_FORMAT: &str = "[%H:%M]";
+
 /// The section sign, which normal chat may not contain (L5659).
-const SECTION_SIGN: char = '\u{a7}';
+pub(crate) const SECTION_SIGN: char = '\u{a7}';
 
 // --------------------------------------------------------------------------
 // Types
@@ -51,8 +61,10 @@ pub struct Chat {
   draft: String,
   /// The highlighted suggestion, if one is highlighted.
   highlight: Option<usize>,
-  /// Lines scrolled back from the newest line.
+  /// Rows scrolled back from the newest row, as they are drawn (R592).
   scroll: usize,
+  /// The time zone that the time of day of a line is told in (R592).
+  zone: TimeZone,
 }
 
 // --------------------------------------------------------------------------
@@ -66,7 +78,8 @@ impl Default for Chat {
 }
 
 impl Chat {
-  /// An empty chat with no lines, no input, and no history.
+  /// An empty chat with no lines, no input, and no history. It tells the
+  /// time in UTC until it is given a zone.
   pub fn new() -> Chat {
     Chat {
       lines: VecDeque::new(),
@@ -76,7 +89,27 @@ impl Chat {
       draft: String::new(),
       highlight: None,
       scroll: 0,
+      zone: TimeZone::UTC,
     }
+  }
+
+  /// Tells the time of the lines from now on in `zone` (R592).
+  pub(crate) fn set_zone(&mut self, zone: TimeZone) {
+    self.zone = zone;
+  }
+
+  /// Takes `sent`, the lines of earlier sessions, the oldest first, for Up
+  /// and Down. They come before what was sent in this one (R592).
+  pub(crate) fn remember(&mut self, sent: Vec<String>) {
+    let now = std::mem::take(&mut self.history);
+    for line in sent.into_iter().chain(now) {
+      self.push_history(line);
+    }
+  }
+
+  /// The lines that Up and Down reach, the oldest first.
+  pub(crate) fn sent(&self) -> &VecDeque<String> {
+    &self.history
   }
 
   /// Opens the input line with `prefill` typed in, cursor at the end.
@@ -235,9 +268,30 @@ impl Chat {
     self.take_line()
   }
 
-  /// Adds a line to the window, dropping the oldest past 100 (L5663).
+  /// Adds a line to the window, dropping the oldest past 100 (L5663). It
+  /// begins with the time of day of now (R592).
+  ///
+  /// # Panics
+  ///
+  /// When the computer's clock stands before 1970.
   pub fn push_line(&mut self, text: String, system: bool) {
-    self.lines.push_back(ChatLine::new(text, system));
+    let now = i64::try_from(now_ms() / 1_000)
+      .expect("the time in seconds fits an i64");
+    self.push_line_at(now, text, system);
+  }
+
+  /// Adds a line that came at the Unix time `at`, in seconds.
+  ///
+  /// # Panics
+  ///
+  /// When `at` lies past the end of the calendar.
+  fn push_line_at(&mut self, at: i64, text: String, system: bool) {
+    let stamp = Timestamp::from_second(at)
+      .expect("a moment of the calendar")
+      .to_zoned_datetime(self.zone.clone())
+      .strftime(STAMP_FORMAT)
+      .to_string();
+    self.lines.push_back(ChatLine::new(stamp, text, system));
     while self.lines.len() > MAX_LINES {
       self.lines.pop_front();
     }
@@ -256,30 +310,28 @@ impl Chat {
     }
   }
 
-  /// Scrolls the window by `lines`; positive values show older lines.
+  /// Scrolls the window by `rows`; positive values show older ones. All
+  /// the lines take `drawn` rows, as wide as they are drawn now (R592).
   ///
-  /// The offset stays between the newest line and the oldest. The
+  /// The offset stays between the newest row and the oldest. The
   /// mouse wheel passes SCROLL_STEP per notch (L5657).
-  pub fn scroll_by(&mut self, lines: i32) {
-    let max = i64::try_from(self.lines.len().saturating_sub(1))
-      .expect("line count fits in i64");
+  pub fn scroll_by(&mut self, rows: i32, drawn: usize) {
+    let max = i64::try_from(drawn.saturating_sub(1))
+      .expect("row count fits in i64");
     let current =
       i64::try_from(self.scroll).expect("scroll offset fits in i64");
-    let moved = (current + i64::from(lines)).clamp(0, max);
+    let moved = (current + i64::from(rows)).clamp(0, max);
     self.scroll =
       usize::try_from(moved).expect("clamped scroll offset is not negative");
   }
 
-  /// The newest `count` lines above the scroll offset, oldest first.
-  pub fn window(&self, count: usize) -> Vec<&ChatLine> {
-    let end = self.lines.len().saturating_sub(self.scroll);
-    let start = end.saturating_sub(count);
-    self.lines.range(start..end).collect()
+  /// The rows that the open chat is scrolled back from the newest one.
+  pub fn scrolled(&self) -> usize {
+    self.scroll
   }
 
   /// The newest `count` lines, oldest first, whatever the scroll offset:
-  /// the lines of the chat that is not open, which shows only the last
-  /// few (L5663; R564).
+  /// the chat that is not open shows only the last few (L5663; R564).
   pub fn newest(&self, count: usize) -> Vec<&ChatLine> {
     let start = self.lines.len().saturating_sub(count);
     self.lines.range(start..).collect()
@@ -300,6 +352,12 @@ impl Chat {
   /// left and the kept index names none (issue chat_tab_crash).
   pub fn highlight_in(&self, count: usize) -> Option<usize> {
     self.highlight.filter(|&index| index < count)
+  }
+
+  /// Highlights no suggestion any more: the next Tab or Down takes the
+  /// first one (R590).
+  pub fn forget_highlight(&mut self) {
+    self.highlight = None;
   }
 
   /// Whether the input is a line recalled with Up or Down and not edited
@@ -326,7 +384,7 @@ impl Chat {
 
   /// Appends a sent line to the history, after dropping any earlier copy
   /// of it, so each line is kept once at its newest use (issue
-  /// chat_history). Drops the oldest past 50 (L5657).
+  /// chat_history). Drops the oldest past `MAX_HISTORY`.
   fn push_history(&mut self, line: String) {
     self.history.retain(|entry| *entry != line);
     self.history.push_back(line);
@@ -458,24 +516,24 @@ mod tests {
     for i in 0..105 {
       chat.push_line(i.to_string(), false);
     }
-    let shown = chat.window(200);
+    let shown = chat.newest(200);
     assert_eq!(shown.len(), 100);
     assert_eq!(shown[0].wrap(320), vec!["5".to_string()]);
     assert_eq!(shown[99].wrap(320), vec!["104".to_string()]);
   }
 
   #[test]
-  fn spec_12_7_1_history_keeps_the_newest_50_sent_lines() {
+  fn r592_history_keeps_the_newest_1000_sent_lines() {
     let mut chat = Chat::new();
-    for i in 0..60 {
+    for i in 0..1_010 {
       chat.open("");
       type_text(&mut chat, &format!("m{i}"));
       assert_eq!(chat.submit_message(), Some(format!("m{i}")));
     }
     let history: Vec<String> = chat.history.iter().cloned().collect();
-    assert_eq!(history.len(), 50);
+    assert_eq!(history.len(), 1_000);
     assert_eq!(history[0], "m10");
-    assert_eq!(history[49], "m59");
+    assert_eq!(history[999], "m1009");
   }
 
   #[test]
@@ -522,16 +580,56 @@ mod tests {
   }
 
   #[test]
-  fn issue_chat_history_a_repeat_still_keeps_the_newest_50() {
+  fn issue_chat_history_a_repeat_still_keeps_the_newest_1000() {
     let mut chat = Chat::new();
-    for i in 0..50 {
+    for i in 0..1_000 {
       send(&mut chat, &format!("m{i}"));
     }
     send(&mut chat, "m0");
     let history: Vec<String> = chat.history.iter().cloned().collect();
-    assert_eq!(history.len(), 50);
+    assert_eq!(history.len(), 1_000);
     assert_eq!(history[0], "m1");
-    assert_eq!(history[49], "m0");
+    assert_eq!(history[999], "m0");
+  }
+
+  #[test]
+  fn r592_up_reaches_what_was_sent_in_earlier_sessions() {
+    let mut chat = Chat::new();
+    send(&mut chat, "/seed");
+    // The file of the sessions before comes in, with one line that was
+    // sent again since.
+    chat.remember(owned(&["/time set day", "/seed", "hello"]));
+    assert_eq!(chat.sent(), &owned(&["/time set day", "hello", "/seed"]));
+    chat.open("");
+    assert_eq!(
+      up_presses(&mut chat, 4),
+      owned(&["/seed", "hello", "/time set day", "/time set day"])
+    );
+  }
+
+  #[test]
+  fn r592_a_line_keeps_the_time_of_day_at_which_it_came() {
+    let mut chat = Chat::new();
+    // 14:07:30 on 1 January 1970, in UTC.
+    let at = 14 * 3_600 + 7 * 60 + 30;
+    chat.push_line_at(at, "hi".to_string(), false);
+    chat.push_line_at(at + 60, "<b> 2".to_string(), true);
+    // A zone an hour before UTC, and two in summer, holds for the lines
+    // that come under it. Day 181 of 1970 is 1 July.
+    let rule = "CET-1CEST,M3.5.0,M10.5.0/3";
+    chat.set_zone(TimeZone::posix(rule).expect("a time zone rule"));
+    chat.push_line_at(at, "3".to_string(), false);
+    chat.push_line_at(at + 181 * 86_400, "4".to_string(), false);
+    chat.tick();
+    let stamps = |chat: &Chat| -> Vec<String> {
+      chat.newest(9).iter().map(|l| l.stamp().to_string()).collect()
+    };
+    let told = owned(&["[14:07]", "[14:08]", "[15:07]", "[16:07]"]);
+    assert_eq!(stamps(&chat), told);
+    // The line of now has a time too, of the same form.
+    chat.push_line("now".to_string(), true);
+    let now = stamps(&chat)[4].clone();
+    assert_eq!(now.len(), "[14:07]".len(), "{now}");
   }
 
   #[test]
@@ -737,12 +835,13 @@ mod tests {
     for i in 0..3 {
       chat.push_line(format!("line{i}"), false);
     }
-    chat.scroll_by(SCROLL_STEP);
-    assert_eq!(chat.scroll, 2);
-    assert_eq!(chat.window(2)[0].wrap(320), vec!["line0".to_string()]);
-    chat.scroll_by(-SCROLL_STEP);
-    assert_eq!(chat.scroll, 0);
-    assert_eq!(chat.window(2)[1].wrap(320), vec!["line2".to_string()]);
+    chat.scroll_by(SCROLL_STEP, 3);
+    assert_eq!(chat.scrolled(), 2);
+    chat.scroll_by(-SCROLL_STEP, 3);
+    assert_eq!(chat.scrolled(), 0);
+    // A chat that is cleared or empty has nowhere to scroll to.
+    chat.scroll_by(SCROLL_STEP, 0);
+    assert_eq!(chat.scrolled(), 0);
   }
 
   #[test]
@@ -752,13 +851,11 @@ mod tests {
       chat.push_line(format!("line{i}"), false);
     }
     chat.open("");
-    chat.scroll_by(SCROLL_STEP);
+    chat.scroll_by(SCROLL_STEP, 10);
     // The offset outlives the open chat, and a line arrives after it.
     chat.close();
     chat.push_line("new".to_string(), true);
-    let scrolled = chat.window(7);
-    assert_eq!(scrolled.len(), 4, "the window ends 7 lines back");
-    assert_eq!(scrolled[3].wrap(320), vec!["line3".to_string()]);
+    assert_eq!(chat.scrolled(), 7);
     let latest = chat.newest(7);
     assert_eq!(latest.len(), 7);
     assert_eq!(latest[0].wrap(320), vec!["line4".to_string()]);
@@ -771,6 +868,6 @@ mod tests {
     let mut chat = Chat::new();
     chat.push_line("hi".to_string(), true);
     chat.clear_lines();
-    assert!(chat.window(10).is_empty());
+    assert!(chat.newest(10).is_empty());
   }
 }

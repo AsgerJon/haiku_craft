@@ -65,6 +65,7 @@ impl Player {
   /// Sits the player in the boat `id`, whose seat is `seat`.
   pub fn board(&mut self, id: EntityId, seat: Vec3) {
     self.vehicle = Some(id);
+    self.carried = None;
     self.steer = (0.0, 0.0);
     self.abilities.flying = false;
     self.body.pos = seat;
@@ -80,6 +81,8 @@ impl Player {
     w: &World,
   ) -> TravelOutcome {
     self.body.prev_pos = self.body.pos;
+    // A boat that is not ticked turns nobody in this tick (R586).
+    self.carried = self.carried.map(|(bow, _)| (bow, 0.0));
     if input.sneak {
       self.leave_boat(w);
     } else {
@@ -109,6 +112,28 @@ impl Player {
     let turned = turn + held - off;
     self.body.yaw += turned;
     self.turned += turned;
+    // The frames show the limit of the head at once, so the tick that
+    // applies it turns the look no further. The tick that boards has no
+    // frame with the limit before it (R586).
+    let shown = if self.carried.is_some() { turn } else { turned };
+    self.carried = Some((bow, shown));
+  }
+
+  /// The yaw that a frame shows at `partial` of the way to the next tick,
+  /// for the look `yaw` of the game: that look itself on foot (R586).
+  ///
+  /// In a boat the look turns with it. The boat turns in ticks, and the
+  /// turn of the last one is spread over the frames up to the next. The
+  /// head stops at `HEAD_LIMIT` in the frame that reaches it, not in the
+  /// tick after, or the view would run ahead and come back.
+  pub fn seen_yaw(&self, yaw: f32, partial: f32) -> f32 {
+    let Some((bow, turn)) = self.carried.filter(|_| self.vehicle.is_some())
+    else {
+      return yaw;
+    };
+    let off = (yaw - bow + 180.0).rem_euclid(360.0) - 180.0;
+    let held = off.clamp(-HEAD_LIMIT, HEAD_LIMIT);
+    yaw + held - off - turn * (1.0 - partial)
   }
 
   /// The degrees the boat has turned the player since the last call. The
@@ -256,5 +281,49 @@ mod tests {
     p.body.yaw = -170.0 + 720.0;
     p.carry(p.body.pos, 0.0, 0.0);
     assert_eq!(p.body.yaw, 720.0 - 105.0);
+  }
+
+  #[test]
+  fn r586_the_view_of_a_rider_turns_with_the_boat_between_the_ticks() {
+    let w = shore();
+    let mut p = rider(Vec3::new(8.5, 63.8, 12.5));
+    assert_eq!(p.seen_yaw(30.0, 0.0), 30.0, "no tick in the boat yet");
+    p.body.yaw = 30.0;
+    p.carry(p.body.pos, -10.0, -10.0);
+    // The game has 20 degrees now. The frame after the tick still shows
+    // the 30 of the frame before it, and the last frame shows the 20.
+    assert_eq!(p.seen_yaw(20.0, 0.0), 30.0);
+    assert_eq!(p.seen_yaw(20.0, 0.5), 25.0);
+    assert_eq!(p.seen_yaw(20.0, 1.0), 20.0);
+    // The mouse shows at once on top of it.
+    assert_eq!(p.seen_yaw(27.0, 0.5), 32.0);
+    // A boat that is not ticked does not turn the view again.
+    p.ride(&PlayerInput::default(), &w);
+    assert_eq!(p.seen_yaw(20.0, 0.0), 20.0);
+    p.vehicle = None;
+    assert_eq!(p.seen_yaw(300.0, 0.0), 300.0, "free on foot");
+  }
+
+  #[test]
+  fn r586_the_head_of_a_rider_stops_in_the_frame_that_reaches_the_limit() {
+    let mut p = rider(Vec3::new(8.5, 63.8, 12.5));
+    p.carry(p.body.pos, 0.0, 0.0);
+    // The mouse asks for 170 degrees between two ticks.
+    assert_eq!(p.seen_yaw(170.0, 0.9), 105.0);
+    // The next tick turns the boat by 8 degrees and holds the head: the
+    // view goes on from the 105 degrees and does not come back.
+    p.body.yaw = 170.0;
+    p.carry(p.body.pos, 8.0, 8.0);
+    let yaw = p.body.yaw;
+    assert_eq!(yaw, 113.0);
+    assert_eq!(p.seen_yaw(yaw, 0.0), 105.0);
+    assert_eq!(p.seen_yaw(yaw, 1.0), 113.0);
+    // A player who boards with his back to the bow is turned round over
+    // the tick, not in one frame.
+    let mut p = rider(Vec3::new(8.5, 63.8, 12.5));
+    p.body.yaw = 170.0;
+    p.carry(p.body.pos, 0.0, 0.0);
+    assert_eq!(p.seen_yaw(105.0, 0.0), 170.0);
+    assert_eq!(p.seen_yaw(105.0, 1.0), 105.0);
   }
 }

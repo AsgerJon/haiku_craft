@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_core::{DimensionId, Vec3};
+use haiku_core::{BlockPos, DimensionId, Vec3};
 
 use super::Session;
 
@@ -26,7 +26,9 @@ impl Session {
   /// item that can be picked up again (see `EyeFlight`).
   ///
   /// The player throws eyes in the Overworld only, where the Gatehouses
-  /// stand, so the generator here is the Overworld's.
+  /// stand, so the generator here is the Overworld's. A superflat world has
+  /// none, and there the eye drifts nowhere: it rises over the thrower and
+  /// falls back to him (APPROX, R665).
   ///
   /// # Panics
   ///
@@ -37,10 +39,13 @@ impl Session {
       DimensionId::Overworld,
       "an eye is thrown in the Overworld only (R536)"
     );
-    let site = self
-      .generator
-      .stronghold_site_nearest(from.x.floor() as i32, from.z.floor() as i32);
-    self.entities.shoot_eye(from, site.door());
+    let at = BlockPos::containing(from);
+    let target = if self.generator.has_strongholds() {
+      self.generator.stronghold_site_nearest(at.x, at.z).door()
+    } else {
+      at
+    };
+    self.entities.shoot_eye(from, target);
   }
 }
 

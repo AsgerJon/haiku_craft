@@ -100,6 +100,12 @@ impl Container {
     self.lid_prev + (self.lid - self.lid_prev) * partial
   }
 
+  /// Whether the lid is shut and was shut at the last tick, so that a step
+  /// toward shut changes nothing (R584).
+  pub fn is_shut(&self) -> bool {
+    self.lid == 0.0 && self.lid_prev == 0.0
+  }
+
   /// The number of slots, filled or not.
   pub fn len(&self) -> usize {
     self.slots.len()
@@ -368,6 +374,18 @@ mod tests {
     c.step_lid(true);
     let half = c.lid_at(0.5);
     assert!((half - 1.5 * LID_STEP).abs() < 1e-6, "{half}");
+  }
+
+  #[test]
+  fn r584_a_lid_is_shut_once_it_has_stood_still_for_a_tick() {
+    let mut c = Container::new(27);
+    assert!(c.is_shut());
+    c.step_lid(true);
+    assert!(!c.is_shut(), "it opens");
+    c.step_lid(false);
+    assert!(!c.is_shut(), "it came down in this tick");
+    c.step_lid(false);
+    assert!(c.is_shut());
   }
 
   #[test]

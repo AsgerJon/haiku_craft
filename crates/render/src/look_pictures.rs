@@ -1,5 +1,6 @@
 //! The pictures of the looks of the creatures in a resource pack stack:
-//! the baby sheets and the cold and warm coats (R571).
+//! the baby sheets, the cold and warm coats (R571), and the brown and the
+//! young mooshrooms (R596).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -61,13 +62,22 @@ const BABY_WOOL_FILE: &str =
 /// creature of such a kind, whose file is the kind's own (R436).
 ///
 /// The pig, the cow and the chicken have a file for each coat and age,
-/// named by the coat, as `cow/cow_cold_baby.png`.
+/// named by the coat, as `cow/cow_cold_baby.png`. Those of the mooshroom
+/// lie beside the cow's and are named by its colour, as
+/// `cow/mooshroom_red_baby.png` (R596).
 pub(crate) fn look_file(look: MobLook) -> Option<String> {
+  let age = if look.baby { "_baby" } else { "" };
   if Coat::worn_by(look.kind) {
     let name = look.kind.name();
     let coat = look.coat.name();
-    let age = if look.baby { "_baby" } else { "" };
     return Some(format!("{name}/{name}_{coat}{age}.png"));
+  }
+  if look.kind == MobKind::Mooshroom {
+    let colour = match look.coat {
+      Coat::Brown => Coat::Brown.name(),
+      _ => "red",
+    };
+    return Some(format!("cow/mooshroom_{colour}{age}.png"));
   }
   if !look.baby || look.coat != Coat::Temperate {
     return None;
@@ -227,6 +237,19 @@ mod tests {
     };
     let file = look_file(kitten).expect("a kitten has a file");
     assert_eq!(file, "cat/cat_tabby_baby.png");
+  }
+
+  #[test]
+  fn r596_the_pictures_of_a_mooshroom_lie_beside_those_of_the_cow() {
+    for (baby, coat, want) in [
+      (false, Coat::Brown, "cow/mooshroom_brown.png"),
+      (true, Coat::Temperate, "cow/mooshroom_red_baby.png"),
+      (true, Coat::Brown, "cow/mooshroom_brown_baby.png"),
+    ] {
+      let kind = MobKind::Mooshroom;
+      let look = MobLook { kind, baby, coat };
+      assert_eq!(look_file(look).as_deref(), Some(want));
+    }
   }
 
   #[test]

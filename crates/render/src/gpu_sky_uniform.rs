@@ -10,24 +10,27 @@
 
 use haiku_core::{Rgb, Vec3};
 
+use crate::dream_look::dream_clock;
 use crate::renderer::{half_tangents, view_basis};
-use crate::sky_art::{SkyArt, SkyPlace, END_SKY_STRENGTH, END_SKY_TILES};
-use crate::sky_bodies::{moon_reach, sun_reach, SkyBodies, PICTURE_RIGHT};
+use crate::sky_art::{SkyArt, SkyPlace, END_SKY_TILES};
+use crate::sky_bodies::{
+  moon_reach, sun_disc, sun_reach, SkyBodies, PICTURE_RIGHT,
+};
 use crate::sky_input::SkyInput;
 use crate::sky_renderer::{
-  cloud_colour, fog_colour, moon_shape, sun_direction, CLOUD_ALPHA,
-  CLOUD_CELL, CLOUD_COVER, CLOUD_HEIGHT, CLOUD_SAMPLES, CLOUD_SIDE_SHADE,
-  CLOUD_THICKNESS, END_FOG_COLOUR, END_SKY_COLOUR, END_STAR_LEVEL,
-  HORIZON_BAND, MOON_COLOUR, MOON_RADIUS_DEG, SUN_COLOUR, SUN_RADIUS_DEG,
+  end_stars, moon_shape, sun_direction, END_SKY_COLOUR, HORIZON_BAND,
+  MOON_COLOUR, MOON_RADIUS_DEG, SUN_RADIUS_DEG,
 };
+use crate::sky_tones::SkyTones;
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The number of vec4 rows in the uniform block (structural, R123): 18
-/// of the built-in sky and 6 of the pictures of a pack (R570).
-const ROW_COUNT: usize = 24;
+/// The number of vec4 rows in the uniform block (structural, R123): 14
+/// of the built-in sky, 6 of the pictures of a pack (R570), and the tint of
+/// the End (R646).
+const ROW_COUNT: usize = 21;
 
 /// The lanes of one vec4 (structural, R123).
 const LANES: usize = 4;
@@ -66,25 +69,19 @@ pub(crate) struct GpuSkyUniform {
   pub(crate) moon_shape: [f32; LANES],
   /// The zenith colour of the sky.
   pub(crate) zenith: [f32; LANES],
-  /// The horizon colour, the fog colour by the day factor.
+  /// The horizon colour, the fog colour by the day factor. In the End it is
+  /// that of the fog of its mood (R646).
   pub(crate) horizon: [f32; LANES],
-  /// The cloud colour of a bottom face.
-  pub(crate) cloud_bright: [f32; LANES],
-  /// The cloud colour of a side face.
-  pub(crate) cloud_side: [f32; LANES],
-  /// The sun disc colour, then the tangent of its radius.
+  /// The sun disc colour, in an evening with its tint (`sun_disc`, R712),
+  /// then the tangent of its radius.
   pub(crate) sun_disc: [f32; LANES],
   /// The moon disc colour, then the tangent of its radius.
   pub(crate) moon_disc: [f32; LANES],
   /// The horizon glow colour, then its alpha (0 when there is none).
   pub(crate) glow: [f32; LANES],
-  /// The cloud layer height, thickness, cell width, and cover share.
-  pub(crate) cloud: [f32; LANES],
-  /// The cloud alpha, the cloud samples, the horizon band, and the
-  /// star level.
+  /// The pixels on a side of a star (`with_star_side`, R706), an unused
+  /// lane, the horizon band, and the star level.
   pub(crate) params: [f32; LANES],
-  /// The fancy-cloud flag, then three unused lanes.
-  pub(crate) flags: [f32; LANES],
   /// Where the sun's picture lies in the sky sheet: the column and row
   /// of its top left texel, its width, and its height. All zero when no
   /// picture of the sun is shown (R570).
@@ -96,15 +93,21 @@ pub(crate) struct GpuSkyUniform {
   /// `sun_art`. All zero outside the End and without a picture (R570).
   pub(crate) end_art: [f32; LANES],
   /// The axis the right edge of a picture of the sun or the moon points
-  /// along, the last lane unused (R570).
+  /// along (R570), then the height of the lowest direction in which such a
+  /// picture is seen (`SkyBodies::low`, R707).
   pub(crate) art_right: [f32; LANES],
   /// The axis the top edge of the sun's picture points along, the last
   /// lane unused. The moon's is the opposite (R570).
   pub(crate) art_up: [f32; LANES],
   /// The reach of the sun's picture and of the moon's from the centre
   /// to an edge, as tangents, then how often the End sky picture lies
-  /// along a side of a face of its box, and its strength (R570).
+  /// along a side of a face of its box, and its strength (R570), which is
+  /// that of the mood of the End (R646).
   pub(crate) art_params: [f32; LANES],
+  /// What the red, green and blue of the End sky picture are multiplied by
+  /// beside its strength, the last lane unused. All 1 but in a mood of the
+  /// End (R646).
+  pub(crate) end_tint: [f32; LANES],
 }
 
 // --------------------------------------------------------------------------
@@ -112,57 +115,73 @@ pub(crate) struct GpuSkyUniform {
 // --------------------------------------------------------------------------
 
 impl GpuSkyUniform {
-  /// The uniform of one frame, from the frame's input and cloud style.
+  /// The uniform of one frame, from the frame's input.
   ///
-  /// The palette is the one `SkyRenderer::draw` uses: the zenith,
-  /// horizon, and cloud shades are the rounded bytes it lerps, so the
-  /// shader mixes the same values.
+  /// The palette is the one `SkyRenderer` uses, in the Overworld and in the
+  /// dream (`SkyTones`): the zenith and the horizon are the rounded bytes it
+  /// lerps, so the shader mixes the same values.
   ///
   /// # Panics
   ///
   /// When the input breaks a precondition of the CPU sky: a partial
   /// tick outside 0 to 1, a zero frame height, or a negative colour
-  /// factor.
-  pub(crate) fn of(input: &SkyInput<'_>, fancy: bool) -> GpuSkyUniform {
+  /// factor. Also when the sky of the dream is given another clock than its
+  /// own, or a part of a tick (R617), and when the End, the dream or a sky
+  /// that is all fog is given an evening or showers: the shader has them
+  /// from another uniform and would lay them over that sky (R712).
+  pub(crate) fn of(input: &SkyInput<'_>) -> GpuSkyUniform {
     let cam = input.cam;
     let clock = input.clock;
-    let (sky_base, fog_base) = input.colours;
+    let still = input.partial == 0.0 && *clock == dream_clock();
+    assert!(
+      still || !input.dream,
+      "the sun and the moon of the dream go by their own clock"
+    );
+    let open_air = !(input.plain || input.end_sky || input.dream);
+    assert!(
+      open_air || input.hour.is_plain(),
+      "an evening and showers are for the open sky of the Overworld alone"
+    );
+    let fog_base = input.colours.1;
     let (width, height) = input.size;
-    let factor = clock.sky_color_factor();
-    let cloud = cloud_colour(factor);
+    // Rain hides the glow and the stars (L246, R587).
+    let tones = if input.dream {
+      SkyTones::dream()
+    } else {
+      SkyTones::of(clock, input.rain, input.colours)
+    };
     let (forward, right, up) = view_basis(cam);
     let (tan_x, tan_y) = half_tangents(cam, width, height);
     let sun = sun_direction(clock.sun_angle(input.partial));
     let moon = Vec3::new(-sun.x, -sun.y, -sun.z);
     let (illum, side) = moon_shape(clock.moon_phase());
     // No glow at this time of day is an alpha of 0, which adds nothing,
-    // as the CPU sky draws no glow when horizon_glow is None.
-    let (glow, glow_alpha) = match clock.horizon_glow() {
+    // as the CPU sky draws no glow when there is None.
+    let (glow, glow_alpha) = match tones.glow {
       Some((colour, alpha)) => (colour, alpha),
       None => (Rgb::from_hex(0), 0.0),
     };
-    let visible = (1.0 - f64::from(input.rain)).clamp(0.0, 1.0) as f32;
-    let star_level = clock.star_brightness() * visible;
     // A plain sky (the Nether) is its fog colour alone: no factor of the
-    // day, no glow, sun, moon, stars, or clouds (R249). The End sky is a
-    // fixed black sky over purple fog with the star field only (R394); its
-    // clock values above are not used, so it has no day cycle.
+    // day, no glow, sun, moon, or stars (R249). The End sky is a fixed
+    // black sky over purple fog with the star field only (R394); its clock
+    // values above are not used, so it has no day cycle. The dream has a
+    // sun and a moon as the Overworld has (R617).
     let overworld_sky = !input.plain && !input.end_sky;
     let (zenith, horizon) = if input.plain {
       (fog_base, fog_base)
     } else if input.end_sky {
-      (END_SKY_COLOUR, END_FOG_COLOUR)
+      (END_SKY_COLOUR, input.mood.fog)
     } else {
-      (sky_base.scale(factor), fog_colour(fog_base, factor))
+      (tones.zenith, tones.horizon)
     };
     let shown = if overworld_sky { 1.0 } else { 0.0 };
     let star_level = if input.end_sky {
-      END_STAR_LEVEL
+      end_stars(&input.mood)
     } else {
-      star_level * shown
+      tones.stars * shown
     };
     let glow_alpha = glow_alpha * shown;
-    let cover = CLOUD_COVER as f32 * shown;
+    let [red, green, blue] = input.mood.tint;
     GpuSkyUniform {
       eye_near: [
         cam.eye.x as f32,
@@ -179,30 +198,17 @@ impl GpuSkyUniform {
       moon_shape: [illum as f32, side as f32, 0.0, 0.0],
       zenith: rgb_row(zenith, 0.0),
       horizon: rgb_row(horizon, 0.0),
-      cloud_bright: rgb_row(cloud, 0.0),
-      cloud_side: rgb_row(cloud.scale(CLOUD_SIDE_SHADE), 0.0),
-      sun_disc: rgb_row(SUN_COLOUR, reach(SUN_RADIUS_DEG)),
+      sun_disc: rgb_row(sun_disc(input.hour), reach(SUN_RADIUS_DEG)),
       moon_disc: rgb_row(MOON_COLOUR, reach(MOON_RADIUS_DEG)),
       glow: rgb_row(glow, glow_alpha),
-      cloud: [
-        CLOUD_HEIGHT as f32,
-        CLOUD_THICKNESS as f32,
-        CLOUD_CELL as f32,
-        cover,
-      ],
-      params: [
-        CLOUD_ALPHA,
-        CLOUD_SAMPLES as f32,
-        HORIZON_BAND as f32,
-        star_level,
-      ],
-      flags: [flag(fancy), 0.0, 0.0, 0.0],
+      params: [1.0, 0.0, HORIZON_BAND as f32, star_level],
       sun_art: [0.0; LANES],
       moon_art: [0.0; LANES],
       end_art: [0.0; LANES],
       art_right: [0.0; LANES],
       art_up: [0.0; LANES],
       art_params: [0.0; LANES],
+      end_tint: [red, green, blue, 0.0],
     }
   }
 
@@ -227,7 +233,10 @@ impl GpuSkyUniform {
     let clock = input.clock;
     let phase = clock.moon_phase();
     let sun = sun_direction(clock.sun_angle(input.partial));
-    let bodies = SkyBodies::of(art, sun, phase);
+    let mut bodies = SkyBodies::of(art, sun, phase);
+    if !input.dream {
+      bodies = bodies.seen_from(input.cam.eye.y);
+    }
     if art.sun().is_some() {
       self.sun[3] = 0.0;
     }
@@ -238,13 +247,13 @@ impl GpuSkyUniform {
       self.sun_art = place_row(bodies.sun_place);
       self.moon_art = place_row(bodies.moon_place);
     }
-    self.art_right = vec_row(PICTURE_RIGHT, 0.0);
+    self.art_right = vec_row(PICTURE_RIGHT, bodies.low as f32);
     self.art_up = vec_row(bodies.up, 0.0);
     self.art_params = [
       sun_reach() as f32,
       moon_reach() as f32,
       END_SKY_TILES as f32,
-      END_SKY_STRENGTH,
+      input.mood.sky,
     ];
     if input.end_sky && art.end_sky().is_some() {
       self.end_art = place_row(art.end_sky());
@@ -252,6 +261,18 @@ impl GpuSkyUniform {
       // not drawn over it.
       self.params[3] = 0.0;
     }
+    self
+  }
+
+  /// The same uniform with stars of `side` by `side` pixels (R706). `of`
+  /// gives them one pixel, as the CPU sky draws them.
+  ///
+  /// # Panics
+  ///
+  /// When `side` is 0.
+  pub(crate) fn with_star_side(mut self, side: u32) -> GpuSkyUniform {
+    assert!(side > 0, "a star is at least one pixel wide");
+    self.params[0] = side as f32;
     self
   }
 
@@ -274,20 +295,17 @@ impl GpuSkyUniform {
       self.moon_shape,
       self.zenith,
       self.horizon,
-      self.cloud_bright,
-      self.cloud_side,
       self.sun_disc,
       self.moon_disc,
       self.glow,
-      self.cloud,
       self.params,
-      self.flags,
       self.sun_art,
       self.moon_art,
       self.end_art,
       self.art_right,
       self.art_up,
       self.art_params,
+      self.end_tint,
     ]
   }
 
@@ -344,6 +362,10 @@ fn reach(radius_deg: f64) -> f32 {
 mod tests {
   use super::*;
   use crate::camera::Camera;
+  use crate::sky_art::END_SKY_STRENGTH;
+  use crate::sky_mood::SkyMood;
+  use crate::sky_renderer::{END_FOG_COLOUR, END_STAR_LEVEL};
+  use haiku_mobs::EndMood;
   use haiku_world::Clock;
 
   /// The camera and clock of a plain frame at noon.
@@ -357,6 +379,9 @@ mod tests {
       size: (64, 36),
       plain: false,
       end_sky: false,
+      mood: EndMood::STILL,
+      dream: false,
+      hour: &SkyMood::PLAIN,
     }
   }
 
@@ -387,43 +412,39 @@ mod tests {
     let cam = sky_camera();
     let mut clock = Clock::new();
     clock.set(6_000);
-    let u = GpuSkyUniform::of(&end_input(&cam, &clock), true);
+    let u = GpuSkyUniform::of(&end_input(&cam, &clock));
     assert_eq!(u.zenith, rgb_row(END_SKY_COLOUR, 0.0));
     assert_eq!(u.horizon, rgb_row(END_FOG_COLOUR, 0.0));
     assert_eq!(u.sun[3], 0.0);
     assert_eq!(u.moon[3], 0.0);
     assert_eq!(u.glow[3], 0.0);
-    assert_eq!(u.cloud[3], 0.0);
   }
 
   #[test]
   fn r394_the_end_sky_picture_reads_no_day_cycle_and_no_rain() {
     // The End has a fixed time and no weather (Spec 1.2.3 [L105]), so
     // the fields that draw the frame are the same at day, at night, and
-    // in rain. The sun and moon directions and the cloud shades still
-    // follow the clock, but their flags and cloud cover are off, so the
-    // shader draws none of them (R394).
+    // in rain. The sun and moon directions still follow the clock, but
+    // their flags are off, so the shader draws neither (R394).
     let cam = sky_camera();
     let mut day = Clock::new();
     day.set(6_000);
     let mut night = Clock::new();
     night.set(18_000);
-    let by_day = GpuSkyUniform::of(&end_input(&cam, &day), true);
-    let by_night = GpuSkyUniform::of(&end_input(&cam, &night), true);
+    let by_day = GpuSkyUniform::of(&end_input(&cam, &day));
+    let by_night = GpuSkyUniform::of(&end_input(&cam, &night));
     let rained = SkyInput {
       rain: 1.0,
       ..end_input(&cam, &night)
     };
-    let in_rain = GpuSkyUniform::of(&rained, true);
+    let in_rain = GpuSkyUniform::of(&rained);
     for other in [&by_night, &in_rain] {
       assert_eq!(by_day.zenith, other.zenith);
       assert_eq!(by_day.horizon, other.horizon);
       assert_eq!(by_day.glow, other.glow);
       assert_eq!(by_day.params, other.params);
-      assert_eq!(by_day.flags, other.flags);
       assert_eq!(by_day.sun[3], other.sun[3]);
       assert_eq!(by_day.moon[3], other.moon[3]);
-      assert_eq!(by_day.cloud[3], other.cloud[3]);
     }
   }
 
@@ -434,8 +455,8 @@ mod tests {
     day.set(6_000);
     let mut night = Clock::new();
     night.set(18_000);
-    let by_day = GpuSkyUniform::of(&plain_input(&cam, &day), true);
-    let by_night = GpuSkyUniform::of(&plain_input(&cam, &night), true);
+    let by_day = GpuSkyUniform::of(&plain_input(&cam, &day));
+    let by_night = GpuSkyUniform::of(&plain_input(&cam, &night));
     assert_ne!(by_day.zenith, by_night.zenith);
     assert_eq!(by_night.zenith, rgb_row(Rgb::from_hex(0), 0.0));
   }
@@ -449,7 +470,7 @@ mod tests {
       rain: 1.0,
       ..end_input(&cam, &clock)
     };
-    let u = GpuSkyUniform::of(&rained, true);
+    let u = GpuSkyUniform::of(&rained);
     assert!(u.stars_on());
     assert_eq!(u.params[3], END_STAR_LEVEL);
   }
@@ -471,12 +492,79 @@ mod tests {
       plain: true,
       ..plain_input(&cam, &clock)
     };
-    let u = GpuSkyUniform::of(&input, true);
+    let u = GpuSkyUniform::of(&input);
     assert_eq!(u.zenith, u.horizon);
     assert!(!u.stars_on());
     assert_eq!(u.sun[3], 0.0);
     assert_eq!(u.moon[3], 0.0);
-    assert_eq!(u.cloud[3], 0.0);
+  }
+
+  /// The input of a frame of the dream, whose `clock` is `dream_clock`, in
+  /// the rain `rain` and over a biome with the colours `colours` (R617).
+  fn dream_input<'a>(
+    cam: &'a Camera,
+    clock: &'a Clock,
+    rain: f32,
+    colours: (Rgb, Rgb),
+  ) -> SkyInput<'a> {
+    SkyInput {
+      dream: true,
+      rain,
+      colours,
+      ..plain_input(cam, clock)
+    }
+  }
+
+  #[test]
+  fn r617_the_uniform_of_the_dream_is_its_own_evening() {
+    use crate::dream_look::{DREAM_HORIZON, DREAM_ZENITH};
+    let (cam, clock) = (sky_camera(), dream_clock());
+    let pale = (Rgb::from_hex(0xFF_FF_FF), Rgb::from_hex(0xFF_FF_FF));
+    let input = dream_input(&cam, &clock, 0.0, pale);
+    let u = GpuSkyUniform::of(&input);
+    assert_eq!(u.zenith, rgb_row(DREAM_ZENITH, 0.0));
+    assert_eq!(u.horizon, rgb_row(DREAM_HORIZON, 0.0));
+    assert_eq!(u.glow, [255.0, 203.0, 150.0, 0.55]);
+    assert_eq!(u.params[3], 0.35, "the stars");
+    // The sun has set, and the full moon stands in the east.
+    assert_eq!((u.sun[3], u.moon[3]), (0.0, 1.0));
+    assert!(u.moon[0] > 0.9 && u.moon[1] > 0.1, "{:?}", u.moon);
+    assert_eq!(u.moon_shape[..2], [1.0, 1.0]);
+    // Neither rain nor another biome changes it.
+    let dark = (Rgb::from_hex(0), Rgb::from_hex(0));
+    let wet = dream_input(&cam, &clock, 1.0, dark);
+    assert_eq!(GpuSkyUniform::of(&wet), u);
+    // An eye in the water of the pool sees the fog of the water alone.
+    let under = SkyInput {
+      plain: true,
+      ..input
+    };
+    let u = GpuSkyUniform::of(&under);
+    assert_eq!(u.zenith, rgb_row(pale.1, 0.0));
+    assert_eq!((u.glow[3], u.params[3], u.moon[3]), (0.0, 0.0, 0.0));
+  }
+
+  #[test]
+  #[should_panic(expected = "go by their own clock")]
+  fn r617_the_sky_of_the_dream_refuses_the_clock_of_a_world() {
+    let (cam, mut clock) = (sky_camera(), dream_clock());
+    clock.advance(true);
+    let black = (Rgb::from_hex(0), Rgb::from_hex(0));
+    GpuSkyUniform::of(&dream_input(&cam, &clock, 0.0, black));
+  }
+
+  #[test]
+  fn r617_a_pack_gives_the_dream_its_sun_and_its_moon() {
+    let (cam, clock) = (sky_camera(), dream_clock());
+    let black = (Rgb::from_hex(0), Rgb::from_hex(0));
+    let input = dream_input(&cam, &clock, 0.0, black);
+    let art = full_art();
+    let u = pictured(&input, &art);
+    assert_eq!(u.moon_art, place_row(art.moon(MoonPhase::FullMoon)));
+    assert_eq!(u.moon[3], 0.0, "the picture takes the place of the disc");
+    // The upper edge of the picture of the sun is over the horizon still.
+    assert_eq!(u.sun_art, place_row(art.sun()));
+    assert_eq!(u.end_art, NO_PLACE);
   }
 
   #[test]
@@ -492,7 +580,7 @@ mod tests {
     };
     let mut clock = Clock::new();
     clock.set(6_000);
-    let uniform = GpuSkyUniform::of(&plain_input(&cam, &clock), true);
+    let uniform = GpuSkyUniform::of(&plain_input(&cam, &clock));
     let bytes = uniform.to_bytes();
     assert_eq!(bytes.len(), UNIFORM_BYTES);
     let words: Vec<f32> = bytes
@@ -508,6 +596,18 @@ mod tests {
   }
 
   #[test]
+  fn r706_a_star_has_one_pixel_until_it_is_told_otherwise() {
+    let cam = sky_camera();
+    let clock = clock_at(18_000);
+    let plain = GpuSkyUniform::of(&plain_input(&cam, &clock));
+    assert_eq!(plain.params[0], 1.0);
+    let wide = plain.clone().with_star_side(2);
+    assert_eq!(wide.params[0], 2.0);
+    assert_eq!(wide.params[1..], plain.params[1..], "nothing else");
+    assert!(wide.stars_on());
+  }
+
+  #[test]
   fn stars_are_off_by_day_and_hidden_by_rain() {
     let cam = Camera {
       eye: Vec3::new(0.0, 0.0, 0.0),
@@ -520,16 +620,16 @@ mod tests {
     };
     let mut clock = Clock::new();
     clock.set(6_000);
-    let day = GpuSkyUniform::of(&plain_input(&cam, &clock), true);
+    let day = GpuSkyUniform::of(&plain_input(&cam, &clock));
     assert!(!day.stars_on());
     clock.set(18_000);
     let night = SkyInput {
       rain: 1.0,
       ..plain_input(&cam, &clock)
     };
-    let rained = GpuSkyUniform::of(&night, true);
+    let rained = GpuSkyUniform::of(&night);
     assert!(!rained.stars_on());
-    let clear = GpuSkyUniform::of(&plain_input(&cam, &clock), true);
+    let clear = GpuSkyUniform::of(&plain_input(&cam, &clock));
     assert!(clear.stars_on());
   }
 
@@ -539,7 +639,7 @@ mod tests {
 
   /// The number of rows of the built-in sky, before the rows of the
   /// pictures (R570).
-  const BUILT_IN_ROWS: usize = 18;
+  const BUILT_IN_ROWS: usize = 14;
 
   /// The zero row: no picture is shown (R570).
   const NO_PLACE: [f32; LANES] = [0.0; LANES];
@@ -555,7 +655,7 @@ mod tests {
 
   /// The uniform of `input` with the pictures of `art` (R570).
   fn pictured(input: &SkyInput<'_>, art: &SkyArt) -> GpuSkyUniform {
-    GpuSkyUniform::of(input, true).with_pictures(art, input)
+    GpuSkyUniform::of(input).with_pictures(art, input)
   }
 
   /// A clock at `ticks`.
@@ -566,12 +666,26 @@ mod tests {
   }
 
   #[test]
-  fn r570_the_uniform_is_24_rows_of_16_bytes() {
-    assert_eq!(UNIFORM_BYTES, 384);
+  fn r587_rain_hides_the_glow_of_sunset() {
+    let cam = sky_camera();
+    let clock = clock_at(12_600);
+    for (rain, want) in [(0.0, 0.4), (0.5, 0.2), (1.0, 0.0)] {
+      let input = SkyInput {
+        rain,
+        ..plain_input(&cam, &clock)
+      };
+      let alpha = GpuSkyUniform::of(&input).glow[3];
+      assert!((alpha - want).abs() < 1e-6, "{alpha} in rain {rain}");
+    }
+  }
+
+  #[test]
+  fn r646_the_uniform_is_21_rows_of_16_bytes() {
+    assert_eq!(UNIFORM_BYTES, 336);
     let cam = sky_camera();
     let clock = clock_at(6_000);
     let u = pictured(&plain_input(&cam, &clock), &full_art());
-    assert_eq!(u.rows().len(), 24);
+    assert_eq!(u.rows().len(), 21);
     assert_eq!(u.to_bytes().len(), UNIFORM_BYTES);
   }
 
@@ -581,7 +695,7 @@ mod tests {
     // names): sun_art, moon_art, end_art, art_right, art_up, art_params.
     let cam = sky_camera();
     let clock = clock_at(6_000);
-    let mut u = GpuSkyUniform::of(&plain_input(&cam, &clock), true);
+    let mut u = GpuSkyUniform::of(&plain_input(&cam, &clock));
     u.sun_art = [1.0; LANES];
     u.moon_art = [2.0; LANES];
     u.end_art = [3.0; LANES];
@@ -589,7 +703,7 @@ mod tests {
     u.art_up = [5.0; LANES];
     u.art_params = [6.0; LANES];
     let rows = u.rows();
-    assert_eq!(rows[BUILT_IN_ROWS - 1], u.flags);
+    assert_eq!(rows[BUILT_IN_ROWS - 1], u.params);
     let marks = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
     for (offset, mark) in marks.iter().enumerate() {
       assert_eq!(rows[BUILT_IN_ROWS + offset], [*mark; LANES]);
@@ -613,7 +727,7 @@ mod tests {
         },
       ];
       for input in &inputs {
-        let built_in = GpuSkyUniform::of(input, true);
+        let built_in = GpuSkyUniform::of(input);
         let u = pictured(input, &none);
         assert_eq!(
           u.rows()[..BUILT_IN_ROWS],
@@ -632,7 +746,7 @@ mod tests {
     let clock = clock_at(6_000);
     let art = full_art();
     let input = plain_input(&cam, &clock);
-    assert_eq!(GpuSkyUniform::of(&input, true).sun[3], 1.0);
+    assert_eq!(GpuSkyUniform::of(&input).sun[3], 1.0);
     let u = pictured(&input, &art);
     assert_eq!(u.sun[3], 0.0, "the disc is off");
     assert_eq!(u.sun_art, place_row(art.sun()));
@@ -640,7 +754,15 @@ mod tests {
     // At noon the moon is far under the horizon.
     assert_eq!(u.moon_art, NO_PLACE);
     assert_eq!(u.end_art, NO_PLACE);
-    assert_eq!(u.art_right, [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(u.art_right[..3], [0.0, 0.0, 1.0]);
+    // R707: seen down to where the land ends, and in the dream, where the
+    // sun stands still, to the horizon.
+    assert!(u.art_right[3] < 0.0, "{:?}", u.art_right);
+    let dream = SkyInput {
+      dream: true,
+      ..plain_input(&cam, &clock)
+    };
+    assert_eq!(pictured(&dream, &art).art_right[3], 0.0);
     // The sun travels west at noon, and the top of its picture with it.
     assert!((u.art_up[0] + 1.0).abs() < 1e-4, "{:?}", u.art_up);
     assert!(u.art_up[1].abs() < 1e-4, "{:?}", u.art_up);
@@ -700,7 +822,7 @@ mod tests {
     let clock = clock_at(12_100);
     let art = full_art();
     let input = plain_input(&cam, &clock);
-    assert_eq!(GpuSkyUniform::of(&input, true).sun[3], 0.0);
+    assert_eq!(GpuSkyUniform::of(&input).sun[3], 0.0);
     let u = pictured(&input, &art);
     assert_eq!(u.sun_art, place_row(art.sun()));
     assert_eq!(u.moon_art, place_row(art.moon(MoonPhase::FullMoon)));
@@ -746,5 +868,111 @@ mod tests {
     assert_eq!(u.end_art, NO_PLACE);
     assert_eq!(u.sun[3], 0.0);
     assert_eq!(u.moon[3], 0.0);
+  }
+
+  /// The bytes that the uniform of an End frame had before there were moods,
+  /// for the camera and the clock of `input` and the pictures of `art`: the
+  /// 20 rows of R570, with the figures of R394 and R570 in them (R646).
+  fn old_end_bytes(input: &SkyInput<'_>, art: &SkyArt) -> Vec<u8> {
+    let u = pictured(input, art);
+    let mut rows = u.rows();
+    let pictured = art.end_sky().is_some();
+    rows[8] = rgb_row(END_SKY_COLOUR, 0.0);
+    rows[9] = rgb_row(END_FOG_COLOUR, 0.0);
+    let stars = if pictured { 0.0 } else { END_STAR_LEVEL };
+    // The first lane was not used before the stars had a size (R706).
+    rows[13] = [1.0, 0.0, HORIZON_BAND as f32, stars];
+    rows[16] = place_row(art.end_sky());
+    rows[19] = [
+      sun_reach() as f32,
+      moon_reach() as f32,
+      END_SKY_TILES as f32,
+      END_SKY_STRENGTH,
+    ];
+    rows[..20]
+      .iter()
+      .flatten()
+      .flat_map(|lane| lane.to_le_bytes())
+      .collect()
+  }
+
+  #[test]
+  fn r646_the_still_end_changes_no_byte_of_the_uniform() {
+    let cam = sky_camera();
+    let clock = clock_at(6_000);
+    let input = end_input(&cam, &clock);
+    for art in [SkyArt::default(), full_art()] {
+      let bytes = pictured(&input, &art).to_bytes();
+      assert_eq!(bytes[..320], old_end_bytes(&input, &art));
+      let one = 1.0_f32.to_le_bytes();
+      assert_eq!(bytes[320..], [one, one, one, [0; 4]].concat());
+    }
+    // Every other sky has the row too, and it says nothing there.
+    let day = pictured(&plain_input(&cam, &clock), &full_art());
+    assert_eq!(day.end_tint, [1.0, 1.0, 1.0, 0.0]);
+  }
+
+  #[test]
+  fn r646_a_mood_is_in_the_uniform_of_the_end() {
+    let cam = sky_camera();
+    let clock = clock_at(6_000);
+    let mood = EndMood::HUSH;
+    let input = SkyInput {
+      mood,
+      ..end_input(&cam, &clock)
+    };
+    let u = pictured(&input, &full_art());
+    assert_eq!(u.end_tint, [1.0, 0.9, 1.0, 0.0]);
+    assert_eq!(u.art_params[3], 0.05);
+    assert_eq!(u.horizon, rgb_row(mood.fog, 0.0));
+    // Without a picture the stars go out by as much as it would.
+    let bare = pictured(&input, &SkyArt::default());
+    assert!((bare.params[3] - 0.05 / 0.16).abs() < 1e-6);
+    let bright = SkyInput {
+      mood: EndMood::WHITE,
+      ..input
+    };
+    let bright = pictured(&bright, &SkyArt::default());
+    assert_eq!(bright.params[3], END_STAR_LEVEL, "and shine no brighter");
+  }
+
+  use crate::sky_hour::SkyHour;
+  use crate::sky_renderer::SUN_COLOUR;
+  use haiku_world::SkyLevels;
+
+  #[test]
+  fn r712_the_uniform_has_the_disc_in_the_tint_of_the_evening() {
+    let cam = sky_camera();
+    let clock = clock_at(11_900);
+    let mood = SkyMood::of(SkyLevels::CLEAR, &SkyHour::reference(&clock));
+    let input = SkyInput {
+      hour: &mood,
+      ..plain_input(&cam, &clock)
+    };
+    let u = GpuSkyUniform::of(&input);
+    assert_eq!(u.sun_disc, rgb_row(sun_disc(&mood), reach(SUN_RADIUS_DEG)));
+    let plain = GpuSkyUniform::of(&plain_input(&cam, &clock));
+    let own = rgb_row(SUN_COLOUR, reach(SUN_RADIUS_DEG));
+    assert_eq!(plain.sun_disc, own);
+    assert!(u.sun_disc[2] < own[2] - 20.0, "{:?}", u.sun_disc);
+    // The shader has all else of an evening from another uniform.
+    let same = GpuSkyUniform {
+      sun_disc: own,
+      ..u
+    };
+    assert_eq!(same, plain);
+  }
+
+  #[test]
+  #[should_panic(expected = "for the open sky of the Overworld alone")]
+  fn r712_the_end_refuses_an_evening() {
+    let cam = sky_camera();
+    let clock = clock_at(12_300);
+    let mood = SkyMood::of(SkyLevels::CLEAR, &SkyHour::reference(&clock));
+    let input = SkyInput {
+      hour: &mood,
+      ..end_input(&cam, &clock)
+    };
+    GpuSkyUniform::of(&input);
   }
 }

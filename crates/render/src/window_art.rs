@@ -79,6 +79,11 @@ pub(crate) const BUBBLE_BOX: (i32, i32, i32, i32) = (63, 14, 12, 29);
 /// size in canvas units (measured, R569).
 pub(crate) const FUEL_BOX: (i32, i32, i32, i32) = (60, 44, 18, 4);
 
+/// Where the cell of the off-hand slot lies in the window of the inventory,
+/// one unit out from the place of its icon at 77, 62, and its size in canvas
+/// units (measured, R694).
+pub(crate) const OFFHAND_BOX: (i32, i32, i32, i32) = (76, 61, 18, 18);
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -111,14 +116,16 @@ impl WindowArt {
   ///
   /// With a picture are the inventory, the three furnaces, the Brewing
   /// Stand, the chests, the Barrel, the Provisions chest, the Shulker
-  /// Box, the Grindstone and the Smithing Table. Without one, as
+  /// Box, the Grindstone, the Smithing Table and the Loom, whose window is
+  /// laid out by its picture (R652). Without one, as
   /// measured: the Crafting Table and the Dispenser and Dropper (their
   /// grids start at row 18 in the game and at 17 in the pictures), the
   /// Hopper (rows 18, 48 and 106 against 20, 51 and 109), the Anvil
   /// (slots in row 33 against 47), the Cartography Table (result in row
   /// 33 against 39), and the Stonecutter, the Enchanting Table, the
   /// Crafter and the Trading screen, which are laid out in the game's
-  /// own way.
+  /// own way. The Wing Loom is our own, so no pack has a picture of it
+  /// (R601).
   pub(crate) fn of(kind: MenuKind) -> Option<WindowArt> {
     let sprite = match kind {
       MenuKind::Inventory => UiSprite::WindowInventory,
@@ -131,6 +138,7 @@ impl WindowArt {
       MenuKind::ShulkerBox => UiSprite::WindowShulkerBox,
       MenuKind::Grindstone => UiSprite::WindowGrindstone,
       MenuKind::SmithingTable => UiSprite::WindowSmithing,
+      MenuKind::Loom => UiSprite::WindowLoom,
       MenuKind::Chest { rows } => return chest(rows),
       MenuKind::Barrel | MenuKind::Provisions => return chest(CHEST_ROWS),
       _ => return None,
@@ -335,6 +343,7 @@ mod tests {
       MenuKind::Hopper,
       MenuKind::Anvil,
       MenuKind::Trading,
+      MenuKind::WingLoom,
     ];
     for kind in kept {
       assert_eq!(WindowArt::of(kind), None, "{kind:?}");
@@ -348,6 +357,7 @@ mod tests {
       (MenuKind::ShulkerBox, UiSprite::WindowShulkerBox),
       (MenuKind::Grindstone, UiSprite::WindowGrindstone),
       (MenuKind::SmithingTable, UiSprite::WindowSmithing),
+      (MenuKind::Loom, UiSprite::WindowLoom),
     ];
     for (kind, sprite) in whole {
       let art = WindowArt::of(kind).expect("a picture");

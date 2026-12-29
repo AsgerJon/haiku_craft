@@ -37,8 +37,9 @@ use crate::stronghold_watch::StrongholdWatch;
 
 impl Session {
   /// Tick step: brings the stronghold watch up to the player, hands the
-  /// no-spawn zones to the entity store when they changed, and drains
-  /// the changes of the record into `stronghold_changes` (R532).
+  /// no-spawn zones to the entity store when they changed, and to the
+  /// world, whose sculk grows in none of them (`close_zones`, R679), and
+  /// drains the changes of the record into `stronghold_changes` (R532).
   ///
   /// It runs after the chunk step, so that a dimension change of the
   /// respawn has already replaced the entity store, and before the
@@ -54,7 +55,7 @@ impl Session {
       feet,
     );
     if changed {
-      self.entities.set_no_spawn_zones(self.stronghold.zones());
+      self.close_zones(self.stronghold.zones());
     }
     self.record_changes = self.level.strongholds.drain_changes();
   }
@@ -174,6 +175,10 @@ mod tests {
       dimension: DimensionId::Overworld,
       portals: Vec::new(),
       strongholds: StrongholdRecord::new(),
+      end: haiku_save::EndRecord::default(),
+      dream: haiku_save::DreamRecord::default(),
+      world_type: haiku_world::WorldType::Normal,
+      dragon: haiku_core::DragonRecord::default(),
     }
   }
 
@@ -530,6 +535,51 @@ mod tests {
   }
 
   #[test]
+  fn r627_the_tower_is_a_part_of_the_stronghold_up_to_the_top_layer() {
+    let dir = scratch("tower");
+    let mut session = session_in(&dir, 5);
+    let (site, plan) = first_stronghold(&session);
+    let tower = plan.tower().expect("a stronghold has its tower");
+    let (ax, az) = site.axis;
+    let (feet, top) = (tower.deck() + 1, tower.bounds().hi[1]);
+    let halfway = (site.g + feet) / 2;
+    // On the deck, in a gap of its parapet, on the stair far over the old
+    // crown row, and in the top layer of the world.
+    for (u, y, v) in
+      [(12, feet, 0), (16, feet, 7), (8, halfway, 8), (0, top, 0)]
+    {
+      let cell = BlockPos::new(ax + u, y, az + v);
+      stand_at(&mut session, cell);
+      assert_eq!(session.stronghold_index(), Some(site.index), "{cell:?}");
+      let place = session.stronghold_place().expect("in the tower");
+      assert_eq!(place.part, PlanPart::Tower, "{cell:?}");
+      let feet = Vec3::new(
+        f64::from(cell.x) + 0.5,
+        f64::from(cell.y),
+        f64::from(cell.z) + 0.5,
+      );
+      let got = session.entities.summon(
+        MobKind::Zombie,
+        feet,
+        SpawnReason::Natural,
+        &session.world,
+        &mut Rng::new(4),
+      );
+      assert_eq!(got, Err(SummonError::NoSpawnZone), "{cell:?}");
+    }
+    // The sills, on which one stands to leap, belong to it. The air beside
+    // the tower does not.
+    let zones = StrongholdWatch::zones_of(&plan);
+    assert!(zones.refuses(BlockPos::new(ax - 17, feet, az + 7)));
+    let beside = BlockPos::new(ax + 19, halfway, az);
+    assert!(!zones.refuses(beside));
+    stand_at(&mut session, beside);
+    assert!(session.stronghold_place().is_none());
+    assert!(session.stronghold_index().is_none());
+    session.close().expect("closes");
+  }
+
+  #[test]
   fn r532_a_grant_reaches_the_changes_of_exactly_one_tick() {
     let dir = scratch("changes");
     let mut session = session_in(&dir, 5);
@@ -653,7 +703,8 @@ mod tests {
     assert!(session.stronghold_record().touched_sites().is_empty());
     let text = run(&mut session, "stronghold status").join("\n");
     assert!(text.contains("Portal revealed: no"), "{text}");
-    assert!(text.contains("won none; reward unpaid"), "{text}");
+    assert!(text.contains("won none"), "{text}");
+    assert_eq!(text.matches("Reward: unpaid").count(), 1, "{text}");
     session.close().expect("closes");
   }
 

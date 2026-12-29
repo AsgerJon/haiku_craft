@@ -23,8 +23,9 @@ pub(crate) const PROMPT_REACH: u32 = 1;
 /// from the section's current revision (lag stage 25).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MeshNeed {
-  /// The section holds only air, so its mesh is empty: it is stored at
-  /// once, with no snapshot and no worker job.
+  /// The section holds only air, so it has nothing to draw: that is noted
+  /// at once, with no snapshot and no worker job, and what was held of the
+  /// section is dropped (R583).
   StoreEmpty,
   /// A job for the section is in flight and nothing new is started: its
   /// result is the current one, or it is stored when it arrives and the

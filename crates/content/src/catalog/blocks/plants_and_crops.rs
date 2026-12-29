@@ -29,8 +29,9 @@
 use crate::blocks::block_row::BlockRow;
 use crate::{
   BlockKind, BlockLoot, BlockModel, CollisionRule, CropKind, Flammability,
-  FluidKind, FoodKind, ItemKind, PropertyKey, PropertySpec, SeedKind,
-  SmallFlower, StateFlags, TallFlower, TintKind, ToolKind,
+  FluidKind, FoodKind, FortuneRule, ItemKind, PropertyKey, PropertySpec,
+  SeedKind, SilkRule, SmallFlower, StateFlags, TallFlower, TintKind,
+  ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -49,7 +50,8 @@ const BURNING_PLANT: BlockRow = BlockRow {
 /// and 4.4.14, one row per block.
 pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
   // [L1687][L1683][L6050] Short Grass 0 hardness; resistance APPROX.
-  // Shears give itself, else 12.5 percent Wheat Seeds (L1687).
+  // Shears give itself, else 12.5 percent Wheat Seeds, plus the bonus of
+  // Fortune (L1687).
   BlockRow {
     kind: BlockKind::ShortGrass,
     name: "short_grass",
@@ -66,10 +68,12 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Adds { most: None },
     ..BURNING_PLANT
   },
   // [L1687][L1683][L6050] Fern 0 hardness; resistance APPROX.
-  // Shears give itself, else 12.5 percent Wheat Seeds (L1687).
+  // Shears give itself, else 12.5 percent Wheat Seeds, plus the bonus of
+  // Fortune (L1687).
   BlockRow {
     kind: BlockKind::Fern,
     name: "fern",
@@ -86,6 +90,7 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Adds { most: None },
     ..BURNING_PLANT
   },
   // [L1687][L1683][L6050] Tall Grass, two blocks; resistance APPROX.
@@ -555,9 +560,8 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
   // Flammable 60 / 100 (L2045). Light 0 (APPROX: no light is named). It
   // drops itself (APPROX: no drop is named). It sits on dirt-type ground,
   // Netherrack, Soul Sand, or Soul Soil (L1685, L1793), per support_ok
-  // (R259). Gaps, not built: its stew effect (L1685, L2853; R23 limits the
-  // stew to three flowers) and its harm to creatures that touch it
-  // (L1685). No growth is named for it, so none is built.
+  // (R259). A gap, not built: its harm to creatures that touch it (L1685).
+  // No growth is named for it, so none is built.
   BlockRow {
     kind: BlockKind::Flower(SmallFlower::WitherRose),
     name: "wither_rose",
@@ -666,9 +670,10 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     ..BURNING_PLANT
   },
   // [L1687][L1491] Glow Lichen: a multi-face light of 7 (L1687) that
-  // attaches to a solid face, and burns 15 / 100 (L1491). Shears give
-  // itself (L1687); without shears it drops itself too (APPROX). Hardness
-  // and resistance 0.2 are APPROX (R225). Its faces use the vine's shape.
+  // attaches to a solid face, and burns 15 / 100 (L1491). Only shears give
+  // it, as they do the Vine, which L1687 marks in the same way (R675).
+  // Hardness and resistance 0.2 are APPROX (R225). Its faces use the vine's
+  // shape.
   BlockRow {
     kind: BlockKind::GlowLichen,
     name: "glow_lichen",
@@ -685,6 +690,14 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     flags: StateFlags::REPLACEABLE.union(StateFlags::WASHABLE),
     // CSV (textures/minecraft_mining_data.csv): tool axe.
     mineable: Some(ToolKind::Axe),
+    loot: BlockLoot::ShearsOr {
+      sheared: ItemKind::Block(BlockKind::GlowLichen),
+      sheared_count: 1,
+      otherwise: ItemKind::Block(BlockKind::GlowLichen),
+      chance: 0.0,
+      min: 1,
+      max: 1,
+    },
     ..BlockRow::PLANT
   },
   // [L1588][L1792] Resin Clump: a multi-face bit that drops itself (L1588),
@@ -702,10 +715,16 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     flags: StateFlags::REPLACEABLE.union(StateFlags::WASHABLE),
     ..BlockRow::PLANT
   },
-  // [L1752][L1780] Sculk Vein 0.2, hoe, drops itself. APPROX: resistance 0.2
-  // (only the hardness is stated), and the vein is not replaceable in the
-  // spec's list (L1792 names the sculk only). Its spread is not built
-  // (R225).
+  // [L1752][L1780] Sculk Vein 0.2, hoe. It drops nothing, and itself with
+  // Silk Touch, as the Sculk (R675; APPROX for the vein, which the owner's
+  // report names without a drop). APPROX: no experience, as neither the
+  // report nor the spec gives a figure for it. APPROX: resistance 0.2
+  // (only the hardness is stated). It lies on any of the six faces of its
+  // cell (R680), and a catalyst lays it (`sculk.rs` of haiku_world, R679).
+  // APPROX (R680): it gives way to a block, as the other two that lie on
+  // faces do, though the list of L1792 does not name it. A floor on which a
+  // catalyst laid it could not be built on otherwise, and sand that falls
+  // on it would break.
   BlockRow {
     kind: BlockKind::SculkVein,
     name: "sculk_vein",
@@ -713,8 +732,10 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     hardness: 0.2,
     resistance: 0.2,
     mineable: Some(ToolKind::Hoe),
-    model: BlockModel::Vine,
-    properties: PropertySpec::VINE,
+    model: BlockModel::Multiface,
+    properties: PropertySpec::SCULK_VEIN,
+    flags: StateFlags::REPLACEABLE.union(StateFlags::WASHABLE),
+    loot: BlockLoot::Nothing,
     ..BlockRow::PLANT
   },
   // [L1669][L1687][L817] Shelf Mushroom: hardness 0, a plant (L1669). It
@@ -1225,7 +1246,9 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     ..BURNING_PLANT
   },
   // [L1687][L1793][L1779][L1784][L2485][L1862] Chorus Plant: 0.4 / 0.4
-  // (L1687). Drops 0 to 1 Chorus Fruit (L1687). Needs End Stone (L1793).
+  // (L1687). Drops 0 to 1 Chorus Fruit (L1687), with Silk Touch too
+  // (APPROX, R675: the same line names Silk Touch where it counts, and not
+  // here). Needs End Stone (L1793).
   // Axe (L1779). Sword efficient at 1.5 (L1784, L2485). Washed away by
   // fluids (L1862 names chorus plants). Not flammable: L1496 lists no
   // chorus, so it does not burn. The model ChorusPost is APPROX: a central
@@ -1247,14 +1270,15 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       min: 0,
       max: 1,
     },
+    silk: SilkRule::NoDifference,
     ..BlockRow::PLANT
   },
   // [L1687][L1793][L1779][L1784][L2485] Chorus Flower: 0.4 / 0.4 (L1687).
   // Age 0 to 5 (L1687 gives five stages; the range is APPROX, AGE_5).
   // Needs End Stone (L1687, L1793). Axe (L1779). Sword efficient at 1.5
   // (L1784, L2485). Not flammable (L1496). The model Stem grows with Age
-  // so the age shows (APPROX: the spec gives no shape). It drops nothing
-  // (APPROX: the spec names no drop for the flower). Washed away is
+  // so the age shows (APPROX: the spec gives no shape). It drops itself,
+  // as a block without a rule of its own does (L1465, R675). Washed away is
   // APPROX (L1862 names chorus plants). requires_tool false, light 0, and
   // no tint are APPROX. Gaps: growth and the End Stone rule (L1687),
   // the sound (L6295), and the dead form (the pack's chorus_flower_dead
@@ -1268,12 +1292,12 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     mineable: Some(ToolKind::Axe),
     model: BlockModel::Stem,
     properties: PropertySpec::AGE_5,
-    loot: BlockLoot::Nothing,
     ..BlockRow::PLANT
   },
   // [L1689][L1690] Wheat: age 0 to 7. Seeds below age 7, Wheat at age
   // 7 (L1690). APPROX: count 1 at age 7 plus 0 to 3 seeds, so a field
-  // can replant itself (the spec gives no ripe seed count).
+  // can replant itself (the spec gives no ripe seed count). Fortune adds
+  // seeds (L1467 names crops; APPROX that it is the seeds).
   // Resistance APPROX. No item.
   BlockRow {
     kind: BlockKind::Crop(CropKind::Wheat),
@@ -1295,9 +1319,11 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       seed_max: 3,
       rare: None,
     },
+    fortune: FortuneRule::Adds { most: None },
     ..BlockRow::PLANT
   },
   // [L1689][L1690] Carrots: age 0 to 7; 1 plus fortune, always (L1690).
+  // APPROX: the bonus of Fortune is for ripe ones only (`Content::loot`).
   // Resistance APPROX. No item.
   BlockRow {
     kind: BlockKind::Crop(CropKind::Carrots),
@@ -1319,10 +1345,12 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       seed_max: 0,
       rare: None,
     },
+    fortune: FortuneRule::Adds { most: None },
     ..BlockRow::PLANT
   },
   // [L1689][L1690] Potatoes: age 0 to 7; 1 plus fortune, always; an extra
-  // Poisonous Potato at 2 percent. Resistance APPROX. No item.
+  // Poisonous Potato at 2 percent. APPROX: the bonus as for Carrots.
+  // Resistance APPROX. No item.
   BlockRow {
     kind: BlockKind::Crop(CropKind::Potatoes),
     name: "potatoes",
@@ -1343,10 +1371,12 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       seed_max: 0,
       rare: Some((ItemKind::Food(FoodKind::PoisonousPotato), 0.02)),
     },
+    fortune: FortuneRule::Adds { most: None },
     ..BlockRow::PLANT
   },
   // [L1689][L1692] Beetroots: age 0 to 3; Beetroot Seeds drop at age 3.
-  // Counts 1 (crop) and 1 (seed) are APPROX. Resistance APPROX. No item.
+  // Counts 1 (crop) and 1 (seed) are APPROX. Fortune adds seeds, as for
+  // Wheat (APPROX). Resistance APPROX. No item.
   BlockRow {
     kind: BlockKind::Crop(CropKind::Beetroots),
     name: "beetroots",
@@ -1367,6 +1397,7 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       seed_max: 1,
       rare: None,
     },
+    fortune: FortuneRule::Adds { most: None },
     ..BlockRow::PLANT
   },
   // [L1687][L1793] Nether Wart (R256): age 0 to 3, planted on Soul Sand
@@ -1476,7 +1507,9 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
     light: 15,
     ..BlockRow::SOLID
   },
-  // [L1687][L1779] Melon 1 / 1; drops 3 to 7 Melon Slices; axe.
+  // [L1687][L1779] Melon 1 / 1; drops 3 to 7 Melon Slices, plus the bonus
+  // of Fortune; axe. APPROX: never more than 9, the slices a Melon is made
+  // of (L2843), or placing and breaking one would make slices from nothing.
   BlockRow {
     kind: BlockKind::Melon,
     name: "melon",
@@ -1489,6 +1522,7 @@ pub(crate) const PLANTS_AND_CROPS: &[BlockRow] = &[
       min: 3,
       max: 7,
     },
+    fortune: FortuneRule::Adds { most: Some(9) },
     ..BlockRow::SOLID
   },
   // [L1687][L1520][L1810] Dried Ghast: hydration 0 to 3 (L1520), given as

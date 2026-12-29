@@ -1,9 +1,9 @@
-//! Spec 8.3, 8.6 (L3468-L3588)(L3666-L3700): expected rows 21 (the seven
+//! Spec 8.3, 8.6 (L3468-L3588)(L3666-L3700): expected rows 22 (the seven
 //! MUST creatures, the villager of R430, the wolf, cat, and horse of
 //! R433, the rabbit of R440, the fox of R441, the armadillo of R442, the
 //! llama of R444, and the camel of R445), and the wither skeleton of the
-//! four-creatures spec (section 8), the vex of R540, and the iron golem,
-//! the zombie villager and the witch of R576.
+//! four-creatures spec (section 8), the vex of R540, the iron golem, the
+//! zombie villager and the witch of R576, and the mooshroom of R596.
 //!
 //! One `MobDef` per `MobKind`; sizes are our own (R11).
 //!
@@ -345,7 +345,9 @@ pub(crate) const ROSTER: &[MobDef] = &[
     // Spec 4 and 6.1: 0.6 wide and 1.99 high.
     width: 0.6,
     height: 1.99,
-    eye_height: 1.75,
+    // Bow document, 6.1 (R690): an arrow starts 0.1 under its eyes, which
+    // is 1.64 over its feet.
+    eye_height: 1.74,
     // [L4583] Not immune to fall damage.
     fall_immune: false,
     // [L4904] Undead.
@@ -454,8 +456,9 @@ pub(crate) const ROSTER: &[MobDef] = &[
     // Four-creatures spec 8.1: 0.7 wide and 2.4 high.
     width: 0.7,
     height: 2.4,
-    // APPROX: the spec gives no eye height, so the skeleton's 1.75 is
-    // scaled by the height ratio 2.4 over 1.99 (four-creatures spec 6.1).
+    // APPROX: the spec gives no eye height, so the 1.75 that the skeleton
+    // had until R690 is scaled by the height ratio 2.4 over 1.99
+    // (four-creatures spec 6.1).
     eye_height: 1.75 * 2.4 / 1.99,
     // APPROX: the spec gives no fall rule, so as the other hostiles.
     fall_immune: false,
@@ -1313,6 +1316,63 @@ pub(crate) const ROSTER: &[MobDef] = &[
       },
     ],
   },
+  // [L3478] Mooshroom: health 10, speed 0.2, no attack, follow 16 (R596).
+  // Its bowls and flowers are `EntityStore::use_on_mooshroom`.
+  MobDef {
+    kind: MobKind::Mooshroom,
+    name: "mooshroom",
+    display_name: "Mooshroom",
+    // [L3301] Passive land animal.
+    category: SpawnCategory::Creature,
+    max_health: 10.0,
+    movement_speed: 0.2,
+    attack: MobAttack::None,
+    follow_range: 16.0,
+    // APPROX: the spec gives no armor for animals, so 0.
+    armor: 0.0,
+    // APPROX: the size and the eye height of the cow (R11).
+    width: 0.9,
+    height: 1.4,
+    eye_height: 1.3,
+    // [L4583] Not immune to fall damage.
+    fall_immune: false,
+    // [L4904] Not undead.
+    undead: false,
+    // [L4841] Not in the Bane of Arthropods list.
+    arthropod: false,
+    // [L208] Does not burn in daylight.
+    burns_in_daylight: false,
+    // [L3317] Animals are not on the Peaceful exclusion list.
+    allowed_in_peaceful: true,
+    // [L3339][L3368] The animal light, on a mycelium floor.
+    spawn_rule: SpawnRule::MyceliumFloor,
+    // [L3734] Animals reward 1 to 3 (the spec marks this inferred).
+    xp: XpReward::Between(1, 3),
+    // [L3617] Mooshroom: Wheat (Spec 8.5.1).
+    breed_foods: &[ItemKind::Wheat],
+    tame: None,
+    // [L3714] Leather 0 to 2; Beef 1 to 3.
+    loot: &[
+      LootEntry {
+        item: LootItem::Item(ItemKind::Leather),
+        min: 0,
+        max: 2,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: false,
+      },
+      LootEntry {
+        item: LootItem::Item(ItemKind::Food(FoodKind::Beef)),
+        min: 1,
+        max: 3,
+        chance: 1.0,
+        player_kill_only: false,
+        condition: LootCondition::Always,
+        cooks_when_burning: true,
+      },
+    ],
+  },
 ];
 
 // --------------------------------------------------------------------------
@@ -1738,6 +1798,27 @@ mod tests {
     assert!((shares - 2.0).abs() < 1e-6, "{shares}");
   }
 
+  #[test]
+  fn r596_the_mooshroom_row_is_that_of_the_cow_on_mycelium() {
+    // L3478 gives the figures of the cow, L3617 and L3714 name both in
+    // one line, and L3368 gives the floor.
+    let row = row_of(MobKind::Mooshroom);
+    let cow = row_of(MobKind::Cow);
+    let as_cow = MobDef {
+      kind: cow.kind,
+      name: cow.name,
+      display_name: cow.display_name,
+      spawn_rule: cow.spawn_rule,
+      ..row.clone()
+    };
+    assert_eq!(&as_cow, cow);
+    assert_eq!((row.name, row.display_name), ("mooshroom", "Mooshroom"));
+    assert_eq!(row.spawn_rule, SpawnRule::MyceliumFloor, "L3368");
+    let beef = ItemKind::Food(FoodKind::Beef);
+    let want = [(ItemKind::Leather, 0, 2), (beef, 1, 3)];
+    assert_eq!(drops(row), want, "L3714");
+  }
+
   /// The wither skeleton row, from the four-creatures spec 8.1 to 8.5.
   fn wither_row() -> &'static MobDef {
     ROSTER
@@ -1769,7 +1850,7 @@ mod tests {
 
   #[test]
   fn four_creatures_wither_eye_height_is_scaled_from_the_skeleton() {
-    // APPROX: 1.75 is the skeleton's eye height, scaled by 2.4 over 1.99.
+    // APPROX: 1.75 was the skeleton's eye height, scaled by 2.4 over 1.99.
     let eye = wither_row().eye_height;
     let want = 1.75 * 2.4 / 1.99;
     assert!((eye - want).abs() < 1e-9, "eye height {eye}");

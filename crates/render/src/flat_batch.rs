@@ -85,8 +85,9 @@ impl FlatBatch {
     self.faces.push(face);
   }
 
-  /// How many triangles and skin faces are recorded, which `darken_since`
-  /// takes as the place to start from (R572).
+  /// How many triangles and skin faces are recorded, which `darken_since`,
+  /// `shimmer_since` and `shift_since` take as the place to start from
+  /// (R572, R590, R603).
   pub(crate) fn mark(&self) -> (usize, usize) {
     (self.triangles.len(), self.faces.len())
   }
@@ -114,6 +115,112 @@ impl FlatBatch {
     }
   }
 
+  /// Lays the shimmer over the skin faces recorded since `mark`, whose
+  /// picture has `fine` texels to a 16th of a block (R590). A flat triangle
+  /// has no texels that the shimmer could follow, and takes none.
+  ///
+  /// # Panics
+  ///
+  /// When `fine` is 0, or `mark` lies past the end of the batch.
+  pub(crate) fn shimmer_since(&mut self, mark: (usize, usize), fine: u32) {
+    assert!(fine > 0, "a 16th of a block has at least one texel");
+    for face in &mut self.faces[mark.1..] {
+      face.glint = Some(fine);
+    }
+  }
+
+  /// Moves the texels of the skin faces recorded since `mark` by `by`
+  /// columns and rows: from a picture of its own to its place on a page of
+  /// many (`ArmsPage`, R652).
+  ///
+  /// # Panics
+  ///
+  /// When `mark` lies past the end of the batch.
+  pub(crate) fn move_texels_since(
+    &mut self,
+    mark: (usize, usize),
+    by: (u32, u32),
+  ) {
+    for face in &mut self.faces[mark.1..] {
+      face.rect.0 += by.0;
+      face.rect.1 += by.1;
+    }
+  }
+
+  /// Moves the triangles and the skin faces recorded since `mark` by `by`:
+  /// from the coordinates of an End ship to those of the eye (R603). A line
+  /// stays, since it has no place in the mark.
+  ///
+  /// # Panics
+  ///
+  /// When `mark` lies past the end of the batch.
+  pub(crate) fn shift_since(&mut self, mark: (usize, usize), by: Vec3) {
+    let triangles = &mut self.triangles[mark.0..];
+    let faces = &mut self.faces[mark.1..];
+    if by == Vec3::ZERO {
+      return;
+    }
+    for tri in triangles {
+      tri.corners = tri.corners.map(|corner| corner + by);
+    }
+    for face in faces {
+      face.corners = face.corners.map(|corner| corner + by);
+    }
+  }
+
+  /// Makes every recorded line `wide` pixels thick in a frame of `rows`
+  /// rows as `cam` sees it (R706). Both ways of drawing give a line one
+  /// pixel, so it is recorded `wide` times, a pixel apart and about the
+  /// place where it was: one over the other where it runs across the frame,
+  /// and side by side where it runs down. So a line across covers `wide`
+  /// pixels of each column, as one of a pixel `wide` times as large does.
+  ///
+  /// The copies have the depth of the line. With 1 nothing changes.
+  ///
+  /// # Panics
+  ///
+  /// When `wide` is 0, or `rows` is 0 and `wide` is more than 1.
+  pub(crate) fn thicken_lines(
+    &mut self,
+    cam: &Camera,
+    rows: u32,
+    wide: u32,
+  ) {
+    assert!(wide > 0, "a line is at least one pixel thick");
+    if wide == 1 {
+      return;
+    }
+    let (forward, right, up) = view_basis(cam);
+    // The pixels are square, so the size of one across is that down.
+    let (_, tangent) = half_tangents(cam, rows, rows);
+    let pixel = 2.0 * tangent / f64::from(rows);
+    let seen = |point: Vec3| {
+      let offset = point - cam.eye;
+      (offset.dot(right), offset.dot(up), offset.dot(forward))
+    };
+    for index in 0..self.lines.len() {
+      let line = self.lines[index];
+      let (from, to) = (seen(line.a), seen(line.b));
+      // The way of its picture, by a measure that holds for an end behind
+      // the eye too: the difference of the two places, times both depths.
+      let across = (from.0 * to.2 - to.0 * from.2).abs();
+      let down = (from.1 * to.2 - to.1 * from.2).abs();
+      let side = if down > across { right } else { up };
+      let copy = |number: u32| {
+        let middle = f64::from(wide - 1) * 0.5;
+        // How far a point a block before the eye is moved.
+        let step = side * ((f64::from(number) - middle) * pixel);
+        FlatLine {
+          a: line.a + step * from.2,
+          b: line.b + step * to.2,
+          colour: line.colour,
+        }
+      };
+      self.lines[index] = copy(0);
+      self.lines.extend((1..wide).map(copy));
+    }
+  }
+
   /// The recorded triangles, in recording order.
   pub(crate) fn triangles(&self) -> &[FlatTriangle] {
     &self.triangles
@@ -138,59 +245,85 @@ impl FlatBatch {
   /// the depth buffer. The skin faces follow the triangles: each solid
   /// texel of a face is filled as two flat triangles, with the texels
   /// read from the pictures of `models`. Returns the number of triangles
-  /// filled.
+  /// filled. The shimmer of enchanted pieces is left out (`fill_lit`).
   ///
   /// # Panics
   ///
   /// When `fb` has no rows, or a face names a picture `models` does not
   /// hold.
+  #[cfg(test)]
   pub(crate) fn fill(
     &self,
     fb: &mut Framebuffer,
     cam: &Camera,
     models: &EntityModel,
   ) -> u32 {
+    self.fill_lit(fb, cam, models, plain)
+  }
+
+  /// As `fill`, with the colour that `shimmer` gives to the texels of the
+  /// faces that shimmer (R590). It is given the lit colour of the texel,
+  /// its column and row on the face, and `SkinFace::glint`, and returns
+  /// what goes into the pixels of `fb`.
+  ///
+  /// # Panics
+  ///
+  /// As for `fill`.
+  pub(crate) fn fill_lit(
+    &self,
+    fb: &mut Framebuffer,
+    cam: &Camera,
+    models: &EntityModel,
+    shimmer: impl Fn(Rgb, (u32, u32), u32) -> u32,
+  ) -> u32 {
     let axes = view_basis(cam);
     let tangents = half_tangents(cam, fb.width, fb.height);
     let size = (fb.width, fb.height);
     let to_screen = |p: Vec3| project(cam, axes, tangents, size, p);
     let mut count = 0;
-    self.each_triangle(models, |tri| {
-      let [a, b, c] = tri.corners.map(to_screen);
+    self.each_triangle(models, shimmer, |corners, colour| {
+      let [a, b, c] = corners.map(to_screen);
       if let (Some(a), Some(b), Some(c)) = (a, b, c) {
-        fill_triangle(fb, [a, b, c], tri.colour.to_u32());
+        fill_triangle(fb, [a, b, c], colour);
         count += 1;
       }
     });
     count
   }
 
-  /// Calls `visit` with every flat triangle the CPU path fills: the
-  /// recorded triangles in order, then two for each solid texel of every
-  /// skin face, with the texels read from the pictures of `models`.
+  /// Calls `visit` with the corners and the colour (0x00RRGGBB) of every
+  /// flat triangle the CPU path fills: the recorded triangles in order,
+  /// then two for each solid texel of every skin face, with the texels read
+  /// from the pictures of `models`. A texel of a face that shimmers has the
+  /// colour that `shimmer` gives it (`fill_lit`).
   ///
   /// # Panics
   ///
   /// When a face names a picture `models` does not hold.
-  pub(crate) fn each_triangle(
+  fn each_triangle(
     &self,
     models: &EntityModel,
-    mut visit: impl FnMut(&FlatTriangle),
+    shimmer: impl Fn(Rgb, (u32, u32), u32) -> u32,
+    mut visit: impl FnMut([Vec3; 3], u32),
   ) {
     for tri in self.triangles() {
-      visit(tri);
+      visit(tri.corners, tri.colour.to_u32());
     }
     for face in self.faces() {
       let (tu, tv, tw, th) = face.rect;
       for j in 0..th {
         for i in 0..tw {
           let texel = models.skin_texel(face.key, tu + i, tv + j);
-          let Some(colour) = face.texel_colour(texel) else {
+          let Some(shown) = face.texel_colour(texel) else {
             continue;
+          };
+          let colour = match face.glint {
+            Some(fine) => shimmer(shown, (i, j), fine),
+            None => shown.to_u32(),
           };
           let q = face.texel_quad(i, j);
           for corners in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
-            visit(&FlatTriangle { corners, colour });
+            visit(corners, colour);
           }
         }
       }
@@ -198,11 +331,14 @@ impl FlatBatch {
   }
 
   /// Every flat triangle the CPU path fills, as `each_triangle` gives
-  /// them, for the tests that read colours and corners.
+  /// them without a shimmer, for the tests that read colours and corners.
   #[cfg(test)]
   pub(crate) fn expanded(&self, models: &EntityModel) -> Vec<FlatTriangle> {
     let mut out = Vec::new();
-    self.each_triangle(models, |tri| out.push(*tri));
+    self.each_triangle(models, plain, |corners, colour| {
+      let colour = Rgb::from_hex(colour);
+      out.push(FlatTriangle { corners, colour });
+    });
     out
   }
 
@@ -215,6 +351,13 @@ impl FlatBatch {
       draw_segment(fb, cam, line.a, line.b, line.colour.to_u32());
     }
   }
+}
+
+/// The pixel colour of a texel that is drawn without its shimmer, for
+/// `FlatBatch::fill_lit` (R590). Only the tests draw so.
+#[cfg(test)]
+fn plain(shown: Rgb, _texel: (u32, u32), _fine: u32) -> u32 {
+  shown.to_u32()
 }
 
 /// Draws a line segment with depth testing, clipped at the near plane.
@@ -348,6 +491,7 @@ mod tests {
       light: 1.0,
       overlay: None,
       tint: None,
+      glint: None,
     }
   }
 
@@ -408,6 +552,63 @@ mod tests {
     batch.darken_since(mark, Rgb::from_hex(0xFF_FF_FF));
     assert_eq!(batch.triangles()[1].colour, Rgb::from_hex(0x80_40_00));
     assert_eq!(batch.faces()[1].light, half);
+  }
+
+  #[test]
+  fn r603_a_shift_moves_only_what_follows_the_mark() {
+    let grey = Rgb::from_hex(0x80_80_80);
+    let mut batch = FlatBatch::new();
+    batch.push_triangle(wide(2.0), grey);
+    batch.push_face(wide_face(2.0));
+    let mark = batch.mark();
+    batch.push_triangle(wide(3.0), grey);
+    batch.push_face(wide_face(3.0));
+    batch.push_line(Vec3::ZERO, Vec3::ZERO, grey);
+    let by = Vec3::new(-4_194_304.0, 6.5, 0.25);
+    batch.shift_since(mark, by);
+    assert_eq!(batch.triangles()[0].corners, wide(2.0));
+    assert_eq!(batch.triangles()[1].corners, wide(3.0).map(|p| p + by));
+    assert_eq!(batch.faces()[0], wide_face(2.0));
+    let moved = wide_face(3.0).corners.map(|p| p + by);
+    assert_eq!(batch.faces()[1].corners, moved);
+    assert_eq!(batch.lines()[0].a, Vec3::ZERO, "a line has no mark");
+    // The land is not moved at all.
+    batch.shift_since((0, 0), Vec3::ZERO);
+    assert_eq!(batch.triangles()[0].corners, wide(2.0));
+  }
+
+  #[test]
+  fn r590_the_shimmer_lies_over_the_faces_after_the_mark_alone() {
+    let grey = Rgb::from_hex(0x40_40_40);
+    let skin = models(0xFF_40_40_40);
+    let mut batch = FlatBatch::new();
+    batch.push_face(wide_face(2.0));
+    let mark = batch.mark();
+    batch.push_triangle(wide(3.0), grey);
+    batch.push_face(wide_face(1.0));
+    batch.shimmer_since(mark, 2);
+    let marked: Vec<Option<u32>> =
+      batch.faces().iter().map(|face| face.glint).collect();
+    assert_eq!(marked, vec![None, Some(2)]);
+    // The nearer face is asked for each of its four texels. The first one
+    // gets another colour. It lies on the right, where -X is.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let shimmer = |shown: Rgb, texel: (u32, u32), fine: u32| {
+      asked.borrow_mut().push((shown, texel, fine));
+      if texel == (0, 0) { 0x80_90_A0 } else { shown.to_u32() }
+    };
+    let mut fb = Framebuffer::new(4, 4);
+    batch.fill_lit(&mut fb, &camera(), &skin, shimmer);
+    let texels = [(0, 0), (1, 0), (0, 1), (1, 1)];
+    let wanted = texels.map(|texel| (grey, texel, 2)).to_vec();
+    assert_eq!(asked.into_inner(), wanted);
+    assert_eq!(fb.color[3], 0x80_90_A0);
+    assert_eq!(fb.color[0], grey.to_u32());
+    assert_eq!(fb.color[15], grey.to_u32());
+    // Without a shimmer the picture is the plain one.
+    let mut fresh = Framebuffer::new(4, 4);
+    batch.fill(&mut fresh, &camera(), &skin);
+    assert!(fresh.color.iter().all(|&c| c == grey.to_u32()));
   }
 
   #[test]
@@ -520,6 +721,84 @@ mod tests {
       let want = if i / 4 == 2 { red.to_u32() } else { 0 };
       assert_eq!(c, want);
     }
+  }
+
+  /// The rows and columns of a frame of 40 by 40 pixels that a red line
+  /// from `a` to `b`, `wide` pixels thick, is seen in (R706).
+  fn thick_line(a: Vec3, b: Vec3, wide: u32) -> (Vec<usize>, Vec<usize>) {
+    let mut batch = FlatBatch::new();
+    batch.push_line(a, b, Rgb::from_hex(0xFF_00_00));
+    batch.thicken_lines(&camera(), 40, wide);
+    assert_eq!(batch.lines().len(), wide as usize);
+    let mut fb = Framebuffer::new(40, 40);
+    batch.draw_lines(&mut fb, &camera());
+    let red = |x: usize, y: usize| fb.color[y * 40 + x] != 0;
+    let rows = (0..40).filter(|&y| (0..40).any(|x| red(x, y))).collect();
+    let columns = (0..40).filter(|&x| (0..40).any(|y| red(x, y))).collect();
+    (rows, columns)
+  }
+
+  #[test]
+  fn r706_a_thick_line_covers_so_many_rows_or_columns() {
+    let every: Vec<usize> = (0..40).collect();
+    // Across the middle of the frame, which lies between two rows.
+    let level = (Vec3::new(-10.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0));
+    let (rows, columns) = thick_line(level.0, level.1, 1);
+    assert_eq!((rows, columns), (vec![20], every.clone()));
+    let (rows, columns) = thick_line(level.0, level.1, 2);
+    assert_eq!((rows, columns), (vec![19, 20], every.clone()));
+    let steep = (Vec3::new(0.0, -10.0, 2.0), Vec3::new(0.0, 10.0, 2.0));
+    let (rows, columns) = thick_line(steep.0, steep.1, 2);
+    assert_eq!((rows, columns), (every, vec![19, 20]));
+  }
+
+  #[test]
+  fn r706_the_copies_of_a_line_are_a_pixel_apart_and_as_deep() {
+    let cam = camera();
+    let axes = view_basis(&cam);
+    let size = (64, 40);
+    let tangents = half_tangents(&cam, size.0, size.1);
+    let place = |point: Vec3| {
+      project(&cam, axes, tangents, size, point).expect("it is in front")
+    };
+    // One that runs across and away, one that runs down, and one that ends
+    // behind the eye, of which a part before it is asked for.
+    let lines = [
+      ([-1.0, 0.2, 2.0], [2.0, 0.6, 5.0], 0.5, (0.0, 1.0)),
+      ([0.3, -1.0, 2.0], [0.5, 1.0, 3.0], 0.5, (1.0, 0.0)),
+      ([1.0, 0.1, 3.0], [-2.0, 0.2, -1.0], 0.2, (0.0, 1.0)),
+    ];
+    for (a, b, share, apart) in lines {
+      let [a, b] = [a, b].map(|[x, y, z]| Vec3::new(x, y, z));
+      let mut batch = FlatBatch::new();
+      batch.push_line(a, b, Rgb::from_hex(0xFF_FF_FF));
+      let thin = place(a.lerp(b, share));
+      batch.thicken_lines(&cam, size.1, 2);
+      let [first, second] = [0, 1].map(|index| {
+        let line = batch.lines()[index];
+        place(line.a.lerp(line.b, share))
+      });
+      let gap = ((second.0 - first.0).abs(), (second.1 - first.1).abs());
+      assert!((gap.0 - apart.0).abs() < 1e-9, "{gap:?} from {a:?}");
+      assert!((gap.1 - apart.1).abs() < 1e-9, "{gap:?} from {a:?}");
+      // The line itself lies in the middle between them.
+      let middle = (first.0 + second.0 - 2.0 * thin.0).abs()
+        + (first.1 + second.1 - 2.0 * thin.1).abs();
+      assert!(middle < 1e-9, "off by {middle} from {a:?}");
+      for copy in [first, second] {
+        assert!((copy.2 - thin.2).abs() < 1e-12, "as deep as the line");
+      }
+    }
+  }
+
+  #[test]
+  fn r706_a_line_of_one_pixel_stays_as_it_is() {
+    let mut batch = FlatBatch::new();
+    let (a, b) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0));
+    batch.push_line(a, b, Rgb::from_hex(0x12_34_56));
+    batch.thicken_lines(&camera(), 40, 1);
+    assert_eq!(batch.lines().len(), 1);
+    assert_eq!((batch.lines()[0].a, batch.lines()[0].b), (a, b));
   }
 
   #[test]

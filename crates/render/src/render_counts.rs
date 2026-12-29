@@ -17,8 +17,9 @@
 /// `draws` counts the draw calls of the section layers and of the
 /// batches. `sections_drawn` counts the section meshes in view, and
 /// `sections_culled` the meshed sections outside the view frustum.
-/// `meshes_held` is the number of meshes cached when the call ends. It
-/// is plain data: it holds no handle and does no I/O.
+/// `meshes_held` is the number of meshes cached when the call ends; a
+/// section of air has none (R583). It is plain data: it holds no handle
+/// and does no I/O.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderCounts {
   /// The draw calls of the section layers and the batches.

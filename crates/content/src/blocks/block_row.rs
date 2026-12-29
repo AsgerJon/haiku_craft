@@ -6,8 +6,8 @@
 
 use crate::{
   BlockKind, BlockLoot, BlockModel, CollisionRule, Flammability, FluidKind,
-  HarvestTier, PropertyKey, PropertySpec, RenderLayer, StateFlags, TintKind,
-  ToolKind,
+  FortuneRule, HarvestTier, PropertyKey, PropertySpec, RenderLayer, SilkRule,
+  StateFlags, TintKind, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -63,6 +63,10 @@ pub(crate) struct BlockRow {
   pub harvest_tier: HarvestTier,
   /// The loot rule (L1465).
   pub loot: BlockLoot,
+  /// What Silk Touch changes about the drop (L1466; R675).
+  pub silk: SilkRule,
+  /// What Fortune changes about the drop (L1467; R675).
+  pub fortune: FortuneRule,
   /// Experience dropped on mining, inclusive (L1616).
   pub xp: Option<(u8, u8)>,
   /// Fire odds, or `None` for a block that never burns (L1484).
@@ -123,6 +127,8 @@ impl BlockRow {
     requires_tool: false,
     harvest_tier: HarvestTier::None,
     loot: BlockLoot::Itself,
+    silk: SilkRule::ByLoot,
+    fortune: FortuneRule::NoDifference,
     xp: None,
     flammability: None,
     ignited_by_lava: false,

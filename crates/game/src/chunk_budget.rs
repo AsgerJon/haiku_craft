@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 /// The limit on the main-thread chunk work of one tick (lag stage 24).
 ///
-/// The chunk work of a tick runs in steps (decorating, finishing, reading
-/// from the save, unloading), and each step works item by item. A step
-/// calls `begin_step` before its loop, and `allows` once before each item.
+/// The chunk work of a tick runs in steps (taking in what the workers have
+/// finished, decorating, finishing, reading from the save, unloading), and
+/// each step works item by item. A step calls `begin_step` before its loop,
+/// and `allows` once before each item.
 ///
 /// A budget with no limit allows every item. A budget with a limit allows
 /// the first item of every step, so that each step moves on in every tick,

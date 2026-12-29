@@ -61,12 +61,13 @@ const PASSIVE_NAMES: &[&str] = &[
 /// the Villager of the 8.3 row (R430), the Wolf, Cat, and Horse of the
 /// 8.3.1 table (R433), the Rabbit of the same table (R440), the Fox of
 /// the same table (R441), the Armadillo of the same table (R442), the
-/// Llama of the same table (R444), the Camel of the same table (R445), and
-/// the Iron Golem of the same table (R576). The DEFER rows stay absent
-/// (R76, R79).
+/// Llama of the same table (R444), the Camel of the same table (R445), the
+/// Iron Golem of the same table (R576), and the Mooshroom of the same table
+/// (R596). The DEFER rows stay absent (R76, R79).
 const PASSIVE_MUST: &[&str] = &[
   "pig", "cow", "sheep", "chicken", "villager", "wolf", "cat", "horse",
   "rabbit", "fox", "armadillo", "llama", "camel", "iron_golem",
+  "mooshroom",
 ];
 
 /// Hostile Overworld creature names from spec 8.3.3, snake_case. Only the
@@ -322,6 +323,17 @@ fn r442_armadillo_is_a_passive_member_with_twelve_health() {
   check_member(&mut bad, "armadillo", true);
   check_stats(&mut bad, MobKind::Armadillo, 12.0, 0.14, 16.0);
   check_spawn_health(&mut bad, MobKind::Armadillo, 12.0);
+  settle(bad);
+}
+
+#[test]
+fn r596_mooshroom_is_a_passive_member_with_the_figures_of_the_cow() {
+  // [L3478] Health 10, speed 0.2, follow 16, and no attack.
+  let mut bad = Vec::new();
+  check_member(&mut bad, "mooshroom", true);
+  check_stats(&mut bad, MobKind::Mooshroom, 10.0, 0.2, 16.0);
+  check_attack(&mut bad, MobKind::Mooshroom, MobAttack::None);
+  check_spawn_health(&mut bad, MobKind::Mooshroom, 10.0);
   settle(bad);
 }
 

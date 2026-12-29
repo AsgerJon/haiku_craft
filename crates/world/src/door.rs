@@ -12,6 +12,9 @@
 //! - Halves: both halves hold the same `Open` and `Powered`, so a write is
 //!   made to each of them (R372). A copper door's halves also share one
 //!   stage, written together by `put_stage` (R420).
+//! - Sound: a door that opens or shuts says so once, for both halves, by
+//!   `WorldEvent::PartMoved` (L1655; R612). A signal that finds the panel
+//!   where it would put it changes `Powered` alone and is not heard.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -21,7 +24,7 @@ use crate::random_ticks::convert;
 use crate::redstone;
 use crate::World;
 use haiku_content::{BlockStateId, DoubleBlockHalf, PropertyKey, StateFlags};
-use haiku_core::{BlockPos, Direction};
+use haiku_core::{BlockPos, Direction, Vec3};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -75,9 +78,19 @@ fn with_flags(
   w.with(s, PropertyKey::Open, open)
 }
 
+/// The middle of the door with a half in the state `s` at `pos`: the point
+/// where its two halves meet (R612).
+fn middle(w: &World, pos: BlockPos, s: BlockStateId) -> Vec3 {
+  let lower = w.value(s, PropertyKey::DoubleBlockHalf)
+    == DoubleBlockHalf::Lower.index();
+  let up = if lower { 0.5 } else { -0.5 };
+  pos.center() + Vec3::new(0.0, up, 0.0)
+}
+
 /// Writes `powered` and `open` to both halves of the door at `pos`, whose
 /// state is `s` (R372). The second half is written after the first, so
-/// each write settles its own cell in turn.
+/// each write settles its own cell in turn. A panel that moves is heard
+/// once (R612).
 fn settle(
   w: &mut World,
   pos: BlockPos,
@@ -85,6 +98,10 @@ fn settle(
   powered: u8,
   open: u8,
 ) {
+  if open != w.value(s, PropertyKey::Open) {
+    let at = middle(w, pos, s);
+    w.part_moved(at, s, open == 1);
+  }
   let next = with_flags(w, s, powered, open);
   w.put(pos, next);
   if let Some(p) = partner(w, pos, s) {
@@ -178,7 +195,8 @@ pub(crate) fn put_stage(
 mod tests {
   use super::*;
   use crate::random_ticks::random_tick;
-  use crate::world::tests::{flat_world, put_kind};
+  use crate::world::tests::{flat_world, moved, put_kind};
+  use crate::{SetBlockFlags, WorldEvent};
   use haiku_content::{BlockKind, CopperStage, RockKind, WoodType};
 
   /// Places a door of `kind` with its lower cell at `lower` and its upper
@@ -407,5 +425,76 @@ mod tests {
     assert!(w.scrape_copper(p), "an axe takes the stage off");
     assert_eq!(w.kind_at(p), Some(first), "scraped");
     assert!(w.drain_events().is_empty(), "none is lost here either");
+  }
+
+  #[test]
+  fn r612_a_door_is_heard_once_in_its_middle_whichever_half_is_used() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(0, 64, 0);
+    let upper = lower.offset(Direction::Up);
+    let kind = BlockKind::WoodDoor(WoodType::Oak);
+    put_door(&mut w, lower, kind);
+    w.drain_events();
+    let at = Vec3::new(0.5, 65.0, 0.5);
+    for (half, on) in [(lower, true), (upper, false), (upper, true)] {
+      assert!(crate::switch::use_at(&mut w, half), "the use takes it");
+      let told = [WorldEvent::PartMoved { at, kind, on }];
+      assert_eq!(w.drain_events(), told, "one sound for both halves");
+    }
+  }
+
+  #[test]
+  fn r612_power_is_heard_when_it_moves_the_door_and_not_else() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(1, 64, 0);
+    let lever = BlockPos::new(0, 64, 0);
+    put_door(&mut w, lower, BlockKind::IronDoor);
+    put_kind(&mut w, lever, BlockKind::Lever);
+    w.drain_events();
+    crate::switch::use_at(&mut w, lower);
+    assert!(moved(&mut w).is_empty(), "no hand opens the iron door");
+    let (switch, door) = (BlockKind::Lever, BlockKind::IronDoor);
+    crate::switch::use_at(&mut w, lever);
+    assert_eq!(moved(&mut w), [(switch, true), (door, true)]);
+    crate::switch::use_at(&mut w, lever);
+    assert_eq!(moved(&mut w), [(switch, false), (door, false)]);
+    // A wooden door that a hand shut under power does not move when the
+    // power goes.
+    let wood = BlockKind::WoodDoor(WoodType::Oak);
+    put_door(&mut w, lower, wood);
+    w.drain_events();
+    crate::switch::use_at(&mut w, lever);
+    crate::switch::use_at(&mut w, lower);
+    let told = [(switch, true), (wood, true), (wood, false)];
+    assert_eq!(moved(&mut w), told);
+    crate::switch::use_at(&mut w, lever);
+    assert_eq!(moved(&mut w), [(switch, false)], "it was shut already");
+  }
+
+  #[test]
+  fn r612_a_door_whose_state_is_only_written_is_silent() {
+    let mut w = flat_world();
+    let lower = BlockPos::new(0, 64, 0);
+    let first = BlockKind::CopperDoor(CopperStage::Unaffected);
+    put_door(&mut w, lower, first);
+    crate::switch::use_at(&mut w, lower);
+    w.drain_events();
+    // It weathers, is scraped, and is waxed, while it stands open.
+    let s = w.block(lower).expect("loaded");
+    let exposed = BlockKind::CopperDoor(CopperStage::Exposed);
+    let next = convert(&w, s, exposed);
+    put_stage(&mut w, lower, s, next);
+    assert_eq!(w.kind_at(lower), Some(exposed));
+    assert!(w.scrape_copper(lower), "an axe takes the stage off");
+    assert!(w.apply_wax(lower), "honeycomb waxes it");
+    assert_eq!(value(&w, lower, PropertyKey::Open), 1, "still open");
+    // The plan of an End ship writes the state of her doors so.
+    let s = w.block(lower).expect("loaded");
+    let shut = w.with(s, PropertyKey::Open, 0);
+    w.set_block(lower, shut, SetBlockFlags::LIGHT).expect("loaded");
+    // And it is broken.
+    put_kind(&mut w, lower, BlockKind::Air);
+    assert_eq!(w.kind_at(lower.offset(Direction::Up)), Some(BlockKind::Air));
+    assert!(moved(&mut w).is_empty(), "none of it is a door that moves");
   }
 }

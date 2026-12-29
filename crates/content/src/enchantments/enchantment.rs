@@ -5,11 +5,17 @@
 // --------------------------------------------------------------------------
 
 use crate::catalog::enchantments::ENCHANTMENTS;
-use crate::{EnchantmentDef, ExclusivityGroup, ItemKind};
+use crate::{
+  ArmorPiece, EnchantmentDef, ExclusivityGroup, ItemKind, ToolKind,
+};
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
+
+/// The namespace that may stand before the name of an enchantment in a
+/// command (R590), as in the ids of the owner's documents.
+const NAMESPACE: &str = "minecraft:";
 
 // --------------------------------------------------------------------------
 // Types
@@ -161,6 +167,53 @@ impl Enchantment {
     Enchantment::CurseOfVanishing,
   ];
 
+  /// Every enchantment in the order that a tooltip lists them (L4890).
+  pub const TOOLTIP_ORDER: [Enchantment; 43] = [
+    Enchantment::CurseOfBinding,
+    Enchantment::CurseOfVanishing,
+    Enchantment::Riptide,
+    Enchantment::Channeling,
+    Enchantment::WindBurst,
+    Enchantment::FrostWalker,
+    Enchantment::Lunge,
+    Enchantment::Sharpness,
+    Enchantment::Smite,
+    Enchantment::BaneOfArthropods,
+    Enchantment::Impaling,
+    Enchantment::Power,
+    Enchantment::Density,
+    Enchantment::Breach,
+    Enchantment::Piercing,
+    Enchantment::SweepingEdge,
+    Enchantment::Multishot,
+    Enchantment::FireAspect,
+    Enchantment::Flame,
+    Enchantment::Knockback,
+    Enchantment::Punch,
+    Enchantment::Protection,
+    Enchantment::BlastProtection,
+    Enchantment::FireProtection,
+    Enchantment::ProjectileProtection,
+    Enchantment::FeatherFalling,
+    Enchantment::Fortune,
+    Enchantment::Looting,
+    Enchantment::SilkTouch,
+    Enchantment::LuckOfTheSea,
+    Enchantment::Efficiency,
+    Enchantment::QuickCharge,
+    Enchantment::Lure,
+    Enchantment::Respiration,
+    Enchantment::AquaAffinity,
+    Enchantment::SoulSpeed,
+    Enchantment::SwiftSneak,
+    Enchantment::DepthStrider,
+    Enchantment::Thorns,
+    Enchantment::Loyalty,
+    Enchantment::Unbreaking,
+    Enchantment::Infinity,
+    Enchantment::Mending,
+  ];
+
   /// The enchantment's row of catalog/enchantments.rs.
   ///
   /// # Panics
@@ -180,6 +233,26 @@ impl Enchantment {
   /// When the table has no row for the enchantment.
   pub fn display_name(self) -> &'static str {
     self.def().display_name
+  }
+
+  /// The word that names the enchantment in a command: its display name in
+  /// lowercase with underscores, as `bane_of_arthropods` (R590).
+  ///
+  /// # Panics
+  ///
+  /// When the table has no row for the enchantment.
+  pub fn command_name(self) -> String {
+    self.display_name().to_ascii_lowercase().replace(' ', "_")
+  }
+
+  /// The enchantment that `name` names in a command, with or without the
+  /// namespace `minecraft:` before it, or None when there is none of that
+  /// name (R590).
+  pub fn from_command_name(name: &str) -> Option<Enchantment> {
+    let word = name.strip_prefix(NAMESPACE).unwrap_or(name);
+    Enchantment::ALL
+      .into_iter()
+      .find(|e| e.command_name() == word)
   }
 
   /// Anvil cost: 1, 2, 4, or 8 (L3001-L3043).
@@ -244,6 +317,29 @@ impl Enchantment {
       return true;
     }
     self.def().targets.iter().any(|t| t.matches(kind))
+  }
+
+  /// Whether the enchanting table picks the enchantment for an item of
+  /// `kind`: the smaller, primary set of L4795.
+  ///
+  /// It is what `applies_to` gives, with two exceptions. An Axe is a tool
+  /// at the table, so it gets no enchantment of the Damage group there
+  /// (the owner's ruling of 27 December 2026, R591); a book on the Anvil
+  /// still gives it one. Thorns comes to chestplates alone (L4824).
+  ///
+  /// # Panics
+  ///
+  /// When the table has no row for the enchantment.
+  pub fn is_primary_for(self, kind: ItemKind) -> bool {
+    let weapon = self.group() == Some(ExclusivityGroup::Damage);
+    let left_out = match kind {
+      ItemKind::Tool(ToolKind::Axe, _) => weapon,
+      ItemKind::Armor(piece, _) => {
+        self == Enchantment::Thorns && piece != ArmorPiece::Chestplate
+      }
+      _ => false,
+    };
+    !left_out && self.applies_to(kind)
   }
 
   /// The exclusivity group, if any (L4803-L4809).
@@ -324,7 +420,7 @@ impl Enchantment {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{ArmorMaterial, ArmorPiece, ToolKind, ToolMaterial};
+  use crate::{ArmorMaterial, ToolMaterial};
 
   /// Checks the weight, the maximum level, and the cost formula at level
   /// 1 and at the maximum level. Each cost is `(base, step)`.
@@ -351,6 +447,34 @@ mod tests {
     for e in Enchantment::ALL {
       let rows = ENCHANTMENTS.iter().filter(|d| d.enchantment == e).count();
       assert_eq!(rows, 1, "{e:?} has one row");
+    }
+  }
+
+  #[test]
+  fn r590_the_tooltip_order_holds_each_enchantment_once() {
+    // [L4890] The curses come first and Mending last.
+    for e in Enchantment::ALL {
+      let times = Enchantment::TOOLTIP_ORDER.iter().filter(|x| **x == e);
+      assert_eq!(times.count(), 1, "{e:?}");
+    }
+    let first = Enchantment::TOOLTIP_ORDER[0];
+    assert_eq!(first, Enchantment::CurseOfBinding);
+    assert_eq!(Enchantment::TOOLTIP_ORDER[42], Enchantment::Mending);
+  }
+
+  #[test]
+  fn r590_a_command_names_each_enchantment_with_and_without_namespace() {
+    for e in Enchantment::ALL {
+      let name = e.command_name();
+      assert!(!name.contains(' '), "{name} is one word");
+      assert_eq!(Enchantment::from_command_name(&name), Some(e));
+      let long = format!("minecraft:{name}");
+      assert_eq!(Enchantment::from_command_name(&long), Some(e));
+    }
+    let bane = Enchantment::BaneOfArthropods;
+    assert_eq!(bane.command_name(), "bane_of_arthropods");
+    for bad in ["", "sharp", "Sharpness", "other:sharpness", "minecraft:"] {
+      assert_eq!(Enchantment::from_command_name(bad), None, "{bad}");
     }
   }
 
@@ -699,6 +823,36 @@ mod tests {
     }
     let count = Enchantment::ALL.iter().filter(|e| e.offered_by_table());
     assert_eq!(count.count(), 36, "36 are offered, 7 are treasure");
+  }
+
+  #[test]
+  fn r591_the_table_takes_an_axe_for_a_tool() {
+    let axe = ItemKind::Tool(ToolKind::Axe, ToolMaterial::Diamond);
+    let sword = ItemKind::Tool(ToolKind::Sword, ToolMaterial::Diamond);
+    let at_table = |kind: ItemKind| -> Vec<Enchantment> {
+      Enchantment::ALL
+        .into_iter()
+        .filter(|e| e.offered_by_table() && e.is_primary_for(kind))
+        .collect()
+    };
+    let tool = [
+      Enchantment::Efficiency,
+      Enchantment::SilkTouch,
+      Enchantment::Unbreaking,
+      Enchantment::Fortune,
+    ];
+    let found = at_table(axe);
+    assert_eq!(found.len(), tool.len(), "{found:?}");
+    assert!(tool.iter().all(|e| found.contains(e)), "{found:?}");
+    // A book on the Anvil still gives an axe an edge.
+    assert!(Enchantment::Sharpness.applies_to(axe));
+    assert!(at_table(sword).contains(&Enchantment::Sharpness));
+    // Thorns comes to chestplates.
+    let helmet = ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron);
+    let chest = ItemKind::Armor(ArmorPiece::Chestplate, ArmorMaterial::Iron);
+    assert!(!Enchantment::Thorns.is_primary_for(helmet));
+    assert!(Enchantment::Thorns.is_primary_for(chest));
+    assert!(Enchantment::Thorns.is_primary_for(ItemKind::EnchantedBook));
   }
 
   #[test]

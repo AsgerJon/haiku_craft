@@ -19,12 +19,12 @@ use crate::ItemStack;
 
 /// Slot tag of a stack with a look: a dye colour, an armour trim, or both
 /// (R565, R566). APPROX: our own tag, after the custom potion tag. It is
-/// a wrapper, built as the issued tag is: the tag, then the look, then
+/// a wrapper: the tag, then the look, then
 /// the ordinary slot record of the same stack without the look, whatever
 /// form that one takes. The look is a flags byte, then the colour as a
 /// `u32` of `0x00RRGGBB` when bit 0 is set, then the pattern code and the
-/// material code, one `u8` each, when bit 1 is set. An issued stack with
-/// a look writes the issued tag first and the look tag inside it.
+/// material code, one `u8` each, when bit 1 is set. In a save from before
+/// R666 the tag of an old kit stands outside it.
 pub(crate) const SLOT_TAG_LOOK: u8 = 8;
 
 /// The bit of the look flags that says a dye colour follows (R565).
@@ -54,8 +54,8 @@ const TRIM_PATTERN_FIELD: &str = "trim pattern";
 /// Field name for a trim material code no material has (R566).
 const TRIM_MATERIAL_FIELD: &str = "trim material";
 
-/// Field name for a look record that holds no stack, an issued stack, or
-/// a second look (R565).
+/// Field name for a look record that holds no stack, one in the wrapper of
+/// an old kit, or a second look (R565).
 const LOOK_FIELD: &str = "look slot content";
 
 /// Field name for a dye colour on an item that cannot be dyed (R565).
@@ -105,8 +105,7 @@ impl ItemStack {
 
   /// Writes the look record of `stack`: the look tag, the look, then the
   /// ordinary record of the same stack without the look (R565, R566).
-  /// `encode_slot` calls it for a stack with a colour or a trim, after
-  /// the issued mark is written.
+  /// `encode_slot` calls it for a stack with a colour or a trim.
   ///
   /// # Panics
   ///
@@ -164,7 +163,7 @@ impl ItemStack {
   /// Any reader error, and any error of the record inside; `InvalidValue`
   /// for flags that are zero or hold a bit other than 0 and 1, a colour
   /// above `0xFFFFFF`, a pattern or material code that names none, a
-  /// record inside that is an empty slot, an issued slot or a look slot
+  /// record inside that is an empty slot, one of an old kit or a look slot
   /// again, a colour on an item that cannot be dyed, or a trim on an item
   /// that takes none.
   pub(crate) fn decode_look(
@@ -196,7 +195,8 @@ impl ItemStack {
       None
     };
     let unknown_before = ctx.unknown_items.len();
-    let Some(mut inner) = ItemStack::decode_slot(r, ctx)? else {
+    let inner = ItemStack::decode_wrapped(r, ctx, LOOK_FIELD)?;
+    let Some(mut inner) = inner else {
       if ctx.unknown_items.len() > unknown_before {
         return Ok(None);
       }
@@ -205,7 +205,7 @@ impl ItemStack {
         value: EMPTY_SLOT,
       });
     };
-    if inner.issued || inner.dyed.is_some() || inner.trim.is_some() {
+    if inner.dyed.is_some() || inner.trim.is_some() {
       return Err(CodecError::InvalidValue {
         what: LOOK_FIELD,
         value: u64::from(SLOT_TAG_LOOK),
@@ -272,7 +272,7 @@ mod tests {
   /// The slot tag of a stack with enchantments (R331).
   const TAG_ENCHANTED: u8 = 3;
 
-  /// The slot tag of an issued stack (R535).
+  /// The slot tag of the gear of a kit from before R666 (R535).
   const TAG_ISSUED: u8 = 6;
 
   /// The shared catalog.
@@ -439,18 +439,19 @@ mod tests {
   }
 
   #[test]
-  fn r565_an_issued_stack_with_a_look_round_trips_mark_outside() {
+  fn r666_a_worn_piece_of_an_old_kit_keeps_its_look_and_takes_the_curse() {
     let c = content();
-    let issued = leather(ArmorPiece::Boots)
+    let boots = leather(ArmorPiece::Boots)
       .with_enchants(vec![(Enchantment::FeatherFalling, 1)], c)
       .with_dyed(Rgb::from_hex(0x3C44AA), c)
-      .with_trim(coast_gold(), c)
-      .with_issued();
-    let bytes = bytes_of(&issued);
-    assert_eq!(bytes[..2], [TAG_ISSUED, SLOT_TAG_LOOK]);
-    let back = round_trip(&issued);
-    assert_eq!(back, issued);
-    assert!(back.issued && back.dyed.is_some() && back.trim.is_some());
+      .with_trim(coast_gold(), c);
+    let mut old = vec![TAG_ISSUED];
+    old.extend(bytes_of(&boots));
+    assert_eq!(old[..2], [TAG_ISSUED, SLOT_TAG_LOOK], "as it was saved");
+    let back = decode(&old).0.expect("decodes").expect("a stack");
+    assert_eq!(back, boots.with_vanishing(c));
+    assert_eq!(bytes_of(&back)[0], SLOT_TAG_LOOK, "and it is saved so");
+    assert_eq!(round_trip(&back), back);
   }
 
   #[test]
@@ -461,8 +462,6 @@ mod tests {
     let enchanted = leather(ArmorPiece::Helmet)
       .with_enchants(vec![(Enchantment::Protection, 1)], c);
     assert_eq!(bytes_of(&enchanted)[0], TAG_ENCHANTED, "as R331 wrote it");
-    let issued = leather(ArmorPiece::Helmet).with_issued();
-    assert_eq!(bytes_of(&issued)[..2], [TAG_ISSUED, TAG_PLAIN]);
   }
 
   #[test]
@@ -475,7 +474,7 @@ mod tests {
     w.u8(TAG_ISSUED);
     plain_record(&mut w, "elytra");
     let old = decode(&w.into_bytes()).0.expect("decodes").expect("a stack");
-    assert!(old.issued);
+    assert!(old.vanishes_on_death(), "the curse for the mark (R666)");
     assert_eq!((old.dyed, old.trim), (None, None));
   }
 
@@ -583,7 +582,11 @@ mod tests {
     marked.raw(&colour);
     marked.u8(TAG_ISSUED);
     plain_record(&mut marked, "leather_helmet");
-    assert_eq!(error_of(&marked.into_bytes()), refused, "the mark inside");
+    let inside = CodecError::InvalidValue {
+      what: LOOK_FIELD,
+      value: u64::from(TAG_ISSUED),
+    };
+    assert_eq!(error_of(&marked.into_bytes()), inside, "the mark inside");
     let mut twice = BinWriter::new();
     twice.u8(SLOT_TAG_LOOK);
     twice.u8(1);

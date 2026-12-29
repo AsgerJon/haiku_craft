@@ -90,6 +90,28 @@ pub fn drops_with_contents(
     }
     // R540: a spawner holds no stacks, and its block drops nothing.
     BlockEntity::Spawner(_) => drops,
+    // R601: a loom spills its fruit, that of the pair in progress
+    // included, and its wings.
+    BlockEntity::WingLoom(loom) => {
+      drops.extend(loom.into_stacks(c));
+      drops
+    }
+    // R601: a lectern spills the ship's book, but nothing that is fixed.
+    BlockEntity::Lectern(lectern) => {
+      drops.extend(lectern.into_stack(c));
+      drops
+    }
+    // R652: the layers of a banner ride on the banner that drops (L1710).
+    // Where none of its colour does, they are lost with the block.
+    BlockEntity::Banner(arms) => {
+      let bare = |d: &ItemStack| {
+        d.arms.is_none() && d.banner_field(c) == Some(arms.field)
+      };
+      if let Some(i) = drops.iter().position(bare) {
+        drops[i] = drops[i].clone().with_arms(arms, c);
+      }
+      drops
+    }
   }
 }
 
@@ -105,7 +127,7 @@ fn is_empty_shulker(stack: &ItemStack, c: &Content) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{Container, Furnace, Hopper};
+  use crate::{BookId, Container, Furnace, Hopper, Lectern, WingLoom};
   use haiku_content::{BlockKind, CookingStation, ItemKind};
 
   fn content() -> &'static Content {
@@ -156,6 +178,31 @@ mod tests {
   }
 
   #[test]
+  fn r652_the_layers_ride_on_the_banner_that_drops() {
+    use haiku_content::{
+      BannerArms, BannerLayer, BannerPattern, DyeColor,
+    };
+    let c = content();
+    let of = |dye: DyeColor| {
+      ItemStack::of(ItemKind::Block(BlockKind::Banner(dye)), 1, c)
+    };
+    let arms = BannerArms::plain(DyeColor::Red).with_layer(BannerLayer {
+      pattern: BannerPattern::Cross,
+      dye: DyeColor::Black,
+    });
+    let entity = BlockEntity::Banner(arms);
+    let red = drops_with_contents(
+      vec![of(DyeColor::Blue), of(DyeColor::Red)],
+      entity.clone(),
+      c,
+    );
+    assert_eq!(red.len(), 2, "L1710");
+    assert_eq!((red[0].arms, red[1].arms), (None, Some(arms)));
+    let blue = drops_with_contents(vec![of(DyeColor::Blue)], entity, c);
+    assert_eq!(blue, vec![of(DyeColor::Blue)], "no arms of another field");
+  }
+
+  #[test]
   fn r247_an_empty_shulker_keeps_no_contents() {
     let c = content();
     let entity = BlockEntity::Chest(Container::new(27));
@@ -201,6 +248,37 @@ mod tests {
       let out = drops_with_contents(Vec::new(), entity, c);
       assert_eq!(out, expected);
     }
+  }
+
+  #[test]
+  fn r601_a_loom_at_work_and_a_lectern_spill_what_they_hold() {
+    let c = content();
+    let fruit = ItemKind::Food(haiku_content::FoodKind::ChorusFruit);
+    let loom = WingLoom {
+      fruit: Some(ItemStack::of(fruit, 8, c)),
+      wings: None,
+      work_left: 5,
+    };
+    let entity = BlockEntity::WingLoom(Box::new(loom));
+    let out = drops_with_contents(Vec::new(), entity, c);
+    let expected =
+      vec![ItemStack::of(fruit, 8, c), ItemStack::of(fruit, 32, c)];
+    assert_eq!(out, expected);
+    let stand = ItemStack::of(ItemKind::Block(BlockKind::Lectern), 1, c);
+    let mut lectern = Lectern {
+      book: Some(BookId::ToSteerHer),
+      fixed: false,
+    };
+    let out = drops_with_contents(
+      vec![stand.clone()],
+      BlockEntity::Lectern(lectern),
+      c,
+    );
+    let book = ItemStack::of(ItemKind::ShipBook, 1, c);
+    assert_eq!(out, vec![stand, book]);
+    lectern.fixed = true;
+    let entity = BlockEntity::Lectern(lectern);
+    assert!(drops_with_contents(Vec::new(), entity, c).is_empty());
   }
 
   #[test]

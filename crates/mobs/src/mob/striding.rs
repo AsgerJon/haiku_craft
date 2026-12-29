@@ -34,6 +34,11 @@ const RUN_FACTOR: f64 = 1.5;
 /// Nearer than that it would spin on the spot.
 const TURN_FROM: f64 = 0.3;
 
+/// The speed upward of a villager that wades to a bank, in blocks a tick
+/// (APPROX, R594): what a wall gave every body in water before. One cell of
+/// water takes the jump away, and it does not swim there.
+const WADE_UP: f64 = 0.3;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -98,8 +103,12 @@ impl Mob {
     if away.horizontal_length() > TURN_FROM {
       face(body, away.x, away.z);
     }
-    if stride.jump && self.reeling == 0 {
-      body.jump(w);
+    if stride.jump
+      && self.reeling == 0
+      && !body.jump(w)
+      && body.in_water
+    {
+      body.velocity.y = WADE_UP;
     }
     let (keep, push) = body.walk_response(w, self.travel_speed(speed));
     if push <= 0.0 {

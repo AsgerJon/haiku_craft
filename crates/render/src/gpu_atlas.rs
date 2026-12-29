@@ -13,13 +13,23 @@ use crate::texture_pack_image::average;
 // --------------------------------------------------------------------------
 
 /// The number of `u32` words per tile record: the atlas x and y of the
-/// tile's top-left texel, a tinted flag, and one spare word.
+/// tile's top-left texel, a tinted flag, and what the shader does with the
+/// tile beside showing its picture: `PORTAL_TILE`, `WATER_TILE`, or 0.
 const TILE_WORDS: usize = 4;
 
-/// The sizes the sheet is held in: whole, and half as wide and high. The
-/// shader reads the half one where a pixel covers more than one texel, so
-/// that far tiles do not sparkle (R556).
-const SHEET_LEVELS: u32 = 2;
+/// The last word of the surface of an End Portal, on which the shader draws
+/// a starfield (R662).
+pub(crate) const PORTAL_TILE: u32 = 1;
+
+/// The last word of the upper face of water, in which the shader shows the
+/// sky (R713).
+pub(crate) const WATER_TILE: u32 = 2;
+
+/// The sizes the sheet is held in: whole, and four times half as wide and
+/// high as the one before (L5789, R582). The shader reads the first one in
+/// which a pixel covers no more than one texel, so that far tiles do not
+/// sparkle while the view moves. A tile of 32 texels is 2 wide in the last.
+const SHEET_LEVELS: u32 = 5;
 
 // --------------------------------------------------------------------------
 // Types
@@ -77,7 +87,7 @@ impl GpuAtlas {
       let id = TextureId::from_index(index);
       let (ox, oy) = atlas.tile_origin(id);
       let tinted = u32::from(atlas.is_tinted(id));
-      words.extend_from_slice(&[ox, oy, tinted, 0]);
+      words.extend_from_slice(&[ox, oy, tinted, tile_kind(atlas, id)]);
     }
     let tiles = device.create_buffer(&wgpu::BufferDescriptor {
       label: Some("tile records"),
@@ -124,8 +134,20 @@ impl GpuAtlas {
   }
 }
 
+/// The last word of the record of tile `id`.
+fn tile_kind(atlas: &TextureAtlas, id: TextureId) -> u32 {
+  if atlas.is_end_portal(id) {
+    PORTAL_TILE
+  } else if atlas.is_water_face(id) {
+    WATER_TILE
+  } else {
+    0
+  }
+}
+
 /// Writes the part of the sheet of `atlas` at `at`, `size` texels wide and
-/// high, into every level of `texture`. All four are even numbers.
+/// high, into every level of `texture`. All four are multiples of the side
+/// of a tile, so each level holds whole texels of the part alone.
 fn write_part(
   queue: &wgpu::Queue,
   texture: &wgpu::Texture,
@@ -134,28 +156,22 @@ fn write_part(
   size: (u32, u32),
 ) {
   let (sheet, pixels) = (atlas.width() as usize, atlas.pixels());
-  let texel = |x: u32, y: u32| pixels[y as usize * sheet + x as usize];
+  let (mut w, mut h) = size;
+  let mut part: Vec<u32> = Vec::with_capacity((w * h) as usize);
+  for y in at.1..at.1 + h {
+    let row = y as usize * sheet + at.0 as usize;
+    part.extend_from_slice(&pixels[row..row + w as usize]);
+  }
   for level in 0..SHEET_LEVELS {
+    if level > 0 {
+      part = halved(&part, w as usize);
+      (w, h) = (w / 2, h / 2);
+    }
     let (x0, y0) = (at.0 >> level, at.1 >> level);
-    let (w, h) = (size.0 >> level, size.1 >> level);
-    let mut bytes = Vec::with_capacity((w * h * 4) as usize);
-    for y in y0..y0 + h {
-      for x in x0..x0 + w {
-        let argb = if level == 0 {
-          texel(x, y)
-        } else {
-          let (x, y) = (2 * x, 2 * y);
-          let square = [
-            texel(x, y),
-            texel(x + 1, y),
-            texel(x, y + 1),
-            texel(x + 1, y + 1),
-          ];
-          average(square.into_iter())
-        };
-        let [a, r, g, b] = argb.to_be_bytes();
-        bytes.extend_from_slice(&[r, g, b, a]);
-      }
+    let mut bytes = Vec::with_capacity(part.len() * 4);
+    for argb in &part {
+      let [a, r, g, b] = argb.to_be_bytes();
+      bytes.extend_from_slice(&[r, g, b, a]);
     }
     queue.write_texture(
       wgpu::TexelCopyTextureInfo {
@@ -179,6 +195,80 @@ fn write_part(
   }
 }
 
+/// The picture `texels`, `width` texels wide, at half its width and height:
+/// each texel is the average of a square of four (R582).
+///
+/// # Panics
+///
+/// When a side of the picture is not an even number.
+fn halved(texels: &[u32], width: usize) -> Vec<u32> {
+  let height = texels.len() / width;
+  assert!(
+    width.is_multiple_of(2) && height.is_multiple_of(2),
+    "a picture of {width} by {height} texels has no half"
+  );
+  let mut out = Vec::with_capacity(texels.len() / 4);
+  for y in (0..height).step_by(2) {
+    for x in (0..width).step_by(2) {
+      let at = y * width + x;
+      let square = [
+        texels[at],
+        texels[at + 1],
+        texels[at + width],
+        texels[at + width + 1],
+      ];
+      out.push(average(square.into_iter()));
+    }
+  }
+  out
+}
+
 // --------------------------------------------------------------------------
 // Tests
 // --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use haiku_content::{BlockKind, Content};
+  use haiku_core::Direction;
+
+  #[test]
+  fn r713_the_last_word_of_a_tile_marks_the_portal_and_the_water() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let of = |kind: BlockKind, face: Direction| {
+      let id = TextureId::for_face(content.blocks.id(kind), face, None);
+      tile_kind(&atlas, id)
+    };
+    assert_eq!(of(BlockKind::EndPortal, Direction::Up), PORTAL_TILE);
+    assert_eq!(of(BlockKind::Water, Direction::Up), WATER_TILE);
+    for face in [Direction::Down, Direction::North, Direction::East] {
+      assert_eq!(of(BlockKind::Water, face), 0, "{face:?}");
+    }
+    let marked = (0..atlas.tile_count())
+      .filter(|&index| tile_kind(&atlas, TextureId::from_index(index)) != 0);
+    assert_eq!(marked.count(), 2);
+    let shader = include_str!("shaders/terrain.wgsl");
+    for line in [
+      format!("const PORTAL_TILE: u32 = {PORTAL_TILE}u;"),
+      format!("const WATER_TILE: u32 = {WATER_TILE}u;"),
+    ] {
+      assert!(shader.contains(&line), "the shader holds: {line}");
+    }
+  }
+
+  #[test]
+  fn r582_a_tile_is_two_texels_wide_in_the_last_level() {
+    assert_eq!(TILE_SIDE >> (SHEET_LEVELS - 1), 2);
+  }
+
+  #[test]
+  fn r582_the_half_of_a_picture_averages_squares_of_four() {
+    let (black, white) = (0xFF_00_00_00, 0xFF_FF_FF_FF);
+    // Two rows of four texels: a square of black and white, one of white.
+    let picture =
+      [black, white, white, white, white, black, white, white];
+    assert_eq!(halved(&picture, 4), vec![0xFF_80_80_80, white]);
+  }
+}

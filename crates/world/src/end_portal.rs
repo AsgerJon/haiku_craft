@@ -9,6 +9,7 @@ use haiku_content::{BlockKind, PropertyKey};
 use haiku_core::BlockPos;
 
 use crate::world::World;
+use crate::world_event::WorldEvent;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -50,7 +51,8 @@ const CLEARANCE: i32 = 3;
 
 /// Puts an Eye of Ender into the End Portal Frame at `pos` when the frame
 /// is empty. Then every ring through the frame that is now full lights
-/// its opening. Returns true when the eye went in (Spec 1.3.6, R392).
+/// its opening. Returns true when the eye went in (Spec 1.3.6, R392), and
+/// tells of it for the sounds (R692).
 pub(crate) fn place_eye(w: &mut World, pos: BlockPos) -> bool {
   if w.kind_at(pos) != Some(BlockKind::EndPortalFrame) {
     return false;
@@ -59,32 +61,59 @@ pub(crate) fn place_eye(w: &mut World, pos: BlockPos) -> bool {
   if w.value(s, PropertyKey::Eye) == 1 {
     return false;
   }
+  let eyes = eyes_around(w, pos);
   let eyed = w.with(s, PropertyKey::Eye, 1);
   w.put(pos, eyed);
-  light_ring(w, pos);
+  let opened = light_ring(w, pos);
+  w.emit(WorldEvent::EyeFramed { pos, eyes, opened });
   true
+}
+
+/// The eyes in the ring that the frame at `pos` belongs to, or 0 when it is
+/// in no whole ring. Of more than one the fullest counts (R692).
+fn eyes_around(w: &World, pos: BlockPos) -> usize {
+  RING
+    .iter()
+    .filter_map(|&(dx, dz)| {
+      eyes_of_ring(w, BlockPos::new(pos.x - dx, pos.y, pos.z - dz))
+    })
+    .max()
+    .unwrap_or(0)
+}
+
+/// The eyes in the ring around `centre`, or None when one of its twelve
+/// cells holds no frame.
+fn eyes_of_ring(w: &World, centre: BlockPos) -> Option<usize> {
+  let mut eyes = 0;
+  for (dx, dz) in RING {
+    let p = BlockPos::new(centre.x + dx, centre.y, centre.z + dz);
+    if w.kind_at(p) != Some(BlockKind::EndPortalFrame) {
+      return None;
+    }
+    let s = w.block(p).expect("the frame's kind was read");
+    eyes += usize::from(w.value(s, PropertyKey::Eye) == 1);
+  }
+  Some(eyes)
 }
 
 /// Lights the opening of the ring that holds the frame at `pos`, when
 /// all twelve of its frames hold an eye and its interior is empty. The
 /// frame may stand at any ring cell, so each ring through `pos` is tried.
-fn light_ring(w: &mut World, pos: BlockPos) {
+/// Returns the middle of the opening that is lit now.
+fn light_ring(w: &mut World, pos: BlockPos) -> Option<BlockPos> {
   for (dx, dz) in RING {
     let centre = BlockPos::new(pos.x - dx, pos.y, pos.z - dz);
     if ring_full(w, centre) && interior_empty(w, centre) {
       fill_interior(w, centre);
-      return;
+      return Some(centre);
     }
   }
+  None
 }
 
 /// Whether the twelve frames of the ring around `centre` all hold an eye.
 fn ring_full(w: &World, centre: BlockPos) -> bool {
-  RING.iter().all(|&(dx, dz)| {
-    let p = BlockPos::new(centre.x + dx, centre.y, centre.z + dz);
-    w.kind_at(p) == Some(BlockKind::EndPortalFrame)
-      && w.block(p).is_some_and(|s| w.value(s, PropertyKey::Eye) == 1)
-  })
+  eyes_of_ring(w, centre) == Some(RING.len())
 }
 
 /// Whether the nine cells inside the ring around `centre` are all air.
@@ -196,6 +225,32 @@ mod tests {
     assert!(w.place_eye(*last), "the twelfth eye goes in");
     for p in interior(centre()) {
       assert_eq!(w.kind_at(p), Some(BlockKind::EndPortal), "{p:?} lit");
+    }
+  }
+
+  #[test]
+  fn r692_each_eye_tells_how_many_were_there_and_the_last_what_it_opened() {
+    let mut w = flat_world();
+    ring(&mut w, centre());
+    // A frame beside the ring belongs to none.
+    let alone = BlockPos::new(9, SURFACE + 1, 9);
+    put_kind(&mut w, alone, BlockKind::EndPortalFrame);
+    w.drain_events();
+    let told = |w: &mut World, pos: BlockPos| {
+      assert!(w.place_eye(pos), "{pos:?} takes an eye");
+      let events = w.drain_events();
+      let found = events.into_iter().find_map(|event| match event {
+        WorldEvent::EyeFramed { pos, eyes, opened } => {
+          Some((pos, eyes, opened))
+        }
+        _ => None,
+      });
+      found.expect("an eye is told of")
+    };
+    assert_eq!(told(&mut w, alone), (alone, 0, None));
+    for (before, &p) in frames(centre()).iter().enumerate() {
+      let opened = (before == 11).then(centre);
+      assert_eq!(told(&mut w, p), (p, before, opened));
     }
   }
 

@@ -22,7 +22,7 @@
 use crate::blocks::block_row::BlockRow;
 use crate::{
   BlockKind, BlockLoot, BlockModel, CollisionRule, FluidKind, ItemKind,
-  PropertySpec, RenderLayer, StateFlags, TintKind, ToolKind,
+  PropertySpec, RenderLayer, SilkRule, StateFlags, TintKind, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -112,6 +112,7 @@ pub(crate) const TECHNICAL_AND_FLUIDS: &[BlockRow] = &[
     resistance: 3600000.8,
     model: BlockModel::Invisible,
     loot: BlockLoot::Nothing,
+    silk: SilkRule::NoDifference,
     opacity: 0,
     ..BlockRow::SOLID
   },
@@ -144,8 +145,12 @@ pub(crate) const TECHNICAL_AND_FLUIDS: &[BlockRow] = &[
     hardness: -1.0,
     resistance: 3600000.0,
     loot: BlockLoot::Nothing,
+    silk: SilkRule::NoDifference,
     properties: PropertySpec::END_PORTAL_FRAME,
+    model: BlockModel::EndPortalFrame,
     light: 1,
+    opacity: 0,
+    flags: StateFlags::SOLID,
     ..BlockRow::SOLID
   },
   // [L136][L143][L144][L166][L1729][L1803][L2265] Nether Portal: the
@@ -175,10 +180,10 @@ pub(crate) const TECHNICAL_AND_FLUIDS: &[BlockRow] = &[
   // Frames fills with Eyes of Ender (Spec 1.3.6, R392). Hardness -1 and
   // resistance 3,600,000 (L1763), light 15 (L1725), immovable (L2265), and
   // passable (L166). APPROX: the spec gives no shape, so the visual is a
-  // full cube with no collision; opacity 0 and the translucent layer are
-  // read as for the Nether Portal. APPROX: no drop, no item, and the
-  // surface does not break with its frame (the spec gives neither). Its
-  // starfield shader is a gap (L6225).
+  // flat surface with no collision, and opacity 0 is read as for the Nether
+  // Portal. Nothing is seen through it, so it is in the solid layer, where
+  // the shader draws its starfield (L6225; R662). APPROX: no drop, no item,
+  // and the surface does not break with its frame (the spec gives neither).
   BlockRow {
     kind: BlockKind::EndPortal,
     name: "end_portal",
@@ -190,7 +195,6 @@ pub(crate) const TECHNICAL_AND_FLUIDS: &[BlockRow] = &[
     light: 15,
     opacity: 0,
     flags: StateFlags::NONE,
-    render_layer: RenderLayer::Translucent,
     item_stack: None,
     ..BlockRow::SOLID
   },
@@ -426,12 +430,13 @@ mod tests {
   }
 
   #[test]
-  fn r229_end_portal_frame_is_an_approx_unbreakable_cube() {
+  fn r229_end_portal_frame_is_unbreakable_and_not_a_whole_cube() {
     let frame = row(BlockKind::EndPortalFrame);
     assert_eq!((frame.hardness, frame.resistance), (-1.0, 3600000.0));
-    assert_eq!(frame.model, BlockModel::Cube);
+    assert_eq!(frame.model, BlockModel::EndPortalFrame);
     assert_eq!(frame.loot, BlockLoot::Nothing);
-    assert_eq!(frame.light, 1);
+    assert_eq!((frame.light, frame.opacity), (1, 0));
+    assert!(!frame.flags.contains(StateFlags::FULL_CUBE), "R662");
   }
 
   #[test]

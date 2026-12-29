@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::WeatherKind;
+use crate::{SkyLevels, WeatherKind};
 use haiku_core::{BinReader, BinWriter, Codec, CodecError, Rng};
 
 // --------------------------------------------------------------------------
@@ -26,6 +26,11 @@ const THUNDER_DURATION: (i32, i32) = (3_600, 15_600);
 /// Change of the displayed rain and thunder levels per tick, so a full
 /// fade takes 100 ticks (Spec 1.5.3 (L239)).
 const FADE_STEP: f32 = 0.01;
+
+/// The share of the land under rain clouds that `Weather::set` asks for:
+/// more than all, so that it rains at every place (APPROX, R710;
+/// docs/sky_design.md, 7.1).
+const EVERYWHERE: f32 = 1.15;
 
 // --------------------------------------------------------------------------
 // Types
@@ -202,6 +207,23 @@ impl Weather {
   pub fn thunder(&self, partial: f32) -> f32 {
     mix(self.prev_thunder_level, self.thunder_level, partial)
       * self.rain(partial)
+  }
+
+  /// What the picture takes of the weather between the last two ticks at
+  /// fraction `partial` (R710; docs/sky_design.md, 5.3).
+  ///
+  /// The rules know no showers yet: it rains at every place or at none, and
+  /// the clouds have gathered as far as it rains.
+  pub fn shown(&self, partial: f32) -> SkyLevels {
+    let (rain, thunder) = (self.rain(partial), self.thunder(partial));
+    SkyLevels {
+      rain,
+      thunder,
+      gather: rain,
+      tower: thunder,
+      cover: EVERYWHERE,
+      trace: 0.0,
+    }
   }
 }
 

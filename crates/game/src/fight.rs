@@ -8,7 +8,7 @@
 use haiku_core::Rng;
 use haiku_gen::CellBox;
 
-use crate::wave_plan::WavePlan;
+use crate::fight_table::{FightTable, Waves};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -37,8 +37,8 @@ pub struct Fight {
   pub home: CellBox,
   /// The cell row the defenders stand on: the feet level of the arena.
   pub floor: i32,
-  /// The rosters of the waves.
-  pub plan: WavePlan,
+  /// The waves that this arena holds (R670).
+  pub waves: Waves,
   /// The index of the wave that was summoned last, from 0.
   pub wave: usize,
   /// The defenders that have fallen so far, as reported by events.
@@ -55,13 +55,17 @@ pub struct Fight {
 
 impl Fight {
   /// A fight of `(site, level, arena)` in the arena box `home`, standing
-  /// on `floor`, whose first wave has not been summoned yet (`wave` is 0
-  /// and `summoned` 0); `rng` places the creatures.
+  /// on `floor`, with the waves that `FightTable` has for it, whose first
+  /// has not been summoned yet (`wave` is 0 and `summoned` 0); `rng` places
+  /// the creatures.
+  ///
+  /// # Panics
+  ///
+  /// When the table has no such level or arena.
   pub fn new(
     (site, level, arena): (u32, u8, u8),
     home: CellBox,
     floor: i32,
-    plan: WavePlan,
     rng: Rng,
   ) -> Fight {
     Fight {
@@ -70,7 +74,7 @@ impl Fight {
       arena,
       home,
       floor,
-      plan,
+      waves: FightTable::waves(level, arena),
       wave: 0,
       fallen: 0,
       summoned: 0,
@@ -84,9 +88,14 @@ impl Fight {
     (self.site, self.level, self.arena)
   }
 
-  /// Whether the present wave is the last.
+  /// Whether the present wave is the last of this arena.
   pub fn is_last_wave(&self) -> bool {
-    self.wave + 1 >= self.plan.waves.len()
+    self.wave + 1 >= self.waves.len()
+  }
+
+  /// What the chat calls the present wave (R670).
+  pub fn title(&self) -> String {
+    FightTable::title(self.level, self.arena, self.wave)
   }
 }
 
@@ -96,18 +105,21 @@ impl Fight {
 
 #[cfg(test)]
 mod tests {
-  use haiku_content::Content;
-
   use super::*;
 
   #[test]
   fn r534_a_fight_knows_its_key_and_its_last_wave() {
-    let plan = WavePlan::draw(1, 4, 2, 0, Content::get());
     let home = CellBox::new([0, 0, 0], [14, 8, 20]);
-    let mut fight = Fight::new((4, 2, 0), home, 0, plan, Rng::new(1));
-    assert_eq!(fight.key(), (4, 2, 0));
-    assert!(!fight.is_last_wave());
-    fight.wave = 1;
-    assert!(fight.is_last_wave());
+    for (arena, title) in [
+      (0, "Level 2, wave 1 of 3"),
+      (1, "Level 2, wave 2 of 3"),
+      (2, "Level 2, wave 3 of 3"),
+    ] {
+      let fight = Fight::new((4, 2, arena), home, 0, Rng::new(1));
+      assert_eq!(fight.key(), (4, 2, arena));
+      assert_eq!(fight.waves, FightTable::waves(2, arena));
+      assert!(fight.is_last_wave(), "an arena holds one wave (R670)");
+      assert_eq!(fight.title(), title);
+    }
   }
 }

@@ -1,6 +1,7 @@
 //! SkinFaces: a box of a model recorded as six skin faces, each with its
 //! rectangle of the skin, so that the skin shows as it is laid out (R173,
-//! lag stage 16).
+//! lag stage 16). A part of a box can be recorded too, with the texels of
+//! the box at its place (R650).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -24,6 +25,14 @@ use crate::skin_key::SkinKey;
 /// left, top right, bottom right, and bottom left as seen from outside,
 /// and its texel rectangle (`u`, `v`, width, height) in the skin.
 type Face = ([usize; 4], (u32, u32, u32, u32));
+
+/// The place of a box in a picture: the origin of its net, and its size as
+/// width, height and depth, in texels.
+pub(crate) type Net = ((u32, u32), [u32; 3]);
+
+/// A part of a box: its low corner, counted from that of the box, and its
+/// width, height and depth, in the units of the net of the box (R650).
+pub(crate) type BoxPart = ([u32; 3], [u32; 3]);
 
 // --------------------------------------------------------------------------
 // Implementation
@@ -55,15 +64,26 @@ fn box_corners(min: Vec3, max: Vec3, grow: f64) -> [Vec3; 8] {
 /// height, depth in texels), laid out as the skin lays them out (R162):
 /// front (high z), back, the low x side, the high x side, top, bottom.
 fn box_faces(origin: (u32, u32), size: [u32; 3]) -> [Face; 6] {
-  let [w, h, d] = size;
-  let (u, v) = origin;
+  part_faces((origin, size), ([0; 3], size))
+}
+
+/// The six faces of the part `part` of a box with the net `net`, in the
+/// order of `box_faces`: each has the texels that the face of the whole box
+/// on that side has over or under it (R650).
+fn part_faces(net: Net, part: BoxPart) -> [Face; 6] {
+  let ((u, v), [w, h, d]) = net;
+  let ([x, y, z], [pw, ph, pd]) = part;
+  // The rows run down from the top of the box, and the columns of a face
+  // from its left edge as seen from outside.
+  let row = v + d + h - y - ph;
+  let (right, behind) = (w - x - pw, d - z - pd);
   [
-    ([6, 7, 5, 4], (u + d, v + d, w, h)),
-    ([3, 2, 0, 1], (u + 2 * d + w, v + d, w, h)),
-    ([2, 6, 4, 0], (u, v + d, d, h)),
-    ([7, 3, 1, 5], (u + d + w, v + d, d, h)),
-    ([2, 3, 7, 6], (u + d, v, w, d)),
-    ([4, 5, 1, 0], (u + d + w, v, w, d)),
+    ([6, 7, 5, 4], (u + d + x, row, pw, ph)),
+    ([3, 2, 0, 1], (u + 2 * d + w + right, row, pw, ph)),
+    ([2, 6, 4, 0], (u + z, row, pd, ph)),
+    ([7, 3, 1, 5], (u + d + w + behind, row, pd, ph)),
+    ([2, 3, 7, 6], (u + d + x, v + z, pw, pd)),
+    ([4, 5, 1, 0], (u + d + w + x, v + behind, pw, pd)),
   ]
 }
 
@@ -103,11 +123,57 @@ pub(crate) fn push_tinted_faces(
   light: impl Fn(Vec3) -> f32,
 ) -> u32 {
   let ((min, max), (origin, size)) = (bounds, texels);
-  let (key, tint, overlay) = skin;
   let world = box_corners(min, max, grow).map(&to_world);
   let centre = to_world((min + max) * 0.5);
+  record(batch, skin, (world, centre), box_faces(origin, size), light)
+}
+
+/// Records the faces of the part `part` of a box that lies in the picture
+/// of `skin.0` with the net `net`, so that a frame of bars can be cut out of
+/// one box (R650). `low` is the low corner of the whole box in the model,
+/// whose unit is that of the net, and the picture has `skin.1` texels to
+/// it. `to_world` and `light` are as for `push_faces`. Returns the number of
+/// triangles that the faces are on the GPU.
+///
+/// # Panics
+///
+/// In a debug build, when the part does not lie in the box.
+pub(crate) fn push_part_faces(
+  batch: &mut FlatBatch,
+  skin: (SkinKey, u32),
+  net: Net,
+  (low, part): (Vec3, BoxPart),
+  to_world: impl Fn(Vec3) -> Vec3,
+  light: impl Fn(Vec3) -> f32,
+) -> u32 {
+  let (key, fine) = skin;
+  let corner = |at: [u32; 3]| {
+    let [x, y, z] = at.map(f64::from);
+    Vec3::new(x, y, z)
+  };
+  let min = low + corner(part.0);
+  let max = min + corner(part.1);
+  let world = box_corners(min, max, 0.0).map(&to_world);
+  let centre = to_world((min + max) * 0.5);
+  let faces = part_faces(net, part).map(|(ids, (u, v, w, h))| {
+    (ids, (u * fine, v * fine, w * fine, h * fine))
+  });
+  record(batch, (key, None, None), (world, centre), faces, light)
+}
+
+/// Records `faces` of a box with the corners `world.0` and the middle
+/// `world.1` in the world; `skin` and `light` are as for
+/// `push_tinted_faces`. Returns the triangles they are on the GPU.
+fn record(
+  batch: &mut FlatBatch,
+  skin: (SkinKey, Option<Rgb>, Option<(Rgb, f32)>),
+  (world, centre): ([Vec3; 8], Vec3),
+  faces: [Face; 6],
+  light: impl Fn(Vec3) -> f32,
+) -> u32 {
+  let (key, tint, overlay) = skin;
   let mut count = 0;
-  for (ids, rect) in box_faces(origin, size) {
+  for (ids, rect) in faces {
     let (_, _, tw, th) = rect;
     if tw == 0 || th == 0 {
       continue;
@@ -135,6 +201,7 @@ pub(crate) fn push_tinted_faces(
       light: light(normal),
       overlay,
       tint,
+      glint: None,
     });
     count += FACE_TRIANGLES;
   }
@@ -231,6 +298,64 @@ mod tests {
     assert_eq!(filled, 2 * texels);
     let centre = fb.color[32 * 64 + 32];
     assert_eq!(centre, Rgb::from_hex(0x20_90_F0).to_u32());
+  }
+
+  #[test]
+  fn r650_a_part_of_a_box_has_the_texels_of_the_box_at_its_place() {
+    // A box of 2 by 6 by 6 at (26, 0). Its upper bar, one unit high, has
+    // the top row of the four sides and the whole top.
+    let net = ((26, 0), [2, 6, 6]);
+    let rects = |part: BoxPart| part_faces(net, part).map(|(_, rect)| rect);
+    assert_eq!(
+      rects(([0, 5, 0], [2, 1, 6])),
+      [
+        (32, 6, 2, 1),
+        (40, 6, 2, 1),
+        (26, 6, 6, 1),
+        (34, 6, 6, 1),
+        (32, 0, 2, 6),
+        (34, 0, 2, 6),
+      ]
+    );
+    // The bar at the back, between the two others: the sides show it at
+    // the edge toward the back, which is the left one of the low side and
+    // the right one of the high side.
+    assert_eq!(
+      rects(([0, 1, 0], [2, 4, 1])),
+      [
+        (32, 7, 2, 4),
+        (40, 7, 2, 4),
+        (26, 7, 1, 4),
+        (39, 7, 1, 4),
+        (32, 0, 2, 1),
+        (34, 5, 2, 1),
+      ]
+    );
+    // The whole box as a part is the box.
+    assert_eq!(part_faces(net, ([0; 3], net.1)), box_faces(net.0, net.1));
+  }
+
+  #[test]
+  fn r650_a_part_lies_in_its_box_and_reads_a_finer_picture() {
+    let mut batch = FlatBatch::new();
+    let low = Vec3::new(-1.0, -3.0, -0.5);
+    let drawn = push_part_faces(
+      &mut batch,
+      (SkinKey::Player, 2),
+      ((0, 0), [2, 6, 6]),
+      (low, ([0, 5, 0], [2, 1, 6])),
+      |p| p,
+      |_| 1.0,
+    );
+    assert_eq!(drawn, 6 * FACE_TRIANGLES);
+    assert_eq!(batch.faces()[0].rect, (12, 12, 4, 2), "twice as fine");
+    for face in batch.faces() {
+      for p in face.corners {
+        assert!((-1.0..=1.0).contains(&p.x), "{p:?}");
+        assert!((2.0..=3.0).contains(&p.y), "{p:?}");
+        assert!((-0.5..=5.5).contains(&p.z), "{p:?}");
+      }
+    }
   }
 
   #[test]

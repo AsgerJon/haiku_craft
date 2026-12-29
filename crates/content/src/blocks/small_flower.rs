@@ -39,15 +39,14 @@ pub enum SmallFlower {
   Cornflower,
   /// Lily of the Valley (L1685).
   LilyOfTheValley,
-  /// Torchflower (Spec 4.4.7 (L1685)). Its stew effect and its seed crop
-  /// are not built (R206).
+  /// Torchflower (Spec 4.4.7 (L1685)). Its seed crop is not built (R206).
   Torchflower,
   /// Golden Dandelion, crafted from a Dandelion (Spec 4.4.7 (L1685),
   /// 7.2.3 (L2853)).
   GoldenDandelion,
   /// Wither Rose (Spec 4.4.7 (L1685)). It sits on dirt-type ground or on
-  /// Netherrack, Soul Sand, and Soul Soil (R259). Its stew effect and its
-  /// harm to creatures that touch it are not built (R259).
+  /// Netherrack, Soul Sand, and Soul Soil (R259). Its harm to creatures
+  /// that touch it is not built (R259).
   WitherRose,
 }
 

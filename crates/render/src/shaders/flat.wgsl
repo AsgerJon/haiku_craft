@@ -10,6 +10,12 @@ struct Frame {
   fog_ramp: vec4<f32>,
   fog_flags: vec4<f32>,
   fade_colour: vec4<f32>,
+  // What the fog of the dream takes the colour of the sky from (R617).
+  sky_zenith: vec4<f32>,
+  sky_glow: vec4<f32>,
+  // The eye on the map of the clouds, east and south in cells, its height
+  // over their underside in blocks, and how open the sky is over it (R710).
+  map_eye: vec4<f32>,
 };
 
 struct Draw {
@@ -18,6 +24,10 @@ struct Draw {
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
+// The evening. sky_constants.rs writes the figures of the look before this
+// text, and twilight.wgsl stands before it too. While the sky is plain
+// nothing asks for them (R710, R713).
+@group(0) @binding(1) var<uniform> twilight: Twilight;
 @group(1) @binding(0) var<uniform> draw: Draw;
 
 struct VertexIn {
@@ -59,6 +69,22 @@ fn vs_line(v: VertexIn) -> VertexOut {
   return out;
 }
 
+// The colour of the fog toward `rel`: one for all, or in the dream that of
+// the sky behind the place (SkyTones::along, R617).
+fn fog_toward(rel: vec3<f32>) -> vec3<f32> {
+  let sun_side = frame.fog_flags.y;
+  if (sun_side == 0.0) {
+    return frame.fog_colour.rgb;
+  }
+  let dir = rel / max(length(rel), 0.001);
+  let height = sqrt(max(dir.y, 0.0));
+  let open = mix(frame.fog_colour.rgb, frame.sky_zenith.rgb, height);
+  let band = clamp(1.0 - abs(dir.y) / frame.sky_zenith.w, 0.0, 1.0);
+  let along = dir.x * sun_side / max(length(dir.xz), 0.001);
+  let side = 0.3 + 0.7 * clamp(along, 0.0, 1.0);
+  return mix(open, frame.sky_glow.rgb, frame.sky_glow.w * band * side);
+}
+
 // The colour after the distance fog, when this draw takes the fog.
 fn fog_mix(colour: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
   if (draw.flags.x < 0.5) {
@@ -82,7 +108,17 @@ fn fog_mix(colour: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     );
   }
   let amount = max(by_distance, by_env);
-  return mix(colour, frame.fog_colour.rgb, amount);
+  // In an evening, unless the fog has a ramp of its own, it goes behind a
+  // thin violet air into the sky behind it. It has no light of the sky, so
+  // the air goes by how open the sky is over the eye (Fog::over, R713).
+  if (twilight.zenith.w > 0.0 && frame.fog_flags.x < 0.5) {
+    let dir = rel / max(length(rel), 0.001);
+    let away = cylinder / frame.fog_ramp.y;
+    let fog_colour = frame.fog_colour.rgb;
+    let open = twilight.halo.w;
+    return evening_fog(colour, fog_colour, dir, away, amount, open);
+  }
+  return mix(colour, fog_toward(rel), amount);
 }
 
 @fragment

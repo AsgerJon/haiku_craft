@@ -6,8 +6,8 @@
 
 use crate::ScheduledTick;
 use haiku_content::BlockId;
-use haiku_core::{BlockPos, ChunkPos};
-use std::collections::{BTreeMap, HashMap};
+use haiku_core::{BlockPos, ChunkPos, PosMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -22,7 +22,11 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TickQueue {
   entries: BTreeMap<(u64, u64), ScheduledTick>,
-  keys: HashMap<(BlockPos, BlockId), (u64, u64)>,
+  keys: PosMap<(BlockPos, BlockId), (u64, u64)>,
+  /// The keys in `entries` of the ticks of each chunk that has some, in
+  /// order. Without it every chunk that leaves the world cost two walks over
+  /// the ticks of all others, and over water many wait (R720).
+  chunks: PosMap<ChunkPos, BTreeSet<(u64, u64)>>,
   next_seq: u64,
 }
 
@@ -35,7 +39,8 @@ impl TickQueue {
   pub(crate) fn new() -> TickQueue {
     TickQueue {
       entries: BTreeMap::new(),
-      keys: HashMap::new(),
+      keys: PosMap::default(),
+      chunks: PosMap::default(),
       next_seq: 0,
     }
   }
@@ -51,6 +56,7 @@ impl TickQueue {
     self.next_seq += 1;
     self.entries.insert(order, t);
     self.keys.insert(key, order);
+    self.chunks.entry(t.pos.chunk()).or_default().insert(order);
     true
   }
 
@@ -87,22 +93,29 @@ impl TickQueue {
 
   /// Copies of the ticks in chunk `pos`, in order.
   pub(crate) fn in_chunk(&self, pos: ChunkPos) -> Vec<ScheduledTick> {
-    self
-      .entries
-      .values()
-      .filter(|t| t.pos.chunk() == pos)
-      .copied()
-      .collect()
+    let keys = self.chunks.get(&pos).into_iter().flatten();
+    keys.map(|key| self.entries[key]).collect()
+  }
+
+  /// Whether no tick waits in chunk `pos`.
+  pub(crate) fn is_free(&self, pos: ChunkPos) -> bool {
+    !self.chunks.contains_key(&pos)
+  }
+
+  /// Copies of all ticks by their chunk, those of a chunk in order, from
+  /// one walk over the queue.
+  pub(crate) fn by_chunk(&self) -> HashMap<ChunkPos, Vec<ScheduledTick>> {
+    let mut out: HashMap<ChunkPos, Vec<ScheduledTick>> = HashMap::new();
+    for tick in self.entries.values() {
+      out.entry(tick.pos.chunk()).or_default().push(*tick);
+    }
+    out
   }
 
   /// Removes and returns the ticks in chunk `pos`, in order.
   pub(crate) fn take_chunk(&mut self, pos: ChunkPos) -> Vec<ScheduledTick> {
-    let picked: Vec<(u64, u64)> = self
-      .entries
-      .iter()
-      .filter(|(_, t)| t.pos.chunk() == pos)
-      .map(|(k, _)| *k)
-      .collect();
+    let keys = self.chunks.get(&pos).into_iter().flatten();
+    let picked: Vec<(u64, u64)> = keys.copied().collect();
     picked.into_iter().map(|k| self.remove(k)).collect()
   }
 
@@ -116,6 +129,13 @@ impl TickQueue {
   fn remove(&mut self, key: (u64, u64)) -> ScheduledTick {
     let t = self.entries.remove(&key).expect("the key was just listed");
     self.keys.remove(&(t.pos, t.block));
+    let chunk = t.pos.chunk();
+    let keys = self.chunks.get_mut(&chunk);
+    let keys = keys.expect("every tick is listed under its chunk");
+    keys.remove(&key);
+    if keys.is_empty() {
+      self.chunks.remove(&chunk);
+    }
     t
   }
 }
@@ -169,5 +189,38 @@ mod tests {
     assert_eq!(q.take_chunk(ChunkPos::new(0, 0)).len(), 1);
     assert_eq!(q.len(), 1);
     assert_eq!(q.pop_due(1, 1, |_| true).len(), 1);
+  }
+
+  #[test]
+  fn r720_the_list_of_a_chunk_follows_every_tick_that_comes_and_goes() {
+    let mut q = TickQueue::new();
+    // Four chunks, whose ticks come mixed and with one of them twice.
+    for n in 0..40_i32 {
+      q.schedule(tick(n * 7 % 64, u64::from(n.unsigned_abs() % 9)));
+    }
+    assert!(!q.schedule(tick(7, 3)), "it waits there already");
+    q.pop_due(4, 11, |chunk| chunk.x != 2);
+    assert!(q.cancel(BlockPos::new(35, 64, 0), BlockId(1)));
+    let walked = |q: &TickQueue, pos: ChunkPos| -> Vec<ScheduledTick> {
+      let all = q.entries.values();
+      all.filter(|t| t.pos.chunk() == pos).copied().collect()
+    };
+    let chunks: Vec<ChunkPos> =
+      (-1..5).map(|x| ChunkPos::new(x, 0)).collect();
+    let by_chunk = q.by_chunk();
+    for &pos in &chunks {
+      let want = walked(&q, pos);
+      assert_eq!(q.in_chunk(pos), want, "{pos:?}");
+      assert_eq!(q.is_free(pos), want.is_empty(), "{pos:?}");
+      let listed = by_chunk.get(&pos).cloned().unwrap_or_default();
+      assert_eq!(listed, want, "{pos:?}");
+    }
+    for &pos in &chunks {
+      let want = walked(&q, pos);
+      assert_eq!(q.take_chunk(pos), want, "{pos:?}");
+      assert!(q.is_free(pos), "{pos:?}");
+    }
+    assert_eq!(q.len(), 0);
+    assert!(q.chunks.is_empty(), "no empty lists stay");
   }
 }

@@ -108,17 +108,6 @@ pub fn plan_anvil(
     name.chars().count() <= ITEM_NAME_CHARS,
     "an anvil name holds at most {ITEM_NAME_CHARS} characters (L5526)"
   );
-  // R535 (design 10.4): issued armour cannot be repaired, combined,
-  // renamed or enchanted. The anvil answers that the work is too
-  // expensive, whichever slot holds the piece.
-  if left.is_issued_armour(c) || right.is_some_and(|r| r.is_issued_armour(c))
-  {
-    return Some(AnvilPlan {
-      cost: TOO_EXPENSIVE,
-      result: None,
-      right_used: 0,
-    });
-  }
   let def = left.def(c);
   let damageable = def.max_damage > 0;
   let takes = left.takes_enchants(c) || def.kind == ItemKind::EnchantedBook;
@@ -530,37 +519,24 @@ mod tests {
   }
 
   #[test]
-  fn r535_issued_armour_is_too_expensive_for_every_operation() {
+  fn r666_the_gear_of_a_kit_is_worked_as_any_other_and_keeps_its_curse() {
     let c = content();
-    let worn = damaged(diamond_helmet(c).with_issued(), 100);
-    let ingot = ItemStack::of(ItemKind::Diamond, 4, c);
-    let twin = worn.clone();
-    let book = ItemStack::of(ItemKind::EnchantedBook, 1, c).with_enchants(
-      vec![(Enchantment::Protection, 4)],
-      c,
-    );
+    let worn = damaged(diamond_helmet(c).with_vanishing(c), 100);
+    let diamond = ItemStack::of(ItemKind::Diamond, 1, c);
+    let book = ItemStack::of(ItemKind::EnchantedBook, 1, c)
+      .with_enchants(vec![(Enchantment::Protection, 1)], c);
     let cases = [
-      (worn.clone(), Some(ingot), ""),
-      (worn.clone(), Some(twin), ""),
-      (worn.clone(), Some(book.clone()), ""),
-      (worn.clone(), None, "Renamed"),
-      (diamond_helmet(c), Some(worn.clone()), ""),
+      (Some(diamond), "", 0),
+      (Some(book), "", 1),
+      (None, "Renamed", 0),
     ];
-    for (left, right, name) in cases {
-      let plan = plan_anvil(&left, right.as_ref(), name, c)
-        .expect("the anvil answers");
-      assert_eq!(plan.cost(), TOO_EXPENSIVE);
-      assert!(plan.result().is_none());
-      assert_eq!(plan.right_used(), 0);
+    for (right, name, protection) in cases {
+      let plan =
+        plan_anvil(&worn, right.as_ref(), name, c).expect("planned");
+      assert_ne!(plan.cost(), TOO_EXPENSIVE);
+      let out = plan.result().expect("it is worked");
+      assert_eq!(out.level_of(Enchantment::CurseOfVanishing), 1);
+      assert_eq!(out.level_of(Enchantment::Protection), protection);
     }
-    // A free piece is worked as before, and an issued tool is too.
-    let free = damaged(diamond_helmet(c), 100);
-    let ingot = ItemStack::of(ItemKind::Diamond, 1, c);
-    let plan = plan_anvil(&free, Some(&ingot), "", c).expect("planned");
-    assert!(plan.result().is_some());
-    let sword = damaged(iron_sword(c).with_issued(), 100);
-    let iron = ItemStack::of(ItemKind::IronIngot, 1, c);
-    let plan = plan_anvil(&sword, Some(&iron), "", c).expect("planned");
-    assert!(plan.result().expect("a tool is repaired").issued);
   }
 }

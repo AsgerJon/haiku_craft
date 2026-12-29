@@ -3,12 +3,23 @@
 //! window or reads it back into the CPU framebuffer (architecture
 //! section 8).
 //!
-//! Order of the world pass, as on the CPU path: the sky and its stars;
-//! the opaque and cutout terrain front to back; the translucent terrain
-//! back to front; the entities and the player with fog; the hitbox,
-//! chunk border, and outline lines; then the skin faces of the entities
-//! and the player with fog (lag stage 16). The skin faces test and write
-//! depth, so their place in the order does not show.
+//! Order of the world, as on the CPU path (R587): the sky and its stars;
+//! the opaque and cutout terrain front to back; the textured batch, the
+//! entities and the player, their skin faces (lag stage 16), and what is
+//! solid of the dragon (R649), all with fog; the translucent terrain on the
+//! far side of the underside of the clouds from the eye, back to front.
+//! There the pass ends, and the depth of the land is copied. The next pass
+//! lays the clouds and the haze over it by that depth, then draws the
+//! translucent terrain on the side of the eye, lays over it what of the
+//! dragon is light (R649), adds the lights of her story and the bolts of
+//! lightning (R646, R710), draws the drops about the eye (R710), and last
+//! the hitbox, chunk border, and outline lines. The falling rain and the
+//! rainbow end at the same copy of the depth: from over the clouds they come
+//! right before them, from under them after the translucent terrain (R710).
+//! Inside a section the translucent faces go from the back to the front too
+//! (R684). Behind the menus outside a world there are the sky and the clouds
+//! alone (R592). The dream has a second layer of clouds, laid over the same
+//! copy of the depth: the layer further from the eye first (R617).
 //!
 //! The first-person hand follows in a pass of its own, which keeps the
 //! colour and clears the depth, so that no block between the eye and the
@@ -30,60 +41,73 @@
 
 use std::time::Instant;
 
-use haiku_core::{BlockPos, ChunkPos, Rgb, SectionPos, Vec3};
+use haiku_content::RenderLayer;
+use haiku_core::Rgb;
 
 use crate::adapter_report::AdapterReport;
+use crate::cloud_map::CloudMap;
+use crate::cloud_rays::CloudRays;
+use crate::cloud_sky::CLOUD_BASE;
 use crate::entity_model::EntityModel;
 use crate::framebuffer::Framebuffer;
+use crate::glint_art::GlintArt;
 use crate::gpu_atlas::GpuAtlas;
+use crate::gpu_cloud_table::GpuCloudTable;
+use crate::gpu_clouds::GpuClouds;
 use crate::gpu_device::GpuDevice;
+use crate::gpu_dragon::GpuDragon;
 use crate::gpu_draw_uniform::{DrawUniform, DRAW_BYTES, DRAW_STRIDE};
+use crate::gpu_drops::GpuDrops;
 use crate::gpu_error::GpuError;
 use crate::gpu_flat::{
-  line_bytes, triangle_bytes, GpuFlat, FLAT_VERTEX_BYTES,
+  push_lines, push_triangles, GpuFlat, FLAT_VERTEX_BYTES,
 };
 use crate::gpu_frame::FRAME_BYTES;
+use crate::gpu_glint::GpuGlint;
 use crate::gpu_grow_buffer::GpuGrowBuffer;
 use crate::gpu_layouts::{
-  GpuLayouts, DRAW_GROUP, FRAME_GROUP, TERRAIN_GROUP,
+  GpuLayouts, DRAW_GROUP, FRAME_GROUP, GLINT_GROUP, TERRAIN_GROUP,
 };
 use crate::gpu_light::GpuLight;
+use crate::gpu_mood::GpuMood;
+use crate::gpu_picture::GpuPicture;
+use crate::gpu_pipeline::QUAD_VERTICES;
 use crate::gpu_present::GpuPresent;
-use crate::gpu_sections::{GpuLayer, GpuSections, TERRAIN_VERTEX_BYTES};
+use crate::gpu_rain::GpuRain;
+use crate::gpu_sections::GpuSections;
 use crate::gpu_shot::{GpuShot, SHOT_FORMAT};
 use crate::gpu_skins::GpuSkins;
 use crate::gpu_sky::GpuSky;
 use crate::gpu_surface::GpuSurface;
-use crate::gpu_target::{GpuTarget, COLOUR_FORMAT, DEPTH_FORMAT};
+use crate::gpu_target::{
+  GpuTarget, CLEAR_DEPTH, COLOUR_FORMAT, DEPTH_FORMAT,
+};
 use crate::gpu_terrain::GpuTerrain;
-use crate::gpu_textured::textured_bytes;
+use crate::gpu_textured::{push_textured, quad_count};
 use crate::gpu_world_frame::WorldFrame;
+use crate::mesh_range::MeshRange;
 use crate::overlay::Overlay;
+use crate::packed_faces::PackedFaces;
 use crate::render_parts::RenderParts;
 use crate::screen_effects::ScreenEffects;
-use crate::section_mesh::SectionMesh;
 use crate::shown::Shown;
 use crate::sky_input::SkyInput;
 use crate::sky_renderer::SkyRenderer;
 use crate::texture_atlas::TextureAtlas;
+use crate::visible_terrain::VisibleTerrain;
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The clear colour of the world target, black as on the CPU path.
-const CLEAR_COLOUR: wgpu::Color = wgpu::Color {
-  r: 0.0,
-  g: 0.0,
-  b: 0.0,
-  a: 1.0,
-};
-
-/// The depth a cleared pixel holds: the far end of reversed-Z.
-const CLEAR_DEPTH: f32 = 0.0;
-
 /// The bytes of a frame uniform, as a constant for the buffer size.
 const FRAME_SIZE: u64 = FRAME_BYTES as u64;
+
+/// The draw slot of what stands in the world: it takes the fog.
+const FOGGED_SLOT: usize = 0;
+
+/// The draw slot of the hand and of the overlay lines, which take none.
+const PLAIN_SLOT: usize = 1;
 
 /// The largest colour channel value, 255, which a clear colour of 1.0
 /// stands for.
@@ -103,17 +127,21 @@ const STAND_IN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// The GPU side of the world: device, pipelines, textures, and buffers.
 ///
 /// Built once by `Renderer::use_gpu` or `Renderer::use_window`. Section
-/// meshes are uploaded as they arrive from the mesh threads.
+/// meshes are uploaded as they arrive from the mesh threads, and stay for
+/// as long as the terrain grid holds them.
 #[derive(Debug)]
 pub(crate) struct GpuWorld {
   /// The device, queue, and adapter.
   device: GpuDevice,
+  /// The layouts of the bind groups that more than one pass shares.
+  layouts: GpuLayouts,
   /// The colour and depth textures of the world, at frame size, or None
   /// before the first frame.
   target: Option<GpuTarget>,
   /// The colour the world target was cleared to by a frame that drew no
-  /// world (`clear_world`), or None when the last frame drew one. The
-  /// composite pass shows it under the overlay in place of the world.
+  /// world (`clear_world`), or None when the last frame drew one, or the
+  /// sky behind the menus (`draw_sky`). The composite pass shows it under
+  /// the overlay in place of the world.
   backdrop: Option<Rgb>,
   /// The composite pass, which lays the overlay over the world (lag
   /// stage 27).
@@ -129,16 +157,37 @@ pub(crate) struct GpuWorld {
   /// the frame bench (`compose_offscreen`), at the size last asked for,
   /// or None before the first such composite.
   stand_in: Option<GpuShot>,
-  /// The bind group layouts all world pipelines share.
-  layouts: GpuLayouts,
+  /// The copy of the world of a frame that was to be kept, until it can be
+  /// read and is taken, or None (R606).
+  picture: Option<GpuPicture>,
   /// The terrain pipelines and the light map sampler.
   terrain: GpuTerrain,
   /// The flat triangle and line pipelines.
   flat: GpuFlat,
   /// The skin sheet and the pipeline of the skin faces (lag stage 16).
   skins: GpuSkins,
-  /// The sky, sun, moon, stars, and clouds.
+  /// The dragon: her mesh, her uniform and her pipelines (R649).
+  dragon: GpuDragon,
+  /// The shimmer over enchanted items and worn armour (R590).
+  glint: GpuGlint,
+  /// The sky, sun, moon, and stars.
   sky: GpuSky,
+  /// The clouds and the haze, which are drawn after the land (R587).
+  clouds: GpuClouds,
+  /// The second layer of clouds, which the dream alone has. It is a pass of
+  /// its own, since both layers are in one frame and each has its uniform
+  /// (R617).
+  high_clouds: GpuClouds,
+  /// The twilight and the showers of the frame, which every pass of the
+  /// world may read (R710).
+  mood: GpuMood,
+  /// The tables of the map of the clouds, those of the last world or menu
+  /// that had clouds (R710).
+  table: GpuCloudTable,
+  /// The falling rain far away and the rainbow (R710).
+  rain: GpuRain,
+  /// The drops, the flakes and the splashes about the eye (R710).
+  drops: GpuDrops,
   /// The light map texture, rewritten every frame.
   light: GpuLight,
   /// Group 2 for the terrain: sheet, light map, sampler, and tiles.
@@ -147,13 +196,12 @@ pub(crate) struct GpuWorld {
   sheet: GpuAtlas,
   /// The frame uniform buffer.
   frame_buffer: wgpu::Buffer,
-  /// Group 0: the frame uniform.
+  /// Group 0: the frame uniform, those of `mood`, and the cells of `table`.
   frame_group: wgpu::BindGroup,
-  /// The per-draw slots, read at dynamic offsets.
-  draw_slots: GpuGrowBuffer,
-  /// Group 1: one draw slot, selected by a dynamic offset.
+  /// Group 1: one draw slot, selected by a dynamic offset. The slots do
+  /// not change, since a section has its place in an instance (R583).
   draw_group: wgpu::BindGroup,
-  /// The vertex buffers of every section layer, by position.
+  /// The faces of every section mesh.
   sections: GpuSections,
   /// The triangle vertices of the entities and the player.
   world_verts: GpuGrowBuffer,
@@ -161,8 +209,11 @@ pub(crate) struct GpuWorld {
   hand_verts: GpuGrowBuffer,
   /// The line vertices of the hitboxes, borders, and outline.
   line_verts: GpuGrowBuffer,
-  /// The vertices of the textured geometry, in the terrain layout (R156).
-  textured_verts: GpuGrowBuffer,
+  /// The triangle vertices of the lights (R646).
+  glow_verts: GpuGrowBuffer,
+  /// The quads of the textured geometry, one instance each (R156, R648):
+  /// those of the world, then those of the hand.
+  textured_quads: GpuGrowBuffer,
 }
 
 // --------------------------------------------------------------------------
@@ -173,25 +224,31 @@ impl GpuWorld {
   /// The GPU world on `device`, with the atlas of `atlas` uploaded.
   ///
   /// `surface` is the surface of the window the frames are shown in, or
-  /// None when every picture is read back. `fancy` selects the thick
-  /// clouds of the Fancy setting.
+  /// None when every picture is read back.
   pub(crate) fn new(
     device: GpuDevice,
     surface: Option<GpuSurface>,
     atlas: &TextureAtlas,
-    fancy: bool,
   ) -> GpuWorld {
     let layouts = GpuLayouts::new(&device.device);
     let terrain = GpuTerrain::new(&device.device, &layouts);
     let flat = GpuFlat::new(&device.device, &layouts);
     let skins = GpuSkins::new(&device.device, &device.queue, &layouts);
+    let dragon = GpuDragon::new(&device, &layouts);
+    let glint = GpuGlint::new(&device.device, &layouts);
+    let mood = GpuMood::new(&device.device, &device.queue);
+    let table = GpuCloudTable::empty(&device);
     let sky = GpuSky::new(
       &device.device,
       &device.queue,
       COLOUR_FORMAT,
       DEPTH_FORMAT,
-      fancy,
+      &mood,
     );
+    let layer = || GpuClouds::new(&device.device, &layouts, &table, &mood);
+    let (clouds, high_clouds) = (layer(), layer());
+    let rain = GpuRain::new(&device.device, &layouts);
+    let drops = GpuDrops::new(&device.device, &layouts);
     let gpu_atlas = GpuAtlas::new(&device.device, &device.queue, atlas);
     let light = GpuLight::new(&device.device);
     let present = GpuPresent::new(&device.device);
@@ -204,12 +261,15 @@ impl GpuWorld {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
       });
-    let frame_group = bind_frame(&device.device, &layouts, &frame_buffer);
-    let draw_slots = GpuGrowBuffer::new(
+    let shared = (&mood, &table);
+    let frame_group =
+      bind_frame(&device.device, &layouts, &frame_buffer, shared);
+    let mut draw_slots = GpuGrowBuffer::new(
       &device.device,
       "draw slots",
       wgpu::BufferUsages::UNIFORM,
     );
+    draw_slots.write(&device.device, &device.queue, &slot_bytes());
     let draw_group =
       bind_draw(&device.device, &layouts, draw_slots.buffer());
     let world_verts = GpuGrowBuffer::new(
@@ -222,9 +282,9 @@ impl GpuWorld {
       "hand vertices",
       wgpu::BufferUsages::VERTEX,
     );
-    let textured_verts = GpuGrowBuffer::new(
+    let textured_quads = GpuGrowBuffer::new(
       &device.device,
-      "textured vertices",
+      "textured quads",
       wgpu::BufferUsages::VERTEX,
     );
     let line_verts = GpuGrowBuffer::new(
@@ -232,42 +292,52 @@ impl GpuWorld {
       "line vertices",
       wgpu::BufferUsages::VERTEX,
     );
+    let glow_verts = GpuGrowBuffer::new(
+      &device.device,
+      "glow vertices",
+      wgpu::BufferUsages::VERTEX,
+    );
+    let sections = GpuSections::new(&device.device);
     GpuWorld {
       device,
+      layouts,
       target: None,
       backdrop: None,
       present,
       shot: None,
       surface,
       stand_in: None,
-      layouts,
+      picture: None,
       terrain,
       flat,
       skins,
+      dragon,
+      glint,
       sky,
+      clouds,
+      high_clouds,
+      mood,
+      table,
+      rain,
+      drops,
       light,
       terrain_group,
       sheet: gpu_atlas,
       frame_buffer,
       frame_group,
-      draw_slots,
       draw_group,
-      sections: GpuSections::new(),
+      sections,
       world_verts,
       hand_verts,
       line_verts,
-      textured_verts,
+      glow_verts,
+      textured_quads,
     }
   }
 
   /// The adapter the world is drawn on.
   pub(crate) fn adapter(&self) -> &AdapterReport {
     &self.device.adapter
-  }
-
-  /// Switches the clouds between thick and flat from the next frame on.
-  pub(crate) fn set_fancy_clouds(&mut self, on: bool) {
-    self.sky.set_fancy_clouds(on);
   }
 
   /// Rewrites the slots `slots` of the sheet, the top-left texels that
@@ -291,24 +361,43 @@ impl GpuWorld {
   /// Takes the pictures of the sky from `sky`, the CPU sky of the
   /// renderer, when they changed since the last call (R570).
   pub(crate) fn sync_sky(&mut self, sky: &SkyRenderer) {
-    self.sky.sync(&self.device.device, &self.device.queue, sky);
+    let (device, queue) = (&self.device.device, &self.device.queue);
+    self.sky.sync(device, queue, sky, &self.mood);
   }
 
-  /// Uploads the layers of `mesh`, replacing the section's older buffers.
-  pub(crate) fn upload_section(&mut self, mesh: &SectionMesh) {
+  /// Takes the tables of `map` and binds them wherever they are read, when
+  /// they are those of another world than the ones that are here (R710).
+  fn sync_table(&mut self, map: &CloudMap) {
+    if self.table.seed() == Some(map.seed()) {
+      return;
+    }
+    self.table = GpuCloudTable::of(&self.device, map);
+    let device = &self.device.device;
+    let (layouts, table, mood) = (&self.layouts, &self.table, &self.mood);
+    self.clouds.bind_map(device, layouts, table, mood);
+    self.high_clouds.bind_map(device, layouts, table, mood);
+    self.frame_group =
+      bind_frame(device, layouts, &self.frame_buffer, (mood, table));
+  }
+
+  /// Takes the light of the shimmer from `art`, for the screens and for
+  /// what is enchanted in the world. It is called for each resource pack
+  /// that is loaded, not for each frame (R590).
+  pub(crate) fn set_glint(&mut self, art: &GlintArt) {
+    self.present.set_glint(&self.device, art);
+    self.glint.set(&self.device, art);
+  }
+
+  /// Puts the faces of a section mesh on the GPU, where they stay for as
+  /// long as the hold on them that is returned lives. None when there are
+  /// none.
+  pub(crate) fn upload_section(
+    &mut self,
+    faces: &PackedFaces,
+  ) -> Option<MeshRange> {
     self
       .sections
-      .upload(&self.device.device, &self.device.queue, mesh);
-  }
-
-  /// Drops the buffers of every section, when the world changes (R139).
-  pub(crate) fn clear_sections(&mut self) {
-    self.sections = GpuSections::new();
-  }
-
-  /// Drops the buffers of every section of chunk `pos`.
-  pub(crate) fn forget_chunk(&mut self, pos: ChunkPos) {
-    self.sections.forget_chunk(pos);
+      .upload(&self.device.device, &self.device.queue, faces)
   }
 
   /// Tells the window's surface that the window is now `size` (width,
@@ -320,11 +409,28 @@ impl GpuWorld {
     }
   }
 
+  /// Makes the stars squares of `side` by `side` pixels from the next frame
+  /// on (`FrameSizes::thickness`, R706).
+  pub(crate) fn set_star_side(&mut self, side: u32) {
+    self.sky.set_star_side(side);
+  }
+
+  /// Has the frames of the window wait for the screen, or not (VSync,
+  /// L5769; R586). Without a surface there is nothing to wait for.
+  pub(crate) fn set_vsync(&mut self, on: bool) {
+    if let Some(surface) = self.surface.as_mut() {
+      surface.set_vsync(on);
+    }
+  }
+
   /// Draws `world` into the world target, which the composite pass
-  /// reads. Nothing is read back here.
+  /// reads. Nothing is read back here. A frame that is to be kept is
+  /// copied for the CPU before its hand is drawn, and `take_picture` gives
+  /// the copy out later (R606).
   ///
   /// Returns the draw calls issued for the section layers, the textured
-  /// batch, and the flat batches; the sky is not counted (stage 13). The
+  /// batch, and the flat batches; the sky and the clouds are not counted,
+  /// each of which is one triangle over the frame (stage 13). The
   /// parts hold the times of the upload and the submit, and the batch
   /// bytes written (lag stage 15).
   ///
@@ -344,47 +450,75 @@ impl GpuWorld {
     );
     let (w, h) = world.size;
     self.ensure_target(w, h);
+    // Both layers of the dream lie on one map.
+    if let Some(rays) = &world.clouds {
+      self.sync_table(rays.map);
+    }
     let queue = &self.device.queue;
     let device = &self.device.device;
     queue.write_buffer(&self.frame_buffer, 0, &world.frame.to_bytes());
-    self.light.write(queue, world.light);
+    self.light.write(queue, world.lights);
+    self.mood.write(queue, sky.hour);
     self.sky.write(queue, sky);
-    let slots = slot_bytes(world);
-    if self.draw_slots.write(device, queue, &slots) {
-      self.draw_group =
-        bind_draw(device, &self.layouts, self.draw_slots.buffer());
+    if let Some(rays) = &world.clouds {
+      self.clouds.write(queue, rays, sky.cam, world.size);
     }
-    let section_slots = world.sections.len();
-    let world_tris = triangle_bytes(world.world, world.eye);
-    let hand_tris = triangle_bytes(world.hand, world.eye);
-    let line_data = line_bytes(world.lines, world.eye);
-    self.world_verts.write(device, queue, &world_tris);
-    self.hand_verts.write(device, queue, &hand_tris);
-    self.line_verts.write(device, queue, &line_data);
-    // The textured vertices of the world, then those of the hand, in
-    // one buffer.
-    let mut textured_data = textured_bytes(world.textured, world.eye);
-    let world_textured = vertex_count(textured_data.len());
-    textured_data
-      .extend_from_slice(&textured_bytes(world.hand_textured, world.eye));
-    let hand_textured = vertex_count(textured_data.len()) - world_textured;
-    self.textured_verts.write(device, queue, &textured_data);
+    if let Some(rays) = &world.high_clouds {
+      self.high_clouds.write(queue, rays, sky.cam, world.size);
+    }
+    if let Some(climate) = world.rain {
+      self.rain.write(&self.device, climate);
+    }
+    if let Some(drops) = &world.drops {
+      let layouts = &self.layouts;
+      self
+        .drops
+        .write(&self.device, layouts, drops, sky.cam, world.size);
+    }
+    let seen = world.terrain;
+    self
+      .sections
+      .write_instances(device, queue, seen, world.eye);
+    self.sections.write_orders(queue, seen, world.eye);
+    // The bytes of each batch are packed in a list that its buffer keeps, so
+    // that a frame allocates none of them anew (R648).
+    let eye = world.eye;
+    let world_tris = self.world_verts.fill(device, queue, |out| {
+      push_triangles(out, world.world, eye);
+    });
+    let hand_tris = self.hand_verts.fill(device, queue, |out| {
+      push_triangles(out, world.hand, eye);
+    });
+    let line_ends = self.line_verts.fill(device, queue, |out| {
+      push_lines(out, world.lines, eye);
+    });
+    self.glow_verts.write(device, queue, &world.glow);
+    // The textured quads of the world, then those of the hand, in one
+    // buffer.
+    let mut world_textured = 0;
+    let textured_bytes = self.textured_quads.fill(device, queue, |out| {
+      push_textured(out, world.textured, eye);
+      world_textured = quad_count(out.len());
+      push_textured(out, world.hand_textured, eye);
+    });
+    let hand_textured = quad_count(textured_bytes) - world_textured;
     let skin_batches = (world.world, world.hand);
-    let skin_bytes =
-      self.skins.write(device, queue, skin_batches, world.eye);
-    let batch_bytes = world_tris.len()
-      + hand_tris.len()
-      + line_data.len()
-      + textured_data.len()
-      + skin_bytes;
+    let skin_bytes = self.skins.write(device, queue, skin_batches, eye);
+    let dragon_bytes = world
+      .dragon
+      .as_ref()
+      .map_or(0, |look| self.dragon.write(queue, look));
+    let batch_bytes = world_tris
+      + hand_tris
+      + line_ends
+      + world.glow.len()
+      + textured_bytes
+      + skin_bytes
+      + dragon_bytes;
     let upload = upload_started.elapsed();
     let submit_started = Instant::now();
-    // The flat batches of the world pass, each with its draw slot.
-    let flats = [
-      (&self.world_verts, world_tris.len(), FlatSource::World, 0),
-      (&self.line_verts, line_data.len(), FlatSource::Lines, 2),
-    ];
-    let hand_slot = section_slots + 1;
+    // The side of the underside of the clouds that the eye is on.
+    let high = world.eye.y >= CLOUD_BASE;
     let target = self
       .target
       .as_ref()
@@ -397,63 +531,91 @@ impl GpuWorld {
         label: Some("world frame"),
       });
     {
-      let mut pass =
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-          label: Some("world"),
-          color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &colour,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-              load: wgpu::LoadOp::Clear(CLEAR_COLOUR),
-              store: wgpu::StoreOp::Store,
-            },
-          })],
-          depth_stencil_attachment: Some(
-            wgpu::RenderPassDepthStencilAttachment {
-              view: &depth,
-              depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(CLEAR_DEPTH),
-                store: wgpu::StoreOp::Store,
-              }),
-              stencil_ops: None,
-            },
-          ),
-          occlusion_query_set: None,
-          timestamp_writes: None,
-          multiview_mask: None,
-        });
+      let mut pass = target.begin(&mut encoder);
       self.sky.draw(&mut pass);
       pass.set_bind_group(FRAME_GROUP, &self.frame_group, &[]);
       pass.set_bind_group(TERRAIN_GROUP, &self.terrain_group, &[]);
-      let order = world.sections;
-      calls += draw_layers(&mut pass, self, order, Layer::Solid);
-      calls += draw_layers(&mut pass, self, order, Layer::Cutout);
-      calls += draw_layers(&mut pass, self, order, Layer::Translucent);
+      // The sections read nothing from the slot, but their pipelines
+      // share the layout of the textured one, which has it.
+      self.set_slot(&mut pass, FOGGED_SLOT);
+      for layer in [RenderLayer::Solid, RenderLayer::Cutout] {
+        pass.set_pipeline(self.terrain.layer(layer));
+        calls += self.sections.draw(&mut pass, seen, layer, None);
+      }
       calls += draw_textured_range(
         &mut pass,
         self,
         (0, world_textured),
-        section_slots + 3,
+        FOGGED_SLOT,
       );
-      for &(buffer, bytes, kind, slot) in &flats {
-        calls += draw_flat(
-          &mut pass,
-          self,
-          buffer,
-          bytes,
-          kind,
-          section_slots + slot,
-        );
-      }
+      calls += draw_flat(
+        &mut pass,
+        self,
+        &self.world_verts,
+        world_tris,
+        FlatSource::World,
+      );
       // The skin faces of the entities and the player take the slot of
       // the world batch, and so its fog (lag stage 16).
       pass.set_bind_group(FRAME_GROUP, &self.frame_group, &[]);
-      let offset = section_slots as u32 * DRAW_STRIDE as u32;
-      pass.set_bind_group(DRAW_GROUP, &self.draw_group, &[offset]);
+      self.set_slot(&mut pass, FOGGED_SLOT);
+      pass.set_bind_group(GLINT_GROUP, self.glint.armour(), &[]);
       calls += self.skins.draw_world(&mut pass);
+      if let Some(look) = &world.dragon {
+        calls += self.dragon.draw_solid(&mut pass, &self.frame_group, look);
+      }
+      calls += draw_translucent(&mut pass, self, seen, !high);
     }
-    let hand_drawn = !hand_tris.is_empty()
+    // The clouds end at the depth of all that is drawn so far, and what is
+    // drawn after them is hidden by theirs (R587). Both layers of the dream
+    // end at one copy of it (R617), and so does the rain, which falls out of
+    // the clouds and is drawn with them alone (R710).
+    let layers = self.cloud_layers(world);
+    let copy =
+      (!layers.is_empty()).then(|| target.copy_depth(&mut encoder));
+    let wet = copy.as_ref().filter(|_| world.rain.is_some());
+    {
+      let mut pass = target.resume(&mut encoder);
+      if let Some(copy) = wet.filter(|_| high) {
+        self.draw_rain(&mut pass, copy);
+      }
+      if let Some(copy) = &copy {
+        let land = GpuClouds::bind_land(device, &self.layouts, copy);
+        for clouds in layers {
+          clouds.draw(&mut pass, &land);
+        }
+      }
+      calls += draw_translucent(&mut pass, self, seen, high);
+      if let Some(copy) = wet.filter(|_| !high) {
+        self.draw_rain(&mut pass, copy);
+      }
+      // What of her is light lies over the water and the glass before her
+      // as over the sky behind her (R649).
+      if let Some(look) = &world.dragon {
+        calls += self.dragon.draw_light(&mut pass, &self.frame_group, look);
+      }
+      calls += draw_flat(
+        &mut pass,
+        self,
+        &self.glow_verts,
+        world.glow.len(),
+        FlatSource::Glow,
+      );
+      if world.drops.is_some() {
+        calls += self.drops.draw(&mut pass, &self.frame_group);
+      }
+      calls += draw_flat(
+        &mut pass,
+        self,
+        &self.line_verts,
+        line_ends,
+        FlatSource::Lines,
+      );
+    }
+    let picture = world
+      .keep
+      .then(|| GpuPicture::record(device, &mut encoder, target));
+    let hand_drawn = hand_tris > 0
       || hand_textured > 0
       || !world.hand.faces().is_empty();
     if hand_drawn {
@@ -489,22 +651,25 @@ impl GpuWorld {
         &mut pass,
         self,
         &self.hand_verts,
-        hand_tris.len(),
+        hand_tris,
         FlatSource::Hand,
-        hand_slot,
       );
       calls += draw_textured_range(
         &mut pass,
         self,
         (world_textured, hand_textured),
-        hand_slot,
+        PLAIN_SLOT,
       );
       pass.set_bind_group(FRAME_GROUP, &self.frame_group, &[]);
-      let offset = hand_slot as u32 * DRAW_STRIDE as u32;
-      pass.set_bind_group(DRAW_GROUP, &self.draw_group, &[offset]);
+      self.set_slot(&mut pass, PLAIN_SLOT);
+      pass.set_bind_group(GLINT_GROUP, self.glint.armour(), &[]);
       calls += self.skins.draw_hand(&mut pass);
     }
     queue.submit([encoder.finish()]);
+    if let Some(mut picture) = picture {
+      picture.ask();
+      self.picture = Some(picture);
+    }
     self.backdrop = None;
     let parts = RenderParts {
       upload,
@@ -515,9 +680,109 @@ impl GpuWorld {
     (calls, parts)
   }
 
+  /// Records the falling rain and the bow into `pass`, before the land whose
+  /// depth `copy` is a view of a copy of (R710).
+  fn draw_rain(
+    &self,
+    pass: &mut wgpu::RenderPass<'_>,
+    copy: &wgpu::TextureView,
+  ) {
+    let (device, map) = (&self.device.device, self.clouds.map_group());
+    self.rain.draw(device, &self.layouts, pass, map, copy);
+  }
+
+  /// The passes of the layers of cloud that `world` has, the one further
+  /// from its eye first, so that the nearer one is laid over it (R617).
+  fn cloud_layers(&self, world: &WorldFrame<'_>) -> Vec<&GpuClouds> {
+    let low = world.clouds.as_ref().map(|_| &self.clouds);
+    let Some(rays) = &world.high_clouds else {
+      return low.into_iter().collect();
+    };
+    let high = Some(&self.high_clouds);
+    let layers = if rays.is_overhead() {
+      [high, low]
+    } else {
+      [low, high]
+    };
+    layers.into_iter().flatten().collect()
+  }
+
+  /// The copy of the last world that was to be kept, once it can be read,
+  /// and None before that and when there is none (R606). With `wait` this
+  /// thread waits for the GPU to finish it; without, it asks and goes on.
+  ///
+  /// # Errors
+  ///
+  /// When the device cannot be polled or the copy cannot be mapped. There
+  /// is no copy any more then.
+  pub(crate) fn take_picture(
+    &mut self,
+    wait: bool,
+  ) -> Result<Option<GpuPicture>, GpuError> {
+    let Some(picture) = self.picture.take() else {
+      return Ok(None);
+    };
+    let poll = if wait {
+      wgpu::PollType::wait_indefinitely()
+    } else {
+      wgpu::PollType::Poll
+    };
+    self.device.device.poll(poll).map_err(GpuError::Poll)?;
+    if picture.is_ready()? {
+      return Ok(Some(picture));
+    }
+    self.picture = Some(picture);
+    Ok(None)
+  }
+
+  /// Draws the open sky `sky` with the clouds `rays` into the world
+  /// target, and no land: the turning sky behind the menus outside a world
+  /// (R592). The composite pass shows it under the overlay as it shows a
+  /// world. Nothing is read back here.
+  ///
+  /// These are the passes of `draw` for the sky and for the clouds. The
+  /// depth between them is the cleared one, so no ray ends at land.
+  ///
+  /// # Panics
+  ///
+  /// When the size in `sky` has a zero side.
+  pub(crate) fn draw_sky(
+    &mut self,
+    sky: &SkyInput<'_>,
+    rays: &CloudRays<'_>,
+  ) {
+    self.ensure_target(sky.size.0, sky.size.1);
+    self.sync_table(rays.map);
+    let queue = &self.device.queue;
+    self.mood.write(queue, sky.hour);
+    self.sky.write(queue, sky);
+    self.clouds.write(queue, rays, sky.cam, sky.size);
+    let device = &self.device.device;
+    let target = self
+      .target
+      .as_ref()
+      .expect("the target exists after ensure");
+    let mut encoder =
+      device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("menu sky"),
+      });
+    {
+      let mut pass = target.begin(&mut encoder);
+      self.sky.draw(&mut pass);
+    }
+    let depth = target.copy_depth(&mut encoder);
+    let land = GpuClouds::bind_land(device, &self.layouts, &depth);
+    {
+      let mut pass = target.resume(&mut encoder);
+      self.clouds.draw(&mut pass, &land);
+    }
+    self.device.queue.submit([encoder.finish()]);
+    self.backdrop = None;
+  }
+
   /// Makes the world target a frame of `size` (width, height) pixels in
-  /// the plain colour `rgb`, for a frame that draws no world: the title
-  /// screen, or a menu before any world.
+  /// the plain colour `rgb`, for a frame that draws no world: the loading
+  /// screen until the land about the player is there.
   ///
   /// The composite pass always has a world layer this way, and it is
   /// never the world of an earlier frame. The pass is also told the
@@ -567,8 +832,9 @@ impl GpuWorld {
   ///
   /// The overlay bytes are uploaded, with the tint table and the shifts
   /// of `effects` when one is in use. The composite pass then draws into
-  /// the shot target, which takes the size of `out`: the frame size
-  /// shows the frame as it is, and a larger size scales it up as
+  /// the shot target, which takes the size of `out`: the size of the world
+  /// shows the world as it is, with an overlay that has fewer pixels scaled
+  /// up over it (R706), and a larger size scales both up as
   /// `Renderer::present` does. The parts hold the times of the overlay
   /// upload, the composite pass, and the readback.
   ///
@@ -578,10 +844,10 @@ impl GpuWorld {
   ///
   /// # Panics
   ///
-  /// When no frame was started for the size of `overlay`: the world
-  /// target is made by `draw` or `clear_world`, and it must have the
-  /// size of the overlay. Also when `out` has a zero side, or `effects`
-  /// were made for a frame of another size than `overlay`.
+  /// When no frame was started for the size of `effects`: the world
+  /// target is made by `draw`, `draw_sky` or `clear_world`, and it must
+  /// have the size of the frame that the effects were made for. Also when
+  /// `out` has a zero side, or `overlay` has more pixels than that frame.
   pub(crate) fn compose_to(
     &mut self,
     overlay: &Overlay,
@@ -589,7 +855,7 @@ impl GpuWorld {
     out: &mut Framebuffer,
   ) -> Result<RenderParts, GpuError> {
     let overlay_started = Instant::now();
-    let world = self.world_view((overlay.width(), overlay.height()));
+    let world = self.world_view(effects.size());
     let size = (out.width, out.height);
     let device = &self.device.device;
     let queue = &self.device.queue;
@@ -645,13 +911,13 @@ impl GpuWorld {
   ///
   /// When the world has no surface (`Renderer::use_window` made none),
   /// and as for `compose_to` when no frame was started for the size of
-  /// `overlay` or `effects` were made for another size.
+  /// `effects` or `overlay` has more pixels.
   pub(crate) fn show(
     &mut self,
     overlay: &Overlay,
     effects: &ScreenEffects,
   ) -> Result<Shown, GpuError> {
-    let world = self.world_view((overlay.width(), overlay.height()));
+    let world = self.world_view(effects.size());
     let gpu = &self.device;
     let present = &mut self.present;
     let backdrop = self.backdrop;
@@ -702,7 +968,7 @@ impl GpuWorld {
     window: (u32, u32),
   ) -> Result<RenderParts, GpuError> {
     let overlay_started = Instant::now();
-    let world = self.world_view((overlay.width(), overlay.height()));
+    let world = self.world_view(effects.size());
     let device = &self.device.device;
     self
       .present
@@ -777,21 +1043,21 @@ impl GpuWorld {
     stand_in.read(device, out)
   }
 
-  /// The view of the world's colour for a composite of an overlay of
-  /// `frame` (width, height) texels.
+  /// The view of the world's colour for a composite of a frame of `frame`
+  /// (width, height) pixels.
   ///
   /// # Panics
   ///
   /// When no frame was started for that size: the world target is made
-  /// by `draw` or `clear_world`, and it must have the size of the
-  /// overlay.
+  /// by `draw`, `draw_sky` or `clear_world`, and it must have the size of
+  /// the frame.
   fn world_view(&self, frame: (u32, u32)) -> wgpu::TextureView {
     match self.target.as_ref() {
       Some(target) if (target.width(), target.height()) == frame => {
         target.colour_view()
       }
       Some(target) => panic!(
-        "the world target is {} by {} and the overlay {} by {}: draw \
+        "the world target is {} by {} and the frame {} by {}: draw \
          the world or clear it before the composite",
         target.width(),
         target.height(),
@@ -803,6 +1069,12 @@ impl GpuWorld {
          the composite"
       ),
     }
+  }
+
+  /// Binds the draw slot `slot` for the draws of `pass` that follow.
+  fn set_slot(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize) {
+    let offset = slot as u32 * DRAW_STRIDE as u32;
+    pass.set_bind_group(DRAW_GROUP, &self.draw_group, &[offset]);
   }
 
   /// Makes the target match a `width` by `height` frame.
@@ -817,17 +1089,6 @@ impl GpuWorld {
   }
 }
 
-/// The layer a terrain pass draws.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Layer {
-  /// Opaque triangles, front to back.
-  Solid,
-  /// Cutout triangles, front to back.
-  Cutout,
-  /// Translucent triangles, back to front.
-  Translucent,
-}
-
 /// The batch a flat draw reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FlatSource {
@@ -837,6 +1098,8 @@ enum FlatSource {
   Hand,
   /// The overlay lines.
   Lines,
+  /// The lights, whose fog is in their colours already (R646).
+  Glow,
 }
 
 /// The clear colour that leaves the bytes of `rgb` in an 8-bit target.
@@ -849,19 +1112,29 @@ fn clear_colour(rgb: Rgb) -> wgpu::Color {
   }
 }
 
-/// Binds the frame uniform as group 0.
+/// Binds the frame uniform `buffer` as group 0, with the uniforms of the
+/// twilight and of the showers and the cells of the map of the clouds, which
+/// `shared` holds, in the order of `GpuLayouts::frame` (R710).
 fn bind_frame(
   device: &wgpu::Device,
   layouts: &GpuLayouts,
   buffer: &wgpu::Buffer,
+  shared: (&GpuMood, &GpuCloudTable),
 ) -> wgpu::BindGroup {
+  let (mood, table) = shared;
+  let entry = |binding: u32, resource| wgpu::BindGroupEntry {
+    binding,
+    resource,
+  };
   device.create_bind_group(&wgpu::BindGroupDescriptor {
     label: Some("frame"),
     layout: &layouts.frame,
-    entries: &[wgpu::BindGroupEntry {
-      binding: 0,
-      resource: buffer.as_entire_binding(),
-    }],
+    entries: &[
+      entry(0, buffer.as_entire_binding()),
+      entry(1, mood.twilight()),
+      entry(2, mood.shower()),
+      entry(3, table.strengths()),
+    ],
   })
 }
 
@@ -887,151 +1160,91 @@ fn bind_draw(
   })
 }
 
-/// The bytes of every draw slot: one per section in order, then the
-/// world, hand, and line batches. Each slot sits at a 256-byte stride.
-fn slot_bytes(world: &WorldFrame<'_>) -> Vec<u8> {
-  let count = world.sections.len() + 4;
-  let mut out = vec![0_u8; count * DRAW_STRIDE as usize];
-  for (k, &(pos, fade)) in world.sections.iter().enumerate() {
-    let origin = section_origin_relative(pos, world.eye);
-    let draw = DrawUniform {
-      origin,
-      fade,
-      fog: true,
-    };
-    place(&mut out, k, &draw);
-  }
-  let base = world.sections.len();
-  let batches = [
-    (world.world, true),
-    (world.hand, false),
-    (world.lines, false),
-  ];
-  for (i, (_, fog)) in batches.iter().enumerate() {
+/// The bytes of the draw slots, each at a 256-byte stride. What they draw
+/// is given from the eye and has no fade, so only the fog differs.
+fn slot_bytes() -> Vec<u8> {
+  let mut out = vec![0_u8; 2 * DRAW_STRIDE as usize];
+  for (slot, fog) in [(FOGGED_SLOT, true), (PLAIN_SLOT, false)] {
     let draw = DrawUniform {
       origin: [0.0; 3],
       fade: 1.0,
-      fog: *fog,
+      fog,
     };
-    place(&mut out, base + i, &draw);
+    let start = slot * DRAW_STRIDE as usize;
+    out[start..start + DRAW_BYTES].copy_from_slice(&draw.to_bytes());
   }
-  let textured = DrawUniform {
-    origin: [0.0; 3],
-    fade: 1.0,
-    fog: true,
-  };
-  place(&mut out, base + 3, &textured);
   out
 }
 
-/// Writes one slot's bytes at the start of its 256-byte stride.
-fn place(out: &mut [u8], slot: usize, draw: &DrawUniform) {
-  let start = slot * DRAW_STRIDE as usize;
-  out[start..start + DRAW_BYTES].copy_from_slice(&draw.to_bytes());
-}
-
-/// The minimum corner of section `pos` relative to `eye`, in blocks.
-fn section_origin_relative(pos: SectionPos, eye: Vec3) -> [f32; 3] {
-  let o: BlockPos = pos.min_block();
-  let world = Vec3::new(f64::from(o.x), f64::from(o.y), f64::from(o.z));
-  let rel = world - eye;
-  [rel.x as f32, rel.y as f32, rel.z as f32]
-}
-
-/// The whole textured vertices in `bytes` bytes of them.
-fn vertex_count(bytes: usize) -> u32 {
-  u32::try_from(bytes / TERRAIN_VERTEX_BYTES as usize)
-    .expect("the textured vertex count fits in a u32")
-}
-
-/// Draws `range.1` vertices of the textured geometry from vertex
-/// `range.0`, with the cutout pipeline and the slot at `slot` (R156).
-/// The world's part sits over the sections, and the hand's part is
-/// drawn in the hand pass. Returns the draw calls issued, zero or one.
+/// Draws `range.1` quads of the textured geometry from quad `range.0`, with
+/// the textured pipeline and the slot at `slot` (R156). The world's part
+/// sits over the sections, and the hand's part is drawn in the hand pass.
+/// Returns the draw calls issued, zero or one.
 fn draw_textured_range(
   pass: &mut wgpu::RenderPass<'_>,
   gpu: &GpuWorld,
   range: (u32, u32),
   slot: usize,
 ) -> u32 {
-  let (first, vertices) = range;
-  if vertices == 0 {
+  let (first, quads) = range;
+  if quads == 0 {
     return 0;
   }
-  pass.set_pipeline(gpu.terrain.cutout());
+  pass.set_pipeline(gpu.terrain.textured());
   pass.set_bind_group(FRAME_GROUP, &gpu.frame_group, &[]);
   pass.set_bind_group(TERRAIN_GROUP, &gpu.terrain_group, &[]);
-  let offset = slot as u32 * DRAW_STRIDE as u32;
-  pass.set_bind_group(DRAW_GROUP, &gpu.draw_group, &[offset]);
-  pass.set_vertex_buffer(0, gpu.textured_verts.buffer().slice(..));
-  pass.draw(first..first + vertices, 0..1);
+  pass.set_bind_group(GLINT_GROUP, gpu.glint.items(), &[]);
+  gpu.set_slot(pass, slot);
+  pass.set_vertex_buffer(0, gpu.textured_quads.buffer().slice(..));
+  pass.draw(0..QUAD_VERTICES, first..first + quads);
   1
 }
 
-/// Draws one layer of every section in `order`, in the order given, or
-/// reversed for the translucent layer. Returns the draw calls issued.
-fn draw_layers(
+/// Draws the translucent layer of the visible sections that lie over the
+/// underside of the clouds, or of those under it, back to front (R587).
+/// Returns the draw calls issued.
+///
+/// It may follow draws of any kind: the groups of the terrain and the slot
+/// are bound here, since the skin faces and the clouds have theirs in the
+/// same places.
+fn draw_translucent(
   pass: &mut wgpu::RenderPass<'_>,
   gpu: &GpuWorld,
-  order: &[(SectionPos, f32)],
-  layer: Layer,
+  seen: &VisibleTerrain,
+  over: bool,
 ) -> u32 {
-  let pipeline = match layer {
-    Layer::Solid => gpu.terrain.opaque(),
-    Layer::Cutout => gpu.terrain.cutout(),
-    Layer::Translucent => gpu.terrain.translucent(),
-  };
-  pass.set_pipeline(pipeline);
-  let mut slots: Vec<usize> = (0..order.len()).collect();
-  if layer == Layer::Translucent {
-    slots.reverse();
-  }
-  let mut calls: u32 = 0;
-  for slot in slots {
-    let (pos, _) = order[slot];
-    let Some(section) = gpu.sections.get(pos) else {
-      continue;
-    };
-    let chosen: Option<&GpuLayer> = match layer {
-      Layer::Solid => section.solid.as_ref(),
-      Layer::Cutout => section.cutout.as_ref(),
-      Layer::Translucent => section.translucent.as_ref(),
-    };
-    let Some(buffer) = chosen else {
-      continue;
-    };
-    let offset = slot as u32 * DRAW_STRIDE as u32;
-    pass.set_bind_group(DRAW_GROUP, &gpu.draw_group, &[offset]);
-    pass.set_vertex_buffer(0, buffer.buffer.slice(..));
-    pass.draw(0..buffer.vertices, 0..1);
-    calls += 1;
-  }
-  calls
+  pass.set_bind_group(FRAME_GROUP, &gpu.frame_group, &[]);
+  pass.set_bind_group(TERRAIN_GROUP, &gpu.terrain_group, &[]);
+  gpu.set_slot(pass, FOGGED_SLOT);
+  let layer = RenderLayer::Translucent;
+  pass.set_pipeline(gpu.terrain.layer(layer));
+  gpu.sections.draw(pass, seen, layer, Some(over))
 }
 
-/// Draws one flat batch of `bytes` bytes from `buffer`, reading its draw
-/// slot. Lines use the line pipeline; triangles use the triangle one.
-/// Returns the draw calls issued, zero or one.
+/// Draws one flat batch of `bytes` bytes from `buffer`. Lines use the line
+/// pipeline, lights the one that adds them, triangles the triangle one, and
+/// only those of the world take the fog. Returns the draw calls issued, zero
+/// or one.
 fn draw_flat(
   pass: &mut wgpu::RenderPass<'_>,
   gpu: &GpuWorld,
   buffer: &GpuGrowBuffer,
   bytes: usize,
   kind: FlatSource,
-  slot: usize,
 ) -> u32 {
   let vertices = (bytes / FLAT_VERTEX_BYTES as usize) as u32;
   if vertices == 0 {
     return 0;
   }
-  let pipeline = match kind {
-    FlatSource::Lines => gpu.flat.lines(),
-    FlatSource::World | FlatSource::Hand => gpu.flat.triangles(),
+  let (pipeline, slot) = match kind {
+    FlatSource::World => (gpu.flat.triangles(), FOGGED_SLOT),
+    FlatSource::Hand => (gpu.flat.triangles(), PLAIN_SLOT),
+    FlatSource::Lines => (gpu.flat.lines(), PLAIN_SLOT),
+    FlatSource::Glow => (gpu.flat.glow(), PLAIN_SLOT),
   };
   pass.set_pipeline(pipeline);
   pass.set_bind_group(FRAME_GROUP, &gpu.frame_group, &[]);
-  let offset = slot as u32 * DRAW_STRIDE as u32;
-  pass.set_bind_group(DRAW_GROUP, &gpu.draw_group, &[offset]);
+  gpu.set_slot(pass, slot);
   pass.set_vertex_buffer(0, buffer.buffer().slice(..));
   pass.draw(0..vertices, 0..1);
   1
@@ -1046,8 +1259,16 @@ mod tests {
   use super::*;
 
   #[test]
-  fn slot_count_follows_the_sections() {
-    assert_eq!(DRAW_STRIDE, 256);
+  fn r583_the_two_draw_slots_differ_in_their_fog() {
+    let bytes = slot_bytes();
+    assert_eq!(bytes.len(), 2 * 256, "the stride of a dynamic offset");
+    for (slot, fog) in [(FOGGED_SLOT, 1.0), (PLAIN_SLOT, 0.0)] {
+      let start = slot * DRAW_STRIDE as usize;
+      let (words, _) = bytes[start..start + DRAW_BYTES].as_chunks::<4>();
+      let values: Vec<f32> =
+        words.iter().map(|word| f32::from_le_bytes(*word)).collect();
+      assert_eq!(values, vec![0.0, 0.0, 0.0, 1.0, fog, 0.0, 0.0, 0.0]);
+    }
   }
 
   #[test]

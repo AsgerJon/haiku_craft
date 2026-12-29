@@ -28,7 +28,8 @@ pub const MAX_FLIGHT: u32 = 600;
 /// The side of a pearl's box in blocks (APPROX, own).
 const PEARL_SIZE: f64 = 0.25;
 
-/// The fall damage on arrival (L3843).
+/// The fall damage on arrival (L3843). It is counted as a fall, so in the
+/// End, where no fall hurts, an arrival costs nothing (R626).
 pub const ARRIVAL_DAMAGE: f32 = 5.0;
 
 /// The gap between the thrower's box and the face that the pearl hit, in
@@ -62,6 +63,10 @@ const AROUND: [(f64, f64); 8] = [
 pub struct EnderPearl {
   /// The ticks flown so far.
   pub flight: u32,
+  /// Whether it is the Super Ender Pearl, which one sees by its colour
+  /// alone (R725). It is not saved: one that was in the air when the world
+  /// was closed looks like a plain one for the rest of its way.
+  pub lasts: bool,
 }
 
 /// What one tick of a pearl's flight did.
@@ -83,12 +88,26 @@ pub enum PearlStep {
 impl EnderPearl {
   /// A pearl that has just been thrown.
   pub fn thrown() -> EnderPearl {
-    EnderPearl { flight: 0 }
+    EnderPearl {
+      flight: 0,
+      lasts: false,
+    }
+  }
+
+  /// The Super Ender Pearl that has just been thrown (R725).
+  pub fn super_thrown() -> EnderPearl {
+    EnderPearl {
+      flight: 0,
+      lasts: true,
+    }
   }
 
   /// A pearl that has flown `flight` ticks, as a saved one comes back.
   pub fn resumed(flight: u32) -> EnderPearl {
-    EnderPearl { flight }
+    EnderPearl {
+      flight,
+      lasts: false,
+    }
   }
 
   /// The body of a pearl: a small box that falls under its gravity.
@@ -106,7 +125,7 @@ impl EnderPearl {
 
   /// Flies the pearl by one tick. A block on the way stops it at the hit
   /// point, and a thrower of the size `thrower` arrives there. Otherwise
-  /// it moves, drags, and falls.
+  /// it moves, drags, and falls, as fast as the dimension lets it (R626).
   pub fn tick(
     &mut self,
     body: &mut Body,
@@ -128,7 +147,8 @@ impl EnderPearl {
     body.prev_pos = body.pos;
     body.pos = body.pos + velocity;
     let v = velocity * AIR_DRAG;
-    body.velocity = Vec3::new(v.x, v.y - GRAVITY, v.z);
+    let pull = w.dimension.pull(GRAVITY);
+    body.velocity = Vec3::new(v.x, v.y - pull, v.z);
     PearlStep::Flying
   }
 }
@@ -231,6 +251,7 @@ mod tests {
   use super::*;
   use crate::natural_spawner::tests::sealed_world;
   use haiku_content::{BlockKind, Content, RockKind, WoodType};
+  use haiku_core::DimensionType;
   use haiku_player::{GameMode, Player};
   use haiku_world::SetBlockFlags;
 
@@ -299,6 +320,70 @@ mod tests {
   /// Checks that `at` is `want` but for rounding.
   fn assert_near(at: Vec3, want: Vec3) {
     assert!((at - want).length() < 1e-6, "{at:?} is not {want:?}");
+  }
+
+  /// How far a pearl flies at most over flat ground, thrown from the eye of
+  /// one who moves by `moved` a tick (R663).
+  fn farthest(moved: Vec3) -> f64 {
+    let world = World::new(1, haiku_core::Rng::new(1), Content::get());
+    let size = size_in(Pose::Standing);
+    let flight = |pitch: i32| {
+      let look = Vec3::from_angles(-90.0, -(pitch as f32));
+      let mut body = Body::new(Vec3::ZERO, EnderPearl::body_params());
+      body.pos.y = size.eye_height;
+      body.velocity = look * haiku_player::PEARL_LAUNCH_SPEED + moved;
+      let mut pearl = EnderPearl::thrown();
+      while body.pos.y > 0.0 {
+        let step = pearl.tick(&mut body, &world, &size);
+        assert_eq!(step, PearlStep::Flying);
+      }
+      body.pos.x
+    };
+    (0..80).map(flight).fold(0.0, f64::max)
+  }
+
+  #[test]
+  fn r663_pearls_fly_as_far_as_the_playtest_has_it() {
+    let up = |y: f64| Vec3::new(0.0, y, 0.0);
+    // At the start of a jump one rises 0.42 blocks a tick, and 0.62 with
+    // Jump Boost II.
+    for (moved, want) in [(0.0, 52.0), (0.42, 66.0), (0.62, 72.0)] {
+      let far = farthest(up(moved));
+      assert!((far - want).abs() < 3.0, "{moved}: {far}, not {want}");
+    }
+    assert!(farthest(up(-1.0)) < 30.0, "thrown in a fast fall");
+    let run = Vec3::new(0.28, 0.42, 0.0);
+    assert!(farthest(run) > farthest(up(0.42)) + 10.0);
+  }
+
+  /// How far a pearl rises over the place it is thrown from, straight up in
+  /// `dimension`, by one who moves up by `moved` a tick (R694).
+  fn rise(dimension: DimensionType, moved: f64) -> f64 {
+    let c = Content::get();
+    let world = World::new_in(dimension, 1, haiku_core::Rng::new(1), c);
+    let size = size_in(Pose::Standing);
+    let mut body = Body::new(Vec3::ZERO, EnderPearl::body_params());
+    body.velocity.y = haiku_player::PEARL_LAUNCH_SPEED + moved;
+    let mut pearl = EnderPearl::thrown();
+    let mut top = 0.0;
+    while body.velocity.y > 0.0 {
+      let step = pearl.tick(&mut body, &world, &size);
+      assert_eq!(step, PearlStep::Flying);
+      top = f64::max(top, body.pos.y);
+    }
+    top
+  }
+
+  #[test]
+  fn r694_a_throw_in_the_end_reaches_four_storeys_of_a_tower() {
+    // The storeys of the towers of the stage are 8 layers high, and the
+    // glass lies 116 over the ground: he gets there in steps.
+    for (moved, end, home) in [(0.0, 34.06, 28.97), (0.42, 51.64, 44.34)] {
+      let high = rise(DimensionType::END, moved);
+      assert!((high - end).abs() < 0.02, "{moved}: {high} in the End");
+      let high = rise(DimensionType::OVERWORLD, moved);
+      assert!((high - home).abs() < 0.02, "{moved}: {high} at home");
+    }
   }
 
   #[test]
@@ -431,6 +516,8 @@ mod tests {
   fn a_resumed_pearl_keeps_its_flight() {
     assert_eq!(EnderPearl::resumed(7).flight, 7);
     assert_eq!(EnderPearl::thrown().flight, 0);
+    assert!(!EnderPearl::thrown().lasts && !EnderPearl::resumed(7).lasts);
+    assert!(EnderPearl::super_thrown().lasts);
   }
 
   #[test]

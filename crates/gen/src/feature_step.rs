@@ -14,7 +14,7 @@ use crate::carver::Carver;
 use crate::carver_kind::CarverKind;
 use crate::feature::Feature;
 use crate::igloo;
-use crate::lake;
+use crate::lake::Lake;
 use crate::large_vein::LargeVein;
 use crate::monster_room;
 use crate::ore_feature::OreFeature;
@@ -136,10 +136,11 @@ impl FeatureStep {
   /// file's, so the caller supplies that placement and this step only
   /// fixes its place in the order. `starts` are the structure starts of
   /// the chunk, fixed before any step ran (Spec 3.1.4, L1048), and `ground`
-  /// gives the raw ground height at a column, for terrain adaptation and for
-  /// the lake surfaces (Spec 2.3.3). `fluid` is the aquifer answer for a
-  /// block of the centre chunk, which the carvers read for the fluid of the
-  /// space they cut (Spec 2.4).
+  /// gives the raw ground height at a column, for terrain adaptation.
+  /// `lakes` are the lava lakes of the chunk, drawn before any step ran, in
+  /// the order in which they are written (`lake::lakes_near`, R657).
+  /// `fluid` is the aquifer answer for a block of the centre chunk, which
+  /// the carvers read for the fluid of the space they cut (Spec 2.4).
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn run(
     self,
@@ -149,6 +150,7 @@ impl FeatureStep {
     vegetal: &dyn Fn(&mut ChunkRegion, i64),
     starts: &[StructureStart<'_>],
     ground: &dyn Fn(i32, i32) -> i32,
+    lakes: &[Lake],
     fluid: &dyn Fn(BlockPos) -> Option<Option<FluidKind>>,
   ) {
     match self {
@@ -157,7 +159,11 @@ impl FeatureStep {
           Carver::new(kind).carve(region, seed, fluid);
         }
       }
-      FeatureStep::Lakes => lake::place(region, seed, ground),
+      FeatureStep::Lakes => {
+        for lake in lakes {
+          lake.write(region);
+        }
+      }
       FeatureStep::UndergroundStructures => {
         monster_room::place(region, seed);
         structure_starts::write_step(region, starts, self, ground);
@@ -257,6 +263,8 @@ fn is_magma_floor(kind: BlockKind) -> bool {
 /// the weather (L253), not of this pass, and reading them made the ice
 /// depend on the order in which the chunks were decorated (R572). The
 /// holes in the ice of a frozen ocean come from the temperature (L613).
+/// Snow cannot be put on ice (L1611); what this pass lays there stays by
+/// the exception of `block_updates::update` (R581).
 ///
 /// The block-light test of the rule (below 10) is not coded: no block
 /// emits light before this step, so block light is zero at generation.
@@ -328,8 +336,9 @@ fn kind_at(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
 mod tests {
   use super::{ocean_floor_y, FeatureStep, MAGMA_BIOMES, SEA_LEVEL};
   use crate::biome_source::STAGE_A_FOLD;
-  use crate::lake::Lake;
+  use crate::lake::{lakes_near, Lake};
   use crate::lake_kind::LakeKind;
+  use crate::monster_room::MonsterRoom;
   use haiku_content::{BlockKind, Content, FluidKind, RockKind};
   use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng};
   use haiku_world::{Chunk, ChunkRegion, World};
@@ -390,6 +399,7 @@ mod tests {
       &no_plants,
       &[],
       &ground,
+      &[],
       &air,
     );
   }
@@ -436,14 +446,15 @@ mod tests {
     let mut region = region_with_pool();
     let warm = |_: BlockPos| 0.5_f64;
     let no_plants = |_: &mut ChunkRegion, _: i64| {};
-    let ground = |_: i32, _: i32| 70;
+    let lakes = lakes_near(seed, source, &flat_70, &flat_70);
     FeatureStep::Lakes.run(
       &mut region,
       seed,
       &warm,
       &no_plants,
       &[],
-      &ground,
+      &flat_70,
+      &lakes,
       &air,
     );
     let mut lava = 0_u32;
@@ -478,6 +489,7 @@ mod tests {
         &no_plants,
         &[],
         &ground,
+        &[],
         &air,
       );
       let heights = DimensionHeights::OVERWORLD;
@@ -506,16 +518,25 @@ mod tests {
   #[test]
   fn r352_the_monster_rooms_are_written_in_the_underground_step() {
     let mut region = region_with_pool();
+    // R578: few attempts are kept, so a seed is taken that has a room here.
+    let centre = region.center();
+    let seed = (1..1_000)
+      .find(|seed| {
+        let tried = MonsterRoom::attempts(*seed, centre);
+        tried.iter().any(|r| r.is_kept(*seed) && r.spawner().y < 50)
+      })
+      .expect("a room in 1000 seeds");
     let warm = |_: BlockPos| 0.5_f64;
     let no_plants = |_: &mut ChunkRegion, _: i64| {};
     let ground = |_: i32, _: i32| 64;
     FeatureStep::UndergroundStructures.run(
       &mut region,
-      1,
+      seed,
       &warm,
       &no_plants,
       &[],
       &ground,
+      &[],
       &air,
     );
     let heights = DimensionHeights::OVERWORLD;

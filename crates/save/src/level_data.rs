@@ -6,11 +6,13 @@
 
 use haiku_core::{
   BinReader, BinWriter, BlockPos, Codec, CodecError, DimensionId,
-  VersionInfo,
+  DragonRecord, VersionInfo,
 };
 use haiku_player::GameMode;
-use haiku_world::{Clock, Difficulty, GameRules, Weather};
+use haiku_world::{Clock, Difficulty, GameRules, Weather, WorldType};
 
+use crate::dream_record::DreamRecord;
+use crate::end_record::EndRecord;
 use crate::stronghold_record::StrongholdRecord;
 use crate::version_entry::VersionEntry;
 
@@ -27,6 +29,25 @@ const CREATED_TAG: u8 = 0xC7;
 /// (R573). It differs from the tag above and from the form byte of the
 /// stronghold record, which takes its place in a level without the field.
 const ADDED_RULES_TAG: u8 = 0xC8;
+
+/// The byte before the record of the End ships (R604). It differs from the
+/// tags above and from the form byte of the stronghold record, which takes
+/// its place in a level without the field.
+const END_TAG: u8 = 0xC9;
+
+/// The byte before the record of the dreams (R618; APPROX, our own). It
+/// differs from the tags above and from the form byte of the stronghold
+/// record, which takes its place in a level without the field.
+const DREAM_TAG: u8 = 0xCA;
+
+/// The byte before the world type (R665; APPROX, our own). It differs from
+/// the tags above and from the form byte of the stronghold record, which
+/// takes its place in a level without the field.
+const WORLD_TYPE_TAG: u8 = 0xCB;
+/// The byte before the record of the dragon (R640; APPROX, our own). It
+/// differs from the tags above and from the form byte of the stronghold
+/// record, which takes its place in a level without the field.
+const DRAGON_TAG: u8 = 0xCC;
 
 // --------------------------------------------------------------------------
 // Types
@@ -83,6 +104,22 @@ pub struct LevelData {
   /// levels in the Overworld. A level written before R532 has none and
   /// reads as an empty record.
   pub strongholds: StrongholdRecord,
+  /// What the world remembers of its End ships and of their harbour
+  /// (R604). A level written before R604, or one that has nothing to
+  /// remember, holds no such field and reads as an empty record.
+  pub end: EndRecord,
+  /// What the world remembers of the dreams of its player (R618). A level
+  /// written before R618, or one in which nobody has dreamed, holds no such
+  /// field and reads as an empty record.
+  pub dream: DreamRecord,
+  /// The type that was chosen when the world was created, which never
+  /// changes (R665). A level written before R665, and one of the normal
+  /// type, holds no such field and reads as a normal world.
+  pub world_type: WorldType,
+  /// Where the story of the dragon stands (R640). A level written before
+  /// R640, or one whose player has not been in the End since, holds no such
+  /// field and reads as an untouched record.
+  pub dragon: DragonRecord,
 }
 
 // --------------------------------------------------------------------------
@@ -145,6 +182,29 @@ impl Codec for LevelData {
     // behind a tag and with a count. An older level has none.
     w.u8(ADDED_RULES_TAG);
     self.rules.encode_added(w);
+    // R604 field. A level that has nothing to say of an End ship writes
+    // nothing here and keeps its bytes.
+    if !self.end.is_empty() {
+      w.u8(END_TAG);
+      Codec::encode(&self.end, w);
+    }
+    // R618 field. A level in which nobody has dreamed keeps its bytes too.
+    if !self.dream.is_empty() {
+      w.u8(DREAM_TAG);
+      Codec::encode(&self.dream, w);
+    }
+    // R665 field. A normal world keeps its bytes, and an older build
+    // refuses one of another type, whose land it would not go on with.
+    if self.world_type != WorldType::Normal {
+      w.u8(WORLD_TYPE_TAG);
+      Codec::encode(&self.world_type, w);
+    }
+    // R640 field. A level whose story has not begun keeps its
+    // bytes too.
+    if !self.dragon.is_untouched() {
+      w.u8(DRAGON_TAG);
+      Codec::encode(&self.dragon, w);
+    }
     // R532 field, after the R249 ones, so that an older level reads
     // without it. It stays the last field: its decoder reads its tails
     // (R535, R549) from whatever bytes remain.
@@ -196,6 +256,26 @@ impl Codec for LevelData {
       r.u8()?;
       rules.decode_added(r)?;
     }
+    let mut end = EndRecord::default();
+    if r.peek() == Some(END_TAG) {
+      r.u8()?;
+      end = <EndRecord as Codec>::decode(r)?;
+    }
+    let mut dream = DreamRecord::default();
+    if r.peek() == Some(DREAM_TAG) {
+      r.u8()?;
+      dream = <DreamRecord as Codec>::decode(r)?;
+    }
+    let mut world_type = WorldType::Normal;
+    if r.peek() == Some(WORLD_TYPE_TAG) {
+      r.u8()?;
+      world_type = <WorldType as Codec>::decode(r)?;
+    }
+    let mut dragon = DragonRecord::default();
+    if r.peek() == Some(DRAGON_TAG) {
+      r.u8()?;
+      dragon = <DragonRecord as Codec>::decode(r)?;
+    }
     let mut strongholds = StrongholdRecord::new();
     if r.remaining() > 0 {
       strongholds = <StrongholdRecord as Codec>::decode(r)?;
@@ -219,6 +299,10 @@ impl Codec for LevelData {
       dimension,
       portals,
       strongholds,
+      end,
+      dream,
+      world_type,
+      dragon,
     })
   }
 }
@@ -270,8 +354,11 @@ fn count_of(n: usize) -> u32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::dream_way::DreamWay;
   use crate::shrine_sinking::ShrineSinking;
-  use haiku_core::Rng;
+  use crate::voyage::{Voyage, VoyageStage};
+  use haiku_core::{ChunkPos, DragonAct, Rng, StonePatch, Tower};
+  use haiku_world::FlatPreset;
 
   fn sample() -> LevelData {
     let mut rng = Rng::new(11);
@@ -306,6 +393,10 @@ mod tests {
         (DimensionId::Nether, BlockPos::new(0, 40, 0)),
       ],
       strongholds,
+      end: EndRecord::default(),
+      dream: DreamRecord::default(),
+      world_type: WorldType::Normal,
+      dragon: DragonRecord::default(),
     }
   }
 
@@ -417,6 +508,22 @@ mod tests {
     assert_ne!(first, CREATED_TAG);
     assert_ne!(first, ADDED_RULES_TAG, "nor the tag of R573");
     assert_ne!(CREATED_TAG, ADDED_RULES_TAG);
+    assert_ne!(first, END_TAG, "nor the tag of R604");
+    assert_ne!(END_TAG, CREATED_TAG);
+    assert_ne!(END_TAG, ADDED_RULES_TAG);
+    assert_ne!(first, DREAM_TAG, "nor the tag of R618");
+    for other in [CREATED_TAG, ADDED_RULES_TAG, END_TAG] {
+      assert_ne!(DREAM_TAG, other);
+    }
+    assert_ne!(first, WORLD_TYPE_TAG, "nor the tag of R665");
+    for other in [CREATED_TAG, ADDED_RULES_TAG, END_TAG, DREAM_TAG] {
+      assert_ne!(WORLD_TYPE_TAG, other);
+    }
+    assert_ne!(first, DRAGON_TAG, "nor the tag of R640");
+    let end = [END_TAG, DREAM_TAG, WORLD_TYPE_TAG];
+    for other in [&[CREATED_TAG, ADDED_RULES_TAG][..], &end[..]].concat() {
+      assert_ne!(DRAGON_TAG, other);
+    }
   }
 
   #[test]
@@ -461,6 +568,247 @@ mod tests {
     assert!(back.rules.trade_rebalance, "the default of the new rule");
     level.rules.trade_rebalance = true;
     assert_eq!(back, level);
+  }
+
+  /// The bytes of `level`.
+  fn bytes_of(level: &LevelData) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    Codec::encode(level, &mut w);
+    w.into_bytes()
+  }
+
+  /// The level that all of `bytes` hold.
+  fn level_of(bytes: &[u8]) -> LevelData {
+    let mut r = BinReader::new(bytes);
+    let level = <LevelData as Codec>::decode(&mut r).expect("decodes");
+    r.finish().expect("no trailing bytes");
+    level
+  }
+
+  /// A voyage of the ship (2, -1) in `stage`.
+  fn voyage(stage: VoyageStage) -> Voyage {
+    Voyage {
+      ship: ChunkPos::new(2, -1),
+      stage,
+      clock: 9_999,
+    }
+  }
+
+  #[test]
+  fn r604_the_end_ships_ride_with_the_level() {
+    let mut level = sample();
+    let stages = [
+      None,
+      Some(voyage(VoyageStage::Waking)),
+      Some(voyage(VoyageStage::Sailing)),
+      Some(voyage(VoyageStage::Docked)),
+    ];
+    let sites =
+      vec![(ChunkPos::new(2, -1), true), (ChunkPos::new(0, 3), false)];
+    let harbour = vec![ChunkPos::new(-251, 40), ChunkPos::new(-250, 40)];
+    for created in [None, Some(1_600_000_000_123)] {
+      level.created_ms = created;
+      for away in stages {
+        for (sites, harbour) in [
+          (Vec::new(), Vec::new()),
+          (sites.clone(), Vec::new()),
+          (Vec::new(), harbour.clone()),
+          (sites.clone(), harbour.clone()),
+        ] {
+          level.end = EndRecord {
+            voyage: away,
+            sites,
+            harbour,
+          };
+          assert_eq!(level_of(&bytes_of(&level)), level);
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r604_a_level_without_an_end_ship_keeps_its_bytes() {
+    // The record lies before that of the strongholds, which stays last.
+    let mut level = sample();
+    level.created_ms = Some(1_600_000_000_123);
+    let without = bytes_of(&level);
+    let mut strongholds = BinWriter::new();
+    Codec::encode(&level.strongholds, &mut strongholds);
+    let at = without.len() - strongholds.len();
+    assert_ne!(without[at], END_TAG);
+    level.end.voyage = Some(voyage(VoyageStage::Sailing));
+    level.end.harbour.push(ChunkPos::new(7, 7));
+    let with = bytes_of(&level);
+    let mut record = BinWriter::new();
+    Codec::encode(&level.end, &mut record);
+    let added = 1 + record.len();
+    assert_eq!(with.len(), without.len() + added);
+    assert_eq!(with[at], END_TAG);
+    assert_eq!(with[..at], without[..at]);
+    assert_eq!(with[at + added..], without[at..]);
+    // So the file of an older build reads, with nothing to remember.
+    let old = level_of(&without);
+    assert!(old.end.is_empty());
+    assert_eq!(old.strongholds, level.strongholds);
+    assert_eq!(old.created_ms, level.created_ms);
+  }
+
+  #[test]
+  fn r618_the_dreams_ride_with_the_level() {
+    let mut level = sample();
+    let dreams = [
+      DreamRecord::default(),
+      DreamRecord {
+        dreams: 3,
+        now: None,
+        wings: 0,
+      },
+      DreamRecord {
+        dreams: 0,
+        now: Some(DreamWay::Bed),
+        wings: 2,
+      },
+    ];
+    let mut end = EndRecord::default();
+    end.harbour.push(ChunkPos::new(-250, 40));
+    for created in [None, Some(1_600_000_000_123)] {
+      level.created_ms = created;
+      for end in [EndRecord::default(), end.clone()] {
+        level.end = end;
+        for dream in dreams {
+          level.dream = dream;
+          let bytes = bytes_of(&level);
+          assert_eq!(level_of(&bytes), level);
+          assert_eq!(bytes_of(&level_of(&bytes)), bytes);
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r618_a_level_without_a_dream_keeps_its_bytes() {
+    // The record lies between that of the End ships and that of the
+    // strongholds, which stays last.
+    let mut level = sample();
+    level.end.voyage = Some(voyage(VoyageStage::Docked));
+    let without = bytes_of(&level);
+    let mut strongholds = BinWriter::new();
+    Codec::encode(&level.strongholds, &mut strongholds);
+    let at = without.len() - strongholds.len();
+    level.dream.dreams = 1;
+    level.dream.now = Some(DreamWay::Ship);
+    let with = bytes_of(&level);
+    // The tag, the count, the way, and the wings.
+    let added = 1 + 4 + 1 + 1;
+    assert_eq!(with.len(), without.len() + added);
+    assert_eq!(with[at], DREAM_TAG);
+    assert_eq!(with[..at], without[..at]);
+    assert_eq!(with[at + added..], without[at..]);
+    // So the file of an older build reads, with nothing dreamed.
+    let old = level_of(&without);
+    assert!(old.dream.is_empty());
+    assert_eq!(old.end, level.end);
+    assert_eq!(old.strongholds, level.strongholds);
+  }
+
+  #[test]
+  fn r640_the_story_of_the_dragon_rides_with_the_level() {
+    let mut level = sample();
+    let mut begun = DragonRecord {
+      act: DragonAct::Circling,
+      old_way: Some(true),
+      ..DragonRecord::default()
+    };
+    begun.towers[2] = Tower::DOWN;
+    let raised = StonePatch(StonePatch::RAISED);
+    begun.set_patch(ChunkPos::new(-116, 220), raised);
+    begun.town.laid.push(ChunkPos::new(-117, 219));
+    let asked = DragonRecord {
+      old_way: Some(false),
+      ..DragonRecord::default()
+    };
+    let dreamed = DreamRecord {
+      dreams: 2,
+      now: None,
+      wings: 1,
+    };
+    for created in [None, Some(1_600_000_000_123)] {
+      level.created_ms = created;
+      for dream in [DreamRecord::default(), dreamed] {
+        level.dream = dream;
+        for dragon in [DragonRecord::default(), asked.clone(), begun.clone()]
+        {
+          level.dragon = dragon;
+          let bytes = bytes_of(&level);
+          assert_eq!(level_of(&bytes), level);
+          assert_eq!(bytes_of(&level_of(&bytes)), bytes);
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn r665_the_world_type_rides_with_the_level() {
+    let mut level = sample();
+    for preset in FlatPreset::ALL {
+      level.world_type = WorldType::Flat(preset);
+      for dreams in [0, 2] {
+        level.dream.dreams = dreams;
+        let bytes = bytes_of(&level);
+        assert_eq!(level_of(&bytes), level);
+        assert_eq!(bytes_of(&level_of(&bytes)), bytes);
+      }
+    }
+  }
+
+  #[test]
+  fn r640_a_level_whose_story_has_not_begun_keeps_its_bytes() {
+    // The record lies between that of the dreams and that of the
+    // strongholds, which stays last.
+    let mut level = sample();
+    level.end.voyage = Some(voyage(VoyageStage::Docked));
+    level.dream.dreams = 1;
+    let without = bytes_of(&level);
+    let mut strongholds = BinWriter::new();
+    Codec::encode(&level.strongholds, &mut strongholds);
+    let at = without.len() - strongholds.len();
+    level.dragon.act = DragonAct::Angry;
+    let with = bytes_of(&level);
+    let mut record = BinWriter::new();
+    Codec::encode(&level.dragon, &mut record);
+    let added = 1 + record.len();
+    assert_eq!(with.len(), without.len() + added);
+    assert_eq!(with[at], DRAGON_TAG);
+    assert_eq!(with[..at], without[..at]);
+    assert_eq!(with[at + added..], without[at..]);
+    // So the file of an older build reads, and nobody has met her.
+    let old = level_of(&without);
+    assert!(old.dragon.is_untouched());
+    assert_eq!(old.dream, level.dream);
+    assert_eq!(old.strongholds, level.strongholds);
+  }
+
+  #[test]
+  fn r665_a_normal_world_keeps_its_bytes_and_an_old_one_is_normal() {
+    // The type lies between the dreams and the record of the strongholds,
+    // which stays last.
+    let mut level = sample();
+    level.dream.dreams = 1;
+    let without = bytes_of(&level);
+    let mut strongholds = BinWriter::new();
+    Codec::encode(&level.strongholds, &mut strongholds);
+    let at = without.len() - strongholds.len();
+    level.world_type = WorldType::Flat(FlatPreset::CLASSIC);
+    let with = bytes_of(&level);
+    assert_eq!(with.len(), without.len() + 2);
+    assert_eq!(with[at], WORLD_TYPE_TAG);
+    assert_eq!(with[at + 1], FlatPreset::CLASSIC.code());
+    assert_eq!(with[..at], without[..at]);
+    assert_eq!(with[at + 2..], without[at..]);
+    // The file of an older build is the one without the field.
+    let old = level_of(&without);
+    assert_eq!(old.world_type, WorldType::Normal);
+    assert_eq!(old.strongholds, level.strongholds);
   }
 
   #[test]

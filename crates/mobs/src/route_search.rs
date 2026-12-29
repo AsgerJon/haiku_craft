@@ -455,6 +455,26 @@ mod tests {
   }
 
   #[test]
+  fn r625_an_open_gate_is_a_way_and_a_shut_one_is_a_fence() {
+    // A fence from wall to wall at x 4 with a gate in it. No villager opens
+    // the gate (villager document, 4.2), so a shut one leaves no way.
+    use haiku_content::PropertyKey;
+    let mut w = room();
+    for z in 0..16 {
+      put(&mut w, (4, 64, z), BlockKind::Fence(WoodType::Oak));
+    }
+    let blocks = &w.content().blocks;
+    let gate = blocks.default_state(BlockKind::FenceGate(WoodType::Oak));
+    let shut = blocks.with_value(gate, PropertyKey::HorizontalFacing, 1);
+    let open = blocks.with_value(shut, PropertyKey::Open, 1);
+    put_state(&mut w, (4, 64, 3), shut);
+    assert_eq!(columns(&w, (2, 3), (6, 3)), None);
+    put_state(&mut w, (4, 64, 3), open);
+    let way = columns(&w, (2, 3), (6, 3)).expect("through the gate");
+    assert_eq!(way, vec![(2, 3), (3, 3), (4, 3), (5, 3), (6, 3)]);
+  }
+
+  #[test]
   fn r577_a_way_leads_around_closed_cells_and_ends_in_a_free_one() {
     // Villager document 16.5, rule 2, and 16.6.
     let w = room();

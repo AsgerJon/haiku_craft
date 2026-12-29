@@ -1,17 +1,18 @@
 //! ContainerInput: the mouse and keys of an open container (R174). A click
 //! takes or places a stack; Shift clicks move it to the other side; a
 //! double click gathers matching stacks; a drag spreads, deposits, or
-//! quick-moves; a click outside the window drops the carried stack.
+//! quick-moves; a click outside the window throws out the carried stack.
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_audio::{Sound, VoicePlace};
 use haiku_content::{BlockKind, Content, PropertyKey};
 use haiku_core::{BlockPos, Rng};
 use haiku_items::{
   can_buy, BlockEntities, ClickAction, ClickResult, Menu, MenuKind,
-  PlayerInventory, SlotRef,
+  PlayerInventory, SlotRef, WEAVE_COLUMNS,
 };
 use haiku_player::Experience;
 use haiku_world::{SetBlockFlags, World};
@@ -21,6 +22,7 @@ use crate::game::Game;
 use crate::game_error::GameError;
 use crate::key::Key;
 use crate::screen::Screen;
+use crate::screen_layout::ScreenLayout;
 use crate::ui_frame::UiFrame;
 use crate::ui_prim::UiPrim;
 
@@ -65,6 +67,9 @@ impl Game {
     if button == Key::MouseLeft {
       if let Some(action) = self.choice_under_cursor() {
         return self.apply_action(action);
+      }
+      if self.weave_bar_press() {
+        return Ok(());
       }
     }
     let Some(index) = self.hovered_index() else {
@@ -208,17 +213,21 @@ impl Game {
   }
 
   /// The drop key over a slot: the whole stack with Control, one item
-  /// otherwise (R174).
+  /// otherwise (R174), and none of a stack that asks for Control
+  /// (`drops_with_control_only`, R595).
   pub(crate) fn container_drop_key(&mut self) -> Result<(), GameError> {
     let whole = self.control_down;
     let Some(index) = self.hovered_index() else {
       return Ok(());
     };
+    if !whole && self.asks_for_control(index) {
+      return Ok(());
+    }
     self.apply_index(index, |slot| ClickAction::Drop { slot, whole })
   }
 
-  /// A click that hits no slot: outside the window, it drops the carried
-  /// stack (the whole stack for the left button, one item for the right).
+  /// A click that hits no slot: outside the window, it throws out the
+  /// carried stack (all of it for the left button, one item for the right).
   fn container_outside(&mut self, button: Key) -> Result<(), GameError> {
     if !self.carrying() || !self.container_open() {
       return Ok(());
@@ -231,7 +240,9 @@ impl Game {
     let inside = frame.prims.iter().any(|prim| {
       matches!(
         prim,
-        UiPrim::Panel { rect } | UiPrim::Window { rect, .. }
+        UiPrim::Panel { rect }
+          | UiPrim::SolidPanel { rect }
+          | UiPrim::Window { rect, .. }
           if rect.contains(x, y)
       )
     });
@@ -242,13 +253,55 @@ impl Game {
     self.apply_action(ClickAction::DropCursor { whole })
   }
 
+  /// Scrolls the patterns of the Loom to the place that a press on their
+  /// scroll bar asks for. Returns whether the cursor was on the bar of a
+  /// list that scrolls (R652).
+  fn weave_bar_press(&mut self) -> bool {
+    let layout = ScreenLayout::new(self.canvas(), self.cursor, true, 0.0);
+    let c = self.content;
+    let menu = self.session.as_mut().and_then(|s| s.player.menu.as_mut());
+    let Some(menu) = menu else {
+      return false;
+    };
+    let last = menu.weave().map_or(0, |state| state.last_row(c));
+    let Some(row) = layout.weave_bar_row(last) else {
+      return false;
+    };
+    menu.scroll_weave(row, c);
+    true
+  }
+
+  /// Scrolls the patterns of an open Loom by `steps` rows, wherever the
+  /// cursor is. A positive step is the wheel turned up and shows earlier
+  /// rows, as on the Item Selection screen (R561, R652). Every other menu
+  /// stays as it is.
+  pub(crate) fn weave_scroll(&mut self, steps: i32) {
+    let c = self.content;
+    let menu = self.session.as_mut().and_then(|s| s.player.menu.as_mut());
+    let Some(menu) = menu else {
+      return;
+    };
+    let Some(from) = menu.weave().map(|state| state.first_row(c)) else {
+      return;
+    };
+    let by = usize::try_from(steps.unsigned_abs())
+      .expect("a u32 fits in usize on supported targets");
+    let row = if steps > 0 {
+      from.saturating_sub(by)
+    } else {
+      from.saturating_add(by)
+    };
+    menu.scroll_weave(row, c);
+  }
+
   /// The click of the choice button under the cursor, if one is: a
-  /// Stonecutter recipe or an Enchanting Table offer (R334).
+  /// Stonecutter recipe, a pattern of the Loom (R652) or an Enchanting Table
+  /// offer (R334).
   fn choice_under_cursor(&self) -> Option<ClickAction> {
     let menu = self.session.as_ref()?.player.menu.as_ref()?;
     let (canvas_w, canvas_h) = self.canvas();
     let frame = self.ui_frame(canvas_w, canvas_h);
-    choose_click(menu, &frame, self.cursor)
+    choose_click(menu, &frame, self.cursor, self.content)
   }
 
   /// The index of the menu slot under the cursor, if the cursor is over one.
@@ -265,6 +318,22 @@ impl Game {
     menu.slots().get(index).copied()
   }
 
+  /// Whether the stack in the slot at menu index `index` is dropped with
+  /// Control only (R595).
+  fn asks_for_control(&self, index: usize) -> bool {
+    let found = self.session.as_ref().zip(self.slot_of(index));
+    let Some((session, slot)) = found else {
+      return false;
+    };
+    let Some(menu) = session.player.menu.as_ref() else {
+      return false;
+    };
+    let inventory = &session.player.inventory;
+    menu
+      .stack(slot, inventory, &session.block_entities, self.content)
+      .is_some_and(|stack| stack.drops_with_control_only(self.content))
+  }
+
   /// Applies `build` to the slot at menu index `index`.
   pub(crate) fn apply_index(
     &mut self,
@@ -277,8 +346,10 @@ impl Game {
     }
   }
 
-  /// Applies `action` to the open menu, and drops what it spilled into the
-  /// world, with the experience it released. An enchanting purchase is paid
+  /// Applies `action` to the open menu, and drops what it spilled at the
+  /// player's feet, with the experience it released. What the player throws
+  /// out on purpose lands out of his reach, or he would have it back before
+  /// he closes the screen (R579). An enchanting purchase is paid
   /// here (`buy_enchant`), and the table's seed moves to the session when
   /// the purchase happens (Spec 7.9.3). When the wear of a take leaves no
   /// anvil, or finds none, the screen closes and gives back what it held
@@ -316,11 +387,16 @@ impl Game {
       }
     }
     let anvil_at: Option<BlockPos> = menu.targets.first().copied();
+    let trades = matches!(action, ClickAction::Trade { .. });
+    let picks = matches!(action, ClickAction::Choose { .. });
+    let earned = menu.trade_visit().map_or(0, |visit| visit.business);
     let ClickResult {
       dropped,
+      thrown,
       xp,
       levels,
       anvil_wear,
+      woven,
       ..
     } = menu.click(
       action,
@@ -329,6 +405,17 @@ impl Game {
       self.content,
       &mut session.rng,
     );
+    // R652: a pattern that is chosen, and a banner that is taken out.
+    let picks = picks && menu.kind == MenuKind::Loom;
+    if trades {
+      session.answer_trade(earned);
+    }
+    if picks {
+      session.play_sound(Sound::WeavePick, VoicePlace::Own(0.0));
+    }
+    if woven > 0 {
+      session.play_sound(Sound::Shuttle, VoicePlace::Own(0.0));
+    }
     if levels > 0 {
       let spent = i32::try_from(levels).expect("a cost fits an i32");
       session.player.experience.add_levels(-spent);
@@ -341,6 +428,9 @@ impl Game {
     };
     let at = session.player.saved_feet();
     session.entities.drop_stacks(at, dropped, &mut session.rng);
+    if let Some(stack) = thrown {
+      session.entities.throw_out(stack, &session.player, &session.world);
+    }
     session.entities.drop_xp(at, xp);
     if gone {
       return self.close_container();
@@ -388,9 +478,10 @@ impl Game {
 
 /// The click a press at `cursor` sends to a choice button of `frame`,
 /// for the open `menu`. A Stonecutter button chooses its option
-/// (`Choose`, L5531). An Enchanting Table button buys its offer, numbered
-/// from the top (`Enchant`, L5525). `None` when no button lies under the
-/// cursor.
+/// (`Choose`, L5531), and one of the Loom its pattern, counted from the rows
+/// that are scrolled away (R652). An Enchanting Table button buys its offer,
+/// numbered from the top (`Enchant`, L5525). `None` when no button lies
+/// under the cursor.
 ///
 /// # Panics
 ///
@@ -400,11 +491,17 @@ pub(crate) fn choose_click(
   menu: &Menu,
   frame: &UiFrame,
   cursor: (i32, i32),
+  c: &Content,
 ) -> Option<ClickAction> {
   let (x, y) = cursor;
   let index = frame.button_at(x, y)?;
   match menu.kind {
     MenuKind::Stonecutter => Some(ClickAction::Choose { index }),
+    MenuKind::Loom => {
+      let above = menu.weave().map_or(0, |state| state.first_row(c));
+      let index = index + above * WEAVE_COLUMNS;
+      Some(ClickAction::Choose { index })
+    }
     MenuKind::EnchantingTable => {
       let offer = u8::try_from(index + 1).expect("an offer fits a u8");
       Some(ClickAction::Enchant { offer })
@@ -509,7 +606,6 @@ pub(crate) fn mark_dragged(frame: &mut UiFrame, slots: &[usize]) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::screen_layout::ScreenLayout;
   use haiku_content::{
     BlockKind, Content, ItemKind, RockKind, ToolKind, ToolMaterial,
   };
@@ -517,6 +613,36 @@ mod tests {
   use haiku_items::{
     plan_offer, BlockEntities, ItemStack, Menu, PlayerInventory,
   };
+
+  #[test]
+  fn r652_a_press_on_a_pattern_counts_the_rows_that_are_scrolled_away() {
+    use haiku_content::{BannerPattern, DyeColor};
+    let c = Content::get();
+    let mut menu = Menu::loom();
+    let mut inv = PlayerInventory::new();
+    let mut e = BlockEntities::new();
+    let red = ItemKind::Block(BlockKind::Banner(DyeColor::Red));
+    for kind in [red, ItemKind::Dye(DyeColor::White)] {
+      *inv.slot_mut(0) = Some(ItemStack::of(kind, 1, c));
+      let a = ClickAction::QuickMove(SlotRef::Player(0));
+      menu.click(a, &mut inv, &mut e, c, &mut Rng::new(1));
+    }
+    menu.scroll_weave(2, c);
+    let layout = ScreenLayout::new((320, 240), (0, 0), true, 0.0);
+    let frame = layout.container(&menu, &inv, &e, c);
+    let first = frame.prims.iter().find_map(|prim| match prim {
+      UiPrim::PatternButton { rect, .. } => Some(*rect),
+      _ => None,
+    });
+    let first = first.expect("the grid has buttons");
+    let spot = (first.x + 1, first.y + 1);
+    let action = choose_click(&menu, &frame, spot, c);
+    assert_eq!(action, Some(ClickAction::Choose { index: 8 }));
+    let action = action.expect("just seen");
+    menu.click(action, &mut inv, &mut e, c, &mut Rng::new(1));
+    let chosen = menu.weave().and_then(|state| state.choice(c));
+    assert_eq!(chosen, Some(BannerPattern::ALL[8]));
+  }
 
   /// A Stonecutter menu whose input holds one stone, placed from the
   /// player's first hotbar slot by two clicks.
@@ -559,7 +685,7 @@ mod tests {
     let (mut menu, mut inv, mut e) = stonecutter_with_stone();
     let frame = stonecutter_frame(&menu, &inv);
     let spot = first_button_centre(&frame);
-    let action = choose_click(&menu, &frame, spot);
+    let action = choose_click(&menu, &frame, spot, Content::get());
     assert_eq!(action, Some(ClickAction::Choose { index: 0 }));
     let mut rng = Rng::new(0);
     let chosen = action.expect("the click on button zero chooses");
@@ -579,7 +705,7 @@ mod tests {
     let frame = stonecutter_frame(&menu, &inv);
     // Where the first recipe button would be, were there an input.
     let spot = (72 + 52 + 4, 18 + 18 + 4);
-    assert_eq!(choose_click(&menu, &frame, spot), None);
+    assert_eq!(choose_click(&menu, &frame, spot, Content::get()), None);
   }
 
   #[test]
@@ -588,7 +714,7 @@ mod tests {
     let frame = stonecutter_frame(&menu, &inv);
     // The output slot sits at (143, 33) in its window at (72, 18).
     let spot = (72 + 143 + 8, 18 + 33 + 8);
-    assert_eq!(choose_click(&menu, &frame, spot), None);
+    assert_eq!(choose_click(&menu, &frame, spot, Content::get()), None);
   }
 
   /// A table of 15 shelves with an iron sword in its item slot and `lapis`
@@ -795,7 +921,7 @@ mod tests {
     for index in 0..3 {
       let spot = button_centre(&frame, index);
       let offer = u8::try_from(index + 1).expect("an offer fits a u8");
-      let action = choose_click(&menu, &frame, spot);
+      let action = choose_click(&menu, &frame, spot, Content::get());
       assert_eq!(action, Some(ClickAction::Enchant { offer }));
     }
   }
@@ -809,7 +935,7 @@ mod tests {
     let e = BlockEntities::new();
     let frame = table_frame(&menu, &inv, &e);
     let spot = button_centre(&frame, 0);
-    assert_eq!(choose_click(&menu, &frame, spot), None);
+    assert_eq!(choose_click(&menu, &frame, spot, Content::get()), None);
   }
 
   #[test]

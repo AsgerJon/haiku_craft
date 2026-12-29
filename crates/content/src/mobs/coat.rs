@@ -1,5 +1,6 @@
 //! Coat: the coat a pig, a cow or a chicken wears, by the climate of the
-//! place where it came into being (Spec 8.4, L3594; R571).
+//! place where it came into being (Spec 8.4, L3594; R571), and the brown
+//! one of a mooshroom (L3603; R596).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -15,7 +16,9 @@ use crate::{Biome, MobKind};
 // Types
 // --------------------------------------------------------------------------
 
-/// The coat of a pig, a cow or a chicken (L3594). Every other kind wears
+/// The coat of a pig, a cow or a chicken (L3594), and the colour of a
+/// mooshroom (L3603; R596): the red one wears the temperate coat, which is
+/// the default, and the brown one a coat of its own. Every other kind wears
 /// the temperate one, which is the only picture it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Coat {
@@ -27,6 +30,9 @@ pub enum Coat {
   /// The coat of the desert, the jungle, the savanna, the badlands, the
   /// Nether, the mangrove swamp and the warm and lukewarm oceans (L3594).
   Warm,
+  /// The coat of a brown mooshroom (L3603; stew document, 6.2; R596).
+  /// Nothing else wears it, and no climate gives it.
+  Brown,
 }
 
 // --------------------------------------------------------------------------
@@ -35,12 +41,25 @@ pub enum Coat {
 
 impl Coat {
   /// Every coat. A saved coat is its index here, so the order is fixed.
-  pub const ALL: [Coat; 3] = [Coat::Temperate, Coat::Cold, Coat::Warm];
+  /// The brown one was appended by R596.
+  pub const ALL: [Coat; 4] =
+    [Coat::Temperate, Coat::Cold, Coat::Warm, Coat::Brown];
 
   /// Whether a creature of `kind` has a coat by its climate: the pig, the
   /// cow and the chicken (L3594).
   pub fn worn_by(kind: MobKind) -> bool {
     matches!(kind, MobKind::Pig | MobKind::Cow | MobKind::Chicken)
+  }
+
+  /// Whether a creature of `kind` can wear this coat: the temperate one
+  /// fits every kind, the cold and the warm one those with a coat by their
+  /// climate (`worn_by`), and the brown one the mooshroom (R596).
+  pub fn fits(self, kind: MobKind) -> bool {
+    match self {
+      Coat::Temperate => true,
+      Coat::Cold | Coat::Warm => Coat::worn_by(kind),
+      Coat::Brown => kind == MobKind::Mooshroom,
+    }
   }
 
   /// The coat of a creature that comes into being in `biome` (L3594).
@@ -119,12 +138,13 @@ impl Coat {
   }
 
   /// The word of the coat in the file names of a pack, as in
-  /// `cow_cold.png`.
+  /// `cow_cold.png` and `mooshroom_brown.png`.
   pub fn name(self) -> &'static str {
     match self {
       Coat::Temperate => "temperate",
       Coat::Cold => "cold",
       Coat::Warm => "warm",
+      Coat::Brown => "brown",
     }
   }
 }
@@ -174,6 +194,22 @@ mod tests {
   #[test]
   fn r571_the_names_are_those_of_the_pack_files() {
     let names = Coat::ALL.map(Coat::name);
-    assert_eq!(names, ["temperate", "cold", "warm"]);
+    assert_eq!(names, ["temperate", "cold", "warm", "brown"]);
+  }
+
+  #[test]
+  fn r596_only_the_mooshroom_wears_the_brown_coat() {
+    // L3603: "Red and Brown". A mooshroom has no coat by its climate.
+    for kind in MobKind::ALL {
+      let mooshroom = kind == MobKind::Mooshroom;
+      assert_eq!(Coat::Brown.fits(kind), mooshroom, "{kind:?}");
+      assert!(Coat::Temperate.fits(kind), "{kind:?}");
+      for coat in [Coat::Cold, Coat::Warm] {
+        assert_eq!(coat.fits(kind), Coat::worn_by(kind), "{kind:?}");
+      }
+    }
+    assert!(!Coat::worn_by(MobKind::Mooshroom));
+    // A saved coat is its index, so the brown one goes last.
+    assert_eq!(Coat::ALL[3], Coat::Brown);
   }
 }

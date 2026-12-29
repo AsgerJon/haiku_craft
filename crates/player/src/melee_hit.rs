@@ -43,6 +43,10 @@ pub struct MeleeHit {
   /// raises the drops of the victim by it (four-creatures spec 3.6,
   /// 8.5; R530).
   pub looting: u8,
+  /// The damage that the sweep of a sword does to each creature beside the
+  /// victim, before its reductions, or None when the blow sweeps nothing
+  /// (the playtest of 28 December 2026, 19; R671).
+  pub sweep: Option<f32>,
 }
 
 // --------------------------------------------------------------------------
@@ -95,6 +99,7 @@ mod tests {
       smite,
       bane,
       looting: 0,
+      sweep: None,
     }
   }
 

@@ -6,8 +6,7 @@
 
 use crate::{Explosion, World};
 use haiku_content::BlockStateId;
-use haiku_core::{BlockPos, Vec3};
-use std::collections::HashSet;
+use haiku_core::{BlockPos, PosSet, Vec3};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -82,7 +81,7 @@ fn ray_directions() -> Vec<Vec3> {
 /// Casts the rays of `e` and lists the cells they destroy (Spec 5.6.2
 /// step 2); a ray stops at an unloaded chunk.
 pub(crate) fn plan(w: &mut World, e: Explosion) -> ExplosionPlan {
-  let mut hit = HashSet::new();
+  let mut hit = PosSet::default();
   if e.interaction.destroys() {
     for dir in ray_directions() {
       cast(w, &e, dir, &mut hit);
@@ -104,7 +103,7 @@ fn cast(
   w: &mut World,
   e: &Explosion,
   dir: Vec3,
-  hit: &mut HashSet<BlockPos>,
+  hit: &mut PosSet<BlockPos>,
 ) {
   let factor = STRENGTH_MIN + w.rng().next_f32() * STRENGTH_SPREAD;
   let mut strength = e.radius * factor;
@@ -125,7 +124,8 @@ fn cast(
         };
         let resistance = def.resistance.max(fluid);
         strength -= (resistance + RESISTANCE_PAD) * RESISTANCE_SCALE;
-        if strength > 0.0 {
+        // R602: a warded cell takes from the ray and stays.
+        if strength > 0.0 && !w.is_warded(cell) {
           hit.insert(cell);
         }
       }
@@ -249,5 +249,22 @@ mod tests {
     let cost = (FLUID_RESISTANCE + RESISTANCE_PAD) * RESISTANCE_SCALE;
     assert!((cost - 30.09).abs() < 1e-4);
     assert!(4.0 * (STRENGTH_MIN + STRENGTH_SPREAD) < cost);
+  }
+
+  #[test]
+  fn r602_a_blast_takes_no_warded_cell_and_digs_beside_the_ward() {
+    // The ward begins one cell east of the blast.
+    let lo = BlockPos::new(1, SURFACE - 8, -8);
+    let hi = BlockPos::new(9, SURFACE + 8, 8);
+    let first = BlockPos::new(1, SURFACE, 0);
+    let mut w = flat_world();
+    let free = w.plan_explosion(blast(4.0, ExplosionInteraction::Destroy));
+    assert!(free.blocks.contains(&first), "a blast reaches so far");
+    w.set_wards(vec![(lo, hi)]);
+    let p = w.plan_explosion(blast(4.0, ExplosionInteraction::Destroy));
+    assert!(p.blocks.contains(&BlockPos::new(-1, SURFACE, 0)));
+    let taken: Vec<&BlockPos> =
+      p.blocks.iter().filter(|&&cell| w.is_warded(cell)).collect();
+    assert!(taken.is_empty(), "{taken:?}");
   }
 }

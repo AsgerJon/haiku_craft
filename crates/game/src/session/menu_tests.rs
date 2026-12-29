@@ -2,7 +2,9 @@
 //! a block that goes, the stacks a screen holds at a death and at the end
 //! of a session, the anvil that breaks under its screen, the containers of
 //! a chunk saved before it was finished, and a triggered block that is
-//! gone when its action is due.
+//! gone when its action is due. Also what a click throws out on purpose
+//! and what falls at the feet (R579). The tests of the loom and of the books
+//! build their worlds with the functions of this file too (R601).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -14,10 +16,12 @@ use std::rc::Rc;
 use haiku_audio::Audio;
 use haiku_content::{
   BlockKind, Content, DamageSource, DamageType, ItemKind, MineralKind,
-  MobKind, Profession, ToolKind, ToolMaterial, TradeSwitches, VillagerType,
+  MobKind, Profession, RockKind, ToolKind, ToolMaterial, TradeSwitches,
+  VillagerType,
 };
 use haiku_core::{
-  Aabb, BlockPos, ChunkPos, DimensionHeights, DimensionId, Rng, Vec3,
+  Aabb, BlockPos, ChunkPos, DimensionHeights, DimensionId, EntityId, Rng,
+  Vec3,
 };
 use haiku_items::{
   BlockEntity, ClickAction, ItemStack, Menu, PlayerInventory, SlotRef,
@@ -48,10 +52,10 @@ use crate::ui_prim::UiPrim;
 // --------------------------------------------------------------------------
 
 /// The cell of the block whose screen a test opens.
-const AT: BlockPos = BlockPos::new(4, 64, 4);
+pub(super) const AT: BlockPos = BlockPos::new(4, 64, 4);
 
 /// The chunk that holds `AT`.
-const CENTRE: ChunkPos = ChunkPos::new(0, 0);
+pub(super) const CENTRE: ChunkPos = ChunkPos::new(0, 0);
 
 /// More takes than any test needs until the 12 percent roll wears the
 /// anvil: 500 misses in a row have a chance below 1e-27.
@@ -69,7 +73,7 @@ const TRIGGER_TICKS: u32 = 4;
 // --------------------------------------------------------------------------
 
 /// A new folder for a test world, emptied first.
-fn scratch(tag: &str) -> PathBuf {
+pub(super) fn scratch(tag: &str) -> PathBuf {
   let dir = std::env::temp_dir()
     .join(format!("haiku_r572_{tag}_{}", std::process::id()));
   if dir.exists() {
@@ -86,7 +90,7 @@ fn layout_in(dir: &Path) -> SaveLayout {
 
 /// A session on a new world kept under `dir`, with the nine chunks round
 /// the origin loaded and empty.
-fn session_in(dir: &Path) -> Session {
+pub(super) fn session_in(dir: &Path) -> Session {
   let c = Content::get();
   let level = LevelData {
     world_name: "menus".to_owned(),
@@ -107,6 +111,10 @@ fn session_in(dir: &Path) -> Session {
     dimension: DimensionId::Overworld,
     portals: Vec::new(),
     strongholds: StrongholdRecord::new(),
+    end: haiku_save::EndRecord::default(),
+    dream: haiku_save::DreamRecord::default(),
+    world_type: haiku_world::WorldType::Normal,
+    dragon: haiku_core::DragonRecord::default(),
   };
   let save = WorldSave::create(&layout_in(dir), "world", &level, c)
     .expect("the world folder is new");
@@ -131,7 +139,7 @@ fn load_nine(session: &mut Session) {
 
 /// A game in a world with no screen open, the nine chunks round the origin
 /// loaded and empty, and the player inside them.
-fn game_in(tag: &str) -> Game {
+pub(super) fn game_in(tag: &str) -> Game {
   let config = GameConfig::in_game_dir(scratch(tag), 1);
   let mut game =
     Game::new(config, Content::get(), Audio::silent()).expect("game starts");
@@ -148,12 +156,12 @@ fn game_in(tag: &str) -> Game {
 }
 
 /// The open session of `game`.
-fn world_of(game: &mut Game) -> &mut Session {
+pub(super) fn world_of(game: &mut Game) -> &mut Session {
   game.session_mut().expect("a world is open")
 }
 
 /// Writes a block of `kind` at `at`.
-fn put(session: &mut Session, at: BlockPos, kind: BlockKind) {
+pub(super) fn put(session: &mut Session, at: BlockPos, kind: BlockKind) {
   let state = Content::get().blocks.default_state(kind);
   session
     .world
@@ -179,12 +187,12 @@ fn put_store(
 }
 
 /// `n` items of `kind` as one stack.
-fn stack(kind: ItemKind, n: u8) -> ItemStack {
+pub(super) fn stack(kind: ItemKind, n: u8) -> ItemStack {
   ItemStack::of(kind, n, Content::get())
 }
 
 /// How many items of `kind` the player's inventory holds.
-fn carried(inventory: &PlayerInventory, kind: ItemKind) -> u32 {
+pub(super) fn carried(inventory: &PlayerInventory, kind: ItemKind) -> u32 {
   inventory.count(Content::get().items.id(kind))
 }
 
@@ -202,14 +210,14 @@ fn click(session: &mut Session, action: ClickAction) {
 }
 
 /// Routes the world events that are waiting, as step 13 of the tick does.
-fn route_events(session: &mut Session) {
+pub(super) fn route_events(session: &mut Session) {
   for event in session.world.drain_events() {
     session.route_world_event(event, &[]);
   }
 }
 
 /// The item entities that lie in the world, as their stacks.
-fn dropped(session: &Session) -> Vec<ItemStack> {
+pub(super) fn dropped(session: &Session) -> Vec<ItemStack> {
   let everywhere = Aabb::new(
     Vec3::new(-1.0e6, -1.0e6, -1.0e6),
     Vec3::new(1.0e6, 1.0e6, 1.0e6),
@@ -225,8 +233,25 @@ fn dropped(session: &Session) -> Vec<ItemStack> {
     .collect()
 }
 
+/// Takes the item entities out of the world: where each was, its count,
+/// and its thrower.
+fn take_items(
+  session: &mut Session,
+) -> Vec<(Vec3, u8, Option<EntityId>)> {
+  let mut found = Vec::new();
+  for id in session.entities.ids() {
+    let entity = session.entities.get(id).expect("a listed entity");
+    let at = entity.body.pos;
+    if let EntityKind::Item(item) = &entity.kind {
+      found.push((at, item.stack.count, item.thrower));
+      session.entities.remove(id);
+    }
+  }
+  found
+}
+
 /// Kills the player, without running the tick that reports the death.
-fn kill(session: &mut Session) {
+pub(super) fn kill(session: &mut Session) {
   let src = DamageSource::new(DamageType::PlayerAttack);
   session
     .player
@@ -235,7 +260,7 @@ fn kill(session: &mut Session) {
 }
 
 /// Runs the tick of the player with no input and routes its events.
-fn tick_player(session: &mut Session) {
+pub(super) fn tick_player(session: &mut Session) {
   let mut rng = Rng::new(4);
   let events = {
     let mut ctx = PlayerTickContext {
@@ -344,10 +369,10 @@ fn r572_a_chunk_that_unloads_closes_the_screen_of_its_block() {
   session.player.menu = Some(Menu::chest(vec![AT]));
   let other = ChunkPos::new(CENTRE.x + 1, CENTRE.z);
   let record = session.capture_unload(other);
-  assert_eq!(record.pos, other);
+  assert_eq!(record.pos(), other);
   assert!(session.player.menu.is_some(), "another chunk closes nothing");
   let record = session.capture_unload(CENTRE);
-  assert_eq!(record.pos, CENTRE);
+  assert_eq!(record.pos(), CENTRE);
   assert!(session.player.menu.is_none(), "the screen closes");
 }
 
@@ -571,4 +596,45 @@ fn r572_an_anvil_gone_behind_its_screen_closes_it_at_the_next_wear() {
   let takes = repair_until_closed(&mut game);
   assert!(takes > 0);
   assert!(game.screens.is_empty(), "{:?}", game.screens);
+}
+
+#[test]
+fn r579_only_what_is_thrown_out_on_purpose_leaves_the_feet() {
+  let mut game = game_in("throw_out");
+  let session = world_of(&mut game);
+  take_items(session);
+  let feet = session.player.saved_feet();
+  let eyes = session.player.eye_pos();
+  for slot in 0..PlayerInventory::MAIN.end {
+    *session.player.inventory.slot_mut(slot) =
+      Some(stack(ItemKind::Stick, 64));
+  }
+  // The two slabs of a cut find no room in the full inventory.
+  let rock = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
+  let mut menu = Menu::stonecutter();
+  menu.cursor = Some(stack(rock, 1));
+  session.player.menu = Some(menu);
+  click(session, ClickAction::Primary(SlotRef::StonecutterInput));
+  click(session, ClickAction::Choose { index: 0 });
+  game.screens.push(Screen::Container);
+  let cut = ClickAction::QuickMove(SlotRef::StonecutterOutput);
+  game.apply_action(cut).expect("the click is handled");
+  let session = world_of(&mut game);
+  assert_eq!(take_items(session), vec![(feet, 2, None)]);
+  // One of five Diamonds is thrown out by a right click outside.
+  let menu = session.player.menu.as_mut().expect("the screen is open");
+  menu.cursor = Some(stack(ItemKind::Diamond, 5));
+  let one = ClickAction::DropCursor { whole: false };
+  game.apply_action(one).expect("the click is handled");
+  let session = world_of(&mut game);
+  let thrown = take_items(session);
+  assert_eq!(thrown.len(), 1, "{thrown:?}");
+  let (at, count, thrower) = thrown[0];
+  assert_eq!((count, thrower), (1, Some(EntityId::PLAYER)));
+  assert!((at - eyes).length() < 0.2, "it leaves the eyes, not {at:?}");
+  // The other four are given back when the screen closes, and find no room.
+  game.close_container().expect("the screen closes");
+  assert!(game.screens.is_empty(), "{:?}", game.screens);
+  let session = world_of(&mut game);
+  assert_eq!(take_items(session), vec![(feet, 4, None)]);
 }

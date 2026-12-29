@@ -4,28 +4,38 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use haiku_audio::Audio;
-use haiku_content::Content;
+use haiku_content::{Content, Enchantment, StatusEffect};
 use haiku_core::{
-  mix64, BlockPos, ChunkPos, Rgb, Rng, VersionInfo, WorldSeed, TICK_MILLIS,
+  mix64, BlockPos, ChunkPos, DimensionId, Rgb, Rng, VersionInfo, WorldSeed,
+  TICK_MILLIS,
 };
 use haiku_gen::Generator;
 use haiku_items::{
-  BlockEntity, ClickAction, Hand, Menu, SignSide, SlotRef, SIGN_LINES,
+  BlockEntity, BookId, BookText, ClickAction, Hand, Menu, MenuKind,
+  SignSide, SlotRef, SIGN_LINES,
 };
-use haiku_player::{GameMode, MainHand, Perspective, Player, PlayerInput};
+use haiku_player::{
+  GameMode, MainHand, Perspective, Player, PlayerInput, TotemLibrary,
+};
 use haiku_save::{
   LevelData, SaveError, SaveLayout, VersionCheck, WorldSave, WorldSummary,
 };
-use haiku_world::{Clock, Difficulty, GameRules, Weather};
+use haiku_world::{BlockHit, Clock, Difficulty, GameRules, Weather};
+use jiff::tz::TimeZone;
 
 use crate::action::Action;
 use crate::chat::{Chat, SCROLL_STEP};
+use crate::chat_file::ChatFile;
+use crate::chat_place::ChatPlace;
+use crate::chat_row::ChatRow;
 use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::command::Command;
 use crate::command_error::CommandError;
@@ -36,6 +46,7 @@ use crate::create_world_options::CreateWorldOptions;
 use crate::creative_list::CreativeList;
 use crate::debug_option::DebugOption;
 use crate::debug_overlay::DebugOverlay;
+use crate::dragon_op::DragonOp;
 use crate::game_config::GameConfig;
 use crate::game_error::GameError;
 use crate::input_event::InputEvent;
@@ -48,13 +59,13 @@ use crate::perf_log::{PerfLog, ENV_VAR, SUMMARY_INTERVAL};
 use crate::perf_phase::Phase;
 use crate::permission_level::PermissionLevel;
 use crate::screen::Screen;
-use crate::screen_layout::{ScreenLayout, CHAT_LINE_H};
-use crate::session::Session;
+use crate::screen_layout::{tell_stews, veil_cooling, ScreenLayout};
+use crate::session::{Session, CATCH_UP_LIMIT, COPY_LIMIT};
 use crate::text_edit::{Modifiers, TextEdit, MAX_FIELD_CHARS};
 use crate::settings::{
-  fov_effects_from_fraction, Settings, MAX_FOV, MAX_RENDER_DISTANCE,
-  MAX_SIMULATION_DISTANCE, MIN_FOV, MIN_RENDER_DISTANCE,
-  MIN_SIMULATION_DISTANCE,
+  fov_effects_from_fraction, Settings, FRAMERATE_STEP, MAX_FOV,
+  MAX_FRAMERATE, MAX_RENDER_DISTANCE, MAX_SIMULATION_DISTANCE, MIN_FOV,
+  MIN_FRAMERATE, MIN_RENDER_DISTANCE, MIN_SIMULATION_DISTANCE,
 };
 use crate::ui_frame::UiFrame;
 use crate::ui_prim::UiPrim;
@@ -62,6 +73,7 @@ use crate::use_sample::UseSample;
 use crate::use_trace::UseTrace;
 use crate::world_counts::WorldCounts;
 use crate::world_info::{detail_lines, list_lines, now_ms};
+use crate::world_picture::WORLD_PICTURE_FILE;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -109,6 +121,28 @@ const LOADING_TERRAIN: &str = "Loading terrain...";
 /// R139.
 const BUILDING_TERRAIN: &str = "Building terrain...";
 
+/// The status while the last save of a world runs (L5469, R585).
+const SAVING_WORLD: &str = "Saving world";
+
+/// The time that the copies of the last save of a world may take in one
+/// frame of the screen that shows it, behind which nobody plays (R585).
+/// APPROX, our own tunable.
+const LEAVE_LIMIT: Duration = Duration::from_millis(8);
+
+/// The share of the time since the last frame that the copies of a save
+/// may take in a paused world, when that is more than the fixed limit: one
+/// part in this many (R585). At 60 frames a second an eighth is the 2 ms of
+/// `COPY_LIMIT`, and slower frames do not make the save much longer.
+/// APPROX, our own tunable.
+const STILL_SHARE: u32 = 8;
+
+/// A paused world whose frames come this far apart is in a hidden window,
+/// which draws about one frame a second, since the surface waits for a
+/// screen that takes none. Nobody sees these frames, so the save may take
+/// as long as this in each of them, and is over after a few (R585).
+/// APPROX, our own tunable.
+const HIDDEN_GAP: Duration = Duration::from_millis(500);
+
 /// The highest pitch the player can look, in degrees. The spec gives no
 /// look limit, so this is our own value (R126).
 const PITCH_LIMIT: f32 = 90.0;
@@ -116,16 +150,23 @@ const PITCH_LIMIT: f32 = 90.0;
 /// The ticks a selected item name stays on screen (L5567).
 const HELD_NAME_TICKS: u64 = 40;
 
-/// The width of the chat window in canvas units (L5663).
-const CHAT_WIDTH: i32 = 320;
+/// The smallest GUI scale of a screen (APPROX): one with slots, since the
+/// owner asked for more resolution there (features/inventory_icons.md,
+/// R589), and any other, since the text of the menus looked wrong (R614).
+/// At scale 1 an item has 16 pixels on a side and a letter 8, half of what
+/// the pictures and the font of Faithful hold; at 2 every texel is shown.
+const SCREEN_SCALE: u32 = 2;
 
-/// The chat lines shown with the chat closed: the 70 unit unfocused
-/// height (L5663) over the drawn line pitch (R113).
-const CHAT_CLOSED_LINES: usize = (70 / CHAT_LINE_H) as usize;
+/// The smallest GUI scale of the chat, open and closed (APPROX, R592). The
+/// owner asked for "greater resolution in its render" (features/chat.md).
+/// At scale 1 a letter has 8 pixels in height, half of what the font of
+/// Faithful holds; at 2 it shows every texel of it.
+const CHAT_SCALE: u32 = 2;
 
-/// The chat lines shown with the chat open: the 180 unit focused height
-/// (L5663) over the drawn line pitch (R113).
-const CHAT_OPEN_LINES: usize = (180 / CHAT_LINE_H) as usize;
+/// The smallest GUI scale of the bars at the top of the picture (APPROX,
+/// R640; docs/dragon_design.md, 10.1). At the scale 1 of the owner's HUD the
+/// bar of the dragon would be 182 pixels wide on a screen of 2,050.
+const BOSS_SCALE: u32 = 3;
 
 /// The smallest canvas width in units (L5409).
 const MIN_CANVAS_W: u32 = 320;
@@ -139,7 +180,7 @@ const START_FRAMEBUFFER: (u32, u32) = (320, 240);
 
 /// The command names offered as suggestions, in `Command::parse` order
 /// (L4293, L4295).
-const COMMAND_NAMES: [&str; 18] = [
+const COMMAND_NAMES: [&str; 23] = [
   "seed",
   "time",
   "weather",
@@ -158,7 +199,17 @@ const COMMAND_NAMES: [&str; 18] = [
   "effect",
   "locate",
   "stronghold",
+  "totem",
+  "enchant",
+  "ship",
+  "dream",
+  "dragon",
 ];
+
+/// The most names of enchantments offered as suggestions at once (R590).
+/// APPROX, our own tunable: 20 lines fit over the input line of the
+/// smallest canvas, and a letter more shortens the list.
+const MOST_NAMES: usize = 20;
 
 /// The lines of the F3 shortcut list (12.10.2; R113).
 const SHORTCUTS: [&str; 4] = [
@@ -186,6 +237,10 @@ const NOTICE_ABOVE_BOTTOM: i32 = 24;
 const NO_MODE_PERMISSION: &str =
   "Unable to change the game mode; no permission";
 
+/// The notice on the reading screen when the inventory has no room for the
+/// book on the lectern. Own text (APPROX, R601).
+const NO_ROOM_FOR_BOOK: &str = "There is no room for the book";
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -209,10 +264,20 @@ pub struct Game {
   /// The sound handle, given to each session (R385). It is the one the
   /// app opened, so the device stays open for the whole run.
   pub(crate) audio: Rc<Audio>,
+  /// The animations of a totem's pop, given to each session (R580): the
+  /// game's own only, until the app has read the resource packs.
+  totem_library: Rc<TotemLibrary>,
+  /// The text of each book of an End ship (R601): none until the app has
+  /// given them (`set_book_texts`).
+  book_texts: HashMap<BookId, BookText>,
   /// The key bindings (12.10.1).
   pub(crate) bindings: KeyBindings,
   /// The chat history and the input line (12.7).
   pub(crate) chat: Chat,
+  /// The file that keeps what the player sends in the chat, or None in a
+  /// run that keeps nothing: until `start_chat`, or when the file could
+  /// not be read (R592).
+  chat_file: Option<ChatFile>,
   /// The open world, if any.
   pub(crate) session: Option<Session>,
   /// Counts the worlds opened and the dimension changes, so the app can
@@ -223,11 +288,16 @@ pub struct Game {
   /// Whether the renderer has built every section in range, which the
   /// loading screen waits for (R139).
   terrain_built: bool,
+  /// Whether the renderer has built the land near the player, which the
+  /// loading screen of a trip into the dream or home from it waits for.
+  /// `None` in a run that draws nothing, where there is nothing to wait for
+  /// (R618).
+  near_built: Option<bool>,
   /// The share of the terrain meshed, shown by the loading bar (R143).
   terrain_progress: f32,
   /// The wall time that the main-thread chunk work of one tick may take
   /// during play, or `None` for no limit (lag stage 24). `tick` hands it
-  /// to the session, except while the loading screen is up.
+  /// to the session, and a larger one while the loading screen is up.
   chunk_budget: Option<Duration>,
   /// The menus open on top of the game, first to last.
   pub(crate) screens: Vec<Screen>,
@@ -247,10 +317,21 @@ pub struct Game {
   pub(crate) yaw: f32,
   /// The pitch the player looks along, in degrees.
   pub(crate) pitch: f32,
-  /// The time of the last frame.
+  /// The look of the first press of a button that aims since the last
+  /// tick, or None. The next tick aims along it (R586).
+  aimed: Option<(f32, f32)>,
+  /// Whether Control was held when the drop key went down in the world, so
+  /// that the whole stack is dropped (R595).
+  drop_whole: bool,
+  /// The moment that the last frame showed, which the ticks follow.
   pub(crate) last_frame: Option<Instant>,
+  /// The wall time of the last frame, for the lag log (R586).
+  last_drawn: Option<Instant>,
   /// Time not yet turned into ticks.
   pub(crate) tick_accum: Duration,
+  /// Whether a frame was drawn since the world was paused, so that the
+  /// view stands still between the two ticks it stopped at (R586).
+  stopped: bool,
   /// The tick of the last forward press, for the sprint double tap.
   pub(crate) last_forward_tap: Option<u64>,
   /// The tick of the last jump press, for the flight double tap.
@@ -269,6 +350,12 @@ pub struct Game {
   pub(crate) framebuffer: (u32, u32),
   /// The mouse drag in an open container, if one is held (R174).
   pub(crate) drag: Option<ContainerDrag>,
+  /// The slider of the screen on top that the mouse has hold of, by its
+  /// place among the sliders, or None (R609, R656).
+  pub(crate) sliding: Option<usize>,
+  /// The GUI scale of the settings as it was when that slider was taken
+  /// hold of, by which everything is drawn until it is let go (R656).
+  pub(crate) held_scale: Option<u32>,
   /// Whether a Shift key is held, for shift clicks (R174).
   pub(crate) shift_down: bool,
   /// Whether a Control key is held, for the whole-stack drop (R174).
@@ -291,9 +378,15 @@ pub struct Game {
   pub(crate) chunk_borders: bool,
   /// Whether the window asked to quit and the app should exit.
   pub(crate) quit: bool,
+  /// Whether the open world is left for the title screen, which comes once
+  /// the world is saved (R585).
+  leaving: bool,
+  /// The file for the picture of the world that the player has just left,
+  /// until the window takes it (R606).
+  last_picture: Option<PathBuf>,
   /// The item name and display name of the main hand, when it holds
   /// one.
-  pub(crate) held_key: Option<(&'static str, &'static str)>,
+  pub(crate) held_key: Option<(&'static str, String)>,
   /// The game tick the main hand last changed item on.
   pub(crate) held_since: u64,
   /// Whether the next typed character is the one that opened the chat,
@@ -328,8 +421,8 @@ pub struct Game {
 impl Game {
   /// A game with the options of `config.game_dir` (missing file: the
   /// defaults). The title screen is open. `audio` is the sound handle
-  /// every session plays its footsteps through (R385); a headless run
-  /// gives `Audio::silent()`.
+  /// every session plays its footsteps through (R385), and it is given the
+  /// volumes of the options (R609); a headless run gives `Audio::silent()`.
   ///
   /// # Errors
   ///
@@ -344,17 +437,22 @@ impl Game {
     let mut bindings = KeyBindings::new();
     let path = config.game_dir.join(OPTIONS_FILE);
     let settings = Settings::load(&path, &mut bindings)?;
+    audio.set_volumes(settings.sounds);
     Ok(Game {
       settings,
       config,
       content,
       audio: Rc::new(audio),
+      totem_library: Rc::new(TotemLibrary::default()),
+      book_texts: HashMap::new(),
       bindings,
       chat: Chat::new(),
+      chat_file: None,
       session: None,
       session_serial: 0,
       seen_travels: 0,
       terrain_built: true,
+      near_built: None,
       terrain_progress: 0.0,
       chunk_budget: None,
       screens: vec![Screen::Title {
@@ -368,8 +466,12 @@ impl Game {
       mouse_dy: 0.0,
       yaw: 0.0,
       pitch: 0.0,
+      aimed: None,
+      drop_whole: false,
       last_frame: None,
+      last_drawn: None,
       tick_accum: Duration::ZERO,
+      stopped: false,
       last_forward_tap: None,
       last_jump_tap: None,
       sprint_latch: false,
@@ -378,6 +480,8 @@ impl Game {
       cursor: (0, 0),
       framebuffer: START_FRAMEBUFFER,
       drag: None,
+      sliding: None,
+      held_scale: None,
       shift_down: false,
       control_down: false,
       last_pickup: None,
@@ -388,6 +492,8 @@ impl Game {
       hitboxes: false,
       chunk_borders: false,
       quit: false,
+      leaving: false,
+      last_picture: None,
       held_key: None,
       held_since: 0,
       skip_text: false,
@@ -402,10 +508,7 @@ impl Game {
     })
   }
 
-  /// Runs the ticks that are due at `now`, at most `MAX_TICKS_PER_FRAME`.
-  ///
-  /// Nothing runs without a session or while the session is paused, and
-  /// the time of those frames is not banked. Returns the ticks run.
+  /// Runs a frame that shows the world as it is at `now` (`frame_at`).
   ///
   /// # Errors
   ///
@@ -415,16 +518,107 @@ impl Game {
   ///
   /// When a world invariant breaks during a tick (see `Session::tick`).
   pub fn frame(&mut self, now: Instant) -> Result<u32, GameError> {
-    let elapsed = match self.last_frame {
-      Some(prev) => now.saturating_duration_since(prev),
+    self.frame_at(now, now)
+  }
+
+  /// Runs the ticks that are due at `moment`, at most
+  /// `MAX_TICKS_PER_FRAME`, for a frame that begins at `now`.
+  ///
+  /// The two differ in a window, where `moment` goes on at the even pace
+  /// of the screen while a frame begins as late as the work of the one
+  /// before it made it (R586). The lag log follows `now`.
+  ///
+  /// No tick runs without a session or while the session is paused, and
+  /// the time of those frames is not banked. A save that is under way goes
+  /// on in a paused world too (R585). Returns the ticks run.
+  ///
+  /// # Errors
+  ///
+  /// Whatever a tick returns, and `GameError::Save` when the last save of
+  /// a world that is left fails.
+  ///
+  /// # Panics
+  ///
+  /// When a world invariant breaks during a tick (see `Session::tick`).
+  pub fn frame_at(
+    &mut self,
+    now: Instant,
+    moment: Instant,
+  ) -> Result<u32, GameError> {
+    let since = |last: Option<Instant>, at: Instant| match last {
+      Some(prev) => at.saturating_duration_since(prev),
       None => Duration::ZERO,
     };
-    self.last_frame = Some(now);
+    let elapsed = since(self.last_frame, moment);
+    let gap = since(self.last_drawn, now);
+    self.last_frame = Some(moment);
+    self.last_drawn = Some(now);
     self.perf.add(Counter::Frames, 1);
-    self.perf.note_frame_gap(elapsed);
+    self.perf.note_frame_gap(gap);
     let run = self.run_due_ticks(elapsed)?;
+    // The time that really went by, also what `leave_out` keeps from the
+    // world: a hidden window has long frames to save in (R585).
+    self.save_while_still(gap)?;
+    // The view of this very frame looks the way that a trip or a respawn
+    // turned the player, not the frames after the next tick alone (R586).
+    self.face_as_set();
+    self.hear(moment);
     self.write_perf_summary(now);
     Ok(run)
+  }
+
+  /// Lets the sounds of the open world be heard as the view of the frame at
+  /// `moment` has it, with the mouse of this very frame (R608; see
+  /// `Session::hear`).
+  fn hear(&self, moment: Instant) {
+    let partial = self.partial_tick(moment);
+    let (yaw, _) = self.view_look(partial);
+    if let Some(session) = self.session.as_ref() {
+      session.hear(yaw, partial);
+    }
+  }
+
+  /// Goes on with the save of a paused world, as that of the pause menu
+  /// (L5083, R585), in a frame that comes `elapsed` after the last one. A
+  /// world that is left shows how far its last save is, and closes when
+  /// that is done.
+  ///
+  /// # Errors
+  ///
+  /// `GameError::Save` when a save fails for another reason than the disk,
+  /// or when the disk refuses the last save twice.
+  fn save_while_still(
+    &mut self,
+    elapsed: Duration,
+  ) -> Result<(), GameError> {
+    let Some(session) = self.session.as_mut() else {
+      return Ok(());
+    };
+    if !session.paused {
+      return Ok(());
+    }
+    session.save_while_still(still_limit(self.leaving, elapsed))?;
+    if !self.leaving {
+      return Ok(());
+    }
+    if !session.is_saving() {
+      return self.save_and_quit();
+    }
+    let share = session.save_share();
+    for screen in &mut self.screens {
+      if let Screen::Loading { progress, .. } = screen {
+        *progress = share;
+      }
+    }
+    Ok(())
+  }
+
+  /// Leaves `held` out of the time of the world: the window system held
+  /// the last frame up for so long, as it may with a window that nobody
+  /// sees (R586). The ticks of that time do not pile up; the world stood
+  /// still.
+  pub fn leave_out(&mut self, held: Duration) {
+    self.last_frame = self.last_frame.map(|at| at + held);
   }
 
   /// Runs the ticks that `elapsed` makes due, at most
@@ -439,10 +633,22 @@ impl Game {
   ///
   /// When a world invariant breaks during a tick (see `Session::tick`).
   fn run_due_ticks(&mut self, elapsed: Duration) -> Result<u32, GameError> {
-    let running = self.session.as_ref().is_some_and(|s| !s.paused);
-    if !running {
-      self.tick_accum = Duration::ZERO;
-      return Ok(0);
+    match self.session.as_ref() {
+      None => {
+        self.tick_accum = Duration::ZERO;
+        return Ok(0);
+      }
+      Some(session) if session.paused => {
+        // The view stops where the pause found it, at most a tick on, and
+        // goes on from there. Put back to the tick before, it jumped by
+        // up to a tick of flight (R586).
+        if !self.stopped {
+          self.tick_accum = (self.tick_accum + elapsed).min(TICK_DURATION);
+          self.stopped = true;
+        }
+        return Ok(0);
+      }
+      Some(_) => self.stopped = false,
     }
     self.tick_accum += elapsed;
     let per_tick = TICK_DURATION.as_nanos();
@@ -484,10 +690,15 @@ impl Game {
   /// counts since the last tick, then ticks the session.
   ///
   /// A paused session returns `Ok` without ticking (R71). The session
-  /// ticks under the chunk budget of `set_chunk_budget`, or under none
-  /// while the loading screen is up (lag stage 24). After the tick the
-  /// chat ages, the held item is tracked, and the loading and death
+  /// ticks under the chunk budget of `set_chunk_budget`, or a larger one
+  /// while the loading screen is up (lag stage 24, R584), and is told
+  /// whether that screen is up (`Session::curtain`, R603). After the tick
+  /// the chat ages, the held item is tracked, and the loading and death
   /// screens follow the player.
+  ///
+  /// A tick with a change of dimension saves the old one, and the world
+  /// stands still in it. Its time is left out (`leave_out`), or every trip
+  /// would be followed by ticks that pile up and by a line about lag (R618).
   ///
   /// # Errors
   ///
@@ -503,25 +714,24 @@ impl Game {
       Some(session) if session.paused => return Ok(()),
       Some(session) => session.world.game_time,
     };
-    // R538, R572: a portal or a respawn that set the player down facing a
-    // way, in the last tick or since, turns the look this input carries.
-    // A respawn gives the pitch too.
-    let facing = self.session.as_mut().and_then(Session::take_facing);
-    if let Some((yaw, pitch)) = facing {
-      self.yaw = yaw;
-      if let Some(pitch) = pitch {
-        self.pitch = pitch;
-      }
-    }
+    self.face_as_set();
     let input_started = Instant::now();
     let input = self.player_input(now);
     let input_time = input_started.elapsed();
     let chunk_budget = self.session_chunk_budget();
+    let curtain = self.curtain_is_up();
+    let started = Instant::now();
     let session = self.session.as_mut().ok_or(GameError::NoSession)?;
     session.chunk_budget = chunk_budget;
+    session.curtain = curtain;
+    let travels = session.travels();
     let lines = session.tick_with_input_time(&input, input_time)?;
+    let travelled = session.travels() != travels;
     // R554: a boat turns its rider's look with it.
     self.yaw += session.player.take_turned();
+    if travelled {
+      self.leave_out(started.elapsed());
+    }
     self.note_slow_tick();
     self.note_use(&input);
     for line in lines {
@@ -531,6 +741,21 @@ impl Game {
     self.pressed.clear();
     self.track_held_item();
     self.sync_screens()
+  }
+
+  /// Takes the look that a portal or a respawn set the player down with,
+  /// in the last tick or since, for the next input and for the view (R538,
+  /// R572, R586). A respawn gives the pitch too. A press before it aimed
+  /// at the place he left, so its look is forgotten.
+  fn face_as_set(&mut self) {
+    let facing = self.session.as_mut().and_then(Session::take_facing);
+    if let Some((yaw, pitch)) = facing {
+      self.aimed = None;
+      self.yaw = yaw;
+      if let Some(pitch) = pitch {
+        self.pitch = pitch;
+      }
+    }
   }
 
   /// Records the render time and the whole frame time of a frame that the
@@ -605,18 +830,64 @@ impl Game {
 
   /// The fraction of the next tick that has passed at `now`, in 0 to 1.
   ///
-  /// Zero without a running session.
+  /// Zero without a session. A paused world keeps the fraction that it
+  /// stopped at (R586).
   pub fn partial_tick(&self, now: Instant) -> f32 {
-    let running = self.session.as_ref().is_some_and(|s| !s.paused);
-    let Some(prev) = self.last_frame else {
+    let (Some(session), Some(prev)) =
+      (self.session.as_ref(), self.last_frame)
+    else {
       return 0.0;
     };
-    if !running {
-      return 0.0;
-    }
-    let pending = self.tick_accum + now.saturating_duration_since(prev);
+    let pending = if session.paused {
+      self.tick_accum
+    } else {
+      self.tick_accum + now.saturating_duration_since(prev)
+    };
     let fraction = pending.as_secs_f64() / TICK_DURATION.as_secs_f64();
     fraction.clamp(0.0, 1.0) as f32
+  }
+
+  /// The yaw and the pitch of the frame at `partial` of the way to the
+  /// next tick, in degrees (R586): the look of the game with the mouse
+  /// motion that has reached no tick yet.
+  ///
+  /// The next tick takes that motion in the same way (`take_motion`), so
+  /// the view does not move when it runs. The rules and the aim keep the
+  /// look of the tick, which is that of the click in a tick with one
+  /// (`player_input`); the ear turns with the view (`hear`, R608). In a
+  /// boat the view turns with the boat between two ticks
+  /// (`Player::seen_yaw`).
+  pub fn view_look(&self, partial: f32) -> (f32, f32) {
+    let (yaw, pitch) = self.look_with_mouse();
+    match self.session.as_ref() {
+      Some(session) => (session.player.seen_yaw(yaw, partial), pitch),
+      None => (yaw, pitch),
+    }
+  }
+
+  /// The block under the crosshair of a frame that looks along `look`, a
+  /// yaw and a pitch, or None when none is in reach (R586).
+  pub fn view_target(&self, look: (f32, f32)) -> Option<BlockHit> {
+    self.session.as_ref()?.block_along(look)
+  }
+
+  /// The look with the mouse counts since the last tick applied: their
+  /// yaw and pitch in degrees (12.9.4).
+  fn look_with_mouse(&self) -> (f32, f32) {
+    let turn = self.settings.degrees_per_count();
+    let sign_x = if self.settings.invert_x { -1.0 } else { 1.0 };
+    let sign_y = if self.settings.invert_y { -1.0 } else { 1.0 };
+    let yaw = self.yaw + self.mouse_dx as f32 * turn * sign_x;
+    let pitch = self.pitch + self.mouse_dy as f32 * turn * sign_y;
+    (yaw, pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT))
+  }
+
+  /// Takes the mouse counts since the last tick into the look. The view
+  /// shows them already, so it does not move by this (R586).
+  fn take_motion(&mut self) {
+    (self.yaw, self.pitch) = self.look_with_mouse();
+    self.mouse_dx = 0.0;
+    self.mouse_dy = 0.0;
   }
 
   /// Applies one input event from the window (architecture 3.10).
@@ -645,6 +916,7 @@ impl Game {
       InputEvent::KeyUp(key) => {
         self.track_modifier(key, false);
         self.key_up(key);
+        self.release_slider(key);
         self.debug_release(key)?;
         self.container_release(key)
       }
@@ -661,6 +933,8 @@ impl Game {
       }
       InputEvent::Cursor { x, y } => {
         self.cursor = (x.round() as i32, y.round() as i32);
+        self.wake_pointer();
+        self.drag_slider();
         self.container_drag_moved()
       }
       InputEvent::Wheel(notches) => self.wheel(notches),
@@ -673,6 +947,12 @@ impl Game {
     }
   }
 
+  /// The seconds since the game started, by which all that moves on a menu
+  /// goes.
+  pub(crate) fn seconds(&self) -> f32 {
+    self.started.elapsed().as_secs_f32()
+  }
+
   /// The drawing of the menu on top, or an empty frame in the world.
   ///
   /// A canvas smaller than 320 by 240 units, as of a window that is
@@ -682,12 +962,13 @@ impl Game {
     let Some(top) = self.screens.last() else {
       return UiFrame::new();
     };
+    let window = (canvas_w, canvas_h);
     let (canvas_w, canvas_h) = layout_canvas(canvas_w, canvas_h);
     let layout = ScreenLayout::new(
       (canvas_w, canvas_h),
       self.cursor,
       self.session.is_some(),
-      self.started.elapsed().as_secs_f32(),
+      self.seconds(),
     );
     let mut frame = match top {
       Screen::Title { splash } => layout.title(splash, &version_text()),
@@ -696,10 +977,10 @@ impl Game {
         selected,
         scroll,
       } => {
-        let rows: Vec<Vec<String>> = self
+        let rows: Vec<(String, Vec<String>)> = self
           .filtered_worlds(search.text())
           .iter()
-          .map(list_lines)
+          .map(|world| (world.folder.clone(), list_lines(world)))
           .collect();
         layout.select_world(search, *selected, *scroll, &rows)
       }
@@ -718,9 +999,11 @@ impl Game {
         layout.edit_world(name, &details)
       }
       Screen::ConfirmDelete { folder } => layout.confirm_delete(folder),
-      Screen::Loading { status, progress } => {
-        layout.loading(status, *progress)
-      }
+      Screen::Loading {
+        status,
+        progress,
+        over,
+      } => layout.loading(status, *progress, *over),
       Screen::Pause => layout.pause(),
       Screen::WorldOptions => {
         let session = self
@@ -739,6 +1022,11 @@ impl Game {
         self.max_gui_scale,
       ),
       Screen::Skin => layout.skin(&self.settings),
+      Screen::Video => layout.video(&self.settings),
+      Screen::Sounds => layout.sounds(&self.settings.sounds),
+      Screen::MobSounds { scroll } => {
+        layout.mob_sounds(&self.settings.sounds, *scroll, self.content)
+      }
       Screen::Debug => layout.debug(&self.settings.debug),
       Screen::Controls { scroll, listening } => {
         layout.controls(&self.settings, &self.bindings, *scroll, *listening)
@@ -749,20 +1037,14 @@ impl Game {
         message,
       } => layout.death(*score, *ticks_dead, message),
       Screen::Chat => {
-        let history: Vec<String> = self
-          .chat_rows(CHAT_OPEN_LINES, true)
-          .into_iter()
-          .map(|(text, _, _)| text)
-          .collect();
+        let place = self.chat_place(window, self.framebuffer);
+        let rows = place.rows(&self.chat, true);
+        let text = self.chat.input();
+        let input =
+          (text.as_str(), self.chat.cursor(), self.chat.selection());
         let suggestions = self.chat_suggestions();
-        layout.chat(
-          &self.chat.input(),
-          self.chat.cursor(),
-          self.chat.selection(),
-          &history,
-          &suggestions,
-          self.chat.highlight_in(suggestions.len()),
-        )
+        let highlight = self.chat.highlight_in(suggestions.len());
+        layout.chat(&place, rows, input, &suggestions, highlight)
       }
       Screen::Container => {
         let session = self
@@ -808,19 +1090,61 @@ impl Game {
         let inv = &session.player.inventory;
         layout.creative(menu, inv, self.content, &list, search, *typing)
       }
+      Screen::Book { book, page, .. } => {
+        let session = self.session.as_ref();
+        let loose = session.is_some_and(Session::may_take_book);
+        layout.book(self.book_text(*book), *page, loose)
+      }
+      Screen::Wake(view) => {
+        let session = self
+          .session
+          .as_ref()
+          .expect("the screen of the bath opens only in a world");
+        let older = session.misses_old_beds();
+        layout.wake(view, &session.wake_cards(), older)
+      }
     };
+    // The slider that is held stays lit, also with the cursor over
+    // another control (R609).
+    if let Some(held) = self.sliding {
+      frame.show_held(held);
+    }
+    // The description of a suspicious stew names its effects in Creative
+    // mode only (suspicious stew document, 4; R596).
+    let player = self.session.as_ref().map(|session| &session.player);
+    if player.is_some_and(|p| p.game_mode == GameMode::Creative) {
+      tell_stews(&mut frame);
+    }
+    // What cannot be used yet shows it in every window, as it does in the
+    // hotbar (L5563; R650).
+    if let Some(player) = player {
+      let content = self.content;
+      veil_cooling(&mut frame, |stack| {
+        player.cooldown_share(stack.def(content).kind)
+      });
+    }
     // R561: the hotbar row of the Item Selection screen takes the drags
     // of a container.
     let slotted = matches!(
       top,
       Screen::Container | Screen::CreativeInventory { .. }
     );
+    if self.effects_listed() {
+      let session = self.session.as_ref();
+      let player = &session.expect("the inventory needs a world").player;
+      let menu = player.menu.as_ref();
+      let menu = menu.expect("the inventory shows an open menu");
+      let effects = player.shown_effects(self.settings.lingering_effects);
+      layout.effect_list(&mut frame, menu, &effects);
+    }
     if let (true, Some(drag)) = (slotted, self.drag.as_ref()) {
       mark_dragged(&mut frame, drag.slots());
       self.show_drag(&mut frame, drag);
     }
     let shown = self.notice.as_ref();
-    let notice = shown.filter(|_| !matches!(top, Screen::Chat));
+    // R620: nothing lies over the white of the bath.
+    let bare = matches!(top, Screen::Chat | Screen::Wake(_));
+    let notice = shown.filter(|_| !bare);
     if let Some(notice) = notice {
       frame.push(UiPrim::Label {
         x: NOTICE_X,
@@ -834,14 +1158,50 @@ impl Game {
     frame
   }
 
-  /// The GUI scale for a framebuffer of the given size (12.1.1).
+  /// The GUI scale of the screen on top for a framebuffer of the given size
+  /// (12.1.1): that of the HUD, and `SCREEN_SCALE` at least, as far as the
+  /// window has room (R589, R614). The chat has its own (R592). Without a
+  /// screen it is that of the HUD.
+  pub fn gui_scale(&self, framebuffer_w: u32, framebuffer_h: u32) -> u32 {
+    let scale = self.hud_scale(framebuffer_w, framebuffer_h);
+    match self.screens.last() {
+      None => scale,
+      Some(Screen::Chat) => self.chat_scale(framebuffer_w, framebuffer_h),
+      Some(_) => {
+        let largest = largest_gui_scale(framebuffer_w, framebuffer_h);
+        scale.max(SCREEN_SCALE.min(largest))
+      }
+    }
+  }
+
+  /// The GUI scale of the chat, open and closed, for a framebuffer of the
+  /// given size: that of the HUD, and `CHAT_SCALE` at least, as far as the
+  /// window has room (R592).
+  pub fn chat_scale(&self, framebuffer_w: u32, framebuffer_h: u32) -> u32 {
+    let largest = largest_gui_scale(framebuffer_w, framebuffer_h);
+    let scale = self.hud_scale(framebuffer_w, framebuffer_h);
+    scale.max(CHAT_SCALE.min(largest))
+  }
+
+  /// The GUI scale of the bars at the top of the picture for a framebuffer
+  /// of the given size: that of the HUD, and `BOSS_SCALE` at least, as far
+  /// as the window has room (R640).
+  pub fn boss_scale(&self, framebuffer_w: u32, framebuffer_h: u32) -> u32 {
+    let largest = largest_gui_scale(framebuffer_w, framebuffer_h);
+    let scale = self.hud_scale(framebuffer_w, framebuffer_h);
+    scale.max(BOSS_SCALE.min(largest))
+  }
+
+  /// The GUI scale of the settings for a framebuffer of the given size
+  /// (12.1.1), at which the HUD is drawn.
   ///
   /// Auto (0 in the settings) takes the largest scale whose canvas is at
   /// least 320 by 240 units (L5409). A chosen scale is capped at that
-  /// largest scale, and is at least 1.
-  pub fn gui_scale(&self, framebuffer_w: u32, framebuffer_h: u32) -> u32 {
+  /// largest scale, and is at least 1. While a slider is held it is the
+  /// scale from before (R656).
+  pub fn hud_scale(&self, framebuffer_w: u32, framebuffer_h: u32) -> u32 {
     let largest = largest_gui_scale(framebuffer_w, framebuffer_h);
-    match self.settings.gui_scale {
+    match self.held_scale.unwrap_or(self.settings.gui_scale) {
       0 => largest,
       wanted => wanted.min(largest),
     }
@@ -861,45 +1221,93 @@ impl Game {
   /// next tick hands it to the player as the mouse would. The pitch is
   /// held within 90 degrees up and down.
   pub fn set_look(&mut self, yaw: f32, pitch: f32) {
+    self.aimed = None;
     self.yaw = yaw;
     self.pitch = pitch.clamp(-90.0, 90.0);
   }
 
-  /// The chat lines to draw in the world, oldest first, as text, alpha,
-  /// and whether the line is a system line.
+  /// The rows of the chat that the HUD draws at `chat_scale` in a
+  /// framebuffer of `framebuffer` pixels (width, height), oldest first.
   ///
   /// A line fades as it ages (L5663). With the chat open there are none:
-  /// the chat screen draws the lines itself, opaque and more of them.
-  /// Drawn here too, they lay over the screen's own at another height and
-  /// neither could be read (R552).
-  pub fn chat_lines(&self) -> Vec<(String, f32, bool)> {
+  /// the chat screen draws the lines itself, opaque and more of them, at
+  /// the same place (R552, R592).
+  pub fn chat_lines(&self, framebuffer: (u32, u32)) -> Vec<ChatRow> {
     if self.chat_open() {
       return Vec::new();
     }
-    self.chat_rows(CHAT_CLOSED_LINES, false)
+    self.chat_place_in(framebuffer).rows(&self.chat, false)
   }
 
-  /// The newest `count` rows of the chat, oldest first, as text, alpha,
-  /// and system flag. Each line breaks to the chat width (L5663). For
-  /// the open chat (`open`) a line is opaque and the rows end where the
-  /// wheel scrolled to. Otherwise a line fades with its age and the rows
-  /// are the newest, whatever the scroll is: the offset outlives the
-  /// open chat, and it hid every new line from the HUD (L5663; R564).
-  fn chat_rows(&self, count: usize, open: bool) -> Vec<(String, f32, bool)> {
-    let lines = if open {
-      self.chat.window(count)
-    } else {
-      self.chat.newest(count)
-    };
-    let mut rows = Vec::new();
-    for line in lines {
-      let alpha = if open { 1.0 } else { line.alpha() };
-      for row in line.wrap(CHAT_WIDTH) {
-        rows.push((row, alpha, line.is_system()));
+  /// The place of the chat in a framebuffer of `framebuffer` pixels.
+  fn chat_place_in(&self, framebuffer: (u32, u32)) -> ChatPlace {
+    let (width, height) = framebuffer;
+    let scale = self.chat_scale(width, height);
+    let canvas = (canvas_side(width, scale), canvas_side(height, scale));
+    self.chat_place(canvas, framebuffer)
+  }
+
+  /// The place of the chat on its canvas of `canvas` units, in a
+  /// framebuffer of `framebuffer` pixels, for the open and the closed chat
+  /// alike (R592).
+  fn chat_place(
+    &self,
+    canvas: (i32, i32),
+    framebuffer: (u32, u32),
+  ) -> ChatPlace {
+    let (width, height) = framebuffer;
+    let hud = self.hud_scale(width, height);
+    ChatPlace::new(canvas, hud, self.chat_scale(width, height))
+  }
+
+  /// Gives the chat what it has from this computer and its owner: the time
+  /// zone, and what the player sent in earlier sessions, for Up and Down.
+  /// What he sends from here on is kept (R592).
+  ///
+  /// The window calls this once. A headless run and a test do not, so that
+  /// they neither read the file of the owner nor write it, and they tell
+  /// the time in UTC.
+  ///
+  /// Without a zone the times are in UTC, which standard error says. A file
+  /// that cannot be read is told on the title screen and in the chat, and
+  /// is left as it is, so nothing of this session is kept then.
+  pub fn start_chat(&mut self) {
+    match TimeZone::try_system() {
+      Ok(zone) => self.chat.set_zone(zone),
+      Err(reason) => eprintln!(
+        "haiku_craft: no time zone ({reason}); the chat tells the time in \
+         UTC"
+      ),
+    }
+    let file = ChatFile::new(&self.config.game_dir);
+    match file.read() {
+      Ok(sent) => {
+        self.chat.remember(sent);
+        self.chat_file = Some(file);
+      }
+      Err(reason) => {
+        let line = format!(
+          "The chat history was not read and is not kept: {reason}"
+        );
+        // The line of the chat fades behind the first loading screen, so
+        // the title screen says it too.
+        self.notice = Some(line.clone());
+        self.system_message(line);
       }
     }
-    let skip = rows.len().saturating_sub(count);
-    rows.split_off(skip)
+  }
+
+  /// Adds the line that the player has just sent to the file of the chat,
+  /// if there is one, so that a crash loses nothing. A write that fails is
+  /// told in the chat, once, and ends nothing (R592).
+  fn keep_sent(&mut self) {
+    let Some(file) = self.chat_file.as_mut() else {
+      return;
+    };
+    let sent = self.chat.sent().back().expect("a line was just sent");
+    if let Some(reason) = file.add(sent) {
+      self.system_message(reason);
+    }
   }
 
   /// Adds a system line to the chat.
@@ -919,13 +1327,13 @@ impl Game {
     if let Some(reading) = session.held_compass_reading(Hand::Main) {
       return Some((reading.describe(), 1.0));
     }
-    let (_, display) = self.held_key?;
+    let (_, display) = self.held_key.as_ref()?;
     let age = session.world.game_time.saturating_sub(self.held_since);
     if age >= HELD_NAME_TICKS {
       return None;
     }
     let alpha = 1.0 - age as f32 / HELD_NAME_TICKS as f32;
-    Some((display.to_string(), alpha))
+    Some((display.clone(), alpha))
   }
 
   /// The classic F3 overlay's left and right text columns (12.11.1).
@@ -957,9 +1365,26 @@ impl Game {
     }
   }
 
-  /// Whether F1 hides the HUD (12.5).
+  /// Whether F1 hides the HUD (12.5), or the colour of a sleep does, whose
+  /// trip begins as soon as the disk has taken the world: the loading screen
+  /// that follows is that colour and nothing else (R704).
   pub fn hud_hidden(&self) -> bool {
-    self.hud_hidden
+    self.hud_hidden || self.session.as_ref().is_some_and(Session::sets_out)
+  }
+
+  /// Whether the screen on top lists the status effects: the inventory, on
+  /// both tabs of Creative mode too. The HUD leaves their icons out then
+  /// (L5608; R597).
+  pub fn effects_listed(&self) -> bool {
+    match self.screens.last() {
+      Some(Screen::Container) => {
+        let menu =
+          self.session.as_ref().and_then(|s| s.player.menu.as_ref());
+        menu.is_some_and(|menu| menu.kind == MenuKind::Inventory)
+      }
+      Some(Screen::CreativeInventory { .. }) => true,
+      _ => false,
+    }
   }
 
   /// Whether the held item's hand is hidden: with the HUD hidden, or in a
@@ -1003,7 +1428,9 @@ impl Game {
     options.validate()?;
     let WorldSeed(seed) = options.resolve_seed(random_seed());
     let c = self.content;
-    let spawn = Generator::new(seed, c).find_spawn();
+    let overworld = DimensionId::Overworld;
+    let land = Generator::for_world(options.world_type, overworld, seed, c);
+    let spawn = land.find_spawn();
     let weather = Weather::new(&mut Rng::new(mix64(seed as u64)));
     let now = now_ms();
     let level = LevelData {
@@ -1022,9 +1449,13 @@ impl Game {
       last_played_ms: now,
       created_ms: Some(now),
       version_history: Vec::new(),
-      dimension: haiku_core::DimensionId::Overworld,
+      dimension: overworld,
       portals: Vec::new(),
       strongholds: haiku_save::StrongholdRecord::new(),
+      end: haiku_save::EndRecord::default(),
+      dream: haiku_save::DreamRecord::default(),
+      world_type: options.world_type,
+      dragon: haiku_core::DragonRecord::default(),
     };
     let layout = self.save_layout();
     let folder = match &options.folder {
@@ -1086,13 +1517,82 @@ impl Game {
   ///
   /// When a terrain worker thread panicked.
   pub fn save_and_quit(&mut self) -> Result<(), GameError> {
+    self.keep_totem_turn();
     let session = self.session.take().ok_or(GameError::NoSession)?;
+    self.leaving = false;
     self.held_key = None;
     self.screens.clear();
     self.screens.push(Screen::Title {
       splash: String::new(),
     });
     session.close()
+  }
+
+  /// Leaves the open world for the title screen as `save_and_quit` does,
+  /// behind a screen that says so (12.2.6, R585). The frames that follow
+  /// save the world and then open the title screen.
+  ///
+  /// # Errors
+  ///
+  /// `GameError::NoSession` when no world is open.
+  fn leave_world(&mut self) -> Result<(), GameError> {
+    self.last_picture = self.open_world_picture();
+    let session = self.session.as_mut().ok_or(GameError::NoSession)?;
+    session.hush();
+    session.begin_last_save();
+    session.paused = true;
+    self.leaving = true;
+    self.held_key = None;
+    self.screens.clear();
+    self.screens.push(Screen::Loading {
+      status: SAVING_WORLD.to_string(),
+      progress: 0.0,
+      over: None,
+    });
+    Ok(())
+  }
+
+  /// The file that holds the picture of the world in `folder` for the list
+  /// of worlds, which need not be there (R606).
+  pub fn world_picture(&self, folder: &str) -> PathBuf {
+    self.save_layout().world_dir(folder).join(WORLD_PICTURE_FILE)
+  }
+
+  /// Whether a frame of the open world shows what it could be known by in
+  /// the list of worlds (R606): no loading screen is before it, nor that of
+  /// the bath, behind which the world is not drawn (R620), and the player is
+  /// neither dead nor blind. Whether the land at his eyes is
+  /// loaded is for the window to see, which draws no world without it.
+  pub fn world_in_view(&self) -> bool {
+    let Some(session) = self.session.as_ref() else {
+      return false;
+    };
+    let covered = self.screens.iter().any(|screen| {
+      matches!(
+        screen,
+        Screen::Loading { .. } | Screen::Death { .. } | Screen::Wake(_)
+      )
+    });
+    let effects = &session.player.effects;
+    let blind = effects.get(StatusEffect::Blindness).is_some();
+    !covered && !session.player.dead && !blind
+  }
+
+  /// The file for a picture of the open world, or None when there is no
+  /// world or a frame of it makes no good one (`world_in_view`, R606).
+  pub fn open_world_picture(&self) -> Option<PathBuf> {
+    let session = self.session.as_ref()?;
+    self
+      .world_in_view()
+      .then(|| session.save.dir().join(WORLD_PICTURE_FILE))
+  }
+
+  /// The file for the last picture of a world that the player has left for
+  /// the title screen since the last call, or None when he left none in
+  /// view (R606). The world is still open and stands as he saw it last, if
+  /// the call comes before the next frame.
+  pub fn take_last_picture(&mut self) -> Option<PathBuf> {
+    self.last_picture.take()
   }
 
   /// Runs one command line in the open world and returns its feedback
@@ -1131,6 +1631,19 @@ impl Game {
     }
   }
 
+  /// The distance in chunks up to which the land is to be drawn: the render
+  /// distance of the options, and in the dream less when that is far
+  /// (`Session::drawn_distance`; R616). Whoever draws asks here and not the
+  /// options: the loading screen waits for what the renderer asks for, and
+  /// the session makes no more land than this.
+  pub fn drawn_distance(&self) -> u32 {
+    let chosen = self.settings.render_distance;
+    self
+      .session
+      .as_ref()
+      .map_or(chosen, Session::drawn_distance)
+  }
+
   /// How many worlds have been opened, so the app can tell a new one.
   pub fn session_serial(&self) -> u64 {
     self.session_serial
@@ -1148,31 +1661,51 @@ impl Game {
     self.terrain_built = built;
   }
 
+  /// Tells the game whether the renderer has built the land near the player.
+  /// The loading screen of a trip into the dream or home from it waits for
+  /// no more than that: the rest of the land comes in behind the colour of
+  /// the sleep, which clears slowly (docs/aether_design.md, 8.4; R618).
+  pub fn set_near_built(&mut self, built: bool) {
+    self.near_built = Some(built);
+  }
+
   /// Sets the wall time that the main-thread chunk work of one tick may
   /// take during play, or `None` for no limit (lag stage 24).
   ///
   /// `None` is the default, with which every tick does all the chunk work
   /// that is ready, as the headless modes need. The window sets a limit,
   /// so that the chunks of a border crossing are spread over several
-  /// ticks. The loading screen always runs without a limit.
+  /// ticks and the terrain workers do the slow part. The loading screen
+  /// then runs under `CATCH_UP_LIMIT` (R584).
   pub fn set_chunk_budget(&mut self, budget: Option<Duration>) {
     self.chunk_budget = budget;
   }
 
   /// The chunk budget that the session's next tick runs under (lag stage
-  /// 24): none while the loading screen is anywhere on the screen stack,
-  /// since the player waits for the terrain then, and the budget of
-  /// `set_chunk_budget` otherwise.
+  /// 24): that of `set_chunk_budget`, and at least `CATCH_UP_LIMIT` while
+  /// the loading screen is anywhere on the screen stack, since the player
+  /// waits for the terrain then.
+  ///
+  /// With no limit the slow part of making land, its decoration, stayed on
+  /// this thread, and the loading screen stood still for up to half a
+  /// second at a time. With one the workers do it, on several cores at
+  /// once, so the world is ready sooner though each tick does less (R584).
+  /// `None` when no budget is set, as in the headless modes.
   fn session_chunk_budget(&self) -> Option<Duration> {
-    let loading = self
-      .screens
-      .iter()
-      .any(|screen| matches!(screen, Screen::Loading { .. }));
-    if loading {
-      None
+    if self.curtain_is_up() {
+      self.chunk_budget.map(|limit| limit.max(CATCH_UP_LIMIT))
     } else {
       self.chunk_budget
     }
+  }
+
+  /// Whether the loading screen is anywhere on the screen stack, so that
+  /// the player does not see the world yet (R603).
+  fn curtain_is_up(&self) -> bool {
+    self
+      .screens
+      .iter()
+      .any(|screen| matches!(screen, Screen::Loading { .. }))
   }
 
   /// Whether the cursor is captured for looking around: a world is open
@@ -1198,12 +1731,77 @@ impl Game {
   ///
   /// When a terrain worker thread panicked.
   pub fn shutdown(&mut self) -> Result<(), GameError> {
+    self.keep_totem_turn();
     let path = self.options_path();
     let saved = self.settings.save(&path, &self.bindings);
     if let Some(session) = self.session.take() {
       session.close()?;
     }
     saved
+  }
+
+  /// Takes the totem animations of the resource packs, for the open world
+  /// and for every one after it (R580). The app calls it once it has read
+  /// the packs, and again when it reads them anew.
+  ///
+  /// The clips of the animations are decoded here, so that no pop waits
+  /// for one. A clip that does not load is taken out, and the reason goes
+  /// to standard error and to `totem info`. The silent sound handle of
+  /// `--no-audio` decodes none and keeps them all.
+  pub fn set_totem_library(&mut self, mut library: TotemLibrary) {
+    self.keep_totem_turn();
+    let known = library.faults().len();
+    let audio = &self.audio;
+    library.check_tracks(|file| {
+      audio.ready_track(file).map_err(|error| error.to_string())
+    });
+    for fault in &library.faults()[known..] {
+      let (name, reason) = (&fault.name, &fault.reason);
+      eprintln!("haiku_craft: totem animation {name}: {reason}");
+    }
+    self.totem_library = Rc::new(library);
+    if let Some(session) = self.session.as_mut() {
+      let library = Rc::clone(&self.totem_library);
+      session.set_totem_library(library, &self.settings.totem_next);
+    }
+  }
+
+  /// Takes the texts of the books of an End ship, those of the resource
+  /// packs before the built-in ones (R601). The app calls it once it has
+  /// read the packs, before the player can open a book.
+  ///
+  /// # Panics
+  ///
+  /// When a book has no text.
+  pub fn set_book_texts(&mut self, texts: HashMap<BookId, BookText>) {
+    for book in BookId::ALL {
+      assert!(texts.contains_key(&book), "{book:?} has no text");
+    }
+    self.book_texts = texts;
+  }
+
+  /// The text of `book`.
+  ///
+  /// # Panics
+  ///
+  /// When the app has not given the texts (`set_book_texts`).
+  fn book_text(&self, book: BookId) -> &BookText {
+    self
+      .book_texts
+      .get(&book)
+      .expect("the app gives the texts of the books at the start")
+  }
+
+  /// Keeps in the options which totem animation is next, so that the pops
+  /// take their turns on in the next world and after a restart (R580). The
+  /// file is written when the options are next saved, at the latest when
+  /// the game shuts down. Without an animation of a pack the turn stays
+  /// what it was.
+  fn keep_totem_turn(&mut self) {
+    let next = self.session.as_ref().and_then(Session::next_totem);
+    if let Some(name) = next {
+      self.settings.totem_next = name.to_string();
+    }
   }
 
   /// The options file path.
@@ -1243,7 +1841,9 @@ impl Game {
     save: WorldSave,
     level: LevelData,
   ) -> Result<(), GameError> {
+    self.keep_totem_turn();
     if let Some(old) = self.session.take() {
+      self.leaving = false;
       old.close()?;
     }
     let threads = self.config.gen_threads;
@@ -1252,6 +1852,8 @@ impl Game {
       Session::create(save, level, self.content, threads, audio)?;
     session.render_distance = self.settings.render_distance;
     session.simulation_distance = self.settings.simulation_distance;
+    let library = Rc::clone(&self.totem_library);
+    session.set_totem_library(library, &self.settings.totem_next);
     // The game owns the look, so it takes the one the player was saved
     // with. The mouse counts belong to the world before (R572).
     let (yaw, pitch) = (session.player.body.yaw, session.player.body.pitch);
@@ -1259,6 +1861,8 @@ impl Game {
     self.mouse_dx = 0.0;
     self.mouse_dy = 0.0;
     self.start_perf_log(&session);
+    // R618: a world that was left on the way into the dream opens on it.
+    let over = session.trip_colour();
     self.session = Some(session);
     self.session_serial += 1;
     self.seen_travels = 0;
@@ -1267,6 +1871,7 @@ impl Game {
     self.screens.push(Screen::Loading {
       status: LOADING_TERRAIN.to_string(),
       progress: 0.0,
+      over,
     });
     self.sync_pause()
   }
@@ -1399,6 +2004,7 @@ impl Game {
 
   /// Pushes a screen on top of the stack.
   fn push(&mut self, screen: Screen) -> Result<(), GameError> {
+    self.drop_slider();
     self.screens.push(screen);
     self.sync_pause()
   }
@@ -1406,10 +2012,18 @@ impl Game {
   /// Pops the top screen. The options are saved on leaving one of their
   /// screens (L5742, R572).
   fn pop(&mut self) -> Result<(), GameError> {
+    self.drop_slider();
     let left = self.screens.pop();
     if matches!(
       left,
-      Some(Screen::Options | Screen::Skin | Screen::Controls { .. })
+      Some(
+        Screen::Options
+          | Screen::Skin
+          | Screen::Video
+          | Screen::Sounds
+          | Screen::MobSounds { .. }
+          | Screen::Controls { .. }
+      )
     ) {
       self.keep_options();
     }
@@ -1431,15 +2045,22 @@ impl Game {
     }
   }
 
-  /// Holds the simulation while a pause-type screen is open, and saves
-  /// once when it starts to hold (L5083).
+  /// Holds the simulation while a pause-type screen is open, and begins a
+  /// save when it starts to hold (L5083), which goes on behind the screen
+  /// (R585). A world that is left stands still until it is closed.
   fn sync_pause(&mut self) -> Result<(), GameError> {
-    let wanted = self.screens.iter().any(pauses_world);
+    let wanted = self.leaving || self.screens.iter().any(pauses_world);
+    if wanted {
+      // The motion so far was made with the options of now. Left as
+      // counts, it would turn the still view with a slider of the
+      // Controls screen (R586).
+      self.take_motion();
+    }
     if let Some(session) = self.session.as_mut() {
       if session.paused != wanted {
         if wanted {
           session.hush();
-          session.save_or_wait()?;
+          session.begin_save();
         }
         session.paused = wanted;
       }
@@ -1468,6 +2089,7 @@ impl Game {
   /// screen closes once the spawn terrain is ready, and the death screen
   /// opens and closes with the death.
   fn sync_screens(&mut self) -> Result<(), GameError> {
+    self.sync_book();
     self.sync_travel();
     self.sync_sign();
     let Some(session) = self.session.as_ref() else {
@@ -1477,6 +2099,7 @@ impl Game {
     let dead = session.player.dead;
     let menu_open = session.player.menu.is_some();
     let sign_open = session.player.sign_edit;
+    let reading = session.reading;
     let death = Screen::Death {
       score: session.player.score,
       ticks_dead: session.player.death_ticks,
@@ -1487,8 +2110,18 @@ impl Game {
     };
     // The loading screen closes once the spawn terrain is generated and
     // every section in range is meshed (R139). Until then its status says
-    // which part is still going.
-    let ready = spawned && self.terrain_built;
+    // which part is still going. R618: under the colour of a sleep the land
+    // near him is enough.
+    let covered = matches!(
+      self.screens.last(),
+      Some(Screen::Loading { over: Some(_), .. })
+    );
+    let built = if covered {
+      self.near_built != Some(false)
+    } else {
+      self.terrain_built
+    };
+    let ready = spawned && built;
     let text = if spawned {
       BUILDING_TERRAIN
     } else {
@@ -1498,6 +2131,7 @@ impl Game {
     if let Some(Screen::Loading {
       status,
       progress: shown,
+      ..
     }) = self.screens.last_mut()
     {
       if !ready && status != text {
@@ -1554,28 +2188,60 @@ impl Game {
         }
       }
     }
+    // R601: the reading screen follows the open book. `sync_book` has
+    // taken away the screen of one that is closed.
+    if let Some((book, lectern)) = reading {
+      let showing = |s: &Screen| matches!(s, Screen::Book { .. });
+      if !self.screens.iter().any(showing) {
+        self.screens.push(Screen::Book {
+          book,
+          page: 0,
+          lectern,
+        });
+      }
+    }
+    self.sync_wake();
     self.sync_pause()
+  }
+
+  /// Takes the reading screen away, also below another screen, once the
+  /// session has closed its book: after a death, a trip, or the loss of the
+  /// lectern or its book. The notice of the reading screen goes with it, so
+  /// that no other screen shows it (R601).
+  fn sync_book(&mut self) {
+    let closed = self.session.as_ref().is_some_and(|s| s.reading.is_none());
+    let is_book = |s: &Screen| matches!(s, Screen::Book { .. });
+    if closed && self.screens.iter().any(is_book) {
+      self.screens.retain(|s| !is_book(s));
+      self.notice = None;
+    }
   }
 
   /// Shows the loading screen when the player changed dimension, and
   /// counts the change as a new world for the renderer, whose meshes
-  /// belong to the old dimension (R249).
+  /// belong to the old dimension (R249). On a trip into the dream or home
+  /// from it that screen is the colour of the sleep and nothing else (R618).
   fn sync_travel(&mut self) {
     let Some(session) = self.session.as_ref() else {
       return;
     };
     let travels = session.travels();
+    let colour = session.trip_colour();
     if travels == self.seen_travels {
       return;
     }
     self.seen_travels = travels;
     self.session_serial += 1;
+    // R618: what the renderer has built is land of the old dimension. More
+    // ticks may run in this frame, and he may land in one of them.
+    self.near_built = self.near_built.map(|_| false);
     self.screens.retain(|s| {
       !matches!(
         s,
         Screen::Container
           | Screen::SignEdit { .. }
           | Screen::CreativeInventory { .. }
+          | Screen::Wake(_)
       )
     });
     let loading =
@@ -1584,6 +2250,7 @@ impl Game {
       self.screens.push(Screen::Loading {
         status: LOADING_TERRAIN.to_string(),
         progress: 0.0,
+        over: colour,
       });
     }
   }
@@ -1592,15 +2259,17 @@ impl Game {
   /// them to the look direction, and detects the double taps. While a
   /// menu is open the player takes no movement or action input. The use
   /// repeat is that of the key the use action is bound to (R562).
+  ///
+  /// APPROX (R586): the input of a tick with a click looks where the
+  /// player looked when the button went down, not where the mouse has
+  /// moved since, so that the tick hits the block that was under the
+  /// cross. The look of the game goes on with the mouse all the same, and
+  /// the next input has it. The documents do not say which look a click
+  /// has.
   fn player_input(&mut self, now: u64) -> PlayerInput {
-    let factor = self.settings.look_factor();
-    let sign_x = if self.settings.invert_x { -1.0 } else { 1.0 };
-    let sign_y = if self.settings.invert_y { -1.0 } else { 1.0 };
-    self.yaw += self.mouse_dx as f32 * factor * sign_x;
-    self.pitch = (self.pitch + self.mouse_dy as f32 * factor * sign_y)
-      .clamp(-PITCH_LIMIT, PITCH_LIMIT);
-    self.mouse_dx = 0.0;
-    self.mouse_dy = 0.0;
+    self.take_motion();
+    let look = (self.yaw, self.pitch);
+    let (yaw, pitch) = self.aimed.take().unwrap_or(look);
     let open = !self.screens.is_empty();
     let forward_down = self.held.contains(&Action::WalkForward);
     let forward_tap = self.pressed.contains(&Action::WalkForward)
@@ -1625,8 +2294,8 @@ impl Game {
       jump: held(Action::Jump) || pressed(Action::Jump),
       sneak: held(Action::Sneak),
       sprint: held(Action::Sprint) || (self.sprint_latch && !open),
-      yaw: self.yaw,
-      pitch: self.pitch,
+      yaw,
+      pitch,
       attack: pressed(Action::Attack),
       mine: held(Action::Attack),
       use_item: pressed(Action::UseItem),
@@ -1634,7 +2303,7 @@ impl Game {
       use_repeat: self.bindings.key(Action::UseItem).map(use_repeat_ticks),
       pick_block: pressed(Action::PickBlock),
       hotbar: self.pressed.iter().find_map(|a| a.hotbar_slot()),
-      drop: pressed(Action::DropItem).then_some(false),
+      drop: pressed(Action::DropItem).then_some(self.drop_whole),
       swap_hands: pressed(Action::SwapOffHand),
       toggle_flight: jump_tap && !open,
     }
@@ -1661,6 +2330,15 @@ impl Game {
       self.held.insert(action);
       if !repeat {
         self.pressed.insert(action);
+        if action == Action::DropItem {
+          // As it is now: Control may be up again before the tick.
+          self.drop_whole = self.control_down;
+        }
+        if aims(action) && self.aimed.is_none() {
+          // The whole turn of a boat is in this look, and the head stops
+          // at its limit, as the view shows it.
+          self.aimed = Some(self.view_look(1.0));
+        }
         self.press(action)?;
       }
     }
@@ -1723,7 +2401,7 @@ impl Game {
       Action::DebugHitboxes => self.hitboxes = !self.hitboxes,
       Action::DebugCopyLocation => {
         let text = self.session.as_ref().map(|session| {
-          let p = session.player.body.pos;
+          let p = session.place();
           format!("Location: {:.2}, {:.2}, {:.2}", p.x, p.y, p.z)
         });
         if let Some(text) = text {
@@ -1756,9 +2434,13 @@ impl Game {
 
   /// Opens the inventory as a container with the player's own menu. In
   /// Creative mode the Item Selection screen opens in its place (12.4.2,
-  /// L5545; R561).
+  /// L5545; R561). It stays shut for one whose trip waits: he is held, and
+  /// what he threw out of his bag now could be there twice (R720).
   fn open_inventory(&mut self) -> Result<(), GameError> {
     let session = self.session.as_mut().ok_or(GameError::NoSession)?;
+    if session.is_leaving() {
+      return Ok(());
+    }
     if session.player.game_mode == GameMode::Creative {
       session.player.menu = Some(Menu::creative());
       return self.push(Screen::creative_inventory());
@@ -1867,8 +2549,13 @@ impl Game {
     match top {
       Screen::Chat => return self.chat_key(key),
       Screen::Container => return self.container_key(key),
-      Screen::SignEdit { .. } => return self.sign_key(key),
+      Screen::SignEdit { .. } => return self.sign_key(key, repeat),
       Screen::CreativeInventory { .. } => return self.creative_key(key),
+      Screen::Book { .. } => return self.book_key(key, repeat),
+      Screen::Wake(_) => {
+        self.wake_key(key, repeat);
+        return Ok(());
+      }
       _ => {}
     }
     if self.top_text().is_some() && self.menu_text_key(key) {
@@ -1903,6 +2590,7 @@ impl Game {
       // R561: Item Selection closes as a container does, so the stack
       // it carries goes back to the inventory.
       Some(Screen::CreativeInventory { .. }) => self.close_container(),
+      Some(Screen::Book { .. }) => self.close_book(),
       Some(_) => self.pop(),
     }
   }
@@ -1925,6 +2613,12 @@ impl Game {
           .collect();
         let mods = self.modifiers();
         self.chat.key_with(key, mods, &texts);
+        // A name that Tab took begins the list of what may follow it, in
+        // which nothing is highlighted yet (R590).
+        let still = |(text, _): &(String, Rgb)| texts.contains(text);
+        if key == Key::Tab && !self.chat_suggestions().iter().all(still) {
+          self.chat.forget_highlight();
+        }
         Ok(())
       }
     }
@@ -2050,6 +2744,7 @@ impl Game {
   /// chat, and the chat closes.
   fn submit_chat(&mut self) -> Result<(), GameError> {
     if let Some(command) = self.chat.submit_command() {
+      self.keep_sent();
       match self.run_command(&command) {
         Ok(output) => {
           for line in output.lines {
@@ -2059,6 +2754,7 @@ impl Game {
         Err(error) => self.chat.push_line(error.to_string(), true),
       }
     } else if let Some(message) = self.chat.submit_message() {
+      self.keep_sent();
       self.chat.push_line(message, false);
     }
     self.close_chat()
@@ -2106,9 +2802,11 @@ impl Game {
   /// Handles a key in the sign screen (12.6.2; R424): Enter and Down move
   /// to the next line, Up to the one above, both stopping at the ends
   /// (APPROX: the spec gives no wrap). Backspace erases a character, and
-  /// Escape closes the screen, keeping the text.
-  fn sign_key(&mut self, key: Key) -> Result<(), GameError> {
+  /// Escape closes the screen, keeping the text. The left button presses
+  /// Done, which it never did before R686: no click came here.
+  fn sign_key(&mut self, key: Key, repeat: bool) -> Result<(), GameError> {
     match key {
+      Key::MouseLeft if !repeat => return self.click(),
       Key::Escape => return self.close_sign(),
       Key::Enter | Key::Down => self.move_sign_line(1),
       Key::Up => self.move_sign_line(-1),
@@ -2167,6 +2865,66 @@ impl Game {
     if let Some(session) = self.session.as_mut() {
       session.player.sign_edit = None;
     }
+    self.pop()
+  }
+
+  /// Handles a key in the reading screen (R601): Escape and the inventory
+  /// key close it, Page Up and Page Down or the two arrow keys turn the
+  /// page, and the left button presses the buttons.
+  fn book_key(&mut self, key: Key, repeat: bool) -> Result<(), GameError> {
+    let actions = self.bindings.actions_for(key);
+    if key == Key::Escape || actions.contains(&Action::Inventory) {
+      return self.close_book();
+    }
+    match key {
+      Key::PageUp | Key::Left => self.turn_page(false),
+      Key::PageDown | Key::Right => self.turn_page(true),
+      Key::MouseLeft if !repeat => return self.click(),
+      _ => {}
+    }
+    Ok(())
+  }
+
+  /// Turns the open book to its next page, or to the one before, which is
+  /// heard. At its ends it stays where it is (APPROX, R601).
+  fn turn_page(&mut self, forward: bool) {
+    let Some(&Screen::Book { book, page, .. }) = self.screens.last() else {
+      return;
+    };
+    let count = self.book_text(book).pages().len();
+    let next = if forward {
+      (page + 1).min(count - 1)
+    } else {
+      page.saturating_sub(1)
+    };
+    if next == page {
+      return;
+    }
+    if let Some(Screen::Book { page, .. }) = self.screens.last_mut() {
+      *page = next;
+    }
+    if let Some(session) = self.session.as_mut() {
+      session.hear_page();
+    }
+  }
+
+  /// Takes the open book off its lectern and closes the screen. Without
+  /// room in the inventory it stays, and a notice says so.
+  fn take_book(&mut self) -> Result<(), GameError> {
+    let session = self.session.as_mut().ok_or(GameError::NoSession)?;
+    if session.take_book() {
+      return self.close_book();
+    }
+    self.notice = Some(NO_ROOM_FOR_BOOK.to_string());
+    Ok(())
+  }
+
+  /// Closes the reading screen with its notice.
+  fn close_book(&mut self) -> Result<(), GameError> {
+    if let Some(session) = self.session.as_mut() {
+      session.reading = None;
+    }
+    self.notice = None;
     self.pop()
   }
 
@@ -2253,8 +3011,9 @@ impl Game {
       }
       return Ok(());
     }
-    if let Some((index, fraction)) = frame.slider_at(x, y) {
-      return self.slide(&top, index, fraction);
+    if let Some((index, _)) = frame.slider_at(x, y) {
+      self.hold_slider(index);
+      return Ok(());
     }
     if let Screen::Controls { scroll, .. } = top {
       let layout = ScreenLayout::new(
@@ -2342,7 +3101,13 @@ impl Game {
             .map_err(GameError::Save)?;
           self.refresh_worlds()?;
           self.pop()?;
-          self.clear_selection();
+          if let Some(Screen::SelectWorld { selected, .. }) =
+            self.screens.last_mut()
+          {
+            *selected = None;
+          }
+          // The list stays where it is, with no empty place at its end.
+          self.scroll_worlds(0);
           Ok(())
         }
         _ => self.pop(),
@@ -2369,7 +3134,7 @@ impl Game {
         0 => self.pop(),
         1 => self.push(Screen::Options),
         2 => self.push(Screen::WorldOptions),
-        _ => self.save_and_quit(),
+        _ => self.leave_world(),
       },
       Screen::WorldOptions => match index {
         0 => self.cycle_difficulty(),
@@ -2391,6 +3156,8 @@ impl Game {
             listening: None,
           }),
           1 => self.push(Screen::Skin),
+          2 => self.push(Screen::Video),
+          3 => self.push(Screen::Sounds),
           _ => self.pop(),
         }
       }
@@ -2420,6 +3187,31 @@ impl Game {
         }
         _ => self.pop(),
       },
+      // Index 0 turns VSync on or off, and index 1 the lingering effect
+      // indicator (SS 2, R597). The next frame follows both (R586).
+      Screen::Video => match index {
+        0 => {
+          self.settings.vsync = !self.settings.vsync;
+          Ok(())
+        }
+        1 => {
+          let on = self.settings.lingering_effects;
+          self.settings.lingering_effects = !on;
+          Ok(())
+        }
+        _ => self.pop(),
+      },
+      Screen::Sounds => match index {
+        0 => self.push(Screen::MobSounds { scroll: 0 }),
+        _ => self.pop(),
+      },
+      Screen::MobSounds { .. } => match index {
+        0 => {
+          self.reset_mob_volumes();
+          Ok(())
+        }
+        _ => self.pop(),
+      },
       Screen::Death { .. } => match index {
         0 => {
           if let Some(session) = self.session.as_mut() {
@@ -2427,11 +3219,20 @@ impl Game {
           }
           self.pop()
         }
-        _ => self.save_and_quit(),
+        _ => self.leave_world(),
       },
       Screen::SignEdit { .. } => match index {
         0 => self.close_sign(),
         _ => Ok(()),
+      },
+      // R601: the buttons of `ScreenLayout::book` in their order.
+      Screen::Book { .. } => match index {
+        0 | 1 => {
+          self.turn_page(index == 1);
+          Ok(())
+        }
+        2 => self.close_book(),
+        _ => self.take_book(),
       },
       // R545: a row ticks or unticks its option at once and the choice
       // is written to the options file; the last button is Done.
@@ -2446,8 +3247,9 @@ impl Game {
       },
       Screen::Chat | Screen::Container | Screen::Loading { .. } => Ok(()),
       // R561: the buttons of Item Selection are pressed by
-      // `creative_press`, never through `click`.
-      Screen::CreativeInventory { .. } => Ok(()),
+      // `creative_press`, never through `click`. R620: those of the screen
+      // of the bath by `wake_key`.
+      Screen::CreativeInventory { .. } | Screen::Wake(_) => Ok(()),
     }
   }
 
@@ -2458,26 +3260,28 @@ impl Game {
     tab: usize,
     index: usize,
   ) -> Result<(), GameError> {
-    let game_tab = tab == 0;
-    match index {
-      0 => self.set_tab(0),
-      1 => self.set_tab(1),
-      2 if game_tab => self.edit_options(|o| {
+    // The two tabs, the buttons of the one that is shown, Create New World
+    // and Cancel. The preset has its button in a superflat world only.
+    let flat = options.world_type.flat().is_some();
+    let create = match tab {
+      0 => 5,
+      _ if flat => 4,
+      _ => 3,
+    };
+    match (tab, index) {
+      (_, 0) => self.set_tab(0),
+      (_, 1) => self.set_tab(1),
+      (0, 2) => self.edit_options(|o| {
         let next = next_mode(o.game_mode);
         o.choose_mode(next);
       }),
-      3 if game_tab => self.edit_options(|o| {
+      (0, 3) => self.edit_options(|o| {
         o.difficulty = next_difficulty(o.difficulty);
       }),
-      4 if game_tab => {
-        self.edit_options(CreateWorldOptions::toggle_commands)
-      }
-      5 if game_tab => {
-        let result = self.create_world(options);
-        self.attempt(result)
-      }
-      6 if game_tab => self.pop(),
-      2 => {
+      (0, 4) => self.edit_options(CreateWorldOptions::toggle_commands),
+      (1, 2) => self.edit_options(CreateWorldOptions::toggle_flat),
+      (1, 3) if flat => self.edit_options(CreateWorldOptions::next_preset),
+      (_, i) if i == create => {
         let result = self.create_world(options);
         self.attempt(result)
       }
@@ -2485,13 +3289,10 @@ impl Game {
     }
   }
 
-  /// Runs the slider `index` of `top` at `fraction` of its width.
-  fn slide(
-    &mut self,
-    top: &Screen,
-    index: usize,
-    fraction: f32,
-  ) -> Result<(), GameError> {
+  /// Sets what the slider `index` of `top` sets to the place `fraction` of
+  /// its way, for `drag_slider`. Those of the volumes have `slide_volume`
+  /// (R609).
+  pub(crate) fn slide(&mut self, top: &Screen, index: usize, fraction: f32) {
     match top {
       Screen::Options => match index {
         0 => {
@@ -2506,9 +3307,7 @@ impl Game {
           let distance =
             MIN_RENDER_DISTANCE + (fraction * span).round() as u32;
           self.settings.render_distance = distance;
-          if let Some(session) = self.session.as_mut() {
-            session.render_distance = distance;
-          }
+          self.use_distances();
         }
         3 => {
           let span =
@@ -2516,9 +3315,7 @@ impl Game {
           let distance =
             MIN_SIMULATION_DISTANCE + (fraction * span).round() as u32;
           self.settings.simulation_distance = distance;
-          if let Some(session) = self.session.as_mut() {
-            session.simulation_distance = distance;
-          }
+          self.use_distances();
         }
         _ => {
           let scale = fraction * self.max_gui_scale as f32;
@@ -2528,23 +3325,35 @@ impl Game {
       Screen::Controls { .. } => {
         self.settings.sensitivity = fraction;
       }
+      Screen::Video => {
+        let steps = (MAX_FRAMERATE - MIN_FRAMERATE) / FRAMERATE_STEP;
+        let step = (fraction * steps as f32).round() as u32;
+        self.settings.max_framerate = MIN_FRAMERATE + step * FRAMERATE_STEP;
+      }
       _ => {}
     }
-    Ok(())
   }
 
-  /// Handles the mouse wheel: it scrolls the chat, the world list, or
-  /// the item area of the Item Selection screen (R561), or moves the
-  /// hotbar in the world.
+  /// Handles the mouse wheel: it scrolls the chat, the world list, the
+  /// item area of the Item Selection screen (R561), the creatures of the
+  /// Mob Sounds screen (R609), the islands of the screen of the bath
+  /// (R620), or the patterns of a Loom (R652), or moves the hotbar in the
+  /// world.
   fn wheel(&mut self, notches: f32) -> Result<(), GameError> {
     let steps = notches.round() as i32;
     if steps == 0 {
       return Ok(());
     }
     match self.screens.last() {
-      Some(Screen::Chat) => self.chat.scroll_by(steps * SCROLL_STEP),
+      Some(Screen::Chat) => {
+        let drawn = self.chat_place_in(self.framebuffer).count(&self.chat);
+        self.chat.scroll_by(steps * SCROLL_STEP, drawn);
+      }
       Some(Screen::SelectWorld { .. }) => self.scroll_worlds(steps),
       Some(Screen::CreativeInventory { .. }) => self.creative_scroll(steps),
+      Some(Screen::Container) => self.weave_scroll(steps),
+      Some(Screen::MobSounds { .. }) => self.scroll_mobs(steps),
+      Some(Screen::Wake(_)) => self.wake_scroll(steps),
       None => {
         if let Some(session) = self.session.as_mut() {
           let inv = &mut session.player.inventory;
@@ -2563,7 +3372,9 @@ impl Game {
   fn focus_lost(&mut self) -> Result<(), GameError> {
     self.held.clear();
     self.pressed.clear();
+    self.aimed = None;
     self.debug_armed = false;
+    self.drop_slider();
     if self.settings.pause_on_lost_focus
       && self.session.is_some()
       && self.screens.is_empty()
@@ -2584,9 +3395,16 @@ impl Game {
   }
 
   /// Handles a resize: the framebuffer size is kept, and the canvas follows.
+  /// A slider that is held is let go, since the sliders move (R609).
+  /// The picked island of the screen of the bath stays in view (R620).
   fn resized(&mut self, width: u32, height: u32) {
+    self.drop_slider();
+    let before = self.canvas();
     self.framebuffer = (width, height);
     self.max_gui_scale = largest_gui_scale(width, height);
+    if self.canvas() != before {
+      self.show_picked();
+    }
   }
 
   /// Handles the window's close button: in the world it asks first.
@@ -2623,7 +3441,9 @@ impl Game {
   }
 
   /// The chat suggestions for the input line: the command names that
-  /// complete a line that starts with a slash, each as the full line.
+  /// complete a line that starts with a slash, each as the full line. After
+  /// `enchant` they are the names of the enchantments (R590), and after
+  /// `dragon` the words that it takes, one after the other (R640).
   ///
   /// A line that Up or Down recalled has none until it is edited: Up and
   /// Down move through suggestions when there are some, so a recalled
@@ -2636,11 +3456,19 @@ impl Game {
     let Some(rest) = input.strip_prefix('/') else {
       return Vec::new();
     };
+    // Case-insensitive, as the parser is (issue case_insensitive_commands).
+    let typed = rest.to_ascii_lowercase();
+    if let Some(word) = typed.strip_prefix("enchant ") {
+      let lines = enchant_lines(word).into_iter();
+      return lines.map(|line| (line, SUGGESTION_RGB)).collect();
+    }
+    if let Some(words) = typed.strip_prefix("dragon ") {
+      let lines = DragonOp::lines(words).into_iter();
+      return lines.map(|line| (line, SUGGESTION_RGB)).collect();
+    }
     if rest.contains(' ') {
       return Vec::new();
     }
-    // Case-insensitive, as the parser is (issue case_insensitive_commands).
-    let typed = rest.to_ascii_lowercase();
     COMMAND_NAMES
       .iter()
       .filter(|name| name.starts_with(typed.as_str()))
@@ -2658,8 +3486,10 @@ impl Game {
     })
   }
 
-  /// Reads the saved worlds into the cache. A world that cannot be read
-  /// shows as a notice and the others still list.
+  /// Reads the saved worlds into the cache, the one that was played last
+  /// first (the owner; R688), and of worlds with the same time the one whose
+  /// folder comes first by name. A world that cannot be read shows as a
+  /// notice and the others still list.
   fn refresh_worlds(&mut self) -> Result<(), GameError> {
     let entries =
       self.save_layout().list_worlds().map_err(GameError::Save)?;
@@ -2670,6 +3500,8 @@ impl Game {
         Err(error) => self.notice = Some(error.to_string()),
       }
     }
+    // The sort is stable, and the worlds come here by their folders.
+    worlds.sort_by_key(|world| Reverse(world.last_played_ms));
     self.worlds = worlds;
     Ok(())
   }
@@ -2699,8 +3531,14 @@ impl Game {
     Ok(())
   }
 
-  /// Scrolls the world list by `steps` rows, keeping the last row in view.
+  /// Scrolls the world list by `steps` rows, up when they are positive. It
+  /// stops at the first row and where the last world that matches the search
+  /// is in the last place, also with 0 steps (R606).
   fn scroll_worlds(&mut self, steps: i32) {
+    let Some(Screen::SelectWorld { search, .. }) = self.screens.last() else {
+      return;
+    };
+    let total = self.filtered_worlds(search.text()).len();
     let visible = ScreenLayout::new(
       self.canvas(),
       self.cursor,
@@ -2708,7 +3546,6 @@ impl Game {
       0.0,
     )
     .world_rows_visible();
-    let total = self.worlds.len();
     if let Some(Screen::SelectWorld { scroll, .. }) = self.screens.last_mut()
     {
       let last = total.saturating_sub(visible);
@@ -2719,11 +3556,18 @@ impl Game {
     }
   }
 
-  /// Forgets the selected world row, after the list changed. For the
-  /// Item Selection screen it puts the list back at its top (R561).
+  /// Forgets the selected world row, after the search changed the list, and
+  /// puts the list back at its top, so that the worlds that match are in
+  /// view (R606). The list of the Item Selection screen goes back to its top
+  /// too (R561).
   fn clear_selection(&mut self) {
     match self.screens.last_mut() {
-      Some(Screen::SelectWorld { selected, .. }) => *selected = None,
+      Some(Screen::SelectWorld {
+        selected, scroll, ..
+      }) => {
+        *selected = None;
+        *scroll = 0;
+      }
       Some(Screen::CreativeInventory { scroll, .. }) => *scroll = 0,
       _ => {}
     }
@@ -2837,6 +3681,25 @@ fn version_text() -> String {
   )
 }
 
+/// The lines that complete `word`, the lowercase start of what follows
+/// `enchant`, in the order of the alphabet, `MOST_NAMES` at the most
+/// (R590). A word with a colon in it takes names with their namespace. A
+/// line that is typed in full is not offered again: after a name comes the
+/// level, which has no list, and Up and Down recall the sent lines.
+fn enchant_lines(word: &str) -> Vec<String> {
+  let space = if word.contains(':') { "minecraft:" } else { "" };
+  let mut lines: Vec<String> = Enchantment::ALL
+    .iter()
+    .map(|e| format!("{space}{} ", e.command_name()))
+    .chain(["clear".to_string()])
+    .filter(|name| name.starts_with(word) && name != word)
+    .map(|name| format!("/enchant {name}"))
+    .collect();
+  lines.sort();
+  lines.truncate(MOST_NAMES);
+  lines
+}
+
 /// Whether `screen` holds the simulation still (L5083).
 fn pauses_world(screen: &Screen) -> bool {
   matches!(
@@ -2846,8 +3709,28 @@ fn pauses_world(screen: &Screen) -> bool {
       | Screen::Options
       | Screen::Controls { .. }
       | Screen::Skin
+      | Screen::Video
+      | Screen::Sounds
+      | Screen::MobSounds { .. }
       | Screen::ConfirmQuit
   )
+}
+
+/// The time that the save of a world that stands still may take in a frame
+/// that comes `elapsed` after the last one (R585). `leaving` says whether
+/// the world is left for the title screen.
+fn still_limit(leaving: bool, elapsed: Duration) -> Duration {
+  if elapsed >= HIDDEN_GAP {
+    return HIDDEN_GAP;
+  }
+  let least = if leaving { LEAVE_LIMIT } else { COPY_LIMIT };
+  least.max(elapsed / STILL_SHARE)
+}
+
+/// Whether a press of `action` is aimed at what is under the crosshair
+/// (R586).
+fn aims(action: Action) -> bool {
+  matches!(action, Action::Attack | Action::UseItem | Action::PickBlock)
 }
 
 /// One side of the canvas: a framebuffer side over the GUI scale (R165).
@@ -2890,13 +3773,12 @@ fn tps_of(average_ms: f64) -> f32 {
 fn held_key(
   session: &Session,
   c: &'static Content,
-) -> Option<(&'static str, &'static str)> {
+) -> Option<(&'static str, String)> {
   if session.player.game_mode == GameMode::Spectator {
     return None;
   }
   let stack = session.player.inventory.hand(Hand::Main)?;
-  let def = stack.def(c);
-  Some((def.name, def.display_name))
+  Some((stack.def(c).name, stack.shown_name(c)))
 }
 
 /// The game mode after `mode` in the cycle of the Game Mode buttons of
@@ -3005,6 +3887,10 @@ fn double_click(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::dream_op::DreamOp;
+  use haiku_content::BlockStateId;
+  use haiku_player::EffectInstance;
+  use haiku_world::{FlatPreset, WorldType};
 
   #[test]
   fn issue_select_world_a_second_click_on_the_same_row_is_a_double_click() {
@@ -3099,11 +3985,12 @@ mod tests {
     Screen::Loading {
       status: LOADING_TERRAIN.to_string(),
       progress: 0.0,
+      over: None,
     }
   }
 
   #[test]
-  fn stage_24_the_chunk_budget_is_none_by_default_and_while_loading() {
+  fn stage_24_the_chunk_budget_is_none_by_default_and_larger_loading() {
     let config = GameConfig::in_game_dir(budget_scratch("rule"), 1);
     let mut game = Game::new(config, Content::get(), Audio::silent())
       .expect("game starts");
@@ -3114,23 +4001,25 @@ mod tests {
     game.screens.clear();
     assert_eq!(game.session_chunk_budget(), budget, "in the world");
     game.screens.push(loading_screen());
-    assert_eq!(game.session_chunk_budget(), None, "the loading screen");
+    let waiting = Some(CATCH_UP_LIMIT);
+    assert_eq!(game.session_chunk_budget(), waiting, "the loading screen");
     // A death screen can lie on top of the loading screen.
     game.screens.push(Screen::Death {
       score: 0,
       ticks_dead: 0,
       message: String::new(),
     });
-    assert_eq!(game.session_chunk_budget(), None, "still loading below");
-    game.screens.clear();
+    assert_eq!(game.session_chunk_budget(), waiting, "loading below");
     game.set_chunk_budget(None);
+    assert_eq!(game.session_chunk_budget(), None, "a headless run loads");
+    game.screens.clear();
     assert_eq!(game.session_chunk_budget(), None, "the budget is cleared");
   }
 
   /// The text of the newest chat row that the HUD draws.
   fn newest_hud_row(game: &Game) -> Option<String> {
-    let rows = game.chat_lines();
-    rows.last().map(|(text, _, _)| text.clone())
+    let rows = game.chat_lines(START_FRAMEBUFFER);
+    rows.last().map(|row| row.text.clone())
   }
 
   #[test]
@@ -3145,7 +4034,8 @@ mod tests {
     // that comes next is the newest one of the HUD.
     game.open_chat("").expect("the chat opens");
     game.wheel(1.0).expect("the wheel scrolls the chat");
-    assert!(game.chat_lines().is_empty(), "open, the HUD draws none");
+    let drawn = game.chat_lines(START_FRAMEBUFFER);
+    assert!(drawn.is_empty(), "open, the HUD draws none");
     game.close_chat().expect("the chat closes");
     game.system_message("late".to_string());
     assert_eq!(newest_hud_row(&game).as_deref(), Some("late"));
@@ -3179,13 +4069,42 @@ mod tests {
     assert!(loading, "a new world opens behind the loading screen");
     game.tick().expect("the game ticks");
     let session = game.session().expect("a world is open");
-    assert_eq!(session.chunk_budget, None, "no limit while loading");
+    let waiting = Some(CATCH_UP_LIMIT);
+    assert_eq!(session.chunk_budget, waiting, "the limit while loading");
     // The terrain cannot be ready after one tick, so the loading screen
     // is taken down by hand to see a tick of play.
     game.screens.clear();
     game.tick().expect("the game ticks");
     let session = game.session().expect("a world is open");
     assert_eq!(session.chunk_budget, budget, "the limit of play");
+  }
+
+  #[test]
+  fn r603_a_tick_tells_the_session_whether_the_curtain_is_up() {
+    let config = GameConfig::in_game_dir(budget_scratch("curtain"), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
+    game.settings.render_distance = MIN_RENDER_DISTANCE;
+    game.settings.simulation_distance = MIN_SIMULATION_DISTANCE;
+    let mut options = CreateWorldOptions::defaults();
+    options.seed_text = "haiku".to_string();
+    game.create_world(options).expect("world created");
+    let curtain =
+      |game: &Game| game.session().expect("a world is open").curtain;
+    assert!(!curtain(&game), "no tick has told it yet");
+    game.tick().expect("the game ticks");
+    assert!(curtain(&game), "a new world opens behind the loading screen");
+    // The screen need not be the top one.
+    game.screens.push(Screen::Death {
+      score: 0,
+      ticks_dead: 0,
+      message: String::new(),
+    });
+    game.tick().expect("the game ticks");
+    assert!(curtain(&game), "a death screen lies over it");
+    game.screens.clear();
+    game.tick().expect("the game ticks");
+    assert!(!curtain(&game), "he sees the world");
   }
 
   #[test]
@@ -3196,11 +4115,21 @@ mod tests {
     let mut options = CreateWorldOptions::defaults();
     options.seed_text = "haiku".to_string();
     game.create_world(options).expect("world created");
-    game.slide(&Screen::Options, 3, 0.5).expect("the slider runs");
+    game.slide(&Screen::Options, 3, 0.5);
     // Halfway from 2 to 32 is 2 + 15 = 17 chunks.
     assert_eq!(game.settings.simulation_distance, 17);
     let session = game.session().expect("a world is open");
     assert_eq!(session.simulation_distance, 17);
+    // R656: the world does not follow a slider that is still held.
+    let was = session.render_distance;
+    game.sliding = Some(2);
+    game.slide(&Screen::Options, 2, 1.0);
+    assert_eq!(game.settings.render_distance, MAX_RENDER_DISTANCE);
+    let session = game.session().expect("a world is open");
+    assert_eq!(session.render_distance, was);
+    game.release_slider(Key::MouseLeft);
+    let session = game.session().expect("a world is open");
+    assert_eq!(session.render_distance, MAX_RENDER_DISTANCE);
   }
 
   /// A new scratch folder for a Debug window test, emptied first.
@@ -3284,6 +4213,278 @@ mod tests {
     tap(game, Key::MouseLeft);
   }
 
+  #[test]
+  fn r686_a_click_on_done_closes_the_sign_and_keeps_its_text() {
+    let mut game = readout_game("sign_done");
+    let pos = haiku_core::BlockPos::new(0, 65, 2);
+    let sign = haiku_content::BlockKind::WoodSign(
+      haiku_content::WoodType::Oak,
+    );
+    let state = Content::get().blocks.default_state(sign);
+    let session = game.session.as_mut().expect("a world is open");
+    session
+      .world
+      .set_block(pos, state, haiku_world::SetBlockFlags::RAW)
+      .expect("the cell is loaded");
+    let entity = BlockEntity::Sign(Box::default());
+    session.block_entities.insert(pos, entity);
+    session.player.sign_edit = Some((pos, SignSide::Front));
+    game.sync_screens().expect("the screen opens");
+    game.sign_type('a');
+    // A click beside the button does nothing.
+    game
+      .handle_input(InputEvent::Cursor { x: 1.0, y: 1.0 })
+      .expect("the cursor moves");
+    tap(&mut game, Key::MouseLeft);
+    assert!(matches!(game.screens.last(), Some(Screen::SignEdit { .. })));
+    click_button(&mut game, 0);
+    assert!(game.screens.is_empty(), "{:?}", game.screens);
+    game.sync_screens().expect("it stays closed");
+    assert!(game.screens.is_empty(), "{:?}", game.screens);
+    let session = game.session.as_ref().expect("a world is open");
+    assert_eq!(session.player.sign_edit, None);
+    let Some(BlockEntity::Sign(text)) = session.block_entities.get(pos)
+    else {
+      panic!("the sign keeps its text");
+    };
+    assert_eq!(text.line(SignSide::Front, 0), "a");
+  }
+
+  #[test]
+  fn r616_the_chat_offers_the_dream_and_no_name_that_is_unknown() {
+    let mut game = title_game("dream_name");
+    game.chat.open("/dre");
+    let offered = game.chat_suggestions();
+    assert_eq!(offered, [("/dream ".to_string(), SUGGESTION_RGB)]);
+    for name in COMMAND_NAMES {
+      let read = Command::parse(name, Content::get());
+      let known = !matches!(read, Err(CommandError::Unknown(_)));
+      assert!(known, "{name}");
+    }
+  }
+
+  #[test]
+  fn r640_the_chat_completes_the_words_of_the_dragon() {
+    let mut game = title_game("dragon_words");
+    let listed = |game: &Game| -> Vec<String> {
+      let lines = game.chat_suggestions().into_iter();
+      lines.map(|(line, _)| line).collect()
+    };
+    game.chat.open("/dr");
+    assert_eq!(listed(&game), ["/dream ", "/dragon "]);
+    game.chat.open("/Dragon ");
+    assert_eq!(listed(&game).len(), MOST_NAMES, "all of them have room");
+    game.chat.open("/dragon tow");
+    game.chat_key(Key::Tab).expect("the key is taken");
+    assert_eq!(game.chat.input(), "/dragon tower ");
+    assert_eq!(listed(&game).len(), 4);
+    game.chat.open("/dragon tower 2 l");
+    assert_eq!(listed(&game), ["/dragon tower 2 land"]);
+    game.chat.open("/dragon tower 2 land");
+    assert!(listed(&game).is_empty(), "nothing is left to complete");
+  }
+
+  #[test]
+  fn r640_the_bars_are_drawn_at_three_times_the_size_at_least() {
+    let mut game = title_game("boss_scale");
+    game.settings.gui_scale = 1;
+    assert_eq!(game.boss_scale(1280, 720), 3);
+    assert_eq!(game.hud_scale(1280, 720), 1, "the HUD stays as it is");
+    assert_eq!(game.boss_scale(700, 500), 2, "there is room for no more");
+    assert_eq!(game.boss_scale(500, 400), 1);
+    game.settings.gui_scale = 0;
+    let largest = game.hud_scale(2560, 1440);
+    assert!(largest > 3);
+    assert_eq!(game.boss_scale(2560, 1440), largest);
+  }
+
+  #[test]
+  fn r616_the_land_is_drawn_up_to_12_chunks_in_the_dream() {
+    let config = GameConfig::in_game_dir(budget_scratch("drawn"), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
+    game.settings.render_distance = 32;
+    assert_eq!(game.drawn_distance(), 32, "no world is open");
+    let mut options = CreateWorldOptions::defaults();
+    options.seed_text = "haiku".to_string();
+    game.create_world(options).expect("world created");
+    assert_eq!(game.drawn_distance(), 32);
+    let session = game.session_mut().expect("a world is open");
+    let dream = haiku_core::DimensionId::Aether;
+    session.world.dimension = dream.dimension_type();
+    assert_eq!(game.drawn_distance(), 12);
+    let session = game.session_mut().expect("a world is open");
+    session.render_distance = 5;
+    assert_eq!(game.drawn_distance(), 5, "it is a limit and no setting");
+  }
+
+  #[test]
+  fn r590_the_chat_completes_the_names_of_the_enchantments() {
+    let mut game = title_game("enchant_names");
+    let listed = |game: &Game| -> Vec<String> {
+      let lines = game.chat_suggestions().into_iter();
+      lines.map(|(line, _)| line).collect()
+    };
+    game.chat.open("/ench");
+    assert_eq!(listed(&game), ["/enchant "]);
+    // Tab takes the command, and the next one the first of the names.
+    game.chat_key(Key::Tab).expect("the key is taken");
+    assert_eq!(game.chat.input(), "/enchant ");
+    let names = listed(&game);
+    assert_eq!(names.len(), MOST_NAMES);
+    assert_eq!(names[0], "/enchant aqua_affinity ");
+    assert_eq!(names[1], "/enchant bane_of_arthropods ");
+    assert_eq!(game.chat.highlight_in(names.len()), None);
+    game.chat_key(Key::Tab).expect("the key is taken");
+    assert_eq!(game.chat.input(), "/enchant aqua_affinity ");
+    assert!(listed(&game).is_empty(), "a level has no list");
+    game.chat.open("/Enchant Sm");
+    assert_eq!(listed(&game), ["/enchant smite "]);
+    game.chat.open("/enchant minecraft:sm");
+    assert_eq!(listed(&game), ["/enchant minecraft:smite "]);
+    game.chat.open("/enchant cl");
+    assert_eq!(listed(&game), ["/enchant clear"]);
+    game.chat.open("/enchant clear");
+    assert!(listed(&game).is_empty(), "nothing is left to complete");
+    game.chat.open("/enchant sharp x");
+    assert!(listed(&game).is_empty());
+    game.chat.open("/give en");
+    assert!(listed(&game).is_empty(), "no other command has a list");
+  }
+
+  #[test]
+  fn r614_every_screen_is_drawn_at_twice_the_size_at_least() {
+    let mut game = title_game("screen_scale");
+    for screen in [Screen::Pause, Screen::Options, Screen::Container] {
+      game.screens.clear();
+      game.settings.gui_scale = 1;
+      assert_eq!(game.gui_scale(1280, 720), 1, "no screen is open");
+      game.screens.push(screen);
+      assert_eq!(game.gui_scale(1280, 720), 2);
+      assert_eq!(game.hud_scale(1280, 720), 1, "the HUD stays as it is");
+      assert_eq!(game.gui_scale(500, 400), 1, "there is no room for it");
+      game.settings.gui_scale = 3;
+      assert_eq!(game.gui_scale(1280, 720), 3);
+    }
+  }
+
+  #[test]
+  fn r592_the_chat_is_drawn_at_twice_the_size_at_least() {
+    let mut game = title_game("chat_scale");
+    game.settings.gui_scale = 1;
+    assert_eq!(game.chat_scale(1280, 720), 2, "closed");
+    game.open_chat("").expect("the chat opens");
+    assert_eq!(game.gui_scale(1280, 720), 2, "open");
+    assert_eq!(game.hud_scale(1280, 720), 1, "the HUD stays as it is");
+    assert_eq!(game.gui_scale(500, 400), 1, "there is no room for it");
+    game.settings.gui_scale = 3;
+    assert_eq!(game.gui_scale(1280, 720), 3);
+    assert_eq!(game.chat_scale(1280, 720), 3);
+  }
+
+  #[test]
+  fn r592_the_open_chat_shows_the_rows_of_the_closed_one_in_their_place() {
+    let mut game = title_game("chat_rows");
+    game.settings.gui_scale = 1;
+    let size = (1280, 720);
+    let (width, height) = size;
+    game
+      .handle_input(InputEvent::Resized { width, height })
+      .expect("the resize is handled");
+    for i in 0..9 {
+      game.system_message(format!("{i} {}", "long ".repeat(12)));
+    }
+    let closed = game.chat_lines(size);
+    assert_eq!(closed.len(), 7);
+    game.open_chat("").expect("the chat opens");
+    assert!(game.chat_lines(size).is_empty(), "the HUD draws none");
+    let (w, h) = game.canvas();
+    assert_eq!((w, h), (640, 360), "the canvas of the clicks is its own");
+    let frame = game.ui_frame(w, h);
+    let mut open = Vec::new();
+    let mut input = None;
+    for prim in frame.prims {
+      match prim {
+        UiPrim::ChatRow(row) => open.push(row),
+        UiPrim::TextField { rect, .. } => input = Some(rect),
+        _ => {}
+      }
+    }
+    assert_eq!(open.len(), 18);
+    assert_eq!(open[11..], closed[..]);
+    let input = input.expect("the chat has an input line");
+    let lowest = closed[6].rect;
+    assert_eq!(lowest.y + lowest.h, input.y, "the rows end at the input");
+  }
+
+  /// A game in the folder `dir` that keeps what is sent in its chat.
+  fn chat_game(dir: &std::path::Path) -> Game {
+    let config = GameConfig::in_game_dir(dir.to_path_buf(), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
+    game.start_chat();
+    game
+  }
+
+  /// Opens the chat, types `text` and sends it.
+  fn send(game: &mut Game, text: &str) {
+    game.open_chat(text).expect("the chat opens");
+    game.submit_chat().expect("the line is sent");
+  }
+
+  #[test]
+  fn r592_up_reaches_what_was_sent_before_the_game_was_closed() {
+    let dir = debug_scratch("chat_kept");
+    let path = dir.join("chat_history.txt");
+    let kept = || std::fs::read_to_string(&path).expect("the file is there");
+    let mut first = chat_game(&dir);
+    assert!(!path.exists(), "nothing was sent yet");
+    send(&mut first, "/seed");
+    assert_eq!(kept(), "/seed\n", "it is written at once");
+    send(&mut first, "hello");
+    send(&mut first, "/seed");
+    assert_eq!(kept(), "hello\n/seed\n", "each line once");
+    // The game ends here without a word, as in a crash.
+    drop(first);
+    let mut second = chat_game(&dir);
+    second.open_chat("").expect("the chat opens");
+    let mut recalled = Vec::new();
+    for _ in 0..2 {
+      second.chat_key(Key::Up).expect("the key is handled");
+      recalled.push(second.chat.input());
+    }
+    assert_eq!(recalled, ["/seed", "hello"]);
+    // A run that was not told to keep anything leaves the file alone.
+    let config = GameConfig::in_game_dir(dir.clone(), 1);
+    let mut bare = Game::new(config, Content::get(), Audio::silent())
+      .expect("game starts");
+    send(&mut bare, "of a test");
+    assert!(bare.chat.sent().iter().all(|line| line == "of a test"));
+    assert_eq!(kept(), "hello\n/seed\n");
+  }
+
+  #[test]
+  fn r592_a_chat_file_in_trouble_is_told_and_ends_nothing() {
+    let dir = debug_scratch("chat_trouble");
+    let path = dir.join("chat_history.txt");
+    let mut game = chat_game(&dir);
+    std::fs::create_dir(&path).expect("a folder in the way");
+    send(&mut game, "a");
+    send(&mut game, "b");
+    let said = told(&game);
+    assert_eq!(said.matches("was not saved").count(), 1, "{said}");
+    assert_eq!(game.chat.sent().len(), 2, "the session goes on");
+    assert_eq!(game.notice, None, "the chat has said it");
+    // The next session cannot read it, says so, and leaves it alone.
+    let mut next = chat_game(&dir);
+    assert!(told(&next).contains("was not read"), "{}", told(&next));
+    let shown = next.notice.clone().expect("the title screen says it too");
+    assert!(shown.contains("was not read"), "{shown}");
+    std::fs::remove_dir(&path).expect("the folder goes");
+    send(&mut next, "c");
+    assert!(!path.exists(), "nothing is written over what was not read");
+  }
+
   /// A game on its title screen, with an empty game folder.
   fn title_game(tag: &str) -> Game {
     let config = GameConfig::in_game_dir(debug_scratch(tag), 1);
@@ -3321,10 +4522,10 @@ mod tests {
   /// The system lines of the chat, with no break between their rows.
   fn told(game: &Game) -> String {
     game
-      .chat_lines()
+      .chat_lines(START_FRAMEBUFFER)
       .into_iter()
-      .filter(|(_, _, system)| *system)
-      .map(|(row, _, _)| row)
+      .filter(|row| row.system)
+      .map(|row| row.text)
       .collect()
   }
 
@@ -3369,6 +4570,333 @@ mod tests {
     game.open_world("look").expect("the world opens");
     let input = game.player_input(0);
     assert_eq!((input.yaw, input.pitch), (123.0, -20.0));
+  }
+
+  #[test]
+  fn r586_the_view_shows_the_mouse_before_the_tick_and_the_tick_keeps_it() {
+    let mut game = world_game("mouse");
+    game.screens.clear();
+    game.set_look(10.0, 5.0);
+    let look = game.view_look(0.3);
+    assert_eq!(look, (10.0, 5.0));
+    let moved = InputEvent::MouseMove { dx: 40.0, dy: 25.0 };
+    game.handle_input(moved).expect("the mouse moves");
+    let turn = game.settings.degrees_per_count();
+    let look = game.view_look(0.3);
+    assert_eq!(look, (10.0 + 40.0 * turn, 5.0 + 25.0 * turn));
+    // The input of the next tick carries that very look, so the tick does
+    // not move the view.
+    let input = game.player_input(1);
+    assert_eq!((input.yaw, input.pitch), look);
+    assert_eq!(game.view_look(0.0), look);
+    // The view stops at straight down, as the tick does.
+    let down = InputEvent::MouseMove { dx: 0.0, dy: 1e6 };
+    game.handle_input(down).expect("the mouse moves");
+    assert_eq!(game.view_look(0.0).1, 90.0);
+  }
+
+  #[test]
+  fn r586_a_click_is_aimed_along_the_look_of_its_moment() {
+    let mut game = world_game("aimed");
+    game.set_look(10.0, 5.0);
+    let turn = |game: &mut Game, dx: f64| {
+      let moved = InputEvent::MouseMove { dx, dy: 0.0 };
+      game.handle_input(moved).expect("the mouse moves");
+    };
+    turn(&mut game, 40.0);
+    let seen = game.view_look(0.3);
+    tap(&mut game, Key::MouseLeft);
+    turn(&mut game, 100.0);
+    // A second click in the same tick changes nothing.
+    tap(&mut game, Key::MouseRight);
+    let look = game.view_look(0.3);
+    assert_ne!(look, seen);
+    let input = game.player_input(1);
+    assert!(input.attack && input.use_item);
+    assert_eq!((input.yaw, input.pitch), seen, "where he clicked");
+    // The view keeps the whole turn, and the next tick has it too.
+    assert_eq!(game.view_look(0.0), look);
+    let input = game.player_input(2);
+    assert_eq!((input.yaw, input.pitch), look);
+    // A trip between the click and the tick leaves the old aim behind.
+    tap(&mut game, Key::MouseLeft);
+    let session = game.session_mut().expect("a world is open");
+    session.facing = Some((-90.0, Some(0.0)));
+    game.face_as_set();
+    let input = game.player_input(3);
+    assert_eq!((input.yaw, input.pitch), (-90.0, 0.0));
+  }
+
+  #[test]
+  fn r586_an_option_does_not_turn_the_view_of_a_paused_world() {
+    let mut game = world_game("pending");
+    game.set_look(10.0, 5.0);
+    let moved = InputEvent::MouseMove { dx: 40.0, dy: 25.0 };
+    game.handle_input(moved).expect("the mouse moves");
+    let look = game.view_look(0.0);
+    game.push(Screen::Pause).expect("the world pauses");
+    assert_eq!(game.view_look(0.0), look, "the pause does not move it");
+    game.settings.invert_x = true;
+    game.settings.sensitivity = 1.0;
+    assert_eq!(game.view_look(0.0), look, "nor do the options");
+    game.pop().expect("the world goes on");
+    let input = game.player_input(1);
+    assert_eq!((input.yaw, input.pitch), look);
+  }
+
+  #[test]
+  fn r586_the_view_turns_with_a_respawn_in_the_frame_of_it() {
+    let mut game = world_game("turned");
+    game.set_look(77.0, 60.0);
+    let start = Instant::now();
+    game.frame(start).expect("the frame runs");
+    let session = game.session_mut().expect("a world is open");
+    session.facing = Some((-90.0, Some(0.0)));
+    // No tick is due in this frame.
+    let soon = start + Duration::from_millis(1);
+    assert_eq!(game.frame(soon).expect("the frame runs"), 0);
+    assert_eq!(game.view_look(0.0), (-90.0, 0.0));
+  }
+
+  #[test]
+  fn r586_a_pause_stops_the_view_where_it_is() {
+    let mut game = world_game("pause");
+    game.screens.clear();
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    game.frame(at(0)).expect("the frame runs");
+    game.frame(at(20)).expect("the frame runs");
+    let near = |partial: f32, want: f32| (partial - want).abs() < 1e-6;
+    assert!(near(game.partial_tick(at(20)), 0.4));
+    game.push(Screen::Pause).expect("the world pauses");
+    game.frame(at(30)).expect("the frame runs");
+    assert!(near(game.partial_tick(at(30)), 0.6), "not back to 0");
+    game.frame(at(5_000)).expect("the frame runs");
+    assert!(near(game.partial_tick(at(5_010)), 0.6), "it stands");
+    game.pop().expect("the world goes on");
+    let run = game.frame(at(5_010)).expect("the frame runs");
+    assert_eq!(run, 0, "the pause is no time of the world");
+    assert!(near(game.partial_tick(at(5_010)), 0.8));
+  }
+
+  #[test]
+  fn r586_the_time_a_window_holds_a_frame_runs_no_ticks() {
+    let mut game = world_game("held");
+    game.screens.clear();
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    game.frame(at(0)).expect("the frame runs");
+    game.leave_out(Duration::from_millis(1_000));
+    let run = game.frame(at(1_010)).expect("the frame runs");
+    assert_eq!(run, 0, "ten milliseconds are no tick");
+    // Without it the ticks pile up, as after any slow frame (11.2.2).
+    let run = game.frame(at(2_010)).expect("the frame runs");
+    assert_eq!(run, MAX_TICKS_PER_FRAME);
+  }
+
+  /// The colour of the loading screen on top, `None` when another screen or
+  /// none is on top.
+  fn cover_of(game: &Game) -> Option<Option<Rgb>> {
+    match game.screens.last() {
+      Some(Screen::Loading { over, .. }) => Some(*over),
+      _ => None,
+    }
+  }
+
+  #[test]
+  fn r618_the_cover_of_a_sleep_waits_for_the_land_near_him_alone() {
+    let mut game = world_game("near_him");
+    // His own chunk is there, which is what the game itself asks for.
+    let session = game.session_mut().expect("a world is open");
+    let here = BlockPos::containing(session.player.body.pos).chunk();
+    let heights = haiku_core::DimensionHeights::OVERWORLD;
+    let mut chunk = haiku_world::Chunk::new(here, heights);
+    chunk.status = haiku_world::ChunkStatus::Full;
+    session.world.insert_chunk(chunk);
+    assert!(session.spawn_ready());
+    let black = Rgb::from_hex(0x000000);
+    for (over, whole, near, stays) in [
+      (Some(black), false, false, true),
+      (Some(black), true, false, true),
+      (Some(black), false, true, false),
+      (None, false, true, true),
+      (None, true, false, false),
+    ] {
+      game.screens = vec![Screen::Loading {
+        status: String::new(),
+        progress: 0.0,
+        over,
+      }];
+      game.set_terrain_built(whole);
+      game.set_near_built(near);
+      game.sync_screens().expect("the screens follow");
+      let what = format!("{over:?}, {whole}, {near}");
+      assert_eq!(cover_of(&game).is_some(), stays, "{what}");
+    }
+  }
+
+  #[test]
+  fn r618_a_trip_is_covered_by_its_colour_and_makes_no_lag() {
+    let mut game = world_game("slow_trip");
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    game.set_near_built(true);
+    game.frame(at(0)).expect("the frame runs");
+    let session = game.session_mut().expect("a world is open");
+    session
+      .dream_command(DreamOp::Enter)
+      .expect("the command runs");
+    let run = game.frame(at(50)).expect("the frame runs");
+    assert_eq!(run, 1, "the tick of the trip");
+    let session = game.session().expect("a world is open");
+    assert_eq!(session.dimension(), haiku_core::DimensionId::Aether);
+    assert_eq!(cover_of(&game), Some(Some(Rgb::from_hex(0x000000))));
+    assert_eq!(game.near_built, Some(false), "that was the old land");
+    // The world stood still in that tick, however long it took.
+    let from = game.last_frame.expect("a frame was drawn");
+    assert!(from > at(50), "its time is left out");
+    let next = from + Duration::from_millis(10);
+    let run = game.frame(next).expect("the frame runs");
+    assert_eq!(run, 0, "no tick has piled up");
+    assert!(!told(&game).contains("Cannot keep up"));
+  }
+
+  #[test]
+  fn r586_the_ticks_follow_the_moment_of_the_frame_and_not_its_start() {
+    let mut game = world_game("moment");
+    game.screens.clear();
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    game.frame_at(at(0), at(0)).expect("the frame runs");
+    let run = game.frame_at(at(60), at(45)).expect("the frame runs");
+    assert_eq!(run, 0, "the frame began late, and shows an earlier moment");
+    let run = game.frame_at(at(61), at(62)).expect("the frame runs");
+    assert_eq!(run, 1);
+  }
+
+  #[test]
+  fn r586_the_block_under_the_cross_is_that_of_the_look_of_the_frame() {
+    let game = readout_game("cross");
+    let ahead = game.view_target((0.0, 0.0)).map(|hit| hit.pos);
+    assert_eq!(ahead, Some(BlockPos::new(0, 65, 3)));
+    assert_eq!(game.view_target((180.0, 0.0)), None, "behind is air");
+  }
+
+  #[test]
+  fn r586_the_video_settings_change_at_once_and_are_written() {
+    let mut game = world_game("video");
+    game.push(Screen::Pause).expect("the screen opens");
+    game.push(Screen::Options).expect("the screen opens");
+    // The buttons are the difficulty, Controls, Skin, Video, Sounds
+    // (R609) and Done.
+    click_button(&mut game, 3);
+    assert_eq!(game.screens.last(), Some(&Screen::Video));
+    let paused = game.session().expect("a world").paused;
+    assert!(paused, "the options hold the world still");
+    click_button(&mut game, 0);
+    assert!(!game.settings.vsync);
+    for (at, limit) in [(0.0, 10), (0.2, 60), (0.45, 120), (1.0, 260)] {
+      game.slide(&Screen::Video, 0, at);
+      assert_eq!(game.settings.max_framerate, limit, "at {at}");
+    }
+    game.slide(&Screen::Video, 0, 0.2);
+    click_button(&mut game, 1);
+    assert!(!game.settings.lingering_effects, "its switch (R597)");
+    click_button(&mut game, 2);
+    assert_eq!(game.screens.last(), Some(&Screen::Options), "Done");
+    let written = written_options(&game).0;
+    assert_eq!((written.vsync, written.max_framerate), (false, 60));
+    assert!(!written.lingering_effects);
+  }
+
+  /// The names of the effects in the list of the screen on top, with their
+  /// colours, on a canvas that has room for them (R597).
+  fn listed_effects(game: &Game) -> Vec<(String, Rgb)> {
+    let frame = game.ui_frame(480, 270);
+    let texts: Vec<(String, Rgb)> = frame
+      .prims
+      .iter()
+      .filter_map(|prim| match prim {
+        UiPrim::Label { text, color, .. } => Some((text.clone(), *color)),
+        _ => None,
+      })
+      .collect();
+    let of = |name: &str| texts.iter().find(|(text, _)| text == name);
+    ["Speed", "Jump Boost", "0:00"]
+      .into_iter()
+      .filter_map(of)
+      .cloned()
+      .collect()
+  }
+
+  #[test]
+  fn r597_l9_the_inventory_lists_a_red_effect_for_as_long_as_its_icon() {
+    let mut game = world_game("effect_list");
+    let effects = |game: &mut Game, ticks: u32| {
+      let session = game.session.as_mut().expect("a world is open");
+      for _ in 0..ticks {
+        session.player.effects.tick(false);
+      }
+    };
+    let session = game.session.as_mut().expect("a world is open");
+    for (effect, ticks) in
+      [(StatusEffect::JumpBoost, 7), (StatusEffect::Speed, 5000)]
+    {
+      let timed = EffectInstance::timed(effect, 0, ticks);
+      session.player.effects.add(timed);
+    }
+    session.player.menu = Some(Menu::inventory());
+    assert!(!game.effects_listed(), "the corner has the icons");
+    game.screens.push(Screen::Container);
+    assert!(game.effects_listed(), "the inventory is open");
+    let line = |text: &str, rgb: u32| (text.to_string(), Rgb::from_hex(rgb));
+    let speed = line("Speed", 0xFF_FF_FF);
+    let jump = line("Jump Boost", 0xFF_FF_FF);
+    assert_eq!(listed_effects(&game), [speed.clone(), jump]);
+    effects(&mut game, 7);
+    let red = line("Jump Boost", 0xFF_55_55);
+    let ended = [speed.clone(), red, line("0:00", 0xAA_AA_AA)];
+    assert_eq!(listed_effects(&game), ended);
+    // The switch works at once, both ways.
+    game.settings.lingering_effects = false;
+    assert_eq!(listed_effects(&game), [speed.clone()]);
+    game.settings.lingering_effects = true;
+    effects(&mut game, 99);
+    assert_eq!(listed_effects(&game), ended);
+    effects(&mut game, 1);
+    assert_eq!(listed_effects(&game), [speed.clone()]);
+    // So does the Item Selection screen, and no other window with slots.
+    let session = game.session.as_mut().expect("a world is open");
+    session.player.menu = Some(Menu::creative());
+    game.screens.pop();
+    game.screens.push(Screen::creative_inventory());
+    assert_eq!(listed_effects(&game), [speed]);
+    let session = game.session.as_mut().expect("a world is open");
+    session.player.menu = Some(Menu::crafting_table());
+    game.screens.pop();
+    game.screens.push(Screen::Container);
+    assert!(!game.effects_listed());
+    assert!(listed_effects(&game).is_empty());
+  }
+
+  #[test]
+  fn r597_l8_a_red_icon_waits_while_the_world_is_paused() {
+    let mut game = world_game("effect_pause");
+    let speed = EffectInstance::timed(StatusEffect::Speed, 0, 1);
+    let session = game.session.as_mut().expect("a world is open");
+    session.player.effects.add(speed);
+    session.player.effects.tick(false);
+    game.push(Screen::Pause).expect("the menu opens");
+    for _ in 0..200 {
+      game.tick().expect("the game ticks");
+    }
+    let session = game.session.as_mut().expect("a world is open");
+    for left in (0..100).rev() {
+      let red = session.player.shown_effects(true);
+      assert_eq!(red.len(), 1, "{left} more ticks after this one");
+      session.player.effects.tick(false);
+    }
+    assert!(session.player.shown_effects(true).is_empty());
   }
 
   #[test]
@@ -3421,11 +4949,68 @@ mod tests {
   }
 
   #[test]
+  fn r665_the_world_tab_offers_superflat_and_its_presets() {
+    let mut game = title_game("create_flat");
+    game
+      .push(create_world_screen(CreateWorldOptions::defaults()))
+      .expect("the screen opens");
+    let chosen = |game: &Game| match game.screens.last() {
+      Some(Screen::CreateWorld { options, .. }) => options.world_type,
+      other => panic!("the Create World screen stays, not {other:?}"),
+    };
+    // The World tab, and there the type.
+    click_button(&mut game, 1);
+    assert_eq!(chosen(&game), WorldType::Normal);
+    click_button(&mut game, 2);
+    let classic = WorldType::Flat(FlatPreset::CLASSIC);
+    assert_eq!(chosen(&game), classic, "Classic Flat is chosen first");
+    click_button(&mut game, 3);
+    let redstone = WorldType::Flat(FlatPreset::REDSTONE_READY);
+    assert_eq!(chosen(&game), redstone);
+    click_button(&mut game, 3);
+    assert_eq!(chosen(&game), classic, "and round again");
+    click_button(&mut game, 2);
+    assert_eq!(chosen(&game), WorldType::Normal);
+    // With no preset to choose the fourth button creates the world, and the
+    // last one leaves the screen.
+    click_button(&mut game, 4);
+    assert!(
+      !matches!(game.screens.last(), Some(Screen::CreateWorld { .. })),
+      "Cancel leaves the screen"
+    );
+  }
+
+  #[test]
+  fn r665_the_world_that_is_made_has_the_type_that_was_chosen() {
+    for (preset, y) in
+      [(FlatPreset::CLASSIC, -60), (FlatPreset::REDSTONE_READY, 56)]
+    {
+      let mut game = title_game("flat_world");
+      let mut options = CreateWorldOptions::defaults();
+      options.world_type = WorldType::Flat(preset);
+      options.folder = Some("flat".to_string());
+      game.create_world(options).expect("world created");
+      let level = &game.session().expect("a world is open").level;
+      assert_eq!(level.world_type, WorldType::Flat(preset));
+      assert_eq!(level.spawn, BlockPos::new(0, y, 0), "{}", preset.name);
+      game.save_and_quit().expect("the world closes");
+      // Read back from the file.
+      game.open_world("flat").expect("the world opens again");
+      let session = game.session().expect("a world is open");
+      assert_eq!(session.level.world_type, WorldType::Flat(preset));
+      assert!(!session.generator.has_strongholds());
+      let ground = session.generator.generate_terrain(ChunkPos::new(4, 4));
+      assert_ne!(ground.block(0, y - 1, 0), BlockStateId::AIR);
+      assert_eq!(ground.block(0, y, 0), BlockStateId::AIR);
+    }
+  }
+
+  #[test]
   fn r572_the_options_are_written_on_leaving_their_screens() {
     let mut game = world_game("written");
     game.push(Screen::Pause).expect("the screen opens");
     game.push(Screen::Options).expect("the screen opens");
-    game.slide(&Screen::Options, 0, 1.0).expect("the slider runs");
+    game.slide(&Screen::Options, 0, 1.0);
     assert!(!game.options_path().exists(), "the screen is still open");
     tap(&mut game, Key::Escape);
     assert_eq!(written_options(&game).0.fov_degrees, MAX_FOV);
@@ -3464,6 +5049,207 @@ mod tests {
     assert!(game.shutdown().is_err());
     assert!(game.session().is_none());
     game.open_world("no_write").expect("the world is free to open");
+  }
+
+  /// Loads one changed chunk at the origin into the open world.
+  fn load_changed_chunk(game: &mut Game) {
+    let mut chunk = haiku_world::Chunk::new(
+      ChunkPos::new(0, 0),
+      haiku_core::DimensionHeights::OVERWORLD,
+    );
+    chunk.status = haiku_world::ChunkStatus::Decorated;
+    chunk.dirty = true;
+    let session = game.session_mut().expect("a world is open");
+    session.world.insert_chunk(chunk);
+  }
+
+  /// Runs frames until `done` holds, or fails after a minute.
+  fn frames_until(game: &mut Game, done: impl Fn(&Game) -> bool) {
+    let started = Instant::now();
+    while !done(game) {
+      assert!(started.elapsed() < Duration::from_secs(60), "gave up");
+      let ran = game.frame(Instant::now()).expect("the frame runs");
+      assert_eq!(ran, 0, "the world stands still");
+      std::thread::sleep(Duration::from_millis(1));
+    }
+  }
+
+  #[test]
+  fn r585_a_hidden_window_gives_the_save_more_time_in_a_frame() {
+    let ms = Duration::from_millis;
+    assert_eq!(still_limit(false, ms(16)), ms(2), "nobody notices it");
+    assert_eq!(still_limit(false, ms(40)), ms(5));
+    assert_eq!(still_limit(true, ms(16)), ms(8), "only the bar is shown");
+    assert_eq!(still_limit(false, ms(1_016)), HIDDEN_GAP);
+    // The computer slept. The save does not take a share of that time.
+    let slept = Duration::from_secs(3_600);
+    assert_eq!(still_limit(true, slept), HIDDEN_GAP);
+  }
+
+  #[test]
+  fn r585_the_save_of_a_pause_goes_on_behind_the_menu() {
+    let mut game = world_game("pause_save");
+    load_changed_chunk(&mut game);
+    game.push(Screen::Pause).expect("the menu opens");
+    let saving = |game: &Game| game.session.as_ref().map(Session::is_saving);
+    assert_eq!(saving(&game), Some(true), "it has only begun");
+    frames_until(&mut game, |game| saving(game) == Some(false));
+    assert_eq!(game.screens, vec![Screen::Pause], "the menu stays");
+    let chunk = game.session().expect("a world is open");
+    let chunk = chunk.world.chunk(ChunkPos::new(0, 0)).expect("loaded");
+    assert!(!chunk.dirty, "it is saved");
+    let folder = game.config.saves_dir.join("pause_save");
+    assert!(folder.join("overworld/region/r.0.0.hcr").exists());
+  }
+
+  #[test]
+  fn r585_a_world_that_is_left_shows_its_last_save_and_closes() {
+    let mut game = world_game("left_save");
+    load_changed_chunk(&mut game);
+    game.push(Screen::Pause).expect("the menu opens");
+    click_button(&mut game, 3);
+    let shown = |game: &Game| match game.screens.first() {
+      Some(Screen::Loading { status, .. }) => status.clone(),
+      other => panic!("the saving screen shows, not {other:?}"),
+    };
+    assert_eq!(shown(&game), SAVING_WORLD);
+    // The window is asked to close, and he thinks better of it. The world
+    // does not go on for that.
+    game.handle_input(InputEvent::CloseRequested).expect("it asks");
+    tap(&mut game, Key::Escape);
+    assert_eq!(shown(&game), SAVING_WORLD);
+    assert!(game.session().expect("a world is open").paused);
+    frames_until(&mut game, |game| game.session().is_none());
+    assert!(matches!(game.screens.last(), Some(Screen::Title { .. })));
+    let folder = game.config.saves_dir.join("left_save");
+    assert!(folder.join("overworld/region/r.0.0.hcr").exists());
+    // The world is free to open, and plays on.
+    game.open_world("left_save").expect("the world opens");
+    assert!(!game.leaving);
+    assert!(!game.session().expect("a world is open").paused);
+  }
+
+  /// The folders of the worlds whose rows are in view in the list.
+  fn listed_worlds(game: &Game) -> Vec<String> {
+    let (wide, high) = game.canvas();
+    let prims = game.ui_frame(wide, high).prims.into_iter();
+    prims
+      .filter_map(|prim| match prim {
+        UiPrim::ListRow { folder, .. } => Some(folder),
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn r606_a_world_has_its_picture_when_it_can_be_seen() {
+    let mut game = world_game("picture");
+    let folder = game.config.saves_dir.join("picture");
+    let file = folder.join("thumbnail.png");
+    assert_eq!(game.world_picture("picture"), file);
+    assert_eq!(game.open_world_picture(), Some(file.clone()));
+    // The loading screen hides the world, wherever it is on the stack.
+    game.screens = vec![loading_screen(), Screen::ConfirmQuit];
+    assert_eq!(game.open_world_picture(), None);
+    game.screens = vec![Screen::Pause];
+    assert_eq!(game.open_world_picture(), Some(file.clone()));
+    let player = &mut game.session_mut().expect("a world is open").player;
+    let blind = EffectInstance::timed(StatusEffect::Blindness, 0, 100);
+    player.effects.add(blind);
+    assert_eq!(game.open_world_picture(), None, "all is black");
+    let player = &mut game.session_mut().expect("a world is open").player;
+    player.effects.clear();
+    player.dead = true;
+    assert_eq!(game.open_world_picture(), None, "he is dead");
+    let player = &mut game.session_mut().expect("a world is open").player;
+    player.dead = false;
+    assert_eq!(game.take_last_picture(), None, "he has not left");
+    click_button(&mut game, 3);
+    assert!(game.leaving);
+    assert_eq!(game.take_last_picture(), Some(file.clone()));
+    assert_eq!(game.take_last_picture(), None, "it is asked for once");
+    assert_eq!(game.open_world_picture(), None, "the world is saved now");
+    frames_until(&mut game, |game| game.session().is_none());
+    assert_eq!(game.open_world_picture(), None);
+    assert!(!file.exists(), "the game itself writes no picture");
+  }
+
+  #[test]
+  fn r606_the_list_shows_each_world_with_its_folder() {
+    let mut game = world_game("listed");
+    game.save_and_quit().expect("the world is saved");
+    click_button(&mut game, 0);
+    assert_eq!(listed_worlds(&game), ["listed"]);
+  }
+
+  #[test]
+  fn r688_the_world_that_was_played_last_is_the_first_of_the_list() {
+    let mut game = world_game("world_0");
+    game.save_and_quit().expect("the world is saved");
+    let layout = game.save_layout();
+    let (save, mut level, _) =
+      WorldSave::open(&layout, "world_0", game.content)
+        .expect("the world opens");
+    save.close().expect("the world is free again");
+    let now = level.last_played_ms;
+    assert!(now > 2_000, "it was played today");
+    // One from yesterday, one from the day after, and one never played.
+    for (n, played) in [(1, now - 2_000), (2, now + 2_000), (3, 0)] {
+      level.last_played_ms = played;
+      let folder = format!("world_{n}");
+      WorldSave::create(&layout, &folder, &level, game.content)
+        .and_then(WorldSave::close)
+        .expect("the world is made");
+    }
+    click_button(&mut game, 0);
+    let order: Vec<&str> =
+      game.worlds.iter().map(|world| world.folder.as_str()).collect();
+    assert_eq!(order, ["world_2", "world_0", "world_1", "world_3"]);
+    assert_eq!(listed_worlds(&game), ["world_2", "world_0", "world_1"]);
+  }
+
+  #[test]
+  fn r606_a_search_and_a_deletion_leave_the_worlds_in_view() {
+    let mut game = world_game("world_0");
+    game.save_and_quit().expect("the world is saved");
+    let layout = game.save_layout();
+    let (save, mut level, _) =
+      WorldSave::open(&layout, "world_0", game.content)
+        .expect("the world opens");
+    save.close().expect("the world is free again");
+    for n in 1..6 {
+      level.world_name = format!("Number {n}");
+      let folder = format!("world_{n}");
+      WorldSave::create(&layout, &folder, &level, game.content)
+        .and_then(WorldSave::close)
+        .expect("the world is made");
+    }
+    click_button(&mut game, 0);
+    let (first, last) =
+      (["world_0", "world_1", "world_2"], ["world_3", "world_4", "world_5"]);
+    let turn = |game: &mut Game, notches: f32| {
+      game.handle_input(InputEvent::Wheel(notches)).expect("it turns");
+    };
+    assert_eq!(listed_worlds(&game), first, "three places at 320 by 240");
+    turn(&mut game, -9.0);
+    assert_eq!(listed_worlds(&game), last);
+    // The one world that the search finds is in view, and stays there.
+    game.handle_input(InputEvent::Text('4')).expect("he types");
+    assert_eq!(listed_worlds(&game), ["world_4"]);
+    turn(&mut game, -1.0);
+    assert_eq!(listed_worlds(&game), ["world_4"]);
+    tap(&mut game, Key::Backspace);
+    assert_eq!(listed_worlds(&game), first, "from the top again");
+    // The last world goes, and the one above the list comes into view.
+    turn(&mut game, -9.0);
+    game.pick_world(2).expect("a world is selected");
+    click_button(&mut game, 3);
+    click_button(&mut game, 0);
+    assert_eq!(listed_worlds(&game), ["world_2", "world_3", "world_4"]);
+    let top = game.screens.last();
+    let free =
+      matches!(top, Some(Screen::SelectWorld { selected: None, .. }));
+    assert!(free, "no world is selected: {top:?}");
   }
 
   #[test]
@@ -3558,12 +5344,7 @@ mod tests {
     let ticked = game.settings.debug.get(DebugOption::Coordinates);
     assert!(ticked, "the choice is kept in memory");
     assert_eq!(game.screens, vec![Screen::Debug], "the window stays");
-    let said: String = game
-      .chat_lines()
-      .into_iter()
-      .filter(|(_, _, system)| *system)
-      .map(|(row, _, _)| row)
-      .collect();
+    let said = told(&game);
     assert!(said.contains("were not saved"), "{said}");
     // The next click works as well, and unticks the row.
     click_button(&mut game, DebugOption::Coordinates.index());

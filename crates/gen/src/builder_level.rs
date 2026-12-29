@@ -11,13 +11,39 @@
 //! furniture stand. Here a door or gate is 3 wide and 4 high in the wall
 //! between two spaces, a window is 3 by 3 cells through a two-cell wall
 //! in the middle of the wall toward the Well, a corner stair room or
-//! reward room steps down in rows of full width (one cell of fall a
+//! reward room steps down in rows from wall to wall (one cell of fall a
 //! cell, each flight by the rule of `builder_shaft.rs`: its top stair in
 //! the layer of the floor above and its bottom stair on the floor
 //! below), a staging hall has 4 beds and 2 chests along its south wall
 //! and 5 braziers beside its Well door, as many lit as its level number
-//! (R541: the others stand there unlit), and a reward room has its vault
-//! and its lore on the east side.
+//! (R541: the others stand there unlit).
+//!
+//! THE REWARD ROOM. He who has beaten the last wave comes in by the gate in
+//! the north wall and looks south. On the wall before him, in the middle of
+//! the bay between the pier of the steps and the next pilaster, hang the two
+//! signs with the lore of the level, one over the other, the lower one at
+//! the height of his eyes (the owner; R668: before, one sign stood free at
+//! the side of his way and showed him its edge). The room of the last level
+//! has the vault on the east side; those above it are empty, since the owner
+//! wants one reward, at the very end (R669).
+//!
+//! THE ENDS OF A FLIGHT (R629, the owner's words: "you gotta have space
+//! at the end of the stairs. Not just have the last stair and then a
+//! wall"). Before the first and behind the last step of a flight at least
+//! 5 cells are free in every lane, and nothing stands in them. So the four
+//! corners are laid out alike: a wide floor with a door or a gate in its
+//! side, then the steps from wall to wall, then a landing before the wall
+//! with the other door or gate, which leads straight on. The steps take 3
+//! of the 15 cells of a room and leave 12 for the two floors. The room
+//! front left has a floor of 7 and a landing of 5. In the other three the
+//! gate in the side of the wide floor stands so near the landing that only
+//! 3 cells are left for that, and the floor has 9. A pier stands against
+//! the wall at each end of the steps and breaks its face there, so that no
+//! pilaster has to stand on them (`builder_relief.rs`). Of three of these
+//! piers one column hid the marks of a gate from him who comes down the
+//! steps, and is cut down to its foot at the end (R698, `builder_gate.rs`).
+//! Before R629 the steps back left and back right ended one cell before a
+//! wall and those of the reward room at the wall itself.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -28,7 +54,7 @@ use haiku_core::Direction;
 use crate::cell_box::CellBox;
 use crate::plan_builder::PlanBuilder;
 use crate::plan_part::PlanPart;
-use crate::point_kind::PointKind;
+use crate::point_kind::{PointKind, FORMER_SIGN, FORMER_VAULT};
 use crate::stronghold_role::StrongholdRole;
 
 // --------------------------------------------------------------------------
@@ -36,7 +62,7 @@ use crate::stronghold_role::StrongholdRole;
 // --------------------------------------------------------------------------
 
 /// The free height of a staging hall, a corner room or a reward room.
-const LOW_CLEAR: i32 = 7;
+pub(crate) const LOW_CLEAR: i32 = 7;
 
 /// The free height of an arena (design 8.2).
 const ARENA_CLEAR: i32 = 9;
@@ -59,6 +85,22 @@ const BRAZIER_FIRST: i32 = 5;
 /// five (design 8.3; R541).
 const BRAZIERS: u8 = 5;
 
+/// The level whose reward room has the vault: the last, which every
+/// stronghold has (design 8.5; R669).
+const VAULT_LEVEL: u8 = 5;
+
+/// The cell of the vault in a reward room, as its `u` and `v`.
+const VAULT_AT: (i32, i32) = (24, 22);
+
+/// The cells of the two lore signs of a reward room, as their `u`, their
+/// height over the floor and their `v`, in the order of the text (R668). The
+/// gate is 3 wide with its middle at `u` 19, and the wall is behind `v` 26.
+const LORE_AT: [(i32, i32, i32); 2] = [(19, 2, 26), (19, 1, 26)];
+
+/// The cell in which the sign of a reward room stood before R668, as its `u`
+/// and `v`.
+const OLD_SIGN_AT: (i32, i32) = (24, 14);
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -66,6 +108,9 @@ const BRAZIERS: u8 = 5;
 /// One strip of a stepped room: its `u` range, its `v` range, the feet
 /// level on it and, for a row of steps, the direction of going down.
 type Strip = ((i32, i32), (i32, i32), i32, Option<Direction>);
+
+/// A `u` and a `v` range of cells.
+type Span = ((i32, i32), (i32, i32));
 
 // --------------------------------------------------------------------------
 // Implementation
@@ -88,8 +133,8 @@ impl PlanBuilder {
   /// Carves a room whose floor steps down in strips and names it.
   ///
   /// Each strip is `(u range, v range, feet, stair facing)`; a strip with
-  /// a facing is a row of stair steps. The box is the bounding box of the
-  /// strips and `feet` the figure of table 8.2.
+  /// a facing is a row of stair steps between two piers. The box is the
+  /// bounding box of the strips and `feet` the figure of table 8.2.
   fn stepped_room(
     &mut self,
     part: PlanPart,
@@ -107,8 +152,7 @@ impl PlanBuilder {
       self.shell(area);
       self.air(area);
       if let Some(facing) = facing {
-        let step = self.bx(u, (f, f), v);
-        self.detail(step, StrongholdRole::Stair { facing });
+        self.stepped_row((u, v), f, facing);
       }
       whole = Some(match whole {
         Some(w) => CellBox::new(
@@ -120,6 +164,39 @@ impl PlanBuilder {
     }
     let whole = whole.expect("a stepped room has strips");
     self.name_box(part, level, 0, whole, (feet, LOW_CLEAR));
+  }
+
+  /// One row of the steps of a room: stairs at `y` in the lanes of `row`,
+  /// and at its two ends, against the walls, a pier from the layer of the
+  /// stairs up to the ceiling (R629). `clear_gates` cuts three of these
+  /// columns down to the foot again (R698).
+  ///
+  /// # Panics
+  ///
+  /// When `facing` is up or down.
+  fn stepped_row(&mut self, row: Span, y: i32, facing: Direction) {
+    let ((u0, u1), (v0, v1)) = row;
+    let (lanes, ends): (Span, [Span; 2]) = match facing {
+      Direction::East | Direction::West => (
+        ((u0, u1), (v0 + 1, v1 - 1)),
+        [((u0, u1), (v0, v0)), ((u0, u1), (v1, v1))],
+      ),
+      Direction::North | Direction::South => (
+        ((u0 + 1, u1 - 1), (v0, v1)),
+        [((u0, u0), (v0, v1)), ((u1, u1), (v0, v1))],
+      ),
+      other => panic!("no steps lead {other:?}"),
+    };
+    let steps = self.bx(lanes.0, (y, y), lanes.1);
+    self.detail(steps, StrongholdRole::Stair { facing });
+    for (u, v) in ends {
+      let foot = self.bx(u, (y, y), v);
+      self.detail_warded(foot);
+      let pier = self.bx(u, (y + 1, y + LOW_CLEAR), v);
+      for (band, dark) in self.banded(pier) {
+        self.detail(band, StrongholdRole::Relief { dark });
+      }
+    }
   }
 
   /// An open doorway of four cells height from `feet` up.
@@ -175,16 +252,18 @@ impl PlanBuilder {
     self.flat_room(PlanPart::SecondRank, (n, 0), north, ARENA_CLEAR);
     let east = self.bx((12, 26), (f - 9, f - 1), (-10, 10));
     self.flat_room(PlanPart::Champion, (n, 0), east, ARENA_CLEAR);
-    // Corner stair rooms: front left, back left, back right.
+    // Corner stair rooms: front left, back left, back right. In each the
+    // steps lead away from the gate of the short landing, and the other
+    // door or gate stands beside the wide floor (R629).
     self.stepped_room(
       PlanPart::CornerStair,
       n,
       &[
-        ((-26, -12), (18, 26), f, None),
-        ((-26, -12), (17, 17), f - 1, Some(Direction::North)),
-        ((-26, -12), (16, 16), f - 2, Some(Direction::North)),
-        ((-26, -12), (15, 15), f - 3, Some(Direction::North)),
-        ((-26, -12), (12, 14), f - 3, None),
+        ((-26, -12), (20, 26), f, None),
+        ((-26, -12), (19, 19), f - 1, Some(Direction::North)),
+        ((-26, -12), (18, 18), f - 2, Some(Direction::North)),
+        ((-26, -12), (17, 17), f - 3, Some(Direction::North)),
+        ((-26, -12), (12, 16), f - 3, None),
       ],
       f,
     );
@@ -192,11 +271,11 @@ impl PlanBuilder {
       PlanPart::CornerStair,
       n,
       &[
-        ((-26, -16), (-26, -12), f - 3, None),
-        ((-15, -15), (-26, -12), f - 4, Some(Direction::East)),
-        ((-14, -14), (-26, -12), f - 5, Some(Direction::East)),
-        ((-13, -13), (-26, -12), f - 6, Some(Direction::East)),
-        ((-12, -12), (-26, -12), f - 6, None),
+        ((-26, -12), (-14, -12), f - 3, None),
+        ((-26, -12), (-15, -15), f - 4, Some(Direction::North)),
+        ((-26, -12), (-16, -16), f - 5, Some(Direction::North)),
+        ((-26, -12), (-17, -17), f - 6, Some(Direction::North)),
+        ((-26, -12), (-26, -18), f - 6, None),
       ],
       f - 3,
     );
@@ -204,23 +283,25 @@ impl PlanBuilder {
       PlanPart::CornerStair,
       n,
       &[
-        ((12, 26), (-26, -16), f - 6, None),
-        ((12, 26), (-15, -15), f - 7, Some(Direction::South)),
-        ((12, 26), (-14, -14), f - 8, Some(Direction::South)),
-        ((12, 26), (-13, -13), f - 9, Some(Direction::South)),
-        ((12, 26), (-12, -12), f - 9, None),
+        ((12, 14), (-26, -12), f - 6, None),
+        ((15, 15), (-26, -12), f - 7, Some(Direction::East)),
+        ((16, 16), (-26, -12), f - 8, Some(Direction::East)),
+        ((17, 17), (-26, -12), f - 9, Some(Direction::East)),
+        ((18, 26), (-26, -12), f - 9, None),
       ],
       f - 6,
     );
-    // The reward room (front right corner), its stair of 3 steps down.
+    // The reward room (front right corner), its stair of 3 steps down to
+    // the landing at the door of the next staging hall.
     self.stepped_room(
       PlanPart::Reward,
       n,
       &[
-        ((15, 26), (12, 26), f - 9, None),
-        ((14, 14), (12, 26), f - 10, Some(Direction::West)),
-        ((13, 13), (12, 26), f - 11, Some(Direction::West)),
-        ((12, 12), (12, 26), f - 12, Some(Direction::West)),
+        ((18, 26), (12, 26), f - 9, None),
+        ((17, 17), (12, 26), f - 10, Some(Direction::West)),
+        ((16, 16), (12, 26), f - 11, Some(Direction::West)),
+        ((15, 15), (12, 26), f - 12, Some(Direction::West)),
+        ((12, 14), (12, 26), f - 12, None),
       ],
       f - 9,
     );
@@ -233,9 +314,10 @@ impl PlanBuilder {
     self.gate((n, 1), ((11, 11), (-20, -18)), f - 6);
     self.gate((n, 2), ((18, 20), (-11, -11)), f - 9);
     self.gate((n, 2), ((18, 20), (11, 11)), f - 9);
-    // The reward stair's last step is at `f - 12`; on the last level
-    // the stair goes on through the door to the camp, whose step in the
-    // door plane is at `deep + 13`, so the free height starts above it.
+    // The reward room's landing is at `f - 12`; on the last level a
+    // second flight begins behind it, down to the camp, whose top step
+    // lies in the door plane at `deep + 13`, in the layer of the
+    // landing's floor blocks, so the free height starts above it.
     let down = if last { self.deep + 14 } else { f - 12 };
     self.door(n, 2, ((11, 11), (18, 20)), down);
     self.windows(f, n);
@@ -277,8 +359,8 @@ impl PlanBuilder {
     );
   }
 
-  /// Beds, provision chests and braziers of the hall, the vault and the
-  /// lore of the reward room (design 10.1, 8.3, 12).
+  /// Beds, provision chests and braziers of the hall, the lore of the
+  /// reward room and the vault of the last one (design 10.1, 8.3, 12).
   fn furniture(&mut self, f: i32, n: u8) {
     let place = n - 1;
     for (i, &u) in BED_COLUMNS.iter().enumerate() {
@@ -306,10 +388,20 @@ impl PlanBuilder {
       }
     }
     let reward = f - 9;
-    self.detail_cell((24, reward, 22), StrongholdRole::Vault { level: n });
-    self.name_point(PointKind::Vault, (n, 0), (24, reward, 22));
-    self.detail_cell((24, reward, 14), StrongholdRole::Lore { level: n });
-    self.name_point(PointKind::Lore, (n, 0), (24, reward, 14));
+    let vault = (VAULT_AT.0, reward, VAULT_AT.1);
+    if n == VAULT_LEVEL {
+      self.detail_cell(vault, StrongholdRole::Vault { level: n });
+      self.name_point(PointKind::Vault, (n, 0), vault);
+    } else {
+      self.name_point(PointKind::Former, (n, FORMER_VAULT), vault);
+    }
+    for (slot, (u, up, v)) in (0..).zip(LORE_AT) {
+      let at = (u, reward + up, v);
+      self.detail_cell(at, StrongholdRole::Lore { level: n });
+      self.name_point(PointKind::Lore, (n, slot), at);
+    }
+    let old_sign = (OLD_SIGN_AT.0, reward, OLD_SIGN_AT.1);
+    self.name_point(PointKind::Former, (n, FORMER_SIGN), old_sign);
   }
 }
 

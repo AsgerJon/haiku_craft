@@ -73,9 +73,9 @@ pub(crate) fn push_chest_lid(
     .value(state, PropertyKey::HorizontalFacing)
     .expect("a chest declares its facing");
   let front = Direction::HORIZONTAL[usize::from(facing)];
-  // The drawn outline of a chest is its body, which the lid sits on.
-  let outline = content.blocks.info(state).outline;
-  let body = content.blocks.shape(outline)[0];
+  // What the mesh draws of a chest is its body, which the lid sits on.
+  let drawn = content.blocks.info(state).drawn;
+  let body = content.blocks.shape(drawn)[0];
   let base = Vec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
   let min = base + body.min;
   let lid_min = Vec3::new(min.x, base.y + body.max.y, min.z);

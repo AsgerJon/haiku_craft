@@ -105,6 +105,7 @@ fn swing(damage: f32, push: f32, sprint: bool) -> MeleeHit {
     smite: 0,
     bane: 0,
     looting: 0,
+    sweep: None,
   }
 }
 
@@ -725,6 +726,7 @@ fn arena_zombie(lo: [i32; 3], hi: [i32; 3]) -> DefenderSpec {
     tag: Defender::new((0, 1, 0), lo, hi),
     max_health: Some(40.0),
     gear: Vec::new(),
+    protection: 0,
   }
 }
 

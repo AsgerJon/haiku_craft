@@ -91,28 +91,6 @@ impl EntityStore {
     id
   }
 
-  /// Adds an arrow that the mob `owner` shot from `pos` at `velocity`, as
-  /// `shoot_mob_arrow` does, with the Tipped Arrow `tip` on it (R548).
-  /// No creature shoots tipped arrows yet; this is the way in for one
-  /// that does. Returns its id.
-  ///
-  /// # Panics
-  ///
-  /// When `tip` holds no potion type, or the id counter would pass
-  /// `u32::MAX`.
-  pub fn shoot_mob_tipped_arrow(
-    &mut self,
-    pos: Vec3,
-    velocity: Vec3,
-    owner: EntityId,
-    damage: u8,
-    tip: ItemStack,
-  ) -> EntityId {
-    let id = self.shoot_mob_arrow(pos, velocity, owner, damage);
-    self.tip_arrow(id, tip);
-    id
-  }
-
   /// Adds the area effect cloud `cloud` with the middle of its bottom at
   /// `feet`, and returns its id (R548).
   ///
@@ -498,6 +476,7 @@ mod tests {
 
   use super::*;
   use crate::entity::Entity;
+  use crate::mob_shot::MobShot;
   use crate::natural_spawner::tests::sealed_world;
   use crate::spawn_reason::SpawnReason;
 
@@ -1203,17 +1182,26 @@ mod tests {
     assert_eq!(mob(&scene.2, pig).health, 9.0);
   }
 
+  /// The arrow of a creature that flies from the east at the player's chest,
+  /// one block a tick, with the damage number 3: it deals 3 on Normal
+  /// (R690).
+  fn at_his_chest(tip: Option<ItemStack>) -> MobShot {
+    MobShot {
+      from: Vec3::new(5.5, 65.05, 1.5),
+      velocity: Vec3::new(-1.0, 0.0, 0.0),
+      base: 3.0,
+      power: 0,
+      punch: 0,
+      flame: false,
+      tip,
+    }
+  }
+
   #[test]
   fn r548_a_creatures_tipped_arrow_hurts_and_doses_the_player() {
     let mut scene = scene();
-    // An arrow from the east at the player's chest, rolled to deal 3.
-    scene.2.shoot_mob_tipped_arrow(
-      Vec3::new(5.5, 64.8, 1.5),
-      Vec3::new(-1.0, 0.0, 0.0),
-      EntityId(99),
-      3,
-      tipped(PotionBase::Slowness, PotionTier::Normal),
-    );
+    let slow = tipped(PotionBase::Slowness, PotionTier::Normal);
+    scene.2.shoot_mob_arrow(at_his_chest(Some(slow)), EntityId(99));
     run(&mut scene, 8);
     assert!(scene.2.is_empty(), "the arrow is removed by its hit");
     assert_eq!(scene.1.health, 17.0, "the arrow's own 3 points");
@@ -1222,12 +1210,7 @@ mod tests {
     assert_eq!(slow, Some(225));
     // A plain arrow of the same shot gives no effect.
     let mut scene = self::scene();
-    scene.2.shoot_mob_arrow(
-      Vec3::new(5.5, 64.8, 1.5),
-      Vec3::new(-1.0, 0.0, 0.0),
-      EntityId(99),
-      3,
-    );
+    scene.2.shoot_mob_arrow(at_his_chest(None), EntityId(99));
     run(&mut scene, 8);
     assert_eq!(scene.1.health, 17.0);
     assert!(scene.1.effects.all().is_empty());
@@ -1236,13 +1219,8 @@ mod tests {
   #[test]
   fn r548_the_harm_of_a_tipped_arrow_meets_the_window_of_its_hit() {
     let mut scene = scene();
-    scene.2.shoot_mob_tipped_arrow(
-      Vec3::new(5.5, 64.8, 1.5),
-      Vec3::new(-1.0, 0.0, 0.0),
-      EntityId(99),
-      3,
-      tipped(PotionBase::Harming, PotionTier::Strong),
-    );
+    let harm = tipped(PotionBase::Harming, PotionTier::Strong);
+    scene.2.shoot_mob_arrow(at_his_chest(Some(harm)), EntityId(99));
     run(&mut scene, 8);
     // The arrow deals 3 and opens the window, in which only the excess of
     // a stronger blow counts: 9 of the 12 points of Instant Damage II.
@@ -1352,20 +1330,19 @@ mod tests {
   fn r548_the_chunk_blob_keeps_a_bottle_a_tipped_arrow_and_a_cloud() {
     let content = Content::get();
     let mut store = EntityStore::new(content);
-    let still = Vec3::ZERO;
     store.throw_potion(
       ThrownKind::LingeringPotion,
       lingering(PotionBase::Poison, PotionTier::Strong),
       Vec3::new(4.5, 68.0, 4.5),
       Vec3::new(0.1, 0.2, 0.3),
     );
-    store.shoot_mob_tipped_arrow(
-      Vec3::new(6.5, 68.0, 6.5),
-      still,
-      EntityId(99),
-      4,
-      tipped(PotionBase::Slowness, PotionTier::Strong),
-    );
+    let slow = tipped(PotionBase::Slowness, PotionTier::Strong);
+    let shot = MobShot {
+      from: Vec3::new(6.5, 68.25, 6.5),
+      velocity: Vec3::ZERO,
+      ..at_his_chest(Some(slow))
+    };
+    store.shoot_mob_arrow(shot, EntityId(99));
     let turtle = lingering(PotionBase::TurtleMaster, PotionTier::Long);
     let cloud = EffectCloud::of_potion(&turtle, true);
     store.leave_cloud(cloud, Vec3::new(8.5, 64.0, 8.5));
@@ -1379,11 +1356,11 @@ mod tests {
       let is = loaded.get(id).expect("loaded");
       assert_eq!(is.body, was.body, "{:?}", was.kind);
       match (&was.kind, &is.kind) {
-        // A creature's arrow comes back without its owner and its rolled
-        // damage, as before R548; its tip is kept.
+        // A creature's arrow comes back without its owner. Its tip and its
+        // damage number are kept (R690).
         (EntityKind::Arrow(a), EntityKind::Arrow(b)) => {
-          assert!(a.tip.is_some());
-          assert_eq!(b.tip, a.tip);
+          assert!(a.tip.is_some() && a.base.is_some());
+          assert_eq!((&b.tip, b.base), (&a.tip, a.base));
         }
         (a, b) => assert_eq!(b, a),
       }
@@ -1405,5 +1382,19 @@ mod tests {
     // A pearl beside it still counts for the plates.
     scene.2.shoot_pearl(Vec3::new(4.5, 66.0, 4.5), Vec3::ZERO);
     assert_eq!(scene.2.occupant_boxes().len(), 1);
+  }
+
+  #[test]
+  fn r603_all_but_a_cloud_occupies_its_cell() {
+    let mut scene = scene();
+    let at = Vec3::new(8.5, 64.0, 8.5);
+    let cell = Aabb::of_body(at, 1.0, 1.0);
+    let swift = lingering(PotionBase::Swiftness, PotionTier::Normal);
+    scene.2.leave_cloud(EffectCloud::of_potion(&swift, true), at);
+    assert!(!scene.2.occupied(cell), "a cloud has no weight");
+    scene.2.shoot_pearl(Vec3::new(10.5, 64.5, 8.5), Vec3::ZERO);
+    assert!(!scene.2.occupied(cell), "the pearl is two cells away");
+    scene.2.shoot_pearl(Vec3::new(8.5, 64.5, 8.5), Vec3::ZERO);
+    assert!(scene.2.occupied(cell));
   }
 }

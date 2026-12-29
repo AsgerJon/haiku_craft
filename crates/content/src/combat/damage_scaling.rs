@@ -15,7 +15,7 @@
 /// The difficulty scaling mode of a damage type (L4569-L4571).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DamageScaling {
-  /// Never scaled (unused by the data).
+  /// Never scaled. No type of the spec is so; `Rammed` is (R640).
   Never,
   /// Scaled when a living non-player caused it.
   WhenCausedByLivingNonPlayer,

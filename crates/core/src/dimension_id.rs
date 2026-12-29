@@ -19,8 +19,8 @@ const DIMENSION_FIELD: &str = "dimension";
 // --------------------------------------------------------------------------
 
 /// The dimensions the game knows: the Overworld and the Nether (Spec
-/// 1.2.1, 1.2.2, R249), and the End (Spec 1.2.3, R390). Only the End's
-/// rules are built; its terrain, portal, and sky are gaps.
+/// 1.2.1, 1.2.2, R249), the End (Spec 1.2.3, R390), and the dream of the
+/// Aether, which no document of the spec has (R616).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DimensionId {
   /// The Overworld (Spec 1.2.1).
@@ -29,6 +29,9 @@ pub enum DimensionId {
   Nether,
   /// The End (Spec 1.2.3, R390).
   End,
+  /// The dream over the clouds, small and our own
+  /// (docs/aether_design.md, 6; APPROX, R616).
+  Aether,
 }
 
 // --------------------------------------------------------------------------
@@ -37,10 +40,11 @@ pub enum DimensionId {
 
 impl DimensionId {
   /// Every dimension, in code order.
-  pub const ALL: [DimensionId; 3] = [
+  pub const ALL: [DimensionId; 4] = [
     DimensionId::Overworld,
     DimensionId::Nether,
     DimensionId::End,
+    DimensionId::Aether,
   ];
 
   /// The rules of the dimension.
@@ -49,6 +53,7 @@ impl DimensionId {
       DimensionId::Overworld => DimensionType::OVERWORLD,
       DimensionId::Nether => DimensionType::NETHER,
       DimensionId::End => DimensionType::END,
+      DimensionId::Aether => DimensionType::AETHER,
     }
   }
 
@@ -61,6 +66,7 @@ impl DimensionId {
       // APPROX: the Nether's R249 name pattern; the spec's list at
       // [L5253] writes "end" and gives no folder name.
       DimensionId::End => "the_end",
+      DimensionId::Aether => "the_aether",
     }
   }
 
@@ -70,6 +76,7 @@ impl DimensionId {
       DimensionId::Overworld => "Overworld",
       DimensionId::Nether => "The Nether",
       DimensionId::End => "The End",
+      DimensionId::Aether => "The Æther",
     }
   }
 
@@ -82,16 +89,18 @@ impl DimensionId {
       // APPROX: "the world" is read as the Overworld, the only dimension
       // that holds the world spawn point (Spec 1.1.3 [L77]).
       DimensionId::End => DimensionId::Overworld,
+      DimensionId::Aether => DimensionId::Overworld,
     }
   }
 
   /// The stored code: Overworld 0, Nether 1, End 2 (APPROX: the next code
-  /// after R249's two; no spec value).
+  /// after R249's two; no spec value), Aether 3 (APPROX, R616).
   pub fn code(self) -> u8 {
     match self {
       DimensionId::Overworld => 0,
       DimensionId::Nether => 1,
       DimensionId::End => 2,
+      DimensionId::Aether => 3,
     }
   }
 
@@ -154,7 +163,7 @@ mod tests {
 
   #[test]
   fn r390_the_end_is_listed_once_with_code_2_and_its_rules() {
-    assert_eq!(DimensionId::ALL.len(), 3);
+    assert_eq!(DimensionId::ALL.len(), 4);
     assert_eq!(
       DimensionId::ALL.iter().filter(|d| **d == DimensionId::End).count(),
       1
@@ -169,5 +178,28 @@ mod tests {
   #[test]
   fn r390_the_end_exit_portal_returns_to_the_overworld() {
     assert_eq!(DimensionId::End.portal_target(), DimensionId::Overworld);
+  }
+
+  #[test]
+  fn r616_the_aether_is_listed_once_with_code_3_and_its_rules() {
+    let aether = DimensionId::Aether;
+    assert_eq!(DimensionId::ALL.map(DimensionId::code), [0, 1, 2, 3]);
+    assert_eq!(DimensionId::ALL[3], aether, "or code 3 does not open");
+    assert_eq!(DimensionId::from_code(3), Some(aether));
+    assert_eq!(aether.dimension_type(), DimensionType::AETHER);
+    assert_eq!(aether.folder(), "the_aether");
+    assert_eq!(aether.display_name(), "The \u{C6}ther");
+    assert_eq!(aether.portal_target(), DimensionId::Overworld);
+  }
+
+  #[test]
+  fn r616_no_two_dimensions_share_their_rules_or_their_folder() {
+    // The game finds the id of a world by its rules.
+    for (i, a) in DimensionId::ALL.into_iter().enumerate() {
+      for b in DimensionId::ALL.into_iter().skip(i + 1) {
+        assert_ne!(a.dimension_type(), b.dimension_type(), "{a:?} {b:?}");
+        assert_ne!(a.folder(), b.folder(), "{a:?} {b:?}");
+      }
+    }
   }
 }

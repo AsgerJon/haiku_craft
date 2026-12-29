@@ -598,6 +598,11 @@ pub(crate) fn placement_in(
       let kind = w.content().blocks.kind_of(floor);
       sand_floor(kind) && animal_light(w, at)
     }
+    // The mooshroom stands on mycelium only (L3368; R596).
+    SpawnRule::MyceliumFloor => {
+      let kind = w.content().blocks.kind_of(floor);
+      kind == BlockKind::Mycelium && animal_light(w, at)
+    }
     // The wither skeleton is placed by the fortress list in a fortress
     // place (R526): it takes the monster rule at the fortress light.
     SpawnRule::Structure if fortress_wither => {
@@ -1592,6 +1597,35 @@ pub(crate) mod tests {
       let got = placement_ok(&world, camel, at, &mut rng);
       assert_eq!(got, camel_ok, "a camel on {floor:?}");
     }
+  }
+
+  #[test]
+  fn r596_a_mooshroom_spawns_in_the_mushroom_fields_on_mycelium() {
+    // L666 lists it there and nowhere else, and L3368 gives its floor.
+    let of = |biome: Biome, floor: BlockKind| {
+      spawns_on(biome, floor, MobKind::Mooshroom, 60)
+    };
+    assert!(of(Biome::MushroomFields, BlockKind::Mycelium) > 0);
+    assert_eq!(of(Biome::MushroomFields, BlockKind::GrassBlock), 0);
+    for biome in Biome::ALL {
+      if biome != Biome::MushroomFields {
+        assert_eq!(of(biome, BlockKind::Mycelium), 0, "{biome:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn r596_a_mooshroom_needs_the_animal_light_on_its_floor() {
+    let content = Content::get();
+    let fields = Biome::MushroomFields;
+    let world = floor_world(fields, BlockKind::Mycelium, true);
+    let mooshroom = content.mob(MobKind::Mooshroom);
+    let mut rng = Rng::new(596);
+    // The roof of the test world shades the first cell, not the second.
+    let roofed = BlockPos::new(3, 64, 3);
+    assert!(!placement_ok(&world, mooshroom, roofed, &mut rng));
+    let open = BlockPos::new(9, 64, 9);
+    assert!(placement_ok(&world, mooshroom, open, &mut rng));
   }
 
   #[test]

@@ -50,6 +50,16 @@ pub(crate) enum RecipeRow {
     /// What counts as a dye.
     dye: IngredientRow,
   },
+  /// A bare item and a banner whose arms it takes, in any two cells
+  /// (L2863, L2864; R652).
+  Arms {
+    /// The item that takes the arms.
+    target: ItemKind,
+    /// How many are crafted.
+    count: u8,
+    /// The banners that give theirs.
+    banner: IngredientRow,
+  },
 }
 
 // --------------------------------------------------------------------------

@@ -148,11 +148,13 @@ impl Game {
   }
 
   /// Removes the carried stack: the Destroy Item slot (L5550; R561). A
-  /// drag that was held with the other button ends with it.
+  /// drag that was held with the other button ends with it. The Super Ender
+  /// Pearl stays on the cursor (R693).
   fn creative_destroy(&mut self) {
+    let c = self.content;
     let menu = self.session.as_mut().and_then(|s| s.player.menu.as_mut());
     if let Some(menu) = menu {
-      menu.cursor = None;
+      menu.cursor = menu.cursor.take().filter(|s| s.is_super_pearl(c));
     }
     self.drag = None;
     self.last_pickup = None;
@@ -323,8 +325,10 @@ mod tests {
   use crate::settings::{MIN_RENDER_DISTANCE, MIN_SIMULATION_DISTANCE};
   use crate::ui_rect::UiRect;
   use haiku_audio::Audio;
-  use haiku_content::{Content, ItemId};
-  use haiku_items::{ItemStack, PlayerInventory};
+  use haiku_content::{Content, FoodKind, ItemId, ItemKind, StatusEffect};
+  use haiku_core::EntityId;
+  use haiku_items::{ItemStack, PlayerInventory, SlotRef};
+  use haiku_mobs::EntityKind;
 
   /// A new scratch folder for one test, emptied first.
   fn scratch(tag: &str) -> std::path::PathBuf {
@@ -519,7 +523,42 @@ mod tests {
     assert_eq!(game.screens, vec![Screen::Container]);
     assert_eq!(menu_kind(&game), Some(MenuKind::Inventory));
     assert!(!game.on_survival_tab(), "Survival mode has no tabs (L5551)");
-    assert_eq!(slots_and_buttons(&game), (46, 0), "no tab is drawn");
+    assert_eq!(slots_and_buttons(&game), (47, 0), "no tab is drawn");
+  }
+
+  #[test]
+  fn r596_a_stew_names_its_effect_in_creative_and_not_in_survival() {
+    // Suspicious stew document, 4 and test 2.
+    let c = Content::get();
+    let kind = ItemKind::Food(FoodKind::SuspiciousStew);
+    let mut stew = ItemStack::of(kind, 1, c);
+    stew.stew_effects = vec![(StatusEffect::Poison, 220)];
+    let modes = [
+      ("stew_secret", GameMode::Survival, 1),
+      ("stew_told", GameMode::Creative, 2),
+    ];
+    for (tag, mode, count) in modes {
+      let mut game = game_in(tag, mode);
+      let session = game.session.as_mut().expect("a world is open");
+      *session.player.inventory.slot_mut(0) = Some(stew.clone());
+      tap(&mut game, Key::E);
+      let session = game.session.as_ref().expect("a world is open");
+      let menu = session.player.menu.as_ref().expect("a menu is open");
+      let first = SlotRef::Player(0);
+      let index = menu.slots().iter().position(|slot| *slot == first);
+      point_at_slot(&mut game, index.expect("the hotbar is drawn"));
+      let drawn = frame(&game);
+      let lines = drawn.prims.iter().find_map(|prim| match prim {
+        UiPrim::Tooltip { lines, .. } => Some(lines),
+        _ => None,
+      });
+      let lines = lines.expect("a tooltip over the stew");
+      assert_eq!(lines[0].0, "Suspicious Stew");
+      assert_eq!(lines.len(), count, "in {mode:?}: {lines:?}");
+      if count == 2 {
+        assert_eq!(lines[1].0, "Poison (11 s)");
+      }
+    }
   }
 
   #[test]
@@ -660,6 +699,40 @@ mod tests {
   }
 
   #[test]
+  fn r693_the_creative_screen_cannot_take_the_super_ender_pearl() {
+    let mut game = opened("super_pearl");
+    let c = Content::get();
+    let pearl = ItemStack::of(ItemKind::SuperEnderPearl, 1, c);
+    let session = game.session.as_mut().expect("a world is open");
+    *session.player.inventory.slot_mut(4) = Some(pearl.clone());
+    point_at_slot(&mut game, 4);
+    tap(&mut game, Key::MouseLeft);
+    assert_eq!(carried(&game), Some(pearl.clone()));
+    // Neither the Destroy Item slot nor the catalogue nor a click outside
+    // of the window takes it off the cursor.
+    point_at_button(&mut game, DESTROY);
+    tap(&mut game, Key::MouseLeft);
+    assert_eq!(carried(&game), Some(pearl.clone()));
+    click_first_cell(&mut game, Key::MouseLeft);
+    click_first_cell(&mut game, Key::MouseRight);
+    assert_eq!(carried(&game), Some(pearl.clone()));
+    let lying = entity_count(&game);
+    point_at(&mut game, 1, 1);
+    tap(&mut game, Key::MouseLeft);
+    tap(&mut game, Key::MouseRight);
+    assert_eq!(carried(&game), Some(pearl.clone()));
+    assert_eq!(entity_count(&game), lying, "nothing is thrown out");
+    // It is put down as any stack, and any other stack is destroyed.
+    point_at_slot(&mut game, 4);
+    tap(&mut game, Key::MouseLeft);
+    assert_eq!(inventory(&game).slot(4), Some(&pearl));
+    click_first_cell(&mut game, Key::MouseLeft);
+    point_at_button(&mut game, DESTROY);
+    tap(&mut game, Key::MouseLeft);
+    assert_eq!(carried(&game), None);
+  }
+
+  #[test]
   fn r561_the_inventory_key_types_while_searching_and_closes_otherwise() {
     let mut game = opened("keys");
     click_search(&mut game);
@@ -718,7 +791,7 @@ mod tests {
     assert_eq!(menu_kind(&game), Some(MenuKind::Inventory));
     assert!(game.on_survival_tab());
     assert_eq!(carried(&game), Some(first_stack()));
-    assert_eq!(slots_and_buttons(&game), (46, 2));
+    assert_eq!(slots_and_buttons(&game), (47, 2));
     // A press on the tab shown is no click outside the window: the
     // carried stack is not thrown out.
     point_at_button(&mut game, SURVIVAL_TAB);
@@ -748,6 +821,20 @@ mod tests {
   }
 
   #[test]
+  fn r595_a_click_on_the_window_beside_its_slots_keeps_the_stack() {
+    let mut game = opened("beside");
+    click_first_cell(&mut game, Key::MouseLeft);
+    let corner = frame(&game).prims.iter().find_map(|prim| match prim {
+      UiPrim::SolidPanel { rect } => Some((rect.x + 2, rect.y + 2)),
+      _ => None,
+    });
+    let (x, y) = corner.expect("the screen has a window");
+    point_at(&mut game, x, y);
+    tap(&mut game, Key::MouseLeft);
+    assert_eq!(carried(&game), Some(first_stack()), "it was thrown out");
+  }
+
+  #[test]
   fn r561_a_click_outside_the_window_drops_the_carried_stack() {
     let mut game = opened("outside");
     click_first_cell(&mut game, Key::MouseLeft);
@@ -758,5 +845,14 @@ mod tests {
     assert_eq!(entity_count(&game), before + 1, "it lies in the world");
     assert_eq!(inventory(&game), &PlayerInventory::new());
     assert_eq!(game.screens, vec![Screen::creative_inventory()]);
+    // R579: it is thrown out of his reach, as from every screen.
+    let entities = &game.session.as_ref().expect("a world is open").entities;
+    let newest = entities.ids().into_iter().max().expect("the stack");
+    let kind = entities.get(newest).map(|entity| &entity.kind);
+    let Some(EntityKind::Item(item)) = kind else {
+      panic!("the newest entity is no item: {kind:?}");
+    };
+    assert_eq!(item.stack, first_stack());
+    assert_eq!(item.thrower, Some(EntityId::PLAYER));
   }
 }

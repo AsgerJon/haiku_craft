@@ -65,6 +65,12 @@ impl NoSpawnZones {
       .any(|(lo, hi)| (0..3).all(|a| lo[a] <= c[a] && c[a] <= hi[a]))
   }
 
+  /// The boxes, each as its low and its high corner, both inclusive (R679:
+  /// no sculk grows in them either).
+  pub fn boxes(&self) -> &[([i32; 3], [i32; 3])] {
+    &self.boxes
+  }
+
   /// The number of boxes.
   pub fn len(&self) -> usize {
     self.boxes.len()
@@ -93,6 +99,7 @@ mod tests {
     assert!(!zones.refuses(BlockPos::new(3, 3, 4)));
     assert!(!zones.refuses(BlockPos::new(2, 4, 4)));
     assert!(!NoSpawnZones::none().refuses(BlockPos::new(0, 0, 0)));
+    assert_eq!(zones.boxes(), [([0, 0, 0], [2, 3, 4])]);
   }
 
   #[test]

@@ -1,10 +1,11 @@
-//! The end of a visit to a villager that cannot trade any more (R576).
+//! The end of a visit to a villager that cannot trade any more (R576), and
+//! what a villager says to a trade (R608).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::MobKind;
+use haiku_content::{MobCue, MobKind};
 use haiku_items::Menu;
 use haiku_mobs::EntityKind;
 
@@ -52,6 +53,23 @@ impl Session {
     if !serves {
       self.close_menu();
     }
+  }
+
+  /// Has the villager of the open trading screen answer to a click on one of
+  /// its offers (L6270; R608): yes when it has traded, which has raised the
+  /// business of the visit over `earned`, and no when it has refused. Does
+  /// nothing while no such screen is open.
+  pub(crate) fn answer_trade(&mut self, earned: u32) {
+    let menu = self.player.menu.as_ref();
+    let Some(visit) = menu.and_then(Menu::trade_visit) else {
+      return;
+    };
+    let cue = if visit.business > earned {
+      MobCue::Yes
+    } else {
+      MobCue::No
+    };
+    self.entities.cry(visit.trader, cue, &self.player);
   }
 }
 

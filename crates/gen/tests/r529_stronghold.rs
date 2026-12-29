@@ -500,13 +500,11 @@ fn r529_t6_corner_rooms_and_reward_rooms_step_down_3() {
       assert_eq!(reward[0].feet, f - 9);
       assert_eq!(reward[0].area.size()[0], 15);
       assert_eq!(reward[0].area.size()[2], 15);
-      // R544: the third stair of the flight stands in the room, over the
-      // layer of the hall's floor blocks, so the feet of the room fall to
-      // f - 11 and the last drop, to the door cell at f - 12, is the
-      // doorway's. Before R544 the three rows were measured f - 9 down to
-      // f - 12, with the bottom stair in the layer of the floor below.
+      // R629: the steps end at a landing in the room, before the door of
+      // the next hall, so the room falls by 3 as the corner rooms do.
+      // Before, the bottom stair stood in the cell before that door.
       let (low, top) = measure_room(&plan, &reward[0]);
-      assert_eq!((top, low), (f - 9, f - 11));
+      assert_eq!((top, low), (f - 9, f - 12));
     }
   }
 }
@@ -542,7 +540,10 @@ fn r529_t6_the_deep_hall_the_camp_and_the_dais() {
         let ceiling = BlockPos::new(x, d + 13, z);
         let (u, v) = (x - plan.site().axis.0, z - plan.site().axis.1);
         let alcove = (-5..=5).contains(&u) && (6..=9).contains(&v);
-        if !alcove {
+        // R629: beside the last flight stand rails, two of them up to the
+        // ceiling.
+        let rail = (-2..=3).contains(&u) && (v == 5 || v == 10);
+        if !alcove && !rail {
           let runs = column_runs(&plan, &hall.area, x, z);
           let (from, len) = *runs.last().expect("an open run");
           assert_eq!(from + len - 1, d + 12, "column ({x}, {z}): {runs:?}");
@@ -573,14 +574,26 @@ fn r529_t6_the_deep_hall_the_camp_and_the_dais() {
     for p in dais.area.cells() {
       assert!(role(&plan, p).is_solid());
     }
-    // R544: a flight of three stairs on each of the four sides, one for
-    // each cell of rise, by the owner's rule: the top stair in the layer
-    // of the dais's top blocks (d + 2), the bottom one on the hall's
-    // floor (d). The rings 5, 6 and 7 from the axis hold them.
-    for (ring, y) in [(5, d + 2), (6, d + 1), (7, d)] {
-      for (du, dv) in [(0, ring), (0, -ring), (ring, 0), (-ring, 0)] {
-        let step = role(&plan, at(&plan, du, y, dv));
-        assert!(matches!(step, R::Stair { .. }), "step at {du},{y},{dv}");
+    // R629: an apron of the dais's height reaches 8 cells from the axis,
+    // and to the camp at the front. R544: a flight of three stairs leads
+    // from its edge on the other three sides, one for each cell of rise,
+    // by the owner's rule: the top stair in the layer of the apron's top
+    // blocks (d + 2), the bottom one on the hall's floor (d). The rings 9,
+    // 10 and 11 from the axis hold them, on both sides of the middle.
+    for u in -8..=8 {
+      for v in -8..=7 {
+        let top = role(&plan, at(&plan, u, d + 2, v));
+        let stair = matches!(top, R::Stair { .. });
+        let flat = top == R::PortalFrame || (top.is_floor() && !stair);
+        assert!(flat, "the apron at {u},{v}: {top:?}");
+      }
+    }
+    for (ring, y) in [(9, d + 2), (10, d + 1), (11, d)] {
+      for lane in [-4, -1, 1, 4] {
+        for (du, dv) in [(lane, -ring), (ring, lane), (-ring, lane)] {
+          let step = role(&plan, at(&plan, du, y, dv));
+          assert!(matches!(step, R::Stair { .. }), "step {du},{y},{dv}");
+        }
       }
     }
   }
@@ -631,7 +644,8 @@ fn r529_t6_the_well_the_stair_and_the_perimeter() {
     // The stair ring is 4 wide: tower inside 19, Well 11. Measured from
     // the cells, along four lines three cells off the axes (the doorway
     // is on the south axis), at the plaza's level: the Well's grate side,
-    // then four open cells, then the tower's wall.
+    // then four open cells, then the tower's wall. R627: on the east side
+    // the first flight of the tower's stair fills the four.
     let tower = plan.boxes_of(PlanPart::Gatehouse).next().expect("tower");
     assert_eq!(tower.area.size()[0], 19);
     for (du, dv) in [(1_i32, 0_i32), (-1, 0), (0, 1), (0, -1)] {
@@ -639,7 +653,11 @@ fn r529_t6_the_well_the_stair_and_the_perimeter() {
         at(&plan, du * k + 3 * dv.abs(), g, dv * k + 3 * du.abs())
       };
       assert_eq!(role(&plan, cell(5)), R::Grate, "the Well's side");
-      let open = (6..=11).take_while(|&k| !role(&plan, cell(k)).is_solid());
+      let way = |k: i32| {
+        let r = role(&plan, cell(k));
+        !r.is_solid() || matches!(r, R::Stair { .. } | R::Trim { .. })
+      };
+      let open = (6..=11).take_while(|&k| way(k));
       assert_eq!(open.count(), 4, "the ring along ({du}, {dv})");
       assert!(role(&plan, cell(10)).is_solid(), "the tower's wall");
     }
@@ -686,43 +704,37 @@ fn r529_t6_the_levels_fall_16_then_12_and_the_hall_is_90_down() {
 fn r529_t6_the_gatehouse_and_the_plaza() {
   for plan in plans() {
     let g = plan.site().g;
-    // 21 by 21 outside, at least 24 high, one doorway of 3 by 4.
+    // The wall is closed at 21 by 21 but for one doorway of 3 by 4. R627: it
+    // is thicker than one cell now. Where the innermost cell is open, for a
+    // niche, the next one is not; a window is shut by grates and lamps.
     for y in g..(g + 24) {
       for k in -10..=10 {
         for (u, v) in [(k, 10), (k, -10), (10, k), (-10, k)] {
           let r = role(&plan, at(&plan, u, y, v));
           let doorway = v == 10 && u.abs() <= 1 && y < g + 4;
-          // R541: the wall steps one cell inward at every fourth cell
-          // (a recess outside, a pilaster inside), so the tower is 21 by
-          // 21 at its extent and one cell thick throughout.
-          let jog = if v.abs() == 10 && u.abs() < 10 {
-            let toward = -v.signum();
-            role(&plan, at(&plan, u, y, v + toward)) == R::Brick
-          } else if u.abs() == 10 && v.abs() < 10 {
-            let toward = -u.signum();
-            role(&plan, at(&plan, u + toward, y, v)) == R::Brick
-          } else {
-            false
-          };
           if doorway {
             assert_eq!(r, R::Air, "doorway at {u},{y},{v}");
           } else if r == R::Air {
-            assert!(jog, "a gap in the tower wall at {u},{y},{v}");
+            let out = |c: i32| c + i32::from(c.abs() == 10) * c.signum();
+            let behind = role(&plan, at(&plan, out(u), y, out(v)));
+            let shut = matches!(behind, R::Brick | R::Lamp);
+            assert!(shut, "a gap in the tower wall at {u},{y},{v}");
           } else {
-            assert_eq!(r, R::Brick, "tower wall at {u},{y},{v}");
+            let wall = matches!(r, R::Brick | R::Lamp | R::Grate);
+            assert!(wall, "tower wall at {u},{y},{v} is {r:?}");
           }
         }
       }
     }
-    let crown = (g + 24, g + 24);
-    let fires = plan
-      .fills()
-      .iter()
-      .filter(|f| f.role == R::Fire && f.area.lo[1] == crown.0)
-      .count();
-    assert!(fires >= 4, "an open crown with fire cells, got {fires}");
+    // R627: the crown with its fires stands in the top layers of the world,
+    // and the middle of the tower is open at the old crown row as before.
+    let top = plan.tower().expect("a tower").bounds().hi[1];
+    assert_eq!((top, role(&plan, at(&plan, 0, top, 0))), (319, R::Fire));
     assert_eq!(role(&plan, at(&plan, 0, g + 24, 0)), R::Air);
-    // The plaza is 53 by 53 paving and the sign, nothing else.
+    // The plaza is 53 by 53 paving and the sign, nothing else. R627: the
+    // foot of the tower reaches to 15 cells from the axis, and its corners,
+    // 12 cells and more from the middle of a side, to 17, so that no mark is
+    // covered. From 12 rows up a string course reaches to 16.
     let mut accent = 0;
     for u in -26..=26 {
       for v in -26..=26 {
@@ -736,7 +748,16 @@ fn r529_t6_the_gatehouse_and_the_plaza() {
           accent += 1;
         }
         for y in g..=(g + 24) {
-          assert_eq!(role(&plan, at(&plan, u, y, v)), R::Air);
+          let foot = if u.abs().min(v.abs()) >= 12 {
+            17
+          } else if y < g + 12 {
+            15
+          } else {
+            16
+          };
+          if u.abs().max(v.abs()) > foot {
+            assert_eq!(role(&plan, at(&plan, u, y, v)), R::Air);
+          }
         }
       }
     }
@@ -766,7 +787,8 @@ fn r529_the_sign_is_the_figure_of_the_ritual_at_large_scale() {
   for inner in [(9, 0), (0, 9), (9, 9), (0, 0)] {
     assert!(!mark(inner.0, inner.1), "inner {inner:?} is empty");
   }
-  // Every mark lies between the tower (10) and the plaza's edge (26).
+  // Every mark lies between the tower's wall (10) and the plaza's edge
+  // (26). The foot of the tower stands clear of them (R627).
   for u in -26..=26 {
     for v in -26..=26 {
       if mark(u, v) {
@@ -884,8 +906,10 @@ fn r529_t3_every_part_exists_for_every_level() {
           .filter(|p| p.level == n)
           .count()
       };
-      assert_eq!(level(PointKind::Vault), 1);
-      assert_eq!(level(PointKind::Lore), 1);
+      // R669: one vault, on the last level. R668: two signs with the lore.
+      assert_eq!(level(PointKind::Vault), usize::from(n == 5));
+      assert_eq!(level(PointKind::Lore), 2);
+      assert_eq!(level(PointKind::Former), if n == 5 { 1 } else { 2 });
       assert_eq!(level(PointKind::WindowEye), 4);
       // As many braziers as the level number.
       assert_eq!(level(PointKind::Brazier), usize::from(n));
@@ -900,6 +924,65 @@ fn r529_t3_every_part_exists_for_every_level() {
     assert_eq!(plan.boxes_of(PlanPart::DeepHall).count(), 1);
     assert_eq!(plan.boxes_of(PlanPart::Shrine).count(), 1);
     assert_eq!(plan.points_of(PointKind::Fire).count(), 4);
+  }
+}
+
+#[test]
+fn r668_the_lore_hangs_before_him_who_comes_from_the_last_wave() {
+  for plan in plans() {
+    for n in numbers(&plan) {
+      let room = boxes(&plan, PlanPart::Reward, n)[0];
+      let arena = boxes(&plan, PlanPart::Champion, n)[0];
+      // He comes through the gate between the two, to the south.
+      let gate = boxes(&plan, PlanPart::Gate, n)
+        .into_iter()
+        .find(|g| g.slot == 2 && g.area.lo[2] > arena.area.hi[2])
+        .expect("the gate to the reward room");
+      let mid = (gate.area.lo[0] + gate.area.hi[0]) / 2;
+      let mut signs: Vec<_> = plan
+        .points_of(PointKind::Lore)
+        .filter(|p| p.level == n)
+        .collect();
+      signs.sort_by_key(|p| p.slot);
+      let rows: Vec<i32> =
+        signs.iter().map(|p| p.pos.y - room.feet).collect();
+      assert_eq!(rows, [2, 1], "level {n}: over the feet, the first above");
+      for sign in signs {
+        assert_eq!(role(&plan, sign.pos), R::Lore { level: n });
+        assert_eq!(sign.pos.x, mid, "level {n}: in the line of the gate");
+        assert_eq!(sign.pos.z, room.area.hi[2], "against the south wall");
+        // An unbreakable wall behind it, and nothing before it up to the
+        // gate, so that he sees it from the first step on.
+        let wall = role(&plan, sign.pos.add(0, 0, 1));
+        assert!(wall.is_unbreakable(), "level {n}: {wall:?}");
+        for z in gate.area.hi[2] + 1..sign.pos.z {
+          let at = BlockPos::new(mid, sign.pos.y, z);
+          assert_eq!(role(&plan, at), R::Air, "level {n} at {at:?}");
+        }
+        for side in [-1, 1] {
+          let beside = role(&plan, sign.pos.add(side, 0, 0));
+          assert_eq!(beside, R::Air, "level {n}: the bay is open");
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn r669_the_upper_reward_rooms_are_empty() {
+  for plan in plans() {
+    for former in plan.points_of(PointKind::Former) {
+      assert_eq!(role(&plan, former.pos), R::Air, "{former:?}");
+    }
+    let vaults: Vec<u8> =
+      plan.points_of(PointKind::Vault).map(|p| p.level).collect();
+    assert_eq!(vaults, [5]);
+    let written = plan
+      .bounds()
+      .cells()
+      .filter(|p| matches!(plan.role_at(*p), Some(R::Vault { .. })))
+      .count();
+    assert_eq!(written, 1);
   }
 }
 
@@ -1594,9 +1677,10 @@ fn r529_the_sanctuary_has_a_raised_floor_of_33_by_33_on_columns() {
     }
     // Entered on foot from any side (R544, the rule of a flight): the
     // plinth's top blocks are at feet - 1, the roof's under feet - 2, so
-    // two stairs stand at feet - 1 (ring 17) and feet - 2 (ring 18).
-    for (u, v) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
-      for (ring, y) in [(17, b.feet - 1), (18, b.feet - 2)] {
+    // two stairs stand at feet - 1 (ring 17) and feet - 2 (ring 18). At
+    // the front they lie 3 cells further out, before the forecourt (R629).
+    for (u, v, out) in [(0, 1, 3), (0, -1, 0), (1, 0, 0), (-1, 0, 0)] {
+      for (ring, y) in [(17 + out, b.feet - 1), (18 + out, b.feet - 2)] {
         let r = role(&plan, at_sanctuary(&plan, u * ring, y, v * ring));
         assert!(matches!(r, R::Stair { .. }), "a step at {u},{v}");
       }
@@ -1681,7 +1765,13 @@ fn r529_the_sanctuary_has_the_arrival_portal_the_anchors_and_chests() {
     let (sx, sz) = plan.site().sanctuary_axis();
     assert_eq!(arrive.x, sx);
     assert!(arrive.z > sz + 8);
-    for v in 6..=(arrive.z - sz) {
+    // It ends at the step of the apron round the dais, which lies 8 cells
+    // from the axis (R629; before, the aisle was free from 6 on).
+    for u in -1..=1 {
+      let end = role(&plan, BlockPos::new(sx + u, arrive.y, sz + 8));
+      assert!(matches!(end, R::Stair { .. }), "the aisle ends at {end:?}");
+    }
+    for v in 9..=(arrive.z - sz) {
       for u in -1..=1 {
         let floor = BlockPos::new(sx + u, arrive.y - 1, sz + v);
         assert!(role(&plan, floor).is_solid(), "aisle at {u},{v}");
@@ -1995,18 +2085,19 @@ fn r529_the_well_stair_is_4_wide_in_straight_flights_with_landings() {
       (6..=9).contains(&m)
     };
     // 64 steps in the first turn of 4 a side, 48 in each later turn of
-    // 3 a side, 44 in the last flight: 4 wide throughout. The dais has
-    // 72 steps of its own in the ring's footprint (R544: two of its three
-    // rings of steps, 6 and 7, lie in it, 9 wide on each of 4 sides). The
-    // last step of the last flight stands on the camp terrace, over its
-    // blocks (R544: it no longer lies in the terrace's layer, so no cell
-    // of it is taken).
+    // 3 a side, 44 in the last flight: 4 wide throughout. The apron of the
+    // dais has 24 steps of its own in the ring's footprint (R629: one of
+    // its three rings of steps, the 9th, lies in it, 8 wide on each of 3
+    // sides). The last step of the last flight stands on the camp
+    // terrace, over its blocks (R544: it no longer lies in the terrace's
+    // layer, so no cell of it is taken). The stair of the tower goes up
+    // from the plaza in the same ring and is not counted here (R627).
     let stairs: Vec<BlockPos> = plan
       .bounds()
       .cells()
-      .filter(|p| in_ring(p) && is_stair(&plan, *p))
+      .filter(|p| p.y < site.g && in_ring(p) && is_stair(&plan, *p))
       .collect();
-    let expected = 64 + 48 * levels + 44 + 72;
+    let expected = 64 + 48 * levels + 44 + 24;
     assert_eq!(stairs.len() as i32, expected);
     // Every flight is straight: ahead of a step lies the next step one
     // lower in the same direction, or the floor it comes down to.

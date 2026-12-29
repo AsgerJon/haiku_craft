@@ -6,10 +6,12 @@
 // --------------------------------------------------------------------------
 
 use haiku_core::{Rgb, Vec3};
+use haiku_mobs::EndMood;
 use haiku_world::MoonPhase;
 
 use crate::gpu_skins::fit_places;
 use crate::pack_image::PackImage;
+use crate::renderer::scale_channels;
 use crate::resource_pack_stack::ResourcePackStack;
 use crate::texture_pack_error::TexturePackError;
 use crate::texture_pack_image::decode_image;
@@ -82,6 +84,11 @@ pub(crate) const END_SKY_TILES: f64 = 4.0;
 /// near-black fog, and the picture of the stack is a bright violet
 /// grain; at 0.16 its brightest texel is about 35 of 255, near the End
 /// fog; R570).
+///
+/// The moods of the End have their own since R646, and that of every place
+/// without the dragon is this one. It stays here for the tests, which hold
+/// `EndMood::STILL` to it.
+#[cfg(test)]
 pub(crate) const END_SKY_STRENGTH: f32 = 0.16;
 
 // --------------------------------------------------------------------------
@@ -273,9 +280,16 @@ impl SkyArt {
   /// picture at `place` (Spec 1.8.3 [L325], 13.1.5 [L6030]).
   ///
   /// The picture lies on the six faces of a box around the eye,
-  /// `END_SKY_TILES` times along each side of a face, and is shown at
-  /// `END_SKY_STRENGTH`. The box does not move, so the sky is fixed.
-  pub(crate) fn end_colour(&self, place: SkyPlace, dir: Vec3) -> Rgb {
+  /// `END_SKY_TILES` times along each side of a face. The box does not move,
+  /// so the sky is fixed. `mood` says how strong it is shown and what its
+  /// red, green and blue are multiplied by; that of `EndMood::STILL` is the
+  /// picture as it always was, texel for texel (R646).
+  pub(crate) fn end_colour(
+    &self,
+    place: SkyPlace,
+    dir: Vec3,
+    mood: &EndMood,
+  ) -> Rgb {
     let (ax, ay, az) = (dir.x.abs(), dir.y.abs(), dir.z.abs());
     let (s, t, major) = if ax >= ay && ax >= az {
       (dir.z, dir.y, ax)
@@ -291,7 +305,7 @@ impl SkyArt {
       ((part * f64::from(side)).floor() as u32).min(side - 1)
     };
     let texel = self.texel(place, along(s, width), along(t, height));
-    texel.scale(END_SKY_STRENGTH)
+    scale_channels(texel, mood.tint.map(|tint| mood.sky * tint))
   }
 }
 
@@ -484,7 +498,8 @@ mod tests {
     // four pictures, so each picture is half a unit wide and each of
     // its two columns a quarter.
     let at = |x: f64| {
-      art.end_colour(place, Vec3::new(x, 0.1, 1.0).normalized())
+      let dir = Vec3::new(x, 0.1, 1.0).normalized();
+      art.end_colour(place, dir, &EndMood::STILL)
     };
     assert_eq!(at(-0.9), bright);
     assert_eq!(at(-0.6), dark);
@@ -499,7 +514,8 @@ mod tests {
       Vec3::new(0.2, -1.0, 0.3),
       Vec3::new(0.2, 0.3, -1.0),
     ] {
-      let colour = art.end_colour(place, dir.normalized());
+      let still = EndMood::STILL;
+      let colour = art.end_colour(place, dir.normalized(), &still);
       assert!(colour == bright || colour == dark, "{dir:?}");
     }
   }
@@ -511,7 +527,8 @@ mod tests {
     let picture = solid(2, 0xFFFF_FFFF);
     let art = SkyArt::new(None, [None; MOON_PHASES], Some(&picture));
     let place = art.end_sky().expect("the End sky has a place");
-    let colour = art.end_colour(place, Vec3::new(0.0, 1.0, 0.0));
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    let colour = art.end_colour(place, up, &EndMood::STILL);
     assert_eq!(colour, Rgb::from_hex(0x29_2929));
   }
 
@@ -566,5 +583,35 @@ mod tests {
     let loaded = SkyArt::load(&stack);
     fs::remove_dir_all(&dir).expect("remove the pack folder");
     assert_eq!(loaded.expect("nothing to load"), SkyArt::default());
+  }
+
+  #[test]
+  fn r646_the_still_end_is_the_picture_as_it_always_was() {
+    // A picture of the 256 values that a channel can have, and each of them
+    // seen once: a row of a face is four pictures wide.
+    let grey = |value: u32| 0xFF00_0000 | (value * 0x01_0101);
+    let texels = (0..256).map(grey).collect();
+    let picture = PackImage::new(256, 1, texels);
+    let art = SkyArt::new(None, [None; MOON_PHASES], Some(&picture));
+    let place = art.end_sky().expect("the End sky has a place");
+    let seen = |value: u32, mood: &EndMood| {
+      let turns = (f64::from(value) + 0.5) / 256.0;
+      let x = turns * 2.0 / END_SKY_TILES - 1.0;
+      art.end_colour(place, Vec3::new(x, 0.1, 1.0).normalized(), mood)
+    };
+    for value in 0..256_u32 {
+      let texel = Rgb::from_hex(value * 0x01_0101);
+      let was = texel.scale(END_SKY_STRENGTH);
+      assert_eq!(seen(value, &EndMood::STILL), was, "the value {value}");
+    }
+    // The tint takes each channel by its own share, and no channel runs
+    // over.
+    let anger = seen(200, &EndMood::ANGER);
+    assert_eq!(anger, Rgb { r: 77, g: 29, b: 45 });
+    let glaring = EndMood {
+      sky: 4.0,
+      ..EndMood::STILL
+    };
+    assert_eq!(seen(200, &glaring), Rgb::from_hex(0xFF_FFFF));
   }
 }

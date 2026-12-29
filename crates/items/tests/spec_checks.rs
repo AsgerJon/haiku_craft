@@ -691,11 +691,13 @@ fn spec_7_2_1_matching_rules() {
   let mut shaped = 0usize;
   let mut shapeless = 0usize;
   let mut dyeing = 0usize;
+  let mut copies = 0usize;
+  let mut shields = 0usize;
   for r in c.recipes.all() {
-    // No wildcard arm: transmuting, banner duplication, imbuing, and
-    // the special recipes are DEFER (7.2.4), so `Recipe` has no member
-    // for them, and a new one stops this from compiling. Dyeing has its
-    // member since R565.
+    // No wildcard arm: transmuting, imbuing, and the other special recipes
+    // are DEFER (7.2.4), so `Recipe` has no member for them, and a new one
+    // stops this from compiling. Dyeing has its member since R565, the
+    // copies of banners and the decoration of shields since R652.
     match r {
       Recipe::Shaped(s) => {
         shaped += 1;
@@ -710,8 +712,12 @@ fn spec_7_2_1_matching_rules() {
         }
       }
       Recipe::Dye(_) => dyeing += 1,
+      Recipe::Arms(r) if r.copies() => copies += 1,
+      Recipe::Arms(_) => shields += 1,
     }
   }
+  check_eq(&mut miss, 2806, "banner duplication", 16, copies);
+  check_eq(&mut miss, 2864, "shield decoration", 1, shields);
   check_at_most(&mut miss, 2806, "shaped recipes", 827, shaped);
   check_at_most(&mut miss, 2806, "shapeless recipes", 375, shapeless);
   // L2806 counts 6 dyeing recipes, and the elytra spec adds the Elytra's

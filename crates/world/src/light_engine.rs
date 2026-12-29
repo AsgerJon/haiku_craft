@@ -5,13 +5,14 @@
 // --------------------------------------------------------------------------
 
 use crate::nibble_array::MAX_LIGHT;
-use crate::{Chunk, ChunkStatus, LightLayer};
+use crate::{Chunk, ChunkStatus, LightLayer, Section};
 use haiku_content::Content;
 use haiku_core::{
-  BlockPos, ChunkPos, Direction, SectionPos, CHUNK_WIDTH, SECTION_SIZE,
-  SECTION_VOLUME,
+  BlockPos, ChunkPos, Direction, PosMap, PosSet, SectionPos, CHUNK_WIDTH,
+  SECTION_SIZE, SECTION_VOLUME,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -74,7 +75,7 @@ pub(crate) struct LightEngine {
   /// The cells whose block changed.
   recheck: VecDeque<BlockPos>,
   /// The sections whose revision the running call has yet to raise.
-  touched: HashSet<SectionPos>,
+  touched: PosSet<SectionPos>,
   /// The section recorded last, so that a run of writes inside one
   /// section is hashed once. Always a member of `touched`.
   last_touched: Option<SectionPos>,
@@ -91,7 +92,7 @@ impl LightEngine {
       decrease: [VecDeque::new(), VecDeque::new()],
       increase: [VecDeque::new(), VecDeque::new()],
       recheck: VecDeque::new(),
-      touched: HashSet::new(),
+      touched: PosSet::default(),
       last_touched: None,
     }
   }
@@ -113,7 +114,7 @@ impl LightEngine {
   /// left.
   pub(crate) fn process(
     &mut self,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     max_steps: usize,
   ) -> usize {
@@ -147,7 +148,7 @@ impl LightEngine {
   /// When the chunk is not loaded or not `Full`.
   pub(crate) fn light_chunk(
     &mut self,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     pos: ChunkPos,
   ) {
@@ -165,12 +166,147 @@ impl LightEngine {
     self.raise_revisions(chunks);
   }
 
+  /// Brings the light of the loaded chunk `pos` along with its `sections`,
+  /// whose blocks were just taken away but for a few (`World::raze`; R644).
+  /// `before` holds the old sections, bottom to top. The new ones have their
+  /// old sky light and no block light.
+  ///
+  /// Every lamp that is gone takes its light with it, also what of it lies
+  /// outside of `sections`, and what stays keeps its own. Its first step is
+  /// in the queue when this returns, and so is that of the light under and
+  /// over `sections`, which comes in where rock kept it out. What comes from
+  /// the side waits for `even_chunk`, and so does the sky, but for the open
+  /// columns, down which it falls at once.
+  ///
+  /// Taking blocks away makes no cell darker under the sky, so its light is
+  /// only raised here.
+  ///
+  /// # Panics
+  ///
+  /// When the chunk is not loaded.
+  pub(crate) fn light_razed(
+    &mut self,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
+    c: &Content,
+    pos: ChunkPos,
+    sections: &RangeInclusive<usize>,
+    before: &[Section],
+  ) {
+    let chunk = chunks
+      .get_mut(&pos)
+      .unwrap_or_else(|| panic!("chunk {pos:?} to clear is not loaded"));
+    let min_y = chunk.heights().min_y;
+    let (first, last) = (*sections.start(), *sections.end());
+    for (si, old) in sections.clone().zip(before) {
+      for (i, e) in emitters_in(chunk, si, c) {
+        chunk.section_mut(si).block_light_mut().set(i, e);
+        let lamp = cell_pos(pos, min_y, si, i);
+        self.increase[BLOCK].push_back((lamp, e));
+      }
+      let light = old.block_light();
+      if light.uniform() == Some(0) {
+        continue;
+      }
+      // What was lit inside is dark now, and so is all beside it. Only the
+      // outermost cells have neighbours that may still shine by them.
+      for i in 0..SECTION_VOLUME {
+        let l = light.get(i);
+        let ly = i / Y_STRIDE;
+        let ends = (si == first && ly == 0) || (si == last && ly == LAST);
+        if l > 0 && (ends || is_at_side(i)) {
+          let cell = cell_pos(pos, min_y, si, i);
+          self.decrease[BLOCK].push_back((cell, l));
+        }
+      }
+    }
+    // A block that stopped the light had none itself, so nothing above asks
+    // for what shines right under and right over the sections. An entry
+    // whose cell goes dark by the steps above is stale, and is skipped.
+    let beyond = [
+      first.checked_sub(1).map(|si| (si, LAST * Y_STRIDE)),
+      (last + 1 < chunk.section_count()).then_some((last + 1, 0)),
+    ];
+    for (si, from) in beyond.into_iter().flatten() {
+      let light = chunk.section(si).block_light();
+      for i in from..from + Y_STRIDE {
+        let l = light.get(i);
+        if l > MIN_LOSS {
+          let cell = cell_pos(pos, min_y, si, i);
+          self.increase[BLOCK].push_back((cell, l));
+        }
+      }
+    }
+    open_sky(chunk, c);
+    self.raise_round(chunks, pos, sections);
+  }
+
+  /// Raises the revision of the sections `sections` of the loaded chunk
+  /// `pos` and of all that touch them, once each: their blocks were changed
+  /// in one go (R644).
+  ///
+  /// # Panics
+  ///
+  /// When the chunk is not loaded.
+  pub(crate) fn raise_round(
+    &mut self,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
+    pos: ChunkPos,
+    sections: &RangeInclusive<usize>,
+  ) {
+    let chunk = chunks
+      .get(&pos)
+      .unwrap_or_else(|| panic!("chunk {pos:?} to draw is not loaded"));
+    let bottom = chunk.heights().min_section();
+    let low = bottom + *sections.start() as i32 - 1;
+    let high = bottom + *sections.end() as i32 + 1;
+    for dz in -1..=1 {
+      for dx in -1..=1 {
+        for y in low..=high {
+          self.touched.insert(SectionPos {
+            x: pos.x + dx,
+            y,
+            z: pos.z + dz,
+          });
+        }
+      }
+    }
+    self.raise_revisions(chunks);
+  }
+
+  /// Queues the light that must still spread in the chunk `pos` and across
+  /// its borders, after the sky was opened over it (`light_razed`), and
+  /// raises the revision of each of its sections that holds a block. Does
+  /// nothing for a chunk that is not loaded and `Full` (R644).
+  pub(crate) fn even_chunk(
+    &mut self,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
+    c: &Content,
+    pos: ChunkPos,
+  ) {
+    let Some(chunk) = full(chunks, pos) else {
+      return;
+    };
+    self.seed_inside(chunk, c, pos);
+    self.seed_borders(chunks, c, pos);
+    let bottom = chunk.heights().min_section();
+    for si in 0..chunk.section_count() {
+      if !chunk.section(si).is_empty() {
+        self.touched.insert(SectionPos {
+          x: pos.x,
+          y: bottom + si as i32,
+          z: pos.z,
+        });
+      }
+    }
+    self.raise_revisions(chunks);
+  }
+
   /// Queues light that must cross between chunk `pos` and its loaded
   /// `Full` neighbours (a chunk loaded from disk next to changed ones).
   /// Both chunks of a border are looked up once and read directly.
   pub(crate) fn seed_borders(
     &mut self,
-    chunks: &HashMap<ChunkPos, Chunk>,
+    chunks: &PosMap<ChunkPos, Chunk>,
     c: &Content,
     pos: ChunkPos,
   ) {
@@ -262,7 +398,7 @@ impl LightEngine {
   /// Recomputes a changed cell from its emission and neighbours.
   fn recheck_cell(
     &mut self,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     p: BlockPos,
   ) {
@@ -301,7 +437,7 @@ impl LightEngine {
   /// entries are then added in the order of `Direction::ALL`.
   fn decrease_step(
     &mut self,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     layer: usize,
     p: BlockPos,
@@ -351,7 +487,7 @@ impl LightEngine {
   /// entries are then added in the order of `Direction::ALL`.
   fn increase_step(
     &mut self,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     layer: usize,
     p: BlockPos,
@@ -395,7 +531,7 @@ impl LightEngine {
   /// When `p` is not in a loaded chunk's height range.
   fn write(
     &mut self,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     layer: usize,
     p: BlockPos,
     v: u8,
@@ -426,7 +562,7 @@ impl LightEngine {
   /// the first light of a chunk changes how each of them looks.
   fn touch_chunk_and_borders(
     &mut self,
-    chunks: &HashMap<ChunkPos, Chunk>,
+    chunks: &PosMap<ChunkPos, Chunk>,
     pos: ChunkPos,
   ) {
     for dz in -1..=1 {
@@ -451,7 +587,7 @@ impl LightEngine {
   /// the record. A recorded section without a loaded chunk, or outside
   /// its chunk's height range, has no revision to raise: `bump_around`
   /// names the sections beside a cell whether or not they exist.
-  fn raise_revisions(&mut self, chunks: &mut HashMap<ChunkPos, Chunk>) {
+  fn raise_revisions(&mut self, chunks: &mut PosMap<ChunkPos, Chunk>) {
     self.last_touched = None;
     for at in self.touched.drain() {
       let Some(chunk) = chunks.get_mut(&at.chunk()) else {
@@ -462,7 +598,7 @@ impl LightEngine {
         continue;
       };
       if si < chunk.section_count() {
-        chunk.section_mut(si).bump_revision();
+        chunk.bump_revision(si);
       }
     }
   }
@@ -490,13 +626,13 @@ pub(crate) fn through(l: u8, opacity: u8, falling_sky: bool) -> u8 {
 }
 
 /// Chunk `pos` when loaded and `Full`.
-fn full(chunks: &HashMap<ChunkPos, Chunk>, pos: ChunkPos) -> Option<&Chunk> {
+fn full(chunks: &PosMap<ChunkPos, Chunk>, pos: ChunkPos) -> Option<&Chunk> {
   chunks.get(&pos).filter(|c| c.status == ChunkStatus::Full)
 }
 
 /// Chunk `pos`, writable, when loaded and `Full`.
 fn full_mut(
-  chunks: &mut HashMap<ChunkPos, Chunk>,
+  chunks: &mut PosMap<ChunkPos, Chunk>,
   pos: ChunkPos,
 ) -> Option<&mut Chunk> {
   chunks
@@ -537,7 +673,7 @@ fn layer_mut(chunk: &mut Chunk, si: usize, layer: usize) -> &mut LightLayer {
 /// The light of `p` in a loaded `Full` chunk, `None` otherwise or
 /// outside the height range.
 fn level(
-  chunks: &HashMap<ChunkPos, Chunk>,
+  chunks: &PosMap<ChunkPos, Chunk>,
   layer: usize,
   p: BlockPos,
 ) -> Option<u8> {
@@ -553,7 +689,7 @@ fn level_in(chunk: &Chunk, layer: usize, p: BlockPos) -> Option<u8> {
 
 /// The opacity of the state at `p` (loaded).
 fn opacity(
-  chunks: &HashMap<ChunkPos, Chunk>,
+  chunks: &PosMap<ChunkPos, Chunk>,
   c: &Content,
   p: BlockPos,
 ) -> u8 {
@@ -570,7 +706,7 @@ fn opacity_in(chunk: &Chunk, c: &Content, si: usize, i: usize) -> u8 {
 /// The light `p` makes itself: its emission, or for sky light at the
 /// top layer, the open sky above it.
 fn source(
-  chunks: &HashMap<ChunkPos, Chunk>,
+  chunks: &PosMap<ChunkPos, Chunk>,
   c: &Content,
   layer: usize,
   p: BlockPos,
@@ -711,7 +847,7 @@ fn each_beside(p: BlockPos, mut visit: impl FnMut(BlockPos)) {
 /// Raises the revision of `p`'s section and of each section whose border
 /// holds `p` (architecture 4.3).
 pub(crate) fn bump_around(
-  chunks: &mut HashMap<ChunkPos, Chunk>,
+  chunks: &mut PosMap<ChunkPos, Chunk>,
   p: BlockPos,
 ) {
   bump_section(chunks, p);
@@ -719,10 +855,10 @@ pub(crate) fn bump_around(
 }
 
 /// Raises the revision of the section holding `p`, if loaded.
-fn bump_section(chunks: &mut HashMap<ChunkPos, Chunk>, p: BlockPos) {
+fn bump_section(chunks: &mut PosMap<ChunkPos, Chunk>, p: BlockPos) {
   if let Some(chunk) = chunks.get_mut(&p.chunk()) {
     if let Some((si, _)) = locate(chunk, p) {
-      chunk.section_mut(si).bump_revision();
+      chunk.bump_revision(si);
     }
   }
 }
@@ -730,6 +866,42 @@ fn bump_section(chunks: &mut HashMap<ChunkPos, Chunk>, p: BlockPos) {
 /// Writes the sky columns and finds the emitters of `chunk`; returns
 /// each emitter with its level, already written.
 fn light_columns(chunk: &mut Chunk, c: &Content) -> Vec<(BlockPos, u8)> {
+  chunk.dirty = true;
+  for si in 0..chunk.section_count() {
+    let s = chunk.section_mut(si);
+    *s.sky_light_mut() = LightLayer::Uniform(0);
+    *s.block_light_mut() = LightLayer::Uniform(0);
+  }
+  open_sky(chunk, c);
+  let min_y = chunk.heights().min_y;
+  let mut emitters = Vec::new();
+  let pos = chunk.pos;
+  for si in 0..chunk.section_count() {
+    for (i, e) in emitters_in(chunk, si, c) {
+      chunk.section_mut(si).block_light_mut().set(i, e);
+      emitters.push((cell_pos(pos, min_y, si, i), e));
+    }
+  }
+  emitters
+}
+
+/// The cells of section `si` of `chunk` that shine, each with its level.
+fn emitters_in(chunk: &Chunk, si: usize, c: &Content) -> Vec<(usize, u8)> {
+  let Some(states) = chunk.section(si).states() else {
+    return Vec::new();
+  };
+  states
+    .iter()
+    .enumerate()
+    .map(|(i, &s)| (i, c.blocks.info(s).emission))
+    .filter(|&(_, e)| e > 0)
+    .collect()
+}
+
+/// Lets the light of the sky fall down the columns of `chunk`, as far as it
+/// comes straight from above. It raises a cell to that and darkens none, so
+/// what was lit from the side stays so (R644).
+fn open_sky(chunk: &mut Chunk, c: &Content) {
   chunk.dirty = true;
   let heights = chunk.heights();
   let mut top = heights.min_y;
@@ -740,11 +912,10 @@ fn light_columns(chunk: &mut Chunk, c: &Content) -> Vec<(BlockPos, u8)> {
     }
   }
   for si in 0..chunk.section_count() {
-    let y0 = heights.min_y + si as i32 * SECTION_SIZE;
-    let sky = if y0 >= top { MAX_LIGHT } else { 0 };
-    let s = chunk.section_mut(si);
-    *s.sky_light_mut() = LightLayer::Uniform(sky);
-    *s.block_light_mut() = LightLayer::Uniform(0);
+    if heights.min_y + si as i32 * SECTION_SIZE >= top {
+      let sky = LightLayer::Uniform(MAX_LIGHT);
+      *chunk.section_mut(si).sky_light_mut() = sky;
+    }
   }
   // The top cell of the highest section that is not uniform sky.
   let start = if top > heights.min_y {
@@ -762,29 +933,20 @@ fn light_columns(chunk: &mut Chunk, c: &Content) -> Vec<(BlockPos, u8)> {
         l = through(l, info.opacity, true);
         let si = ((y - heights.min_y) / SECTION_SIZE) as usize;
         let i = cell_index(lx, y, lz);
-        chunk.section_mut(si).sky_light_mut().set(i, l);
+        let layer = chunk.section_mut(si).sky_light_mut();
+        if l > layer.get(i) {
+          layer.set(i, l);
+        }
         y -= 1;
       }
     }
   }
-  let mut emitters = Vec::new();
-  let pos = chunk.pos;
-  for si in 0..chunk.section_count() {
-    let Some(states) = chunk.section(si).states() else {
-      continue;
-    };
-    let lit: Vec<(usize, u8)> = states
-      .iter()
-      .enumerate()
-      .map(|(i, &s)| (i, c.blocks.info(s).emission))
-      .filter(|&(_, e)| e > 0)
-      .collect();
-    for (i, e) in lit {
-      chunk.section_mut(si).block_light_mut().set(i, e);
-      emitters.push((cell_pos(pos, heights.min_y, si, i), e));
-    }
-  }
-  emitters
+}
+
+/// Whether cell `i` of a section lies at one of its four upright sides.
+fn is_at_side(i: usize) -> bool {
+  let (lx, lz) = (i % Z_STRIDE, (i / Z_STRIDE) % Z_STRIDE);
+  lx == 0 || lx == LAST || lz == 0 || lz == LAST
 }
 
 /// The cell index of local (`lx`, `y`, `lz`).
@@ -829,6 +991,7 @@ mod tests {
   use super::*;
   use haiku_content::BlockStateId;
   use haiku_core::{DimensionHeights, Rng};
+  use std::collections::HashSet;
 
   /// The height range of the test worlds: two sections, the lower one
   /// below y 0, so that a section border, the top layer, and negative
@@ -896,7 +1059,7 @@ mod tests {
   }
 
   /// All-air chunks at `positions`, none of them lit.
-  fn air_chunks(positions: &[ChunkPos]) -> HashMap<ChunkPos, Chunk> {
+  fn air_chunks(positions: &[ChunkPos]) -> PosMap<ChunkPos, Chunk> {
     positions
       .iter()
       .map(|&p| (p, Chunk::new(p, HEIGHTS)))
@@ -908,7 +1071,7 @@ mod tests {
   /// queue is not run.
   fn finish_all(
     engine: &mut LightEngine,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     positions: &[ChunkPos],
   ) {
@@ -923,7 +1086,7 @@ mod tests {
   /// then a recheck when the state changed.
   fn change(
     engine: &mut LightEngine,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     p: BlockPos,
     s: BlockStateId,
@@ -945,7 +1108,7 @@ mod tests {
   /// The opacity and the emission of the block at `p`, a cell of the
   /// test world.
   fn cell_facts(
-    chunks: &HashMap<ChunkPos, Chunk>,
+    chunks: &PosMap<ChunkPos, Chunk>,
     c: &Content,
     p: BlockPos,
   ) -> (u8, u8) {
@@ -1037,7 +1200,7 @@ mod tests {
   /// low, so its upper section is open sky; the ground of the last
   /// chunk reaches past the top layer.
   fn scatter(
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     rng: &mut Rng,
     kinds: &[Vec<BlockStateId>; 3],
@@ -1131,7 +1294,7 @@ mod tests {
   /// Only light from the cell above counts as falling. The passes run
   /// down and up in turn, which only makes them fewer.
   fn brute_force(
-    chunks: &HashMap<ChunkPos, Chunk>,
+    chunks: &PosMap<ChunkPos, Chunk>,
     c: &Content,
     cells: &[BlockPos],
     near: &[[Option<usize>; FACES]],
@@ -1176,7 +1339,7 @@ mod tests {
   /// Panics unless the engine's light equals the brute-force light in
   /// every cell of the test world.
   fn assert_brute_force(
-    chunks: &HashMap<ChunkPos, Chunk>,
+    chunks: &PosMap<ChunkPos, Chunk>,
     c: &Content,
     cells: &[BlockPos],
     near: &[[Option<usize>; FACES]],
@@ -1207,7 +1370,7 @@ mod tests {
   /// on the top layer of a column.
   fn random_change(
     engine: &mut LightEngine,
-    chunks: &mut HashMap<ChunkPos, Chunk>,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
     c: &Content,
     rng: &mut Rng,
     kinds: &[Vec<BlockStateId>; 3],
@@ -1243,9 +1406,9 @@ mod tests {
 
   /// The revision of every section of `chunks`, by section position.
   fn revisions(
-    chunks: &HashMap<ChunkPos, Chunk>,
-  ) -> HashMap<SectionPos, u32> {
-    let mut out = HashMap::new();
+    chunks: &PosMap<ChunkPos, Chunk>,
+  ) -> PosMap<SectionPos, u32> {
+    let mut out = PosMap::default();
     for (&pos, chunk) in chunks {
       for si in 0..chunk.section_count() {
         let at = SectionPos {
@@ -1253,7 +1416,7 @@ mod tests {
           y: HEIGHTS.min_section() + si as i32,
           z: pos.z,
         };
-        out.insert(at, chunk.section(si).revision());
+        out.insert(at, chunk.revision(si));
       }
     }
     out
@@ -1280,11 +1443,11 @@ mod tests {
   /// The sections that `sections_around` names for the cells whose
   /// block or sky light differs between `before` and `after`.
   fn sections_of_changed_cells(
-    before: &HashMap<ChunkPos, Chunk>,
-    after: &HashMap<ChunkPos, Chunk>,
+    before: &PosMap<ChunkPos, Chunk>,
+    after: &PosMap<ChunkPos, Chunk>,
     cells: &[BlockPos],
-  ) -> HashSet<SectionPos> {
-    let mut out = HashSet::new();
+  ) -> PosSet<SectionPos> {
+    let mut out = PosSet::default();
     for &p in cells {
       let changed = [BLOCK, SKY]
         .into_iter()
@@ -1302,7 +1465,7 @@ mod tests {
     c: &Content,
     rng: &mut Rng,
     kinds: &[Vec<BlockStateId>; 3],
-  ) -> (LightEngine, HashMap<ChunkPos, Chunk>) {
+  ) -> (LightEngine, PosMap<ChunkPos, Chunk>) {
     let positions = world_chunks();
     let mut chunks = air_chunks(&positions);
     scatter(&mut chunks, c, rng, kinds);
@@ -1339,6 +1502,96 @@ mod tests {
       let what = format!("seed {seed}, changes during light work");
       assert_brute_force(&chunks, c, &cells, &near, &what);
       assert_eq!(engine, LightEngine::new(), "seed {seed}: work is left");
+    }
+  }
+
+  /// Takes the blocks of the `sections` of the chunk `pos` away, but for
+  /// those that `stays` picks, and does the light work of `World::raze`.
+  fn raze(
+    engine: &mut LightEngine,
+    chunks: &mut PosMap<ChunkPos, Chunk>,
+    c: &Content,
+    pos: ChunkPos,
+    sections: RangeInclusive<usize>,
+    stays: impl Fn(usize) -> bool,
+  ) {
+    let chunk = chunks.get_mut(&pos).expect("a chunk of the world");
+    let mut before = Vec::new();
+    for si in sections.clone() {
+      let old = chunk.section(si).clone();
+      let mut new = Section::empty(0);
+      *new.sky_light_mut() = old.sky_light().clone();
+      for i in (0..SECTION_VOLUME).filter(|i| stays(*i)) {
+        new.set(i, old.get(i), c);
+      }
+      *chunk.section_mut(si) = new;
+      before.push(old);
+    }
+    chunk.recompute_heightmaps(c);
+    engine.light_razed(chunks, c, pos, &sections, &before);
+  }
+
+  #[test]
+  fn r644_razed_sections_leave_the_light_of_a_brute_force_flood() {
+    let c = Content::get();
+    let kinds = palette(c);
+    let cells = world_cells();
+    let near = neighbour_slots(&cells);
+    for seed in 0..SEEDS {
+      let mut rng = Rng::new(seed);
+      let (mut engine, mut chunks) = random_world(c, &mut rng, &kinds);
+      engine.process(&mut chunks, c, usize::MAX);
+      // One chunk in its upper half, as the top of a tower goes, with some
+      // of its blocks left in the air; then three beside it, whole.
+      let upper = ChunkPos::new(0, 0);
+      let stays = |i: usize| i.is_multiple_of(97);
+      raze(&mut engine, &mut chunks, c, upper, 1..=1, stays);
+      engine.even_chunk(&mut chunks, c, upper);
+      engine.process(&mut chunks, c, usize::MAX);
+      let what = format!("seed {seed}, a top");
+      assert_brute_force(&chunks, c, &cells, &near, &what);
+      let whole = [(1, 0), (1, 1), (0, 1)].map(|(x, z)| ChunkPos::new(x, z));
+      for pos in whole {
+        raze(&mut engine, &mut chunks, c, pos, 0..=1, |_| false);
+        engine.process(&mut chunks, c, SLICE);
+      }
+      for pos in whole {
+        engine.even_chunk(&mut chunks, c, pos);
+      }
+      engine.process(&mut chunks, c, usize::MAX);
+      let what = format!("seed {seed}, three chunks");
+      assert_brute_force(&chunks, c, &cells, &near, &what);
+      assert_eq!(engine, LightEngine::new(), "seed {seed}: work is left");
+    }
+  }
+
+  #[test]
+  fn r644_a_lamp_right_beside_what_is_razed_shines_into_its_place() {
+    // The lamp stands on one side of the border of the two sections, and
+    // the layer of rock on the other side kept all of its light out.
+    let c = Content::get();
+    let [rocks, _, lights] = palette(c);
+    let shines = |s: &BlockStateId| facts(c, *s).1;
+    let lamp = lights.iter().copied().max_by_key(shines);
+    let lamp = lamp.expect("the catalog has a light source");
+    let light = shines(&lamp);
+    let home = ChunkPos::new(0, 0);
+    for (razed, lamp_at, rock_at) in [(1, -1, 0), (0, 0, -1)] {
+      let mut engine = LightEngine::new();
+      let mut chunks = air_chunks(&world_chunks());
+      let chunk = chunks.get_mut(&home).expect("a chunk of the world");
+      for i in 0..=u8::MAX {
+        chunk.set_raw(i % 16, rock_at, i / 16, rocks[0], c);
+      }
+      chunk.set_raw(8, lamp_at, 8, lamp, c);
+      finish_all(&mut engine, &mut chunks, c, &world_chunks());
+      engine.process(&mut chunks, c, usize::MAX);
+      let beside = BlockPos::new(8, rock_at, 8);
+      assert_eq!(level(&chunks, BLOCK, beside), Some(0), "rock is dark");
+      raze(&mut engine, &mut chunks, c, home, razed..=razed, |_| false);
+      engine.process(&mut chunks, c, usize::MAX);
+      let now = level(&chunks, BLOCK, beside);
+      assert_eq!(now, Some(light - 1), "the section {razed} is razed");
     }
   }
 

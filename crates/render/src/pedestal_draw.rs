@@ -15,9 +15,10 @@
 
 use haiku_content::ItemKind;
 use haiku_core::{BlockPos, Rgb, Vec3};
-use haiku_items::{BlockEntity, Pedestal, RITUAL_TICKS};
+use haiku_items::{BlockEntity, ItemStack, Pedestal, RITUAL_TICKS};
 use haiku_player::ritual_near;
 
+use crate::banner_draw::is_arms_item;
 use crate::compass_needle::NeedleView;
 use crate::flat_batch::FlatBatch;
 use crate::gui_painter::name_hue;
@@ -166,6 +167,28 @@ pub(crate) fn push_pedestal(
     let colour = name_hue(item.def(content).name);
     push_glow_cube(flat, centre, FALLBACK_SIDE, colour);
   }
+}
+
+/// The banner, or the shield with arms, that lies on the pedestal at `pos`,
+/// with its middle, its turn in radians and its size as `push_pedestal` has
+/// those of an item; None for any other thing, and while a ritual runs on
+/// it. Such a thing is a body of its own and no sprite, so the caller draws
+/// it in place of `push_pedestal` (`push_arms_item`, R652).
+pub(crate) fn arms_on<'a>(
+  scene: &Scene<'a>,
+  pos: BlockPos,
+) -> Option<(&'a ItemStack, (Vec3, f64, f64))> {
+  let Some(BlockEntity::Pedestal(pedestal)) = scene.block_entities.get(pos)
+  else {
+    return None;
+  };
+  let item = pedestal.item().filter(|_| !pedestal.is_running())?;
+  if !is_arms_item(item, scene.world.content()) {
+    return None;
+  }
+  let time = scene.world.game_time as f64 + f64::from(scene.partial_tick);
+  let centre = hover_centre(pos, time);
+  Some((item, (centre, time * SPIN_RATE, ITEM_SIZE)))
 }
 
 /// The keystone and the progress of the running ritual the pedestal at
@@ -364,12 +387,19 @@ mod tests {
       entities: &rig.entities,
       block_entities: &rig.blocks,
       partial_tick: partial,
+      look: None,
       target: None,
       show_hitboxes: false,
       show_chunk_borders: false,
       hide_hand: false,
       seconds: 0.0,
       portal: 0.0,
+      ships: &[],
+      gates: &[],
+      tallies: &[],
+      eye_drift: haiku_core::Drift::NONE,
+      veil: None,
+      sight: None,
     }
   }
 

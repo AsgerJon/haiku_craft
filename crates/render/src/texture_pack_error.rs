@@ -26,7 +26,8 @@ pub enum TexturePackError {
     /// The path that was given.
     path: PathBuf,
   },
-  /// The folder has no textures folder, so it is not a pack (R195).
+  /// The folder has no textures folder and no folder of the totem
+  /// animations (R580), so it is not a pack (R195).
   NoTextures {
     /// The folder that was read.
     path: PathBuf,
@@ -81,7 +82,11 @@ impl fmt::Display for TexturePackError {
         write!(f, "{} is not a folder", path.display())
       }
       TexturePackError::NoTextures { path } => {
-        write!(f, "{} has no {TEXTURES_FOLDER} folder", path.display())
+        write!(
+          f,
+          "{} has no {TEXTURES_FOLDER} folder and no totem animations",
+          path.display()
+        )
       }
       TexturePackError::Io { path, source } => {
         write!(f, "{}: {source}", path.display())

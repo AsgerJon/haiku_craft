@@ -30,6 +30,8 @@ const FADE_TICKS: u32 = 20;
 /// One line of chat history and the ticks since it arrived.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatLine {
+  /// The time of day at which the line came, as `[14:07]` (R592).
+  stamp: String,
   /// The text as received, before wrapping.
   text: String,
   /// Whether this is a system message, marked by a gray bar (L5666).
@@ -43,13 +45,19 @@ pub struct ChatLine {
 // --------------------------------------------------------------------------
 
 impl ChatLine {
-  /// A line that has just arrived.
-  pub fn new(text: String, system: bool) -> ChatLine {
+  /// A line that has just arrived, at the time of day `stamp`.
+  pub fn new(stamp: String, text: String, system: bool) -> ChatLine {
     ChatLine {
+      stamp,
       text,
       system,
       age_ticks: 0,
     }
+  }
+
+  /// The time of day at which the line came. It never changes.
+  pub fn stamp(&self) -> &str {
+    &self.stamp
   }
 
   /// Whether this is a system message.
@@ -118,16 +126,21 @@ impl ChatLine {
 mod tests {
   use super::*;
 
+  /// The line `text` that came at 14:07.
+  fn line_of(text: &str, system: bool) -> ChatLine {
+    ChatLine::new("[14:07]".to_string(), text.to_string(), system)
+  }
+
   #[test]
   fn spec_12_7_2_wrap_breaks_at_the_width() {
-    let line = ChatLine::new("New World".to_string(), false);
+    let line = line_of("New World", false);
     assert_eq!(line.wrap(30), vec!["New W".to_string(), "orld".to_string()]);
     assert_eq!(line.wrap(54), vec!["New World".to_string()]);
   }
 
   #[test]
   fn spec_12_7_2_empty_line_is_one_empty_row() {
-    let line = ChatLine::new(String::new(), true);
+    let line = line_of("", true);
     assert_eq!(line.wrap(60), vec![String::new()]);
     assert!(line.is_system());
   }
@@ -135,13 +148,13 @@ mod tests {
   #[test]
   #[should_panic(expected = "narrower than one glyph")]
   fn spec_12_7_2_wrap_rejects_a_width_below_one_glyph() {
-    let line = ChatLine::new("a".to_string(), false);
+    let line = line_of("a", false);
     let _rows = line.wrap(GLYPH_ADVANCE - 1);
   }
 
   #[test]
   fn spec_12_7_2_line_is_opaque_then_fades_out() {
-    let mut line = ChatLine::new("hi".to_string(), false);
+    let mut line = line_of("hi", false);
     assert_eq!(line.alpha(), 1.0);
     line.age_ticks = OPAQUE_TICKS;
     assert_eq!(line.alpha(), 1.0);
@@ -154,7 +167,7 @@ mod tests {
   #[test]
   fn issue_chat_fade_a_line_starts_to_fade_after_five_seconds() {
     // Five seconds is 100 ticks at 20 ticks per second (issue chat_fade).
-    let mut line = ChatLine::new("hi".to_string(), false);
+    let mut line = line_of("hi", false);
     line.age_ticks = 99;
     assert_eq!(line.alpha(), 1.0, "still opaque at 4.95 seconds");
     line.age_ticks = 100 + FADE_TICKS / 2;
@@ -163,12 +176,13 @@ mod tests {
 
   #[test]
   fn spec_12_7_2_tick_counts_age_and_saturates() {
-    let mut line = ChatLine::new("hi".to_string(), false);
+    let mut line = line_of("hi", false);
     line.tick();
     line.tick();
     assert_eq!(line.age_ticks(), 2);
     line.age_ticks = u32::MAX;
     line.tick();
     assert_eq!(line.age_ticks(), u32::MAX);
+    assert_eq!(line.stamp(), "[14:07]", "its time does not change");
   }
 }

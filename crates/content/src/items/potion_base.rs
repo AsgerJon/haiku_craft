@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use crate::PotionForm;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -130,6 +132,63 @@ impl PotionBase {
       PotionBase::Weaving => "weaving",
       PotionBase::Oozing => "oozing",
       PotionBase::Infested => "infested",
+    }
+  }
+
+  /// The English name of the base alone, as the table of Spec 10.11 has it.
+  pub fn title(self) -> &'static str {
+    match self {
+      PotionBase::Water => "Water",
+      PotionBase::Mundane => "Mundane",
+      PotionBase::Thick => "Thick",
+      PotionBase::Awkward => "Awkward",
+      PotionBase::NightVision => "Night Vision",
+      PotionBase::Invisibility => "Invisibility",
+      PotionBase::Leaping => "Leaping",
+      PotionBase::FireResistance => "Fire Resistance",
+      PotionBase::Swiftness => "Swiftness",
+      PotionBase::Slowness => "Slowness",
+      PotionBase::TurtleMaster => "the Turtle Master",
+      PotionBase::WaterBreathing => "Water Breathing",
+      PotionBase::Healing => "Healing",
+      PotionBase::Harming => "Harming",
+      PotionBase::Poison => "Poison",
+      PotionBase::Regeneration => "Regeneration",
+      PotionBase::Strength => "Strength",
+      PotionBase::Weakness => "Weakness",
+      PotionBase::SlowFalling => "Slow Falling",
+      PotionBase::Luck => "Luck",
+      PotionBase::WindCharged => "Wind Charged",
+      PotionBase::Weaving => "Weaving",
+      PotionBase::Oozing => "Oozing",
+      PotionBase::Infested => "Infested",
+    }
+  }
+
+  /// What a potion item of this base and `form` is called, such as "Splash
+  /// Potion of Healing" (the owner's words: "potions still need to have
+  /// their contents shown"; R628).
+  ///
+  /// The four without effects are "Water Bottle", "Mundane Potion", "Thick
+  /// Potion" and "Awkward Potion" (Spec 10.11). APPROX: the documents name
+  /// "Potion of ..." and "Tipped Arrow of ..." here and there and give no
+  /// list, so the names of the other forms follow the same pattern.
+  pub fn item_name(self, form: PotionForm) -> String {
+    let item = match (self, form) {
+      (PotionBase::Water, PotionForm::Ordinary) => "Water Bottle",
+      (PotionBase::Water, PotionForm::Splash) => "Splash Water Bottle",
+      (PotionBase::Water, PotionForm::Lingering) => "Lingering Water Bottle",
+      (_, PotionForm::Ordinary) => "Potion",
+      (_, PotionForm::Splash) => "Splash Potion",
+      (_, PotionForm::Lingering) => "Lingering Potion",
+      (_, PotionForm::TippedArrow) => "Tipped Arrow",
+    };
+    match self {
+      PotionBase::Water => item.to_string(),
+      PotionBase::Mundane | PotionBase::Thick | PotionBase::Awkward => {
+        format!("{} {item}", self.title())
+      }
+      _ => format!("{item} of {}", self.title()),
     }
   }
 }

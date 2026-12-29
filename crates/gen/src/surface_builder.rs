@@ -274,7 +274,8 @@ fn surface_rule(
 ///
 /// A floor under water takes gravel (L694), except on beaches, where it
 /// takes sand (L697). Other floors take grass (L692), with the biome
-/// overrides of 2.7.2 for desert, beach, windswept hills and swamps.
+/// overrides of 2.7.2 for desert, beach, windswept hills, swamps and
+/// Mushroom Fields.
 fn floor_block(
   biome: Biome,
   y: i32,
@@ -292,6 +293,8 @@ fn floor_block(
   }
   match biome {
     Biome::Beach | Biome::Desert => Some(BlockKind::Sand),
+    // L700. Without it no mooshroom finds its floor (L3368; R596).
+    Biome::MushroomFields => Some(BlockKind::Mycelium),
     // Stage A variants reach the floor rule of their fold.
     Biome::WindsweptGravellyHills => {
       floor_block(Biome::WindsweptHills, y, underwater, secondary, swamp)
@@ -385,6 +388,19 @@ mod tests {
     assert_eq!(kind(&chunk, 3, 60, 3), BlockKind::GrassBlock);
     assert_eq!(kind(&chunk, 3, 59, 3), BlockKind::Dirt);
     assert_eq!(kind(&chunk, 3, 30, 3), BlockKind::Rock(RockKind::Stone));
+  }
+
+  #[test]
+  fn r596_the_floor_of_the_mushroom_fields_is_mycelium_over_dirt() {
+    // L700, and L692 for the layers below it. The seabed is gravel.
+    let content = Content::get();
+    let mut chunk = stone_chunk(Biome::MushroomFields, 60);
+    let water = content.blocks.default_state(BlockKind::Water);
+    chunk.set_raw(9, 61, 9, water, content);
+    SurfaceBuilder::new(5).apply(&mut chunk, content);
+    assert_eq!(kind(&chunk, 3, 60, 3), BlockKind::Mycelium);
+    assert_eq!(kind(&chunk, 3, 59, 3), BlockKind::Dirt);
+    assert_eq!(kind(&chunk, 9, 60, 9), BlockKind::Gravel);
   }
 
   #[test]
@@ -526,9 +542,13 @@ mod tests {
   #[test]
   fn stage_a_variants_build_the_surface_of_their_fold() {
     // R572: the jungles have a floor of their own, the Swamp's without
-    // its water patches.
-    const OWN_FLOOR: [Biome; 3] =
-      [Biome::Jungle, Biome::SparseJungle, Biome::BambooJungle];
+    // its water patches. R596: so have the Mushroom Fields (L700).
+    const OWN_FLOOR: [Biome; 4] = [
+      Biome::Jungle,
+      Biome::SparseJungle,
+      Biome::BambooJungle,
+      Biome::MushroomFields,
+    ];
     let noises = [
       [0.0, 0.0, 0.0],
       [5.0, 0.5, 1.0],

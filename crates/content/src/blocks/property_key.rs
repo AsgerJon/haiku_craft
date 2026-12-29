@@ -103,6 +103,16 @@ const NOTE_RANGE: (u8, u8) = (0, 24);
 /// each (L1520, L1667; R374).
 const ROTATION_RANGE: (u8, u8) = (0, 15);
 
+/// The nine cells of a wing gate are numbered from 0 to 8 (APPROX, R632).
+const GATE_CELL_RANGE: (u8, u8) = (0, 8);
+
+/// The twelve cells of a tally gate are numbered from 0 to 11 (APPROX,
+/// R695).
+const TALLY_CELL_RANGE: (u8, u8) = (0, 11);
+
+/// A tally gate has from 1 to 5 marks, as many as its level (APPROX, R695).
+const MARKS_RANGE: (u8, u8) = (1, 5);
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -167,7 +177,8 @@ pub enum PropertyKey {
   /// Shows the wall post (L1600); for vines and huge mushroom blocks,
   /// covers the top face (L1518).
   Up,
-  /// Covers the bottom face (huge mushroom blocks) (L1518).
+  /// Covers the bottom face (huge mushroom blocks) (L1518), or lies on the
+  /// floor of the cell (sculk veins, R680).
   Down,
   /// Wall arm north, `WallSide::index` (L1532).
   WallNorth,
@@ -302,6 +313,22 @@ pub enum PropertyKey {
   /// A ceiling hanging sign is attached to the blocks beside it, or hangs
   /// from chains (L1667; R374). Its key name is "attached" (APPROX, R374).
   Attached,
+  /// Which of the nine cells of a wing gate a block is, 0 to 8: from the
+  /// lowest row up, and in each row towards the larger coordinate, so that 4
+  /// is the middle one (`haiku_core::gate_cells`; APPROX, R632). Its key
+  /// name is "cell".
+  GateCell,
+  /// A Sculk Catalyst blooms: 1 for the moment after something died near it
+  /// (R679). Its key name is "bloom", by the names of its pictures (L6129).
+  Bloom,
+  /// Which of the twelve cells of a tally gate a block is, 0 to 11: from the
+  /// lowest row up, and in each row towards the larger coordinate, so that 7
+  /// is the middle one of the third row (`haiku_core::tally_cells`; APPROX,
+  /// R695). Its key name is "cell".
+  TallyCell,
+  /// How many marks a tally gate has, 1 to 5: the level of its stronghold's
+  /// arena (APPROX, R695). Its key name is "marks".
+  Marks,
 }
 
 // --------------------------------------------------------------------------
@@ -313,7 +340,8 @@ impl PropertyKey {
   ///
   /// Keys that never share a block share a name (`HorizontalFacing`,
   /// `HopperFacing`, and `Facing` are all "facing"; `Axis` and
-  /// `HorizontalAxis` are both "axis").
+  /// `HorizontalAxis` are both "axis"; `GateCell` and `TallyCell` are both
+  /// "cell").
   pub fn name(self) -> &'static str {
     match self {
       PropertyKey::Axis | PropertyKey::HorizontalAxis => "axis",
@@ -384,6 +412,9 @@ impl PropertyKey {
       PropertyKey::Touched => "touched",
       PropertyKey::Rotation => "rotation",
       PropertyKey::Attached => "attached",
+      PropertyKey::GateCell | PropertyKey::TallyCell => "cell",
+      PropertyKey::Bloom => "bloom",
+      PropertyKey::Marks => "marks",
     }
   }
 
@@ -420,6 +451,7 @@ impl PropertyKey {
         | PropertyKey::Disarmed
         | PropertyKey::Touched
         | PropertyKey::Attached
+        | PropertyKey::Bloom
     )
   }
 
@@ -447,6 +479,9 @@ impl PropertyKey {
         | PropertyKey::Delay
         | PropertyKey::Note
         | PropertyKey::Rotation
+        | PropertyKey::GateCell
+        | PropertyKey::TallyCell
+        | PropertyKey::Marks
     )
   }
 
@@ -500,6 +535,9 @@ impl PropertyKey {
       PropertyKey::Note => NOTE_RANGE,
       PropertyKey::RailShape => (0, 9),
       PropertyKey::Rotation => ROTATION_RANGE,
+      PropertyKey::GateCell => GATE_CELL_RANGE,
+      PropertyKey::TallyCell => TALLY_CELL_RANGE,
+      PropertyKey::Marks => MARKS_RANGE,
       _ => (0, 1),
     }
   }
@@ -617,6 +655,39 @@ mod tests {
       let text = key.value_text(v);
       assert_eq!(key.parse_value(&text), Ok(v), "{text}");
     }
+  }
+
+  #[test]
+  fn r632_the_cell_of_a_gate_is_an_integer_from_0_to_8_named_cell() {
+    let key = PropertyKey::GateCell;
+    assert!(key.is_integer() && !key.is_boolean());
+    assert_eq!((key.name(), key.bounds()), ("cell", (0, 8)));
+    assert_eq!(key.parse_value("8"), Ok(8));
+    assert!(key.parse_value("9").is_err());
+  }
+
+  #[test]
+  fn r695_the_cell_and_the_marks_of_a_tally_gate_are_integers() {
+    let cell = PropertyKey::TallyCell;
+    assert!(cell.is_integer() && !cell.is_boolean());
+    assert_eq!((cell.name(), cell.bounds()), ("cell", (0, 11)));
+    assert_eq!(cell.parse_value("11"), Ok(11));
+    assert!(cell.parse_value("12").is_err());
+    let marks = PropertyKey::Marks;
+    assert!(marks.is_integer() && !marks.is_boolean());
+    assert_eq!((marks.name(), marks.bounds()), ("marks", (1, 5)));
+    assert_eq!(marks.value_text(5), "5");
+    assert!(marks.parse_value("0").is_err(), "none has no mark");
+    assert!(marks.parse_value("6").is_err());
+  }
+
+  #[test]
+  fn r679_bloom_is_a_boolean_named_bloom() {
+    let key = PropertyKey::Bloom;
+    assert!(key.is_boolean() && !key.is_integer());
+    assert_eq!((key.name(), key.bounds()), ("bloom", (0, 1)));
+    assert_eq!(key.parse_value("true"), Ok(1));
+    assert_eq!(key.value_text(0), "false");
   }
 
   #[test]

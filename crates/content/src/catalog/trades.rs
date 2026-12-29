@@ -6,9 +6,9 @@
 //! `rows.rs` for the builders of a row. A row whose item is not in the
 //! catalog has no entry, and nothing stands in for it. Those rows are the
 //! bucket of cod, the enchanted fishing rod, the maps that point to a
-//! place, the compass, the item frame, the globe banner pattern, the
-//! crossbow in both forms, the leather horse armour, the book and quill,
-//! the clock and the painting. Each file names its own.
+//! place, the compass, the item frame, the crossbow in both forms, the
+//! leather horse armour, the book and quill, the clock and the painting.
+//! Each file names its own.
 //!
 //! Villagers draw from these pools in `draw_offers` (`haiku_items`).
 
@@ -120,7 +120,7 @@ mod tests {
     let rows = [
       (Profession::Armorer, [5, 4, 5, 2, 2]),
       (Profession::Butcher, [4, 3, 2, 1, 1]),
-      (Profession::Cartographer, [2, 1, 0, 15, 0]),
+      (Profession::Cartographer, [2, 1, 0, 15, 1]),
       (Profession::Cleric, [2, 2, 2, 3, 2]),
       (Profession::Farmer, [5, 3, 2, 2, 2]),
       (Profession::Fisherman, [3, 3, 1, 1, 6]),
@@ -135,6 +135,17 @@ mod tests {
     for (profession, want) in rows {
       assert_eq!(sizes(profession, false), want, "{profession:?}");
     }
+  }
+
+  #[test]
+  fn r652_the_master_cartographer_sells_the_globe_pattern() {
+    // Villager document 11.3, level 5: 8 emeralds, 12 uses, 30 experience.
+    let rows = rows_of(Profession::Cartographer, 5, VillagerType::Plains);
+    let globe = ItemKind::BannerPattern(crate::PatternItem::Globe);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].gives, TradeGoods::Plain(globe, 1));
+    assert_eq!(rows[0].wants, (ItemKind::Emerald, 8));
+    assert_eq!((rows[0].max_uses, rows[0].xp), (12, 30));
   }
 
   #[test]

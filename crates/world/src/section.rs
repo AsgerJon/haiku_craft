@@ -23,10 +23,9 @@ use haiku_core::SECTION_VOLUME;
 /// States are absent while every cell is air, so empty sky costs
 /// nothing. Counts of non-air and randomly ticking states let random
 /// ticks skip sections without tickers (Spec 1.1.3 (L76)). The cell
-/// index is `(y << 8) | (z << 4) | x`. The revision rises whenever the
-/// world changes a block or light in or beside the section, so the
-/// renderer remeshes by comparing numbers; writes through `set` and
-/// the light layers leave it to the caller.
+/// index is `(y << 8) | (z << 4) | x`. The revision of a section is held
+/// by its chunk (`Chunk::revision`, R583); writes through `set` and the
+/// light layers leave it to the caller.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Section {
   states: Option<Box<[BlockStateId; SECTION_VOLUME]>>,
@@ -34,7 +33,6 @@ pub struct Section {
   tickers: u16,
   block_light: LightLayer,
   sky_light: LightLayer,
-  revision: u32,
 }
 
 // --------------------------------------------------------------------------
@@ -55,7 +53,6 @@ impl Section {
       tickers: 0,
       block_light: LightLayer::Uniform(0),
       sky_light: LightLayer::Uniform(sky),
-      revision: 0,
     }
   }
 
@@ -72,7 +69,6 @@ impl Section {
       tickers: 0,
       block_light,
       sky_light,
-      revision: 0,
     };
     for (i, &state) in states.iter().enumerate() {
       if state != BlockStateId::AIR {
@@ -168,16 +164,6 @@ impl Section {
   pub fn sky_light_mut(&mut self) -> &mut LightLayer {
     &mut self.sky_light
   }
-
-  /// The change counter the renderer compares.
-  pub fn revision(&self) -> u32 {
-    self.revision
-  }
-
-  /// Raises the change counter (wrapping).
-  pub fn bump_revision(&mut self) {
-    self.revision = self.revision.wrapping_add(1);
-  }
 }
 
 // --------------------------------------------------------------------------
@@ -240,12 +226,5 @@ mod tests {
     );
     assert_eq!(s.random_tickers(), 1);
     assert!(!s.is_empty());
-  }
-
-  #[test]
-  fn revision_bumps() {
-    let mut s = Section::empty(0);
-    s.bump_revision();
-    assert_eq!(s.revision(), 1);
   }
 }

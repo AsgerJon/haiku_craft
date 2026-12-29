@@ -35,14 +35,14 @@ use crate::stronghold_writer::StrongholdWriter;
 // --------------------------------------------------------------------------
 
 /// The width of the body of the player and of the creatures of the game.
-const BODY_WIDTH: f64 = 0.6;
+pub(crate) const BODY_WIDTH: f64 = 0.6;
 
 /// The height of the body of the player.
-const BODY_HEIGHT: f64 = 1.8;
+pub(crate) const BODY_HEIGHT: f64 = 1.8;
 
 /// The step height of the player and of the creatures: they climb 0.6 of
 /// a block and no more, and a creature cannot jump.
-const STEP: f64 = 0.6;
+pub(crate) const STEP: f64 = 0.6;
 
 /// The cells a tick of the walk moves the body.
 const PACE: f64 = 0.1;
@@ -73,7 +73,7 @@ struct Flight {
 /// The world with `plan` written into it, as the generator writes it:
 /// empty chunks that cover the plan's box and one ring more, and the
 /// writer's cells of every chunk the box meets.
-fn world_of(plan: &StrongholdPlan) -> World {
+pub(crate) fn world_of(plan: &StrongholdPlan) -> World {
   let (dimension, heights) = if plan.is_sanctuary() {
     (DimensionType::NETHER, DimensionHeights::NETHER)
   } else {
@@ -131,6 +131,12 @@ fn open_wards(world: &mut World, plan: &StrongholdPlan) {
   }
 }
 
+/// Every cell of `plan`: its table, and the tower over it (R627).
+fn cells_of(plan: &StrongholdPlan) -> impl Iterator<Item = BlockPos> {
+  let over = plan.tower_over().into_iter().flat_map(|b| b.cells());
+  plan.bounds().cells().chain(over)
+}
+
 /// The flights of `plan`: every maximal run of stairs of one facing in
 /// which each stair lies one cell ahead of the one before and one lower.
 fn flights(plan: &StrongholdPlan) -> Vec<Flight> {
@@ -138,7 +144,7 @@ fn flights(plan: &StrongholdPlan) -> Vec<Flight> {
     plan.role_at(p) == Some(StrongholdRole::Stair { facing })
   };
   let mut out = Vec::new();
-  for p in plan.bounds().cells() {
+  for p in cells_of(plan) {
     let Some(StrongholdRole::Stair { facing }) = plan.role_at(p) else {
       continue;
     };
@@ -186,7 +192,7 @@ fn cell_of(body: &Aabb) -> BlockPos {
 }
 
 /// What a walk found.
-enum Walked {
+pub(crate) enum Walked {
   /// The body arrived at the end and stands at this feet level, having
   /// climbed no more than this in one tick.
   Arrived(f64, f64),
@@ -198,7 +204,7 @@ enum Walked {
 /// Walks a body from the middle of the cell `from` to the middle of the
 /// cell `to` on the same line of cells, `PACE` cells a tick with a fall
 /// of `PACE` a tick, with the step height of the game and no jump.
-fn walk(
+pub(crate) fn walk(
   world: &World,
   from: BlockPos,
   to: BlockPos,
@@ -299,11 +305,10 @@ struct Walks {
 ///
 /// A flight is walked from the floor beside its top stair to the floor
 /// beside its bottom stair and back. A flight whose bottom stair lies
-/// against a wall (the steps of the dais on the camp's side, the ramp of
-/// an arena against a ledge) is walked to the middle of its bottom
-/// stair and back. A lane that something of the room stands over (a
-/// pilaster of a wall, R541), or in front of, is skipped, but every row
-/// of lanes must have one lane that is walked.
+/// against a wall (the ramp of an arena against a ledge; since R629 no
+/// other) is walked to the middle of its bottom stair and back. A lane that
+/// something of the room stands over, or in front of, is skipped, but every
+/// row of lanes must have one lane that is walked.
 ///
 /// # Panics
 ///
@@ -323,9 +328,7 @@ fn walk_all(world: &World, plan: &StrongholdPlan) -> Walks {
     HashMap::new();
   let all = flights(plan);
   let stairs: usize = all.iter().map(|f| f.cells.len()).sum();
-  let count = plan
-    .bounds()
-    .cells()
+  let count = cells_of(plan)
     .filter(|&p| {
       matches!(plan.role_at(p), Some(StrongholdRole::Stair { .. }))
     })
@@ -536,7 +539,7 @@ fn arena_cells(plan: &StrongholdPlan) -> Vec<BlockPos> {
 }
 
 /// Lights the world after a write: the engine runs to the end.
-fn settle_light(world: &mut World) {
+pub(crate) fn settle_light(world: &mut World) {
   while world.process_light(1 << 20) > 0 {}
 }
 
@@ -575,7 +578,8 @@ mod tests {
   fn r544_every_flight_of_a_stronghold_is_walked_down_and_up() {
     // Five levels and three: the Well stair and its landings, the corner
     // stair rooms, the reward stair and the tunnel, the last flight, the
-    // dais steps and the ramps of the arenas.
+    // dais steps and the ramps of the arenas, and the stair of the tower
+    // (R627).
     for (g, min) in [(70, 400), (20, 200)] {
       let site = StrongholdSite::new(7, 0, (0, 0), g);
       let plan = StrongholdPlan::stronghold(&site);
@@ -599,11 +603,13 @@ mod tests {
     let world = world_of(&plan);
     let w = walk_all(&world, &plan);
     let (walked, skipped) = (w.walked + w.dead_ends, w.skipped);
-    // Two rings of steps on four sides of 33, and the dais's four of 9;
-    // the 16 columns of the roof that stand on the edge of the floor
-    // close the 16 flights that lead to them.
-    assert_eq!(walked + skipped, 4 * 33 + 4 * 9, "every step is met");
-    assert_eq!(skipped, 16, "the columns of the roof close 16 flights");
+    // R629: two rings of steps in the bays between the columns, of 7, 15
+    // and 7 lanes, on each side but the west, which lacks the bay behind
+    // the anchors, and the four of 9 round the End portal. No column
+    // stands before a step any more; before, 16 lanes led to one.
+    let plinth = 4 * (7 + 15 + 7) - 7;
+    assert_eq!(walked + skipped, plinth + 4 * 9, "every step is met");
+    assert_eq!(skipped, 0, "nothing stands before a step");
   }
 
   #[test]

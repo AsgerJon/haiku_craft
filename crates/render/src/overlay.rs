@@ -5,7 +5,14 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use haiku_items::ItemStack;
+
 use crate::framebuffer::Framebuffer;
+use crate::glint_art::GlintArt;
+use crate::glint_marks::GlintMarks;
+use crate::glint_scroll::GlintScroll;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -35,6 +42,9 @@ const DIM_ARGB: u32 = 0x8000_0000;
 /// `dim` shifts the whole texel right by one and keeps these.
 const HALVED: u32 = 0x7F7F_7F7F;
 
+/// The stamp that the next emptied layer takes (`Overlay::stamp`).
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(0);
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -63,7 +73,18 @@ const HALVED: u32 = 0x7F7F_7F7F;
 /// without a `dim` under it or over it. Every further translucent colour
 /// that is laid over a texel which is not opaque yet is rounded once
 /// more, so two such colours may differ by 2 from the old painters.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// A layer may be shown in many frames (R586). It notes what of its
+/// picture changes with time alone, which `Renderer::paint_needed` asks
+/// for before it shows the layer again. Two layers are equal when their
+/// pictures are.
+///
+/// The shimmer of enchanted items is not in the picture (R590). The layer
+/// holds marks where it lies, and the light that moves over them is added
+/// after the layer is laid over the world: by `shimmer_over` on the CPU
+/// path, and by the composite pass on the GPU path. So the layer is not
+/// painted again for it.
+#[derive(Clone, Debug)]
 pub(crate) struct Overlay {
   /// The width in pixels.
   width: u32,
@@ -72,6 +93,18 @@ pub(crate) struct Overlay {
   /// The texels row by row from the top, four bytes each: blue, green,
   /// red, alpha, the colour premultiplied.
   bytes: Vec<u8>,
+  /// The number of this picture, new for every emptied layer.
+  stamp: u64,
+  /// Whether an icon shows a tile that moves with time.
+  moving: bool,
+  /// The Ender Compasses in the picture, each with the picture of the
+  /// needle that it shows.
+  needles: Vec<(ItemStack, usize)>,
+  /// Where the shimmer of enchanted items lies over the picture.
+  marks: GlintMarks,
+  /// The seconds of the frame that shows the layer, which the place of the
+  /// shimmer follows.
+  seconds: f64,
 }
 
 // --------------------------------------------------------------------------
@@ -95,6 +128,11 @@ impl Overlay {
       width,
       height,
       bytes: vec![0; len],
+      stamp: next_stamp(),
+      moving: false,
+      needles: Vec::new(),
+      marks: GlintMarks::new(width, height),
+      seconds: 0.0,
     }
   }
 
@@ -108,9 +146,73 @@ impl Overlay {
     self.height
   }
 
-  /// Empties the layer: every texel shows the world.
+  /// Empties the layer: every texel shows the world. A new picture
+  /// starts here, with a stamp of its own.
   pub(crate) fn clear(&mut self) {
     self.bytes.fill(0);
+    self.stamp = next_stamp();
+    self.moving = false;
+    self.needles.clear();
+    self.marks.clear();
+  }
+
+  /// Sets the moment of the frame that shows the layer, in seconds. It
+  /// moves the shimmer and nothing else (R590).
+  pub(crate) fn set_seconds(&mut self, seconds: f64) {
+    self.seconds = seconds;
+  }
+
+  /// Marks the texel at column `x` and row `y` for the shimmer. A painter
+  /// with `scale` pixels to a canvas unit has just painted it with a texel
+  /// of an enchanted item of the alpha `strength`: the shimmer is as strong
+  /// there (`GlintMarks::mark`, R590).
+  ///
+  /// # Panics
+  ///
+  /// When the texel is outside the layer.
+  pub(crate) fn mark(&mut self, x: u32, y: u32, scale: u32, strength: u8) {
+    self.marks.mark(x, y, scale, strength);
+  }
+
+  /// Where the shimmer lies over the picture, for the composite pass.
+  pub(crate) fn marks(&self) -> &GlintMarks {
+    &self.marks
+  }
+
+  /// Where the picture of the shimmer lies in this frame, or None when no
+  /// texel is marked for it (R590).
+  pub(crate) fn scroll(&self) -> Option<GlintScroll> {
+    let scale = self.marks.scale();
+    self.marks.rows()?;
+    Some(GlintScroll::at(self.seconds, scale))
+  }
+
+  /// The number of the picture that was started last. No other picture of
+  /// the run has it, so a picture that was sent to the GPU with this stamp
+  /// need not be sent again. A picture is painted in full before it is
+  /// sent (`Renderer::gui`).
+  pub(crate) fn stamp(&self) -> u64 {
+    self.stamp
+  }
+
+  /// Notes that an icon shows a tile that moves with time.
+  pub(crate) fn note_moving(&mut self) {
+    self.moving = true;
+  }
+
+  /// Whether an icon shows a tile that moves with time.
+  pub(crate) fn is_moving(&self) -> bool {
+    self.moving
+  }
+
+  /// Notes that the compass `stack` shows picture `frame` of the needle.
+  pub(crate) fn note_needle(&mut self, stack: &ItemStack, frame: usize) {
+    self.needles.push((stack.clone(), frame));
+  }
+
+  /// The compasses in the picture, each with its picture of the needle.
+  pub(crate) fn needles(&self) -> &[(ItemStack, usize)] {
+    &self.needles
   }
 
   /// The texel at `index` (row times width plus column) as 0xAARRGGBB,
@@ -138,6 +240,7 @@ impl Overlay {
   pub(crate) fn blend(&mut self, index: usize, argb: u32) {
     let under = self.texel(index);
     self.set(index, over(under, argb));
+    self.marks.cover(index, argb >> 24);
   }
 
   /// Sets the texel at `index` to the opaque colour `rgb` (0x00RRGGBB;
@@ -148,6 +251,7 @@ impl Overlay {
   /// When `index` is past the layer.
   pub(crate) fn put(&mut self, index: usize, rgb: u32) {
     self.set(index, OPAQUE | (rgb & COLOUR));
+    self.marks.cover(index, FULL);
   }
 
   /// Halves everything under the layer and in it: black at half alpha
@@ -160,6 +264,7 @@ impl Overlay {
     for texel in texels {
       *texel = dimmed(u32::from_le_bytes(*texel)).to_le_bytes();
     }
+    self.marks.halve();
   }
 
   /// The texels as bytes for the GPU: blue, green, red, alpha, row by
@@ -195,6 +300,42 @@ impl Overlay {
     }
   }
 
+  /// Adds the light of the shimmer `art` to `frame`, over which the layer
+  /// was laid, at the marked texels (R590). To each channel goes
+  /// `light * mark / 255`, rounded to the nearest value, up to 255: the
+  /// shimmer adds to the colour and covers nothing.
+  ///
+  /// # Panics
+  ///
+  /// When `frame` does not have the size of the layer.
+  pub(crate) fn shimmer_over(
+    &self,
+    frame: &mut Framebuffer,
+    art: &GlintArt,
+  ) {
+    assert!(
+      frame.width == self.width && frame.height == self.height,
+      "the marks of another frame"
+    );
+    let (Some(scroll), Some((first, end))) =
+      (self.scroll(), self.marks.rows())
+    else {
+      return;
+    };
+    let wide = self.width as usize;
+    let start = first as usize * wide;
+    let pixels = frame.color[start..].chunks_exact_mut(wide);
+    let marks = self.marks.strengths(first, end).chunks_exact(wide);
+    for ((pixels, marks), y) in pixels.zip(marks).zip(first..) {
+      for ((pixel, &mark), x) in pixels.iter_mut().zip(marks).zip(0..) {
+        if mark > 0 {
+          let (column, row) = scroll.texel(x, y);
+          *pixel = lit(*pixel, art.light(column, row), u32::from(mark));
+        }
+      }
+    }
+  }
+
   /// Writes `texel` (0xAARRGGBB, premultiplied) at `index`.
   ///
   /// # Panics
@@ -204,6 +345,19 @@ impl Overlay {
     let (texels, _) = self.bytes.as_chunks_mut::<TEXEL_BYTES>();
     texels[index] = texel.to_le_bytes();
   }
+}
+
+impl PartialEq for Overlay {
+  /// Whether both show the same picture at the same size.
+  fn eq(&self, other: &Overlay) -> bool {
+    let size = |layer: &Overlay| (layer.width, layer.height);
+    size(self) == size(other) && self.bytes == other.bytes
+  }
+}
+
+/// A stamp that no picture of the run has had.
+fn next_stamp() -> u64 {
+  NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The texel that the straight colour `argb` (0xAARRGGBB) gives over the
@@ -261,6 +415,17 @@ fn laid(texel: u32, world: u32) -> u32 {
     let below = (world >> shift) & 0xFF;
     debug_assert!(top <= alpha, "texel {texel:08x} is not premultiplied");
     (top * FULL + below * keep + ROUND) / FULL
+  };
+  (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+/// The colour (0x00RRGGBB) of a pixel of the colour `shown` under the light
+/// `light` (0x00RRGGBB) at the strength `mark`, 0 to 255: each channel is
+/// `shown + (light * mark + 127) / 255`, and 255 at the most (R590).
+fn lit(shown: u32, light: u32, mark: u32) -> u32 {
+  let channel = |shift: u32| -> u32 {
+    let added = (((light >> shift) & 0xFF) * mark + ROUND) / FULL;
+    (((shown >> shift) & 0xFF) + added).min(FULL)
   };
   (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
@@ -325,6 +490,84 @@ mod tests {
     assert_eq!((overlay.width(), overlay.height()), (4, 3));
     assert_eq!(overlay.bytes().len(), 4 * 3 * 4);
     assert!((0..12).all(|i| overlay.texel(i) == 0));
+  }
+
+  #[test]
+  fn r586_every_emptied_layer_has_a_stamp_of_its_own() {
+    let mut overlay = Overlay::new(2, 1);
+    let first = overlay.stamp();
+    overlay.put(0, 0x11_22_33);
+    assert_eq!(overlay.stamp(), first, "it is one picture until emptied");
+    overlay.note_moving();
+    overlay.clear();
+    assert_ne!(overlay.stamp(), first);
+    assert!(!overlay.is_moving(), "the notes go with the picture");
+    assert_ne!(Overlay::new(2, 1).stamp(), overlay.stamp());
+    assert_eq!(Overlay::new(2, 1), overlay, "the picture is the same");
+  }
+
+  #[test]
+  fn r590_the_shimmer_adds_light_to_the_marked_texels_alone() {
+    let art = GlintArt::default();
+    let mut overlay = Overlay::new(4, 2);
+    let mut frame = Framebuffer::new(4, 2);
+    for at in 0..8 {
+      overlay.put(at, 0x10_20_30);
+    }
+    overlay.lay_over(&mut frame);
+    overlay.shimmer_over(&mut frame, &art);
+    assert!(frame.color.iter().all(|&c| c == 0x10_20_30), "no mark");
+    let stamp = overlay.stamp();
+    overlay.mark(2, 1, 1, 0xFF);
+    let mut seen = Vec::new();
+    // Over ten seconds the light at the texel comes and goes, with one
+    // picture in the layer all the time.
+    for tenth in 0..100 {
+      overlay.set_seconds(f64::from(tenth) / 10.0);
+      overlay.lay_over(&mut frame);
+      overlay.shimmer_over(&mut frame, &art);
+      for (at, &colour) in frame.color.iter().enumerate() {
+        if at == 6 {
+          let at_least = |shift: u32| {
+            (colour >> shift) & 0xFF >= (0x10_20_30 >> shift) & 0xFF
+          };
+          assert!([16, 8, 0].into_iter().all(at_least), "{colour:06x}");
+          seen.push(colour);
+        } else {
+          assert_eq!(colour, 0x10_20_30, "texel {at} has no mark");
+        }
+      }
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert!(seen.len() > 10, "the shimmer moves: {} colours", seen.len());
+    assert!(seen.iter().all(|&c| c != 0x10_20_30), "it always shows");
+    assert_eq!(overlay.stamp(), stamp, "it is one picture");
+  }
+
+  #[test]
+  fn r590_the_light_stops_at_the_full_value_and_follows_the_mark() {
+    assert_eq!(lit(0x10_FF_F0, 0x20_20_20, 255), 0x30_FF_FF);
+    assert_eq!(lit(0x10_20_30, 0xFF_FF_FF, 0), 0x10_20_30);
+    assert_eq!(lit(0, 0xFF_80_01, 128), 0x80_40_01);
+  }
+
+  #[test]
+  fn r590_later_paint_covers_the_shimmer_as_it_covers_the_picture() {
+    let mut overlay = Overlay::new(4, 1);
+    for x in 0..4 {
+      overlay.put(x as usize, 0x40_40_40);
+      overlay.mark(x, 0, 1, 0xFF);
+    }
+    overlay.blend(0, 0xFF_00_00_00);
+    overlay.blend(1, 0x80_FF_FF_FF);
+    overlay.put(2, 0x50_50_50);
+    assert_eq!(overlay.marks().strengths(0, 1), [0, 127, 0, 255]);
+    overlay.dim();
+    assert_eq!(overlay.marks().strengths(0, 1), [0, 63, 0, 127]);
+    assert!(overlay.scroll().is_some());
+    overlay.clear();
+    assert!(overlay.scroll().is_none(), "the marks go with the picture");
   }
 
   #[test]

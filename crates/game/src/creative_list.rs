@@ -5,7 +5,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{Content, ItemId};
+use haiku_content::{Content, ItemId, ItemKind};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -25,11 +25,12 @@ pub(crate) const CREATIVE_ROWS: usize = 5;
 ///
 /// It lists every registered item once, in registry order: the block
 /// items in block order, then the catalog rows (APPROX: the spec gives
-/// no list and no order). A search text keeps the items whose display
-/// name holds it, without regard to case, as the recipe book's search
-/// does (R404; APPROX: L5548 says "filters by name" only, and the tag
-/// search with a hash sign is not built). The scroll is the first row in
-/// view and is kept within the rows there are.
+/// no list and no order). The Super Ender Pearl is not in it, since there
+/// is one for a player and the End gives it to him (R693). A search text
+/// keeps the items whose display name holds it, without regard to case, as
+/// the recipe book's search does (R404; APPROX: L5548 says "filters by name"
+/// only, and the tag search with a hash sign is not built). The scroll is
+/// the first row in view and is kept within the rows there are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CreativeList {
   /// The items listed, in registry order.
@@ -55,6 +56,7 @@ impl CreativeList {
       .items
       .all()
       .iter()
+      .filter(|def| def.kind != ItemKind::SuperEnderPearl)
       .filter(|def| {
         needle.is_empty()
           || def.display_name.to_lowercase().contains(&needle)
@@ -103,13 +105,14 @@ impl CreativeList {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use haiku_content::ItemKind;
 
   #[test]
   fn r561_the_list_holds_every_registered_item_in_registry_order() {
     let c = Content::get();
     let top = CreativeList::new(c, "", 0);
-    assert_eq!(top.rows(), c.items.len().div_ceil(CREATIVE_COLUMNS));
+    // All but the last one, the Super Ender Pearl (R693).
+    let listed = c.items.len() - 1;
+    assert_eq!(top.rows(), listed.div_ceil(CREATIVE_COLUMNS));
     assert_eq!(top.shown().len(), CREATIVE_COLUMNS * CREATIVE_ROWS);
     assert_eq!(top.item_at(0), Some(ItemId(0)));
     assert_eq!(top.item_at(44), Some(ItemId(44)));
@@ -117,7 +120,17 @@ mod tests {
     let end = CreativeList::new(c, "", usize::MAX);
     assert_eq!(end.scroll(), end.max_scroll(), "the scroll is clamped");
     let last = end.shown().last().copied().expect("the last row has items");
-    assert_eq!(last.index(), c.items.len() - 1, "the last item is listed");
+    assert_eq!(last.index(), listed - 1, "the last item is listed");
+  }
+
+  #[test]
+  fn r693_the_catalogue_does_not_offer_the_super_ender_pearl() {
+    let c = Content::get();
+    let own = c.items.id(ItemKind::SuperEnderPearl);
+    assert_eq!(own.index(), c.items.len() - 1, "the last of all");
+    let found = CreativeList::new(c, "ender pearl", 0);
+    let plain = c.items.id(ItemKind::EnderPearl);
+    assert_eq!(found.shown(), [plain]);
   }
 
   #[test]
@@ -126,8 +139,9 @@ mod tests {
     let second = CreativeList::new(c, "", 2);
     assert_eq!(second.scroll(), 2);
     assert_eq!(second.item_at(0), Some(ItemId(18)), "two rows of nine down");
-    // Every item is in view at some scroll.
+    // Every item but the Super Ender Pearl is in view at some scroll.
     let mut seen = vec![false; c.items.len()];
+    seen[c.items.id(ItemKind::SuperEnderPearl).index()] = true;
     for scroll in 0..=second.max_scroll() {
       for item in CreativeList::new(c, "", scroll).shown() {
         seen[item.index()] = true;

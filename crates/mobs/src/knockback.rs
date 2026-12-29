@@ -32,6 +32,10 @@ use haiku_player::Body;
 /// no-knockback group pushes with 0.4, away from the source (L4740).
 pub(crate) const HURT_KNOCKBACK: f64 = 0.4;
 
+/// The strength with which a creature is thrown back from the shield that
+/// stopped its blow: half of a hurt's (APPROX, R650).
+pub(crate) const SHIELD_KNOCKBACK: f64 = 0.5 * HURT_KNOCKBACK;
+
 /// What each level of Punch adds to an arrow's strength: 1 to the
 /// knockback value, halved in effect (L4742).
 pub(crate) const PUNCH_PER_LEVEL: f64 = 0.5;

@@ -5,15 +5,16 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  enchantability, Content, CustomPotion, DecodeContext, Enchantment,
-  FoodKind, ItemDef, ItemId, ItemKind, PotionBase, PotionEffect,
-  PotionForm, PotionTier, PotionType, StatusEffect,
+  enchantability, BlockKind, Content, CustomPotion, DecodeContext,
+  Enchantment, FoodKind, ItemDef, ItemId, ItemKind, PotionBase,
+  PotionEffect, PotionForm, PotionTier, PotionType, StatusEffect,
 };
 use haiku_core::{BinReader, BinWriter, Codec, CodecError, Rgb, Rng};
 
 use crate::CompassTarget;
+use crate::stack_arms::SLOT_TAG_ARMS;
 use crate::stack_look::SLOT_TAG_LOOK;
-use haiku_content::ArmorTrim;
+use haiku_content::{ArmorTrim, BannerArms};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -125,6 +126,39 @@ const EFFECT_CODE_INFESTED: u8 = 22;
 /// Disk code of the Hero of the Village effect (R575). No item has it.
 const EFFECT_CODE_HERO_OF_THE_VILLAGE: u8 = 23;
 
+/// Disk code of the Saturation effect (R596).
+const EFFECT_CODE_SATURATION: u8 = 24;
+
+/// Disk code of the Blindness effect (R596).
+const EFFECT_CODE_BLINDNESS: u8 = 25;
+
+/// Disk code of the Wither effect (R596).
+const EFFECT_CODE_WITHER: u8 = 26;
+
+/// Disk code of the Haste effect (R678). No item has it.
+const EFFECT_CODE_HASTE: u8 = 27;
+
+/// The durability that a point of experience gives back to an item with
+/// Mending (the owner's second playtest report of 28 December 2026, 1;
+/// L4878; R676).
+const MEND_PER_POINT: u32 = 2;
+
+/// Form of the stew field with no effect: the byte of `false`, which the
+/// field had while it was a flag (R596).
+const STEW_NONE: u8 = 0;
+
+/// Form of the stew field with one effect, its code and its ticks: the
+/// byte of `true` of the older flag, so older slots read as they did.
+const STEW_ONE: u8 = 1;
+
+/// Form of the stew field with two effects or more: a `u8` count, then
+/// the code and the ticks of each (R596).
+const STEW_LIST: u8 = 2;
+
+/// Field name for a form of the stew field above 2, or a list that holds
+/// fewer than two effects (R596).
+const STEW_FORM_FIELD: &str = "stew effect list";
+
 /// Number of slots a shulker box carries on its item (Spec 4.4.12,
 /// L1741; R247).
 const SHULKER_SLOTS: usize = 27;
@@ -154,10 +188,11 @@ const SLOT_TAG_POTION: u8 = 4;
 /// compass target matches no item yet), so none is written.
 const SLOT_TAG_COMPASS: u8 = 5;
 
-/// Slot tag of an issued stack (design 10.4; R535). APPROX: our own tag,
-/// after the compass tag. It is a wrapper: the tag is followed by the
-/// ordinary slot record of the same stack without the mark, whatever
-/// form that one takes, so the mark combines with every other property.
+/// Slot tag that the gear of a kit was written with before R666 (R535).
+/// Such a stack bore a mark of its own, "Issued", which is gone. The tag is
+/// a wrapper: the ordinary slot record of the same stack follows it,
+/// whatever form that one takes. It is still read (`decode_issued`) and
+/// never written, and it may be given to nothing else.
 const SLOT_TAG_ISSUED: u8 = 6;
 
 /// Slot tag of a potion stack with custom data (potion spec, Overview;
@@ -170,8 +205,8 @@ const SLOT_TAG_CUSTOM_POTION: u8 = 7;
 /// item that is not a potion (R547).
 const CUSTOM_POTION_FIELD: &str = "custom potion data";
 
-/// Field name for an issued slot that holds no stack, or one that is
-/// issued again (R535).
+/// Field name for a record of an old kit that holds no stack, or that is
+/// wrapped in a second one (R535, R666).
 const ISSUED_FIELD: &str = "issued slot content";
 
 /// Field name for a compass target on an item that is not an Ender
@@ -231,8 +266,12 @@ pub struct ItemStack {
   pub count: u8,
   /// Durability used, below `ItemDef::max_damage` (0 without durability).
   pub damage: u16,
-  /// Effect and duration in ticks a Suspicious Stew grants (R23).
-  pub stew_effect: Option<(StatusEffect, u32)>,
+  /// The effects a Suspicious Stew gives when it is eaten, each with its
+  /// duration in ticks, all at level I (suspicious stew document, 4;
+  /// R596). Every normal way of getting a stew stores exactly one. A stew
+  /// with none, as a command makes it, is only food. Empty for every other
+  /// item. Nothing may show it to a player in survival.
+  pub stew_effects: Vec<(StatusEffect, u32)>,
   /// The slots a shulker box carries on its item (Spec 4.4.12, R247).
   ///
   /// `None` for every other item and for an empty shulker box. When
@@ -263,11 +302,6 @@ pub struct ItemStack {
   /// as one given by command, whose needle spins. `with_compass` and
   /// `decode_slot` check the item.
   pub compass: Option<CompassTarget>,
-  /// Whether the stack came from a kit of a provision chest (design 4
-  /// Issued item, 10.4; R535). An issued stack vanishes when its holder
-  /// dies, issued armour cannot be worked, and issued stacks merge only
-  /// with issued stacks. `false` for every other stack.
-  pub issued: bool,
   /// The extra effects and custom colour of a potion (potion spec,
   /// Overview; R547). `None` for every other item and for a potion that
   /// has none. The custom name is `name`. `with_custom_potion` and
@@ -282,6 +316,11 @@ pub struct ItemStack {
   /// `None` for an item without one and for every item that takes none.
   /// `with_trim` and `decode_slot` check the item (stack_look.rs).
   pub trim: Option<ArmorTrim>,
+  /// The arms of a banner with layers, or of a shield (6.10.1, L2542;
+  /// R652). `None` for a banner without a layer, whose field its item
+  /// tells, for a shield without arms, and for every other item.
+  /// `with_arms` and `decode_slot` check the item (stack_arms.rs).
+  pub arms: Option<BannerArms>,
 }
 
 // --------------------------------------------------------------------------
@@ -312,17 +351,17 @@ impl ItemStack {
       item,
       count,
       damage: 0,
-      stew_effect: None,
+      stew_effects: Vec::new(),
       contents: None,
       enchants: Vec::new(),
       name: None,
       prior_work: 0,
       potion,
       compass: None,
-      issued: false,
       custom_potion: None,
       dyed: None,
       trim: None,
+      arms: None,
     }
   }
 
@@ -362,6 +401,16 @@ impl ItemStack {
     is_shulker_item(self.def(c).kind)
   }
 
+  /// Whether this stack may lie in the store of a block of `kind`: a
+  /// shulker box may not lie in a shulker box, or one could carry the whole
+  /// world in a pocket (the owner, 28 December 2026: "lol bro, you allow
+  /// shulker boxes put in shulker boxes"; R733). It is asked wherever
+  /// something goes in: by a hand (`Menu::accepts`), by a hopper and by a
+  /// dropper. What lay in one before this rule stays and can be taken out.
+  pub fn may_lie_in(&self, kind: BlockKind, c: &Content) -> bool {
+    !(kind.is_shulker_box() && self.is_shulker_box(c))
+  }
+
   /// Whether the two stacks may merge: same item and same properties,
   /// names and prior work included (R401).
   ///
@@ -369,17 +418,17 @@ impl ItemStack {
   pub fn stacks_with(&self, other: &ItemStack) -> bool {
     self.item == other.item
       && self.damage == other.damage
-      && self.stew_effect == other.stew_effect
+      && self.stew_effects == other.stew_effects
       && self.contents == other.contents
       && same_enchants(&self.enchants, &other.enchants)
       && self.name == other.name
       && self.prior_work == other.prior_work
       && self.potion == other.potion
       && self.compass == other.compass
-      && self.issued == other.issued
       && self.custom_potion == other.custom_potion
       && self.dyed == other.dyed
       && self.trim == other.trim
+      && self.arms == other.arms
   }
 
   /// Takes `n` items off this stack into a new stack with the same
@@ -538,50 +587,78 @@ impl ItemStack {
     self
   }
 
-  /// The same stack marked as issued by a kit (design 10.4; R535).
-  pub fn with_issued(mut self) -> ItemStack {
-    self.issued = true;
-    self
-  }
-
-  /// Whether the stack is an armour piece that a kit issued (design
-  /// 10.4; R535). The anvil, the grindstone, the smithing table and the
-  /// enchanting table refuse it.
+  /// What the stack is called on the screen: the name that an anvil gave it
+  /// (Spec 7.7.1), else for a potion item the one that tells what is in it
+  /// ("Potion of Healing"; R628), for a shield with arms the one with the
+  /// colour of its field ("Red Shield", L2542; R652), else that of its item.
   ///
   /// # Panics
   ///
   /// When the item is not registered.
-  pub fn is_issued_armour(&self, c: &Content) -> bool {
-    self.issued && self.def(c).armor.is_some()
+  pub fn shown_name(&self, c: &Content) -> String {
+    if let Some(name) = &self.name {
+      return name.clone();
+    }
+    let def = self.def(c);
+    match (PotionForm::of_item(def.kind), self.potion) {
+      (Some(form), Some(potion)) => potion.base.item_name(form),
+      _ => match (def.kind, self.arms) {
+        (ItemKind::Shield, Some(arms)) => {
+          format!("{} {}", arms.field.display_name(), def.display_name)
+        }
+        _ => def.display_name.to_string(),
+      },
+    }
+  }
+
+  /// The same stack with the Curse of Vanishing beside its enchantments, as
+  /// a kit of the stronghold gives its armour, weapons and tools (the owner;
+  /// R666). What the curse does not go on (arrows, cobblestone, potions,
+  /// food and the other supplies) stays as it is, so that it stacks with
+  /// what the player finds (the owner; R628), and so does a stack that has
+  /// the curse.
+  ///
+  /// # Panics
+  ///
+  /// When the item is not registered.
+  pub fn with_vanishing(mut self, c: &Content) -> ItemStack {
+    let curse = Enchantment::CurseOfVanishing;
+    if self.level_of(curse) > 0 || !curse.applies_to(self.def(c).kind) {
+      return self;
+    }
+    let mut enchants = std::mem::take(&mut self.enchants);
+    enchants.push((curse, 1));
+    self.with_enchants(enchants, c)
+  }
+
+  /// Whether the drop key leaves the stack where it is unless Control is
+  /// held: what wears out, so tools, weapons, armour, the Shield and the
+  /// Elytra, and the Totem of Undying (the owner's
+  /// features/dropping_items.md, R595).
+  ///
+  /// # Panics
+  ///
+  /// When the item is not registered.
+  pub fn drops_with_control_only(&self, c: &Content) -> bool {
+    let def = self.def(c);
+    def.max_damage > 0 || def.kind == ItemKind::TotemOfUndying
+  }
+
+  /// Whether the stack is the Super Ender Pearl, which cannot leave its
+  /// player: no drop key, click, block, creature or death takes it from him
+  /// (the owner: "You can't remove it from your inventory"; R693).
+  ///
+  /// # Panics
+  ///
+  /// When the item is not registered.
+  pub fn is_super_pearl(&self, c: &Content) -> bool {
+    self.def(c).kind == ItemKind::SuperEnderPearl
   }
 
   /// Whether the stack is destroyed when its holder dies instead of
-  /// dropping: an issued stack (design 10.4) or one with the Curse of
-  /// Vanishing (spec 7.7; R535).
+  /// dropping: one with the Curse of Vanishing (spec 7.7; R535).
   pub fn vanishes_on_death(&self) -> bool {
-    self.issued || self.level_of(Enchantment::CurseOfVanishing) > 0
-  }
-
-  /// Destroys the issued stack in `slot`, or the issued stacks inside
-  /// the shulker contents of the stack there, and returns how many were
-  /// destroyed (design 10.4; R535).
-  pub fn strike_issued(slot: &mut Option<ItemStack>) -> u32 {
-    let Some(stack) = slot.as_mut() else {
-      return 0;
-    };
-    if stack.issued {
-      *slot = None;
-      return 1;
-    }
-    let Some(inner) = stack.contents.as_mut() else {
-      return 0;
-    };
-    let destroyed = inner.iter_mut().map(ItemStack::strike_issued).sum();
-    // Contents left with no stack match an empty shulker box (R247).
-    if inner.iter().all(Option::is_none) {
-      stack.contents = None;
-    }
-    destroyed
+    self.level_of(Enchantment::CurseOfVanishing) > 0
   }
 
   /// The level of `e` on the stack, or 0 when the stack lacks it (L3001).
@@ -593,15 +670,28 @@ impl ItemStack {
       .map_or(0, |&(_, level)| level)
   }
 
+  /// Whether the enchantment shimmer lies over the stack, on the screen
+  /// and in the world (R590): over an item with an enchantment on it or
+  /// stored in it, and over the items that have the shimmer without one
+  /// (L2383, R693). It never lies over a potion or a tipped arrow, which is
+  /// the owner's rule (R547).
+  ///
+  /// # Panics
+  ///
+  /// When the item is not registered.
+  pub fn shimmers(&self, c: &Content) -> bool {
+    let kind = self.def(c).kind;
+    PotionForm::of_item(kind).is_none()
+      && (!self.enchants.is_empty() || always_shimmers(kind))
+  }
+
   /// Whether the stack may go in the enchanting table's item slot (Spec
-  /// 7.9.2; issued armour never does, design 10.4, R535): one item, of a
-  /// kind with an enchantability rating (L2378,
+  /// 7.9.2): one item, of a kind with an enchantability rating (L2378,
   /// L3080), and with no enchantment yet. APPROX: the spec does not say
   /// how the table treats an enchanted item, so one is refused (R333).
   pub fn takes_enchants(&self, c: &Content) -> bool {
     self.count == 1
       && self.enchants.is_empty()
-      && !self.is_issued_armour(c)
       && enchantability(self.def(c).kind).is_some()
   }
 
@@ -635,6 +725,28 @@ impl ItemStack {
     false
   }
 
+  /// Whether an experience orb can mend the stack: it has Mending, and it
+  /// is damaged (L4878; R676). What is whole is never mended, which also
+  /// leaves out a book that stores the enchantment. Only an item that
+  /// stacks to 1 takes damage, so a damaged stack is one item.
+  pub fn wants_mending(&self) -> bool {
+    self.damage > 0 && self.level_of(Enchantment::Mending) > 0
+  }
+
+  /// Mends the stack with up to `points` of experience, 2 durability for
+  /// each, and returns the points that it has no use for (L4878; R676).
+  ///
+  /// APPROX, our own: points are whole, so an item that lacks a single
+  /// durability takes one for it, and the other half of that point is
+  /// lost. No document tells of it.
+  pub fn mend(&mut self, points: u32) -> u32 {
+    let missing = u32::from(self.damage);
+    let spent = missing.div_ceil(MEND_PER_POINT).min(points);
+    let left = missing.saturating_sub(spent * MEND_PER_POINT);
+    self.damage = u16::try_from(left).expect("mending adds no damage");
+    points - spent
+  }
+
   /// Whether the next point of wear would break the item: wings in this
   /// state carry no more (the elytra spec, "Item" and "Gliding state";
   /// R558).
@@ -645,7 +757,7 @@ impl ItemStack {
 
   /// Writes one slot: a tag (0 empty, 1 stack, 2 stack with shulker
   /// contents, 3 stack with enchantments), then the item name, count,
-  /// damage, and stew effect. Tag 2 then writes the contents as a length
+  /// damage, and stew effects. Tag 2 then writes the contents as a length
   /// and that many slots (architecture 4.2, section 7; R247). Tag 3 then
   /// writes the enchantment count and that many pairs of an enchantment
   /// code and a level, each a `u8` (R331).
@@ -664,19 +776,14 @@ impl ItemStack {
       w.u8(SLOT_TAG_EMPTY);
       return;
     };
-    if stack.issued {
-      // R535: the mark wraps the ordinary record of the same stack.
-      w.u8(SLOT_TAG_ISSUED);
-      let inner = ItemStack {
-        issued: false,
-        ..stack.clone()
-      };
-      ItemStack::encode_slot(&Some(inner), w, c);
-      return;
-    }
     if stack.dyed.is_some() || stack.trim.is_some() {
       // R565, R566: the look wraps the ordinary record of the same stack.
       ItemStack::encode_look(stack, w, c);
+      return;
+    }
+    if stack.arms.is_some() {
+      // R652: the arms wrap the ordinary record of the same stack.
+      ItemStack::encode_arms(stack, w, c);
       return;
     }
     let potion_item = PotionForm::of_item(stack.def(c).kind).is_some();
@@ -732,14 +839,7 @@ impl ItemStack {
     w.str(stack.def(c).name);
     w.u8(stack.count);
     w.u16(stack.damage);
-    match stack.stew_effect {
-      None => w.bool(false),
-      Some((effect, ticks)) => {
-        w.bool(true);
-        w.u8(effect_code(effect));
-        w.u32(ticks);
-      }
-    }
+    encode_stew(&stack.stew_effects, w);
     match &stack.name {
       None => w.bool(false),
       Some(name) => {
@@ -805,10 +905,11 @@ impl ItemStack {
   ///
   /// # Errors
   ///
-  /// Any reader error; `InvalidValue` for a tag outside 0 to 8, a
+  /// Any reader error; `InvalidValue` for a tag outside 0 to 9, a
   /// count of 0 or above the max stack, damage the item cannot carry
   /// (a broken or non-durable item), a stew effect that is unknown or
-  /// on an item other than Suspicious Stew, shulker contents that do
+  /// on an item other than Suspicious Stew, a stew field of an unknown
+  /// form (`decode_stew`; R596), shulker contents that do
   /// not hold 27 slots, shulker contents on an item that is not a
   /// shulker box, an enchanted slot with no enchantment, an enchantment
   /// code no enchantment has, a level outside 1 to the enchantment's
@@ -818,15 +919,48 @@ impl ItemStack {
     r: &mut BinReader<'_>,
     ctx: &mut DecodeContext,
   ) -> Result<Option<ItemStack>, CodecError> {
-    let tag = r.u8()?;
+    match r.u8()? {
+      SLOT_TAG_ISSUED => ItemStack::decode_issued(r, ctx),
+      tag => ItemStack::decode_tagged(tag, r, ctx),
+    }
+  }
+
+  /// Reads the record that a wrapper holds, as `decode_slot` does. The
+  /// wrapper of an old kit stood outside every other (R535), so one in here
+  /// is refused, with `what` for the name of the field.
+  ///
+  /// # Errors
+  ///
+  /// As `decode_slot`, and `InvalidValue` for the wrapper of an old kit.
+  pub(crate) fn decode_wrapped(
+    r: &mut BinReader<'_>,
+    ctx: &mut DecodeContext,
+    what: &'static str,
+  ) -> Result<Option<ItemStack>, CodecError> {
+    match r.u8()? {
+      SLOT_TAG_ISSUED => Err(CodecError::InvalidValue {
+        what,
+        value: u64::from(SLOT_TAG_ISSUED),
+      }),
+      tag => ItemStack::decode_tagged(tag, r, ctx),
+    }
+  }
+
+  /// Reads what follows the slot tag `tag`, which is any but that of an old
+  /// kit (see `decode_slot`, also for the errors).
+  fn decode_tagged(
+    tag: u8,
+    r: &mut BinReader<'_>,
+    ctx: &mut DecodeContext,
+  ) -> Result<Option<ItemStack>, CodecError> {
     if tag == SLOT_TAG_EMPTY {
       return Ok(None);
     }
-    if tag == SLOT_TAG_ISSUED {
-      return ItemStack::decode_issued(r, ctx);
-    }
     if tag == SLOT_TAG_LOOK {
       return ItemStack::decode_look(r, ctx);
+    }
+    if tag == SLOT_TAG_ARMS {
+      return ItemStack::decode_arms(r, ctx);
     }
     let known = (SLOT_TAG_PLAIN..=SLOT_TAG_COMPASS).contains(&tag)
       || tag == SLOT_TAG_CUSTOM_POTION;
@@ -839,18 +973,7 @@ impl ItemStack {
     let name = r.str(MAX_NAME_BYTES)?;
     let count = r.u8()?;
     let damage = r.u16()?;
-    let stew_effect = if r.bool()? {
-      let code = r.u8()?;
-      let ticks = r.u32()?;
-      let effect =
-        effect_from_code(code).ok_or(CodecError::InvalidValue {
-          what: EFFECT_FIELD,
-          value: u64::from(code),
-        })?;
-      Some((effect, ticks))
-    } else {
-      None
-    };
+    let stew_effects = decode_stew(r)?;
     let custom = if r.bool()? {
       Some(r.str(MAX_NAME_BYTES)?.to_string())
     } else {
@@ -950,7 +1073,7 @@ impl ItemStack {
         value: u64::from(damage),
       });
     }
-    if let Some((effect, _)) = stew_effect {
+    if let Some(&(effect, _)) = stew_effects.first() {
       if def.kind != ItemKind::Food(FoodKind::SuspiciousStew) {
         return Err(CodecError::InvalidValue {
           what: EFFECT_FIELD,
@@ -977,17 +1100,17 @@ impl ItemStack {
       item,
       count,
       damage,
-      stew_effect,
+      stew_effects,
       contents,
       enchants,
       name: custom,
       prior_work,
       potion,
       compass,
-      issued: false,
       custom_potion,
       dyed: None,
       trim: None,
+      arms: None,
     }))
   }
 
@@ -1033,26 +1156,24 @@ impl ItemStack {
     Ok(custom)
   }
 
-  /// Reads the record that follows an issued tag: one ordinary slot
-  /// record, which is marked issued (R535). A record whose item the
-  /// catalog lacks comes back empty and is noted in `ctx.unknown_items`,
-  /// as any slot's is.
+  /// Reads the record that follows the tag of an old kit: one ordinary slot
+  /// record. What the curse goes on, which is the gear, comes out with the
+  /// Curse of Vanishing in place of the mark (`with_vanishing`; R666), and
+  /// supplies of a kit from before R628 come out as they are. A record
+  /// whose item the catalog lacks comes back empty and is noted in
+  /// `ctx.unknown_items`, as any slot's is.
   ///
   /// # Errors
   ///
   /// Any reader error; `InvalidValue` when the record is an empty slot or
-  /// an issued slot again.
+  /// wrapped a second time.
   fn decode_issued(
     r: &mut BinReader<'_>,
     ctx: &mut DecodeContext,
   ) -> Result<Option<ItemStack>, CodecError> {
     let unknown_before = ctx.unknown_items.len();
-    match ItemStack::decode_slot(r, ctx)? {
-      Some(inner) if !inner.issued => Ok(Some(inner.with_issued())),
-      Some(_) => Err(CodecError::InvalidValue {
-        what: ISSUED_FIELD,
-        value: u64::from(SLOT_TAG_ISSUED),
-      }),
+    match ItemStack::decode_wrapped(r, ctx, ISSUED_FIELD)? {
+      Some(stack) => Ok(Some(stack.with_vanishing(ctx.content))),
       None if ctx.unknown_items.len() > unknown_before => Ok(None),
       None => Err(CodecError::InvalidValue {
         what: ISSUED_FIELD,
@@ -1060,6 +1181,21 @@ impl ItemStack {
       }),
     }
   }
+}
+
+/// Whether an item of `kind` shimmers with no enchantment on it (L2383;
+/// R590). The Written Book, the End Crystal and the Debug Stick of that
+/// list are not in the catalog. The Super Ender Pearl shimmers too: its
+/// Infinity is a part of what it is and no enchantment on the stack (R693).
+fn always_shimmers(kind: ItemKind) -> bool {
+  matches!(
+    kind,
+    ItemKind::Food(FoodKind::EnchantedGoldenApple)
+      | ItemKind::ExperienceBottle
+      | ItemKind::EnchantedBook
+      | ItemKind::NetherStar
+      | ItemKind::SuperEnderPearl
+  )
 }
 
 /// Whether an item of `kind` may carry shulker box contents (R247).
@@ -1098,6 +1234,10 @@ fn effect_code(effect: StatusEffect) -> u8 {
     StatusEffect::Oozing => EFFECT_CODE_OOZING,
     StatusEffect::Infested => EFFECT_CODE_INFESTED,
     StatusEffect::HeroOfTheVillage => EFFECT_CODE_HERO_OF_THE_VILLAGE,
+    StatusEffect::Saturation => EFFECT_CODE_SATURATION,
+    StatusEffect::Blindness => EFFECT_CODE_BLINDNESS,
+    StatusEffect::Wither => EFFECT_CODE_WITHER,
+    StatusEffect::Haste => EFFECT_CODE_HASTE,
   }
 }
 
@@ -1107,6 +1247,63 @@ fn effect_from_code(code: u8) -> Option<StatusEffect> {
     .iter()
     .copied()
     .find(|&e| effect_code(e) == code)
+}
+
+/// Writes the stew field of a slot record: its form, then the effects
+/// (R596). None and one effect give the bytes that the field had before
+/// the list came.
+///
+/// # Panics
+///
+/// When the list holds more than 255 effects.
+fn encode_stew(effects: &[(StatusEffect, u32)], w: &mut BinWriter) {
+  match effects.len() {
+    0 => w.u8(STEW_NONE),
+    1 => w.u8(STEW_ONE),
+    n => {
+      w.u8(STEW_LIST);
+      w.u8(u8::try_from(n).expect("a stew holds at most 255 effects"));
+    }
+  }
+  for &(effect, ticks) in effects {
+    w.u8(effect_code(effect));
+    w.u32(ticks);
+  }
+}
+
+/// Reads the stew field of a slot record (R596).
+///
+/// # Errors
+///
+/// Any reader error; `InvalidValue` for a form above 2, a list of fewer
+/// than two effects, or an effect code that no effect has.
+fn decode_stew(
+  r: &mut BinReader<'_>,
+) -> Result<Vec<(StatusEffect, u32)>, CodecError> {
+  let form = r.u8()?;
+  let count = match form {
+    STEW_NONE | STEW_ONE => form,
+    STEW_LIST => r.u8()?,
+    _ => 0,
+  };
+  if form > STEW_LIST || (form == STEW_LIST && count <= STEW_ONE) {
+    return Err(CodecError::InvalidValue {
+      what: STEW_FORM_FIELD,
+      value: u64::from(form),
+    });
+  }
+  let mut effects = Vec::with_capacity(usize::from(count));
+  for _ in 0..count {
+    let code = r.u8()?;
+    let ticks = r.u32()?;
+    let effect =
+      effect_from_code(code).ok_or(CodecError::InvalidValue {
+        what: EFFECT_FIELD,
+        value: u64::from(code),
+      })?;
+    effects.push((effect, ticks));
+  }
+  Ok(effects)
 }
 
 /// The stable disk code of an enchantment in a slot record (R331).
@@ -1364,7 +1561,7 @@ mod tests {
     let s = ItemStack::of(ItemKind::Stick, 64, content());
     assert_eq!(s.count, 64);
     assert_eq!(s.damage, 0);
-    assert_eq!(s.stew_effect, None);
+    assert!(s.stew_effects.is_empty());
   }
 
   #[test]
@@ -1407,7 +1604,7 @@ mod tests {
     assert!(!fresh.stacks_with(&worn));
     let stew = ItemStack::of(ItemKind::Food(FoodKind::SuspiciousStew), 1, c);
     let mut poison = stew.clone();
-    poison.stew_effect = Some((StatusEffect::Poison, 220));
+    poison.stew_effects = vec![(StatusEffect::Poison, 220)];
     assert!(!stew.stacks_with(&poison));
   }
 
@@ -1579,7 +1776,7 @@ mod tests {
     assert_eq!(round_trip(&Some(worn.clone())), Some(worn.clone()));
     let mut stew =
       ItemStack::of(ItemKind::Food(FoodKind::SuspiciousStew), 1, c);
-    stew.stew_effect = Some((StatusEffect::FireResistance, 60));
+    stew.stew_effects = vec![(StatusEffect::FireResistance, 60)];
     assert_eq!(round_trip(&Some(stew.clone())), Some(stew));
   }
 
@@ -1685,6 +1882,57 @@ mod tests {
     assert!(misplaced.is_err());
   }
 
+  #[test]
+  fn r596_a_stew_of_an_older_save_still_reads() {
+    // `raw_slot` writes the record as it was while the field was a flag
+    // and one effect.
+    let old = decode(&raw_slot("suspicious_stew", 1, 0, Some(4))).0;
+    let stew = old.expect("valid").expect("present");
+    assert_eq!(stew.stew_effects, [(StatusEffect::Poison, 100)]);
+    let mut w = BinWriter::new();
+    ItemStack::encode_slot(&Some(stew), &mut w, content());
+    let same = raw_slot("suspicious_stew", 1, 0, Some(4));
+    assert_eq!(w.into_bytes(), same, "one effect keeps its bytes");
+    let plain = decode(&raw_slot("suspicious_stew", 1, 0, None)).0;
+    let stew = plain.expect("valid").expect("present");
+    assert!(stew.stew_effects.is_empty(), "a stew that is only food");
+  }
+
+  #[test]
+  fn r596_a_stew_round_trips_with_a_list_of_effects() {
+    let kind = ItemKind::Food(FoodKind::SuspiciousStew);
+    let mut stew = ItemStack::of(kind, 1, content());
+    let all: Vec<(StatusEffect, u32)> =
+      StatusEffect::ALL.iter().map(|&effect| (effect, 7)).collect();
+    for count in [0, 1, 2, all.len()] {
+      stew.stew_effects = all[..count].to_vec();
+      assert_eq!(round_trip(&Some(stew.clone())), Some(stew.clone()));
+    }
+  }
+
+  #[test]
+  fn r596_a_stew_field_of_another_form_is_refused() {
+    let raw = |form: &[u8]| {
+      let mut w = BinWriter::new();
+      w.u8(SLOT_TAG_PLAIN);
+      w.str("suspicious_stew");
+      w.u8(1);
+      w.u16(0);
+      for &byte in form {
+        w.u8(byte);
+      }
+      decode(&w.into_bytes()).0
+    };
+    let refused = |value: u64| -> Result<Option<ItemStack>, CodecError> {
+      Err(CodecError::InvalidValue {
+        what: STEW_FORM_FIELD,
+        value,
+      })
+    };
+    assert_eq!(raw(&[3]), refused(3), "no such form");
+    assert_eq!(raw(&[STEW_LIST, 1]), refused(2), "a list of one");
+  }
+
   fn shulker_kind() -> ItemKind {
     ItemKind::Block(BlockKind::ShulkerBox)
   }
@@ -1741,13 +1989,14 @@ mod tests {
 
   #[test]
   fn r247_an_unknown_tag_is_rejected() {
-    // Tag 7 is the custom potion tag since R547 and tag 8 the look tag
-    // since R565, so 9 is the first tag no slot uses.
+    // Tag 7 is the custom potion tag since R547, tag 8 the look tag since
+    // R565 and tag 9 the arms tag since R652, so 10 is the first tag no
+    // slot uses.
     assert_eq!(
-      decode(&[9]).0,
+      decode(&[10]).0,
       Err(CodecError::InvalidValue {
         what: SLOT_TAG_FIELD,
-        value: 9,
+        value: 10,
       })
     );
   }
@@ -1863,6 +2112,47 @@ mod tests {
     let c = content();
     assert!(ItemStack::of(ItemKind::Stick, 1, c).enchants.is_empty());
     assert!(ItemStack::of(ItemKind::Book, 1, c).enchants.is_empty());
+  }
+
+  #[test]
+  fn r590_enchanted_items_and_the_four_of_the_list_shimmer() {
+    // [L2383] Every item of the catalog without an enchantment, one by
+    // one, against those of the list that exist here.
+    let c = content();
+    let listed = [
+      ItemKind::Food(FoodKind::EnchantedGoldenApple),
+      ItemKind::ExperienceBottle,
+      ItemKind::EnchantedBook,
+      ItemKind::NetherStar,
+      // The owner's own, which is not in the list (R693).
+      ItemKind::SuperEnderPearl,
+    ];
+    for def in c.items.all() {
+      let plain = ItemStack::of(def.kind, 1, c);
+      let wanted = listed.contains(&def.kind);
+      assert_eq!(plain.shimmers(c), wanted, "{}", def.name);
+    }
+    let sword = iron_sword(c);
+    assert!(!sword.shimmers(c), "a plain sword");
+    let sharp = sword.with_enchants(vec![(Enchantment::Sharpness, 1)], c);
+    assert!(sharp.shimmers(c), "an enchanted sword");
+  }
+
+  #[test]
+  fn r590_no_potion_and_no_tipped_arrow_ever_shimmers() {
+    // The owner's rule (R547), also for a stack that is put together by
+    // hand with an enchantment that no potion can take.
+    let c = content();
+    for kind in [
+      ItemKind::Potion,
+      ItemKind::SplashPotion,
+      ItemKind::LingeringPotion,
+      ItemKind::TippedArrow,
+    ] {
+      let mut stack = ItemStack::of(kind, 1, c);
+      stack.enchants.push((Enchantment::Unbreaking, 1));
+      assert!(!stack.shimmers(c), "{kind:?}");
+    }
   }
 
   #[test]
@@ -2239,56 +2529,106 @@ mod tests {
     ItemStack::of(kind, 1, c)
   }
 
+  /// The record that a kit of before R666 gave `stack`: the old tag, then
+  /// the ordinary record.
+  fn old_kit_record(stack: &ItemStack) -> Vec<u8> {
+    let mut w = BinWriter::new();
+    w.u8(SLOT_TAG_ISSUED);
+    ItemStack::encode_slot(&Some(stack.clone()), &mut w, content());
+    w.into_bytes()
+  }
+
   #[test]
-  fn r535_an_issued_stack_round_trips_in_every_form_as_tag_6() {
+  fn r666_gear_of_an_old_kit_comes_out_with_the_curse_and_is_the_same() {
     let c = content();
-    let plain = ItemStack::of(ItemKind::Stick, 3, c).with_issued();
-    let enchanted = diamond_helmet(c)
-      .with_enchants(vec![(Enchantment::Protection, 3)], c)
-      .with_issued();
-    let potion = ItemStack::of(ItemKind::Potion, 1, c)
-      .with_potion(
-        PotionType::new(PotionBase::Healing, PotionTier::Strong),
-        c,
-      )
-      .with_issued();
-    let compass = ItemStack::of(ItemKind::EnderCompass, 1, c)
-      .with_compass(compass_target(), c)
-      .with_issued();
-    for stack in [plain, enchanted, potion, compass] {
+    let mut bow = ItemStack::of(ItemKind::Bow, 1, c);
+    bow.damage = 12;
+    let helmet = diamond_helmet(c)
+      .with_enchants(vec![(Enchantment::Protection, 3)], c);
+    let mut shield = ItemStack::of(ItemKind::Shield, 1, c);
+    shield.name = Some("Wall".to_string());
+    for stack in [bow, helmet, shield] {
+      let bytes = old_kit_record(&stack);
+      assert_eq!(bytes[0], 6, "the tag that saves hold");
+      let back = decode(&bytes).0.expect("decodes").expect("a stack");
+      assert_eq!(back.level_of(Enchantment::CurseOfVanishing), 1);
+      assert_eq!(back, stack.clone().with_vanishing(c));
+      let mut bare = back.clone();
+      bare.enchants.pop();
+      assert_eq!(bare, stack, "nothing else has changed");
+      // It is written as any enchanted stack is, and reads the same.
       let mut w = BinWriter::new();
-      ItemStack::encode_slot(&Some(stack.clone()), &mut w, c);
-      assert_eq!(w.into_bytes()[0], SLOT_TAG_ISSUED);
-      let back = round_trip(&Some(stack.clone())).expect("a stack");
-      assert_eq!(back, stack);
-      assert!(back.issued);
+      ItemStack::encode_slot(&Some(back.clone()), &mut w, c);
+      assert_eq!(w.into_bytes()[0], SLOT_TAG_ENCHANTED);
+      assert_eq!(round_trip(&Some(back.clone())), Some(back));
     }
   }
 
   #[test]
-  fn r535_old_records_decode_as_not_issued() {
+  fn r666_the_curse_is_put_on_once_and_beside_the_others() {
     let c = content();
-    let stick = ItemStack::of(ItemKind::Stick, 2, c);
-    let mut w = BinWriter::new();
-    ItemStack::encode_slot(&Some(stick.clone()), &mut w, c);
-    assert_eq!(w.into_bytes()[0], SLOT_TAG_PLAIN, "no mark, no wrapper");
-    let back = round_trip(&Some(stick)).expect("a stack");
-    assert!(!back.issued);
-    let bytes = raw_head(SLOT_TAG_PLAIN, "stick").into_bytes();
-    let old = decode(&bytes).0.expect("decodes").expect("a stack");
-    assert!(!old.issued);
+    let curse = Enchantment::CurseOfVanishing;
+    let sharp = vec![(Enchantment::Protection, 3)];
+    let once = diamond_helmet(c).with_enchants(sharp, c).with_vanishing(c);
+    let want = [(Enchantment::Protection, 3), (curse, 1)];
+    assert_eq!(once.enchants, want);
+    assert_eq!(once.clone().with_vanishing(c), once);
   }
 
   #[test]
-  fn r535_a_mark_keeps_stacks_apart_and_survives_split_and_clone() {
+  fn r628_supplies_of_an_older_kit_lose_their_mark_when_they_are_read() {
     let c = content();
-    let free = ItemStack::of(ItemKind::Arrow, 10, c);
-    let mut issued = free.clone().with_issued();
-    assert!(!free.stacks_with(&issued), "issued and free do not merge");
-    assert!(issued.stacks_with(&issued.clone()));
-    let half = issued.split(4);
-    assert!(half.issued && issued.issued, "a split keeps the mark");
-    assert!(issued.clone().issued);
+    let arrows = ItemStack::of(ItemKind::Arrow, 16, c);
+    let potion = ItemStack::of(ItemKind::Potion, 1, c)
+      .with_potion(
+        PotionType::new(PotionBase::Healing, PotionTier::Strong),
+        c,
+      );
+    let compass = ItemStack::of(ItemKind::EnderCompass, 1, c)
+      .with_compass(compass_target(), c);
+    for stack in [arrows, potion, compass] {
+      assert_eq!(stack.clone().with_vanishing(c), stack, "no curse on it");
+      let bytes = old_kit_record(&stack);
+      let back = decode(&bytes).0.expect("decodes").expect("a stack");
+      assert_eq!(back, stack);
+      assert!(back.stacks_with(&stack), "it stacks with what he finds");
+    }
+  }
+
+  #[test]
+  fn r628_a_potion_is_called_by_what_is_in_it() {
+    let c = content();
+    let of = |kind: ItemKind, base: PotionBase| {
+      let potion = PotionType::new(base, PotionTier::Normal);
+      ItemStack::of(kind, 1, c).with_potion(potion, c).shown_name(c)
+    };
+    let rows = [
+      (ItemKind::Potion, PotionBase::Healing, "Potion of Healing"),
+      (ItemKind::Potion, PotionBase::Water, "Water Bottle"),
+      (ItemKind::Potion, PotionBase::Awkward, "Awkward Potion"),
+      (
+        ItemKind::SplashPotion,
+        PotionBase::Poison,
+        "Splash Potion of Poison",
+      ),
+      (
+        ItemKind::LingeringPotion,
+        PotionBase::SlowFalling,
+        "Lingering Potion of Slow Falling",
+      ),
+      (
+        ItemKind::TippedArrow,
+        PotionBase::Slowness,
+        "Tipped Arrow of Slowness",
+      ),
+    ];
+    for (kind, base, name) in rows {
+      assert_eq!(of(kind, base), name);
+    }
+    let mut stick = ItemStack::of(ItemKind::Stick, 1, c);
+    assert_eq!(stick.shown_name(c), "Stick");
+    stick.name = Some("Wand".to_string());
+    assert_eq!(stick.shown_name(c), "Wand", "the anvil's name comes first");
   }
 
   #[test]
@@ -2301,7 +2641,7 @@ mod tests {
     twice.u8(SLOT_TAG_ISSUED);
     twice.u8(SLOT_TAG_ISSUED);
     twice.u8(SLOT_TAG_PLAIN);
-    twice.str("stick");
+    twice.str("bow");
     twice.u8(1);
     twice.u16(0);
     twice.bool(false);
@@ -2327,58 +2667,12 @@ mod tests {
   }
 
   #[test]
-  fn r535_issued_armour_is_told_from_issued_tools_and_free_armour() {
+  fn r666_only_the_curse_makes_a_stack_vanish_on_death() {
     let c = content();
-    let helmet = diamond_helmet(c);
-    assert!(!helmet.is_issued_armour(c));
-    assert!(helmet.clone().with_issued().is_issued_armour(c));
-    let sword = ItemStack::of(
-      ItemKind::Tool(ToolKind::Sword, ToolMaterial::Iron),
-      1,
-      c,
-    );
-    assert!(!sword.with_issued().is_issued_armour(c));
-    assert!(
-      !helmet.with_issued().takes_enchants(c),
-      "the enchanting table takes no issued armour"
-    );
-  }
-
-  #[test]
-  fn r535_issued_and_vanishing_stacks_vanish_on_death() {
-    let c = content();
-    let stick = ItemStack::of(ItemKind::Stick, 1, c);
-    assert!(!stick.vanishes_on_death());
-    assert!(stick.clone().with_issued().vanishes_on_death());
-    let cursed = diamond_helmet(c)
-      .with_enchants(vec![(Enchantment::CurseOfVanishing, 1)], c);
-    assert!(cursed.vanishes_on_death());
-  }
-
-  #[test]
-  fn r535_strike_issued_takes_issued_stacks_and_those_in_a_shulker() {
-    let c = content();
-    let mut slot = Some(ItemStack::of(ItemKind::Stick, 1, c).with_issued());
-    assert_eq!(ItemStack::strike_issued(&mut slot), 1);
-    assert_eq!(slot, None);
-    let mut kept = Some(ItemStack::of(ItemKind::Stick, 1, c));
-    assert_eq!(ItemStack::strike_issued(&mut kept), 0);
-    assert!(kept.is_some());
-    let mut inner = empty_slots();
-    inner[0] = Some(ItemStack::of(ItemKind::Stick, 1, c).with_issued());
-    inner[1] = Some(ItemStack::of(ItemKind::Coal, 2, c));
-    let shulker =
-      ItemStack::of(shulker_kind(), 1, c).with_contents(inner, c);
-    let mut slot = Some(shulker);
-    assert_eq!(ItemStack::strike_issued(&mut slot), 1);
-    let left = slot.expect("the box stays").contents.expect("coal stays");
-    assert_eq!((left[0].is_none(), left[1].is_some()), (true, true));
-    let mut only = empty_slots();
-    only[3] = Some(ItemStack::of(ItemKind::Stick, 1, c).with_issued());
-    let mut slot = Some(ItemStack::of(shulker_kind(), 1, c)
-      .with_contents(only, c));
-    assert_eq!(ItemStack::strike_issued(&mut slot), 1);
-    assert_eq!(slot.expect("the box stays").contents, None);
+    assert!(!diamond_helmet(c).vanishes_on_death());
+    assert!(diamond_helmet(c).with_vanishing(c).vanishes_on_death());
+    let coal = ItemStack::of(ItemKind::Coal, 1, c).with_vanishing(c);
+    assert!(!coal.vanishes_on_death());
   }
 
   /// A potion record written the way a save of R402 wrote it: the plain
@@ -2472,6 +2766,54 @@ mod tests {
     assert_eq!(round_trip(&Some(arrows.clone())), Some(arrows));
   }
 
+  /// An Iron Pickaxe with Mending that lacks `damage` durability.
+  fn r676_pickaxe(damage: u16) -> ItemStack {
+    let c = content();
+    let kind = ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Iron);
+    let mending = vec![(Enchantment::Mending, 1)];
+    let mut stack = ItemStack::of(kind, 1, c).with_enchants(mending, c);
+    stack.damage = damage;
+    stack
+  }
+
+  #[test]
+  fn r676_a_point_mends_two_durability_and_the_rest_comes_back() {
+    // The damage, the points, the damage afterwards, and what is left.
+    let cases = [
+      (100, 7, 86, 0),
+      (100, 50, 0, 0),
+      (100, 73, 0, 23),
+      // An odd rest takes a whole point.
+      (1, 1, 0, 0),
+      (1, 3, 0, 2),
+      (5, 2, 1, 0),
+      (5, 3, 0, 0),
+      (5, 2_477, 0, 2_474),
+      (249, u32::MAX, 0, u32::MAX - 125),
+      (40, 0, 40, 0),
+      (0, 9, 0, 9),
+    ];
+    for (damage, points, after, left) in cases {
+      let mut stack = r676_pickaxe(damage);
+      let what = format!("{points} points on {damage}");
+      assert_eq!(stack.mend(points), left, "{what}: the rest");
+      assert_eq!(stack.damage, after, "{what}: the damage");
+    }
+  }
+
+  #[test]
+  fn r676_only_a_damaged_item_with_mending_wants_it() {
+    let c = content();
+    assert!(r676_pickaxe(1).wants_mending());
+    assert!(!r676_pickaxe(0).wants_mending(), "it is whole");
+    let mut plain = r676_pickaxe(60);
+    plain.enchants = vec![(Enchantment::Unbreaking, 3)];
+    assert!(!plain.wants_mending(), "it has no Mending");
+    let book = ItemStack::of(ItemKind::EnchantedBook, 1, c)
+      .with_enchants(vec![(Enchantment::Mending, 1)], c);
+    assert!(!book.wants_mending(), "it only stores it");
+  }
+
   #[test]
   fn r547_the_new_effects_have_their_own_disk_codes() {
     let mut seen = Vec::new();
@@ -2484,8 +2826,12 @@ mod tests {
     assert_eq!(effect_code(StatusEffect::InstantDamage), 15, "unchanged");
     assert_eq!(effect_code(StatusEffect::WaterBreathing), 16);
     assert_eq!(effect_code(StatusEffect::Infested), 22);
-    // R575 adds one at the end.
+    // R575 adds one at the end, R596 three, and R678 one.
     assert_eq!(effect_code(StatusEffect::HeroOfTheVillage), 23);
+    assert_eq!(effect_code(StatusEffect::Saturation), 24);
+    assert_eq!(effect_code(StatusEffect::Blindness), 25);
+    assert_eq!(effect_code(StatusEffect::Wither), 26);
+    assert_eq!(effect_code(StatusEffect::Haste), 27);
   }
 
   #[test]

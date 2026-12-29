@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use crate::ShipStock;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -26,8 +28,8 @@ pub enum ChestLoot {
   /// The Buried Treasure chest: one Heart of the Sea and picks from its
   /// list [L1377] (R352).
   BuriedTreasure,
-  /// The monster room chest. The spec names no items for it [L884], so
-  /// the session fills it with nothing (R352).
+  /// The monster room chest (R352). The spec names no items for it
+  /// [L884], so its table is our own (APPROX, R578).
   MonsterRoom,
   /// A Desert Pyramid chest: each of the four chests gets this table, of
   /// 2 to 4 picks, 4 picks of 1 to 8, and a roll of nothing [L1363]
@@ -162,6 +164,9 @@ pub enum ChestLoot {
   /// chest and one Elytra [L1410] (R567). The spec keeps the Elytra in
   /// an item frame, which is a gap, so the chest holds it.
   EndShip,
+  /// A chest, a barrel or a lectern of a great End ship or of the house at
+  /// her harbour, with the stock named (R600).
+  Ship(ShipStock),
 }
 
 // --------------------------------------------------------------------------

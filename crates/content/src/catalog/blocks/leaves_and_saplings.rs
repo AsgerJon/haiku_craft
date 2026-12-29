@@ -13,14 +13,37 @@
 
 use crate::blocks::block_row::BlockRow;
 use crate::{
-  BlockKind, BlockLoot, Flammability, ItemKind, LeafType, PropertySpec,
-  RenderLayer, StateFlags, TintKind, ToolKind, WoodType,
+  BlockKind, BlockLoot, Flammability, FortuneRule, ItemKind, LeafType,
+  PropertySpec, RenderLayer, StateFlags, TintKind, ToolKind, WoodType,
 };
 use haiku_core::Rgb;
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
+
+/// The Stick chance of leaves at Fortune 1, 2, 3, and higher (L1677).
+const STICK_CHANCES: [f32; 4] = [0.0222, 0.025, 0.0333, 0.1];
+
+/// The Apple chance of Oak and Dark Oak Leaves at Fortune 1, 2, 3, and
+/// higher (L1677).
+const APPLE_CHANCES: [f32; 4] = [0.0056, 0.00625, 0.0083, 0.025];
+
+/// What Fortune makes of the chances of the standard tree (L1677). A leaf
+/// without a sapling or an apple has none with it either.
+const LEAF_FORTUNE: FortuneRule = FortuneRule::Leaves {
+  sapling: [0.0625, 0.0833, 0.1],
+  stick: STICK_CHANCES,
+  apple: APPLE_CHANCES,
+};
+
+/// What Fortune makes of the chances of Jungle Leaves, whose sapling is
+/// rarer than that of the other trees (L1677).
+const JUNGLE_FORTUNE: FortuneRule = FortuneRule::Leaves {
+  sapling: [0.0278, 0.03125, 0.0417],
+  stick: STICK_CHANCES,
+  apple: APPLE_CHANCES,
+};
 
 /// Leaves (L1675): hoe (L1780), burns 30 / 60 (L2040), lava ignites
 /// (L1496), random ticks for decay (L1508), no spawn surface and no
@@ -33,6 +56,7 @@ const LEAF_RULE: BlockRow = BlockRow {
   flags: StateFlags::RANDOM_TICKS,
   render_layer: RenderLayer::Cutout,
   properties: PropertySpec::LEAVES,
+  fortune: LEAF_FORTUNE,
   ..BlockRow::SOLID
 };
 
@@ -111,6 +135,7 @@ pub(crate) const LEAVES_AND_SAPLINGS: &[BlockRow] = &[
       stick_chance: 0.02,
       apple_chance: 0.0,
     },
+    fortune: JUNGLE_FORTUNE,
     tint: TintKind::Foliage,
     ..LEAF_RULE
   },

@@ -228,6 +228,27 @@ mod tests {
   }
 
   #[test]
+  fn r625_only_the_open_value_of_a_gate_matters_to_a_creature() {
+    let gate = BlockKind::FenceGate(WoodType::Oak);
+    let plain = |open: u8| of(gate, &[(PropertyKey::Open, open)]);
+    assert_eq!((span(plain(0)), span(plain(1))), ((24, 0), (0, 16)));
+    assert!((0..4).all(|side| !plain(1).blocks_side(side)), "no leaf");
+    assert!(!plain(0).has(NavTraits::HAND_DOOR), "no villager opens it");
+    for open in 0..2 {
+      for facing in 0..4 {
+        for flag in [PropertyKey::InWall, PropertyKey::Powered] {
+          let set = [
+            (PropertyKey::Open, open),
+            (PropertyKey::HorizontalFacing, facing),
+            (flag, 1),
+          ];
+          assert_eq!(of(gate, &set), plain(open), "{set:?}");
+        }
+      }
+    }
+  }
+
+  #[test]
   fn r574_what_hurts_and_what_is_hollow_is_shunned() {
     let rose = BlockKind::Flower(SmallFlower::WitherRose);
     let lit = |on: u8| of(BlockKind::Campfire, &[(PropertyKey::Lit, on)]);

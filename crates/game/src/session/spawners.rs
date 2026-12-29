@@ -5,13 +5,15 @@
 //! A spawner acts only while a player is within its range, and its
 //! creatures appear even where natural spawning is refused (a spawner is
 //! not natural spawning), but not on Peaceful. A Spawner block that has
-//! no block entity (a monster room's or a mineshaft's) does nothing: the
-//! game description gives no creature kind for them (R540).
+//! no block entity does nothing. That is the case in a mineshaft (cave
+//! spiders, L1357), a Nether fortress (blazes) and a woodland mansion
+//! (spiders, L1407), since the game has none of these creatures (R578).
 //!
 //! The generator cannot write block entities, so when a sanctuary chunk
 //! becomes `Full`, and when one is read from the save, the session gives
 //! each of its ring spawners the entity of a vex spawner if it has none.
 //! Both steps are idempotent: a cell that has an entity is left alone.
+//! The spawners of the monster rooms get theirs in `monster_rooms.rs`.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -51,6 +53,15 @@ pub(super) const RING_RANGE: u8 = 16;
 
 /// The creature the ring's spawners make (design 13.4).
 pub(super) const RING_KIND: MobKind = MobKind::Vex;
+
+/// The places that a batch tries for one creature, when the creature is
+/// not the ring's (R578).
+///
+/// APPROX, our own figure: the inside of a monster room is 5 by 3 by 5
+/// cells and the places lie within `SPAWN_RANGE`, so more than four of
+/// five fall in its walls. With one place for each creature a batch made
+/// 0.7 creatures on average, and with four it makes 2.2.
+const PLACE_TRIES: u32 = 4;
 
 // --------------------------------------------------------------------------
 // Types
@@ -148,7 +159,14 @@ pub(super) fn run_spawners(
   }
   let mut made = 0;
   for at in blocks.spawner_positions() {
-    if !ticking.contains(&at.chunk()) {
+    // R578: the range is asked first. Many chunks hold a monster room, and
+    // to look every spawner up in `ticking` on every tick would cost more
+    // than all the rest of this step.
+    let near = matches!(
+      blocks.get(at),
+      Some(BlockEntity::Spawner(spawner)) if spawner.wakes_for(at, feet)
+    );
+    if !near || !ticking.contains(&at.chunk()) {
       continue;
     }
     let state = world
@@ -163,7 +181,7 @@ pub(super) fn run_spawners(
     let Some(BlockEntity::Spawner(spawner)) = blocks.get_mut(at) else {
       unreachable!("{at:?} was listed as a spawner");
     };
-    if !spawner.wakes_for(at, feet) || !spawner.tick(rng) {
+    if !spawner.tick(rng) {
       continue;
     }
     let kind = spawner.kind();
@@ -176,12 +194,9 @@ pub(super) fn run_spawners(
 /// `at`, none past `NEARBY_CAP` living ones of that kind within
 /// `NEARBY_RANGE` of it, and returns how many came (R540).
 ///
-/// Each try picks a place within `SPAWN_RANGE` blocks of the spawner's
-/// middle on each side and one block above or below it. A try whose place
-/// has no room is lost, as the batch is a number of tries and not a
-/// promise (APPROX: the description gives no retry rule). The reason of
-/// the creatures is `SpawnReason::Spawner`, which the no-spawn zones do
-/// not refuse.
+/// Each creature gets a few places to try (`tries_for`), and one that has
+/// no room at any of them is lost, as the batch is a number of tries and
+/// not a promise (APPROX: the description gives no retry rule).
 fn make_batch(
   entities: &mut EntityStore,
   world: &World,
@@ -201,19 +216,49 @@ fn make_batch(
     if entities.count_living_in(kind, area) >= NEARBY_CAP {
       break;
     }
-    let side = f64::from(SPAWN_RANGE);
-    let dx = (rng.next_f64() * 2.0 - 1.0) * side;
-    let dz = (rng.next_f64() * 2.0 - 1.0) * side;
-    let dy = rng.range_i32(-1, 1);
-    let feet = Vec3::new(middle.x + dx, f64::from(at.y + dy), middle.z + dz);
-    if entities
-      .summon(kind, feet, SpawnReason::Spawner, world, rng)
-      .is_ok()
-    {
+    let came = (0..tries_for(kind))
+      .any(|_| try_place(entities, world, middle, kind, rng));
+    if came {
       made += 1;
     }
   }
   made
+}
+
+/// The places that a batch tries for one creature of `kind` (R578): one
+/// for the creature of the ring, whose spawners stand in open air inside a
+/// shell (R540), and `PLACE_TRIES` for every other.
+fn tries_for(kind: MobKind) -> u32 {
+  if kind == RING_KIND {
+    1
+  } else {
+    PLACE_TRIES
+  }
+}
+
+/// Tries one place for a creature of `kind` near `middle`, the middle of a
+/// spawner's block, and returns whether the creature came (R540).
+///
+/// The place lies within `SPAWN_RANGE` blocks of the middle on each side,
+/// and its feet stand on the level of the spawner's block or one block
+/// above or below. The reason of the creature is `SpawnReason::Spawner`,
+/// which the no-spawn zones do not refuse, and no light is asked for
+/// (1.7.2 of the description).
+fn try_place(
+  entities: &mut EntityStore,
+  world: &World,
+  middle: Vec3,
+  kind: MobKind,
+  rng: &mut Rng,
+) -> bool {
+  let side = f64::from(SPAWN_RANGE);
+  let dx = (rng.next_f64() * 2.0 - 1.0) * side;
+  let dz = (rng.next_f64() * 2.0 - 1.0) * side;
+  let dy = f64::from(rng.range_i32(-1, 1));
+  let feet = middle + Vec3::new(dx, dy - 0.5, dz);
+  entities
+    .summon(kind, feet, SpawnReason::Spawner, world, rng)
+    .is_ok()
 }
 
 // --------------------------------------------------------------------------
@@ -224,11 +269,12 @@ fn make_batch(
 mod tests {
   use std::sync::Arc;
 
-  use haiku_content::Content;
+  use haiku_content::{Content, ItemKind, RockKind};
   use haiku_core::{DimensionHeights, EntityId};
   use haiku_gen::{Generator, PlanPart, StrongholdPlan};
   use haiku_items::{
-    ACTIVATION_RANGE, FIRST_DELAY, MAX_DELAY, MIN_DELAY, NEARBY_CAP,
+    EquipmentSlot, ACTIVATION_RANGE, FIRST_DELAY, MAX_DELAY, MIN_DELAY,
+    NEARBY_CAP,
   };
   use haiku_mobs::{EntityKind, NoSpawnZones};
   use haiku_player::GameMode;
@@ -481,6 +527,99 @@ mod tests {
     assert!(made.is_empty(), "{made:?}");
     assert!(blocks.get(CELL).is_none(), "the ghost entity is gone");
     assert!(vexes(&store).is_empty());
+  }
+
+  /// The small world with a monster room round `CELL`, closed on all
+  /// sides, whose spawner makes `kind` (R352, R578). The inside is 5 by 3
+  /// by 5 cells, with the two chests in opposite corners, and the rock
+  /// round it is thicker than `SPAWN_RANGE` reaches.
+  fn closed_room(kind: MobKind) -> (World, BlockEntities, EntityStore) {
+    let (mut world, mut blocks, store) = small();
+    let content = Content::get();
+    for y in -3..=6 {
+      for z in -5..=5 {
+        for x in -5..=5 {
+          let inside = (0..=2).contains(&y)
+            && (-2..=2).contains(&z)
+            && (-2..=2).contains(&x);
+          let block = match (x, y, z) {
+            (0, 0, 0) => BlockKind::Spawner,
+            (-2, 0, -2) | (2, 0, 2) => BlockKind::Chest,
+            _ if inside => BlockKind::Air,
+            _ => BlockKind::Rock(RockKind::Cobblestone),
+          };
+          let state = content.blocks.default_state(block);
+          world
+            .set_block(CELL.add(x, y, z), state, SetBlockFlags::RAW)
+            .expect("a loaded cell takes the block");
+        }
+      }
+    }
+    blocks.remove(CELL);
+    let spawner = SpawnerEntity::new(kind);
+    blocks.insert(CELL, BlockEntity::Spawner(spawner));
+    (world, blocks, store)
+  }
+
+  #[test]
+  fn r578_a_batch_in_a_closed_room_makes_about_two_creatures() {
+    // One place in 5.5 has room, so with four places for each of four
+    // creatures a batch makes 4 * (1 - 0.82^4) = 2.2 of them.
+    for kind in [MobKind::Zombie, MobKind::Skeleton] {
+      let (world, _, mut store) = closed_room(kind);
+      let mut rng = Rng::new(41);
+      let mut made = 0;
+      for _ in 0..1_000 {
+        made += make_batch(&mut store, &world, CELL, kind, &mut rng);
+        for id in store.ids() {
+          let body = &store.get(id).expect("live").body;
+          let (at, free) = (body.pos, world.collisions(body.aabb()));
+          assert!(free.is_empty(), "{kind:?} stands in a block at {at:?}");
+          assert!((6.0..11.0).contains(&at.x), "outside at {at:?}");
+          assert!((6.0..11.0).contains(&at.z), "outside at {at:?}");
+          store.remove(id);
+        }
+      }
+      let mean = f64::from(made) / 1_000.0;
+      assert!((1.9..=2.5).contains(&mean), "{mean} {kind:?} a batch");
+    }
+    assert_eq!(tries_for(RING_KIND), 1, "the ring is as it was (R540)");
+  }
+
+  #[test]
+  fn r578_a_room_makes_its_kind_in_range_and_nothing_out_of_it() {
+    let content = Content::get();
+    for kind in [MobKind::Zombie, MobKind::Skeleton] {
+      let (world, mut blocks, mut store) = closed_room(kind);
+      let mut rng = Rng::new(12);
+      let at = ticking();
+      let far = feet_at(f64::from(ACTIVATION_RANGE) + 0.5);
+      for _ in 0..3_000 {
+        run_spawners(&mut blocks, &mut store, &world, far, &at, &mut rng);
+      }
+      assert!(store.is_empty(), "{kind:?} with nobody in range");
+      assert_eq!(spawner_of(&blocks).delay(), FIRST_DELAY, "no clock ran");
+      let near = feet_at(2.0);
+      for _ in 0..3_000 {
+        run_spawners(&mut blocks, &mut store, &world, near, &at, &mut rng);
+      }
+      let cap = NEARBY_CAP as usize;
+      assert!((1..=cap).contains(&store.len()), "{} came", store.len());
+      for id in store.ids() {
+        assert_eq!(store.reason(id), Some(SpawnReason::Spawner));
+        let entity = store.get(id).expect("live");
+        let EntityKind::Mob(mob) = &entity.kind else {
+          panic!("a spawner makes creatures only");
+        };
+        assert_eq!(mob.kind, kind);
+        // A skeleton comes with its bow, as every skeleton does.
+        if kind == MobKind::Skeleton {
+          let held = mob.equipped(EquipmentSlot::Mainhand);
+          let held = held.map(|stack| stack.def(content).kind);
+          assert_eq!(held, Some(ItemKind::Bow));
+        }
+      }
+    }
   }
 
   /// The inside of a sanctuary: the boxes a player stands in once he

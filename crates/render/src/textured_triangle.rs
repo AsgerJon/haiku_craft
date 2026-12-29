@@ -36,6 +36,8 @@ pub(crate) struct TexturedTriangle {
   pub(crate) shade: f32,
   /// The biome tint of the corners, per channel from 0 to 1.
   pub(crate) tint: [f32; 3],
+  /// Whether the shimmer of an enchanted item lies over it (R590).
+  pub(crate) shimmers: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -64,6 +66,7 @@ mod tests {
       sky_light: 15.0,
       shade: 1.0,
       tint: [1.0; 3],
+      shimmers: false,
     };
     assert_eq!(tri.corners.len(), 3);
     assert_eq!(tri.tile, 7);

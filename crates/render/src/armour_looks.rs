@@ -98,7 +98,15 @@ fn place_of(key: SkinKey) -> Option<usize> {
     | SkinKey::Armour(..)
     | SkinKey::Mob(_)
     | SkinKey::Wool(_)
-    | SkinKey::Wings => None,
+    | SkinKey::Wings
+    | SkinKey::Shield
+    | SkinKey::Banner
+    | SkinKey::Arms
+    | SkinKey::Look(_)
+    | SkinKey::BabyWool(_)
+    | SkinKey::Crystal
+    | SkinKey::Shade
+    | SkinKey::Ball => None,
   }
 }
 

@@ -48,7 +48,8 @@ impl Session {
   ///
   /// A point that cannot be used, for a bed that is gone or an anchor
   /// with no charge, is lost and announced as at a respawn (Spec L4154),
-  /// and the player lands at the world spawn point of the Overworld.
+  /// and the player lands at the world spawn point of the Overworld. While
+  /// the End is still on its way to the disk he waits here first (R720).
   ///
   /// # Errors
   ///
@@ -86,6 +87,11 @@ impl Session {
       self.place_player(feet);
       self.face(point.angle);
       self.renew_kits_at_bed(point.pos);
+      return Ok(());
+    }
+    let home = DimensionId::Overworld;
+    if self.dimension != home && !self.may_go_on()? {
+      self.arrival = Some(arrival);
       return Ok(());
     }
     self.player.respawn = None;

@@ -98,8 +98,12 @@ pub(crate) fn push_small_entity(
       let kind = content.blocks.kind_of(falling.state);
       push_block(batch, content, kind, feet, light)
     }
-    EntityKind::EnderPearl(_) => {
-      let item = ItemKind::EnderPearl;
+    EntityKind::EnderPearl(pearl) => {
+      let item = if pearl.lasts {
+        ItemKind::SuperEnderPearl
+      } else {
+        ItemKind::EnderPearl
+      };
       push_thrown(batch, (atlas, content), item, (middle, eye), light)
     }
     EntityKind::Thrown(thrown) => {
@@ -183,7 +187,8 @@ fn push_block(
 }
 
 /// Adds the sprite of `item` at `place.0`, turned toward the eye at
-/// `place.1`. Returns false when the pack has no sprite of it.
+/// `place.1`, with the shimmer over an Experience Bottle (R590). Returns
+/// false when the pack has no sprite of it.
 fn push_thrown(
   batch: &mut TexturedBatch,
   (atlas, content): (&TextureAtlas, &Content),
@@ -196,7 +201,9 @@ fn push_thrown(
   };
   let (centre, eye) = place;
   let spin = (eye.x - centre.x).atan2(eye.z - centre.z);
+  let start = batch.triangles().len();
   push_sprite(batch, model, (centre, spin, THROWN_SIZE), light);
+  batch.shimmer_from(start, &ItemStack::of(item, 1, content), content);
   true
 }
 
@@ -482,6 +489,33 @@ mod tests {
       .map(|p| (p - middle).horizontal_length())
       .fold(f64::MAX, f64::min);
     assert!(inner < 1e-9, "the ring closes at the middle");
+  }
+
+  #[test]
+  fn r590_a_thrown_experience_bottle_shimmers_and_a_potion_does_not() {
+    use crate::texture_pack::TexturePack;
+    use crate::texture_pack_image::encode_png;
+    let content = Content::get();
+    let sprite =
+      encode_png(16, 16, png::ColorType::Rgba, &[0xFF; 16 * 16 * 4]);
+    let files = ["experience_bottle", "splash_potion", "snowball"]
+      .map(|name| (format!("{name}.png"), sprite.clone()));
+    let pack = TexturePack::from_files(content, Vec::new(), files.to_vec())
+      .expect("the sprites load");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    for (item, lit) in [
+      (ItemKind::ExperienceBottle, true),
+      (ItemKind::SplashPotion, false),
+      (ItemKind::Snowball, false),
+    ] {
+      let mut batch = TexturedBatch::new();
+      let place = (Vec3::ZERO, Vec3::new(0.0, 0.0, 4.0));
+      let env = (&atlas, content);
+      assert!(push_thrown(&mut batch, env, item, place, (15.0, 15.0)));
+      assert!(!batch.triangles().is_empty());
+      let shimmers = batch.triangles().iter().all(|tri| tri.shimmers == lit);
+      assert!(shimmers, "{item:?}");
+    }
   }
 
   #[test]

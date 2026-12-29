@@ -86,11 +86,6 @@ impl SmithState {
     if addition.def(c).kind != ItemKind::NetheriteIngot {
       return None;
     }
-    // R535 (design 10.4): issued armour is never upgraded to the top
-    // grade, and a worked issued tool or sword keeps the rule too.
-    if base.is_issued_armour(c) {
-      return None;
-    }
     let netherite = netherite_of(base.def(c).kind)?;
     let mut out = base.clone();
     out.item = c.items.id(netherite);
@@ -147,8 +142,7 @@ fn netherite_of(kind: ItemKind) -> Option<ItemKind> {
 /// colour. A trim the base already carries is replaced.
 ///
 /// There is no result when the base already has exactly that trim, when
-/// the addition is no trim material, when the base takes no trim, and for
-/// issued armour, which cannot be worked (design 10.4; R535).
+/// the addition is no trim material, and when the base takes no trim.
 fn trim_result(
   pattern: TrimPattern,
   base: &ItemStack,
@@ -156,7 +150,7 @@ fn trim_result(
   c: &Content,
 ) -> Option<ItemStack> {
   let material = TrimMaterial::of_item(addition.def(c).kind)?;
-  if !ArmorTrim::fits(base.def(c).kind) || base.is_issued_armour(c) {
+  if !ArmorTrim::fits(base.def(c).kind) {
     return None;
   }
   let trim = ArmorTrim { pattern, material };
@@ -282,17 +276,16 @@ mod tests {
   }
 
   #[test]
-  fn r535_issued_diamond_armour_is_never_upgraded_to_the_top_grade() {
+  fn r666_the_armour_of_a_kit_is_upgraded_and_keeps_its_curse() {
     use haiku_content::{ArmorMaterial, ArmorPiece};
     let c = content();
-    let kind =
-      ItemKind::Armor(ArmorPiece::Chestplate, ArmorMaterial::Diamond);
-    let free = ItemStack::of(kind, 1, c);
-    let ok = table(Some(template(c)), Some(free.clone()), Some(ingot(c)));
-    assert!(ok.result(c).is_some(), "a free piece is upgraded");
-    let issued = free.with_issued();
-    let no = table(Some(template(c)), Some(issued), Some(ingot(c)));
-    assert_eq!(no.result(c), None);
+    let piece = |material: ArmorMaterial| {
+      let kind = ItemKind::Armor(ArmorPiece::Chestplate, material);
+      ItemStack::of(kind, 1, c).with_vanishing(c)
+    };
+    let base = piece(ArmorMaterial::Diamond);
+    let made = table(Some(template(c)), Some(base), Some(ingot(c)));
+    assert_eq!(made.result(c), Some(piece(ArmorMaterial::Netherite)));
   }
 
   /// One smithing template of `pattern`.
@@ -490,15 +483,6 @@ mod tests {
       other_pattern.result(c).expect("another pattern").trim,
       Some(trim(TrimPattern::Dune, TrimMaterial::Gold))
     );
-  }
-
-  #[test]
-  fn r566_issued_armour_takes_no_trim() {
-    let c = content();
-    let issued = iron_chestplate(c).with_issued();
-    let state =
-      trim_table(TrimPattern::Coast, issued, ItemKind::GoldIngot, c);
-    assert_eq!(state.result(c), None, "issued armour cannot be worked");
   }
 
   #[test]

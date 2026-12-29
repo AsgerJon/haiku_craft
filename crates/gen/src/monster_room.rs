@@ -1,5 +1,5 @@
-//! The monster room of Spec 2.11: a small cobblestone room with a monster
-//! spawner and chests, sealed in solid rock (R352).
+//! MonsterRoom: the monster room of Spec 2.11, a small cobblestone room
+//! with a monster spawner and chests, sealed in solid rock (R352).
 //!
 //! The rooms are the first feature of the underground structures step
 //! (Spec 2.12, L899). Each chunk makes 10 attempts at a height from 0 to
@@ -10,14 +10,19 @@
 //! that was decorated first may have put granite or tuff here (R572). The
 //! box lies inside the chunk, so only the chunk that makes the attempt
 //! writes it. Its two chests are pending with the monster room loot, which
-//! the session fills empty (R352).
+//! the session fills from a table of our own (R578).
+//!
+//! The generator cannot write block entities, so a room is written with a
+//! bare Spawner block. The attempts of a chunk follow from the seed alone
+//! (`MonsterRoom::attempts`), and the session reads them to find the
+//! spawners and to give each its block entity (R578).
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
 use haiku_content::{BlockKind, RockKind};
-use haiku_core::{BlockPos, Rng, CHUNK_WIDTH};
+use haiku_core::{BlockPos, ChunkPos, Rng, CHUNK_WIDTH};
 use haiku_world::{ChestLoot, ChunkRegion};
 
 use crate::ore_host::OreHost;
@@ -49,6 +54,18 @@ const DEEP_LOW: i32 = -58;
 /// The highest attempt height of the deep band [L884].
 const DEEP_HIGH: i32 = -1;
 
+/// Salt of the choice which attempts are kept (own value, R578).
+const KEPT_SALT: u64 = 10_301;
+
+/// One attempt in this many is kept (APPROX, own figure; R578).
+///
+/// The spec counts attempts and does not say how many of them succeed
+/// [L884]. Nearly every attempt under the ground lies whole in rock, which
+/// gave 3 to 6 rooms in each chunk. As long as the rooms were empty that
+/// did not matter. With loot and creatures it would, so about one chunk
+/// in five has a room now.
+const KEPT_ONE_IN: u32 = 20;
+
 /// The room's width along x, walls included (APPROX, R352): the spec
 /// gives "a small cobblestone room" [L884] and no size.
 const WIDTH: i32 = 7;
@@ -58,6 +75,10 @@ const HEIGHT: i32 = 5;
 
 /// The room's depth along z, walls included (APPROX, R352).
 const DEPTH: i32 = 7;
+
+/// The local layer of the spawner and the chests, the first above the
+/// floor (APPROX, R352).
+const STANDS_AT: i32 = 1;
 
 /// The local column of the spawner, on the first layer above the floor
 /// (APPROX, R352): the spec places a spawner in the room [L884] but not
@@ -73,38 +94,79 @@ const CHEST_AT: [(i32, i32); 2] = [(1, 1), (5, 5)];
 // Types
 // --------------------------------------------------------------------------
 
+/// One attempt at a monster room: the place where its box would stand
+/// (Spec 2.11, L884; R578).
+///
+/// The seed and the chunk give the place, and the rock around it decides
+/// whether the room is written. So an attempt names cells to look at, and
+/// a room stands only where the cell of the spawner holds a Spawner block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonsterRoom {
+  /// The west, low and north corner of the box, walls included.
+  origin: BlockPos,
+}
+
 // --------------------------------------------------------------------------
 // Implementation
 // --------------------------------------------------------------------------
 
-/// Places the monster rooms that the attempts of the centre chunk of
-/// `region` reach (Spec 2.11, L884).
-///
-/// The anywhere band runs first, then the deep band, each drawing its
-/// heights from the chunk's own stream. A failed attempt draws the same
-/// values as a successful one, so the seed fixes every room.
-pub(crate) fn place(region: &mut ChunkRegion, seed: i64) {
-  let centre = region.center();
-  let mut rng = Rng::for_chunk(seed, SALT, centre);
-  attempts(region, &mut rng, ANYWHERE_ATTEMPTS, ANYWHERE_LOW, ANYWHERE_HIGH);
-  attempts(region, &mut rng, DEEP_ATTEMPTS, DEEP_LOW, DEEP_HIGH);
+impl MonsterRoom {
+  /// The attempts of `chunk` in the world with `seed`, in the order in
+  /// which they are made (Spec 2.11, L884; R578).
+  ///
+  /// The anywhere band runs first, then the deep band, each drawing its
+  /// places from the chunk's own stream. Nothing but the seed and the
+  /// chunk is read, so `place` and the session get the same list.
+  pub(crate) fn attempts(seed: i64, chunk: ChunkPos) -> Vec<MonsterRoom> {
+    let mut rng = Rng::for_chunk(seed, SALT, chunk);
+    let mut out = Vec::new();
+    for (count, low, high) in [
+      (ANYWHERE_ATTEMPTS, ANYWHERE_LOW, ANYWHERE_HIGH),
+      (DEEP_ATTEMPTS, DEEP_LOW, DEEP_HIGH),
+    ] {
+      for _ in 0..count {
+        let x = chunk.min_block_x() + rng.range_i32(0, CHUNK_WIDTH - WIDTH);
+        let z = chunk.min_block_z() + rng.range_i32(0, CHUNK_WIDTH - DEPTH);
+        let y = rng.range_i32(low, high);
+        out.push(MonsterRoom {
+          origin: BlockPos::new(x, y, z),
+        });
+      }
+    }
+    out
+  }
+
+  /// Whether this attempt is made at all in the world with `seed`
+  /// (`KEPT_ONE_IN`, R578).
+  ///
+  /// The choice has a stream of its own, so the places of the attempts are
+  /// those of the builds that kept them all, and the rooms of those builds
+  /// are still found.
+  pub(crate) fn is_kept(&self, seed: i64) -> bool {
+    Rng::for_block(seed, KEPT_SALT, self.origin).below(KEPT_ONE_IN) == 0
+  }
+
+  /// The cell of the spawner, if the room was written (R578).
+  pub fn spawner(&self) -> BlockPos {
+    self.origin.add(SPAWNER_AT.0, STANDS_AT, SPAWNER_AT.1)
+  }
+
+  /// The cells of the two chests, if the room was written (R578).
+  pub fn chests(&self) -> [BlockPos; 2] {
+    CHEST_AT.map(|(lx, lz)| self.origin.add(lx, STANDS_AT, lz))
+  }
 }
 
-/// Makes `count` attempts at rooms in the centre chunk, each at a height
-/// from `low` to `high`, both included.
-fn attempts(
-  region: &mut ChunkRegion,
-  rng: &mut Rng,
-  count: u32,
-  low: i32,
-  high: i32,
-) {
-  let centre = region.center();
-  for _ in 0..count {
-    let x = centre.min_block_x() + rng.range_i32(0, CHUNK_WIDTH - WIDTH);
-    let z = centre.min_block_z() + rng.range_i32(0, CHUNK_WIDTH - DEPTH);
-    let y = rng.range_i32(low, high);
-    place_room(region, BlockPos::new(x, y, z));
+/// Places the monster rooms that the attempts of the centre chunk of
+/// `region` reach, as far as they are kept (Spec 2.11, L884; R578).
+///
+/// The places are fixed before the first room is written, so the seed
+/// fixes every room, whether an attempt succeeds or not.
+pub(crate) fn place(region: &mut ChunkRegion, seed: i64) {
+  for room in MonsterRoom::attempts(seed, region.center()) {
+    if room.is_kept(seed) {
+      place_room(region, room.origin);
+    }
   }
 }
 
@@ -159,7 +221,7 @@ fn cell_kind(lx: i32, ly: i32, lz: i32) -> BlockKind {
     || ly == HEIGHT - 1;
   if shell {
     BlockKind::Rock(RockKind::Cobblestone)
-  } else if ly != 1 {
+  } else if ly != STANDS_AT {
     BlockKind::Air
   } else if (lx, lz) == SPAWNER_AT {
     BlockKind::Spawner
@@ -185,7 +247,9 @@ fn kind_at(region: &ChunkRegion, pos: BlockPos) -> BlockKind {
 
 #[cfg(test)]
 mod tests {
-  use super::{place, DEEP_HIGH, DEEP_LOW, HEIGHT};
+  use super::{
+    place_room, MonsterRoom, DEEP_HIGH, DEEP_LOW, HEIGHT, KEPT_ONE_IN,
+  };
   use haiku_content::{BlockKind, Content, RockKind};
   use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng, CHUNK_WIDTH};
   use haiku_world::{ChestLoot, Chunk, ChunkRegion, World};
@@ -231,6 +295,14 @@ mod tests {
     region.content().blocks.kind_of(region.block(pos))
   }
 
+  /// Writes every attempt of the centre chunk of `region`, kept or not, so
+  /// that a test has rooms to look at.
+  fn place(region: &mut ChunkRegion, seed: i64) {
+    for room in MonsterRoom::attempts(seed, region.center()) {
+      place_room(region, room.origin);
+    }
+  }
+
   /// The positions in the centre chunk of every block of kind `want`.
   fn positions_of(region: &ChunkRegion, want: BlockKind) -> Vec<BlockPos> {
     let heights = DimensionHeights::OVERWORLD;
@@ -265,8 +337,10 @@ mod tests {
     }
   }
 
+  // R578: the name ended in `and_empty`, for the session filled these
+  // chests with nothing while there was no table for them.
   #[test]
-  fn r352_a_monster_room_holds_two_chests_that_are_pending_and_empty() {
+  fn r352_a_monster_room_holds_two_chests_that_are_pending() {
     let mut region = rock_region(ChunkPos::new(0, 0), TOP);
     place(&mut region, SEED);
     let rooms = positions_of(&region, BlockKind::Spawner).len();
@@ -335,6 +409,95 @@ mod tests {
           assert_eq!(first.block(pos), again.block(pos), "at {pos:?}");
         }
       }
+    }
+  }
+
+  #[test]
+  fn r578_the_attempts_of_a_chunk_are_the_places_of_its_rooms() {
+    for (x, z) in [(0, 0), (-3, 2), (5, -7)] {
+      let centre = ChunkPos::new(x, z);
+      let tried = MonsterRoom::attempts(SEED, centre);
+      assert_eq!(tried.len(), 14, "ten anywhere and four deep [L884]");
+      let cells = tried.iter().flat_map(|room| {
+        let [first, second] = room.chests();
+        [room.spawner(), first, second]
+      });
+      for cell in cells {
+        assert_eq!(cell.chunk(), centre, "{cell:?} is in another chunk");
+      }
+      let mut region = rock_region(centre, TOP);
+      place(&mut region, SEED);
+      let stands = |at: BlockPos| kind(&region, at) == BlockKind::Spawner;
+      let rooms: Vec<MonsterRoom> =
+        tried.into_iter().filter(|r| stands(r.spawner())).collect();
+      assert!(!rooms.is_empty(), "no monster room in {centre:?}");
+      // Every spawner of the chunk is the one of an attempt.
+      let order = |p: &BlockPos| (p.y, p.z, p.x);
+      let mut spawners: Vec<BlockPos> =
+        rooms.iter().map(MonsterRoom::spawner).collect();
+      spawners.sort_by_key(order);
+      assert_eq!(spawners, positions_of(&region, BlockKind::Spawner));
+      // And so is every chest, in the order in which they are pending.
+      let chests: Vec<BlockPos> =
+        rooms.iter().flat_map(MonsterRoom::chests).collect();
+      let pending: Vec<BlockPos> = region
+        .take_pending_chests()
+        .into_iter()
+        .map(|(at, _)| at)
+        .collect();
+      assert_eq!(chests, pending, "the chests of {centre:?}");
+    }
+  }
+
+  #[test]
+  fn r578_the_attempts_do_not_read_the_rock() {
+    // A chunk of air holds no room, and its attempts are the same.
+    let centre = ChunkPos::new(0, 0);
+    let before = MonsterRoom::attempts(SEED, centre);
+    let mut region = rock_region(centre, -65);
+    place(&mut region, SEED);
+    assert_eq!(MonsterRoom::attempts(SEED, centre), before);
+    let held = before
+      .iter()
+      .filter(|r| kind(&region, r.spawner()) == BlockKind::Spawner)
+      .count();
+    assert_eq!(held, 0, "an attempt is not yet a room");
+  }
+
+  #[test]
+  fn r578_one_attempt_in_twenty_is_kept() {
+    let mut tried = 0_u32;
+    let mut kept = 0_u32;
+    for x in 0..40 {
+      for z in 0..25 {
+        for room in MonsterRoom::attempts(SEED, ChunkPos::new(x, z)) {
+          tried += 1;
+          kept += u32::from(room.is_kept(SEED));
+        }
+      }
+    }
+    assert_eq!(tried, 14_000);
+    let mean = tried / KEPT_ONE_IN;
+    assert!(kept.abs_diff(mean) < 150, "{kept} of {tried} are kept");
+  }
+
+  #[test]
+  fn r578_only_the_kept_attempts_are_written() {
+    // The first chunk with a kept attempt that lies whole in the rock.
+    let deep =
+      |r: &MonsterRoom| r.is_kept(SEED) && r.origin.y + HEIGHT < TOP;
+    let centre = (0..500)
+      .map(|x| ChunkPos::new(x, 0))
+      .find(|c| MonsterRoom::attempts(SEED, *c).iter().any(deep))
+      .expect("a room in 500 chunks");
+    let mut region = rock_region(centre, TOP);
+    super::place(&mut region, SEED);
+    let found = positions_of(&region, BlockKind::Spawner);
+    assert!(!found.is_empty(), "the room of {centre:?} is missing");
+    for at in found {
+      let tried = MonsterRoom::attempts(SEED, centre);
+      let own = tried.iter().find(|r| r.spawner() == at);
+      assert!(own.is_some_and(|r| r.is_kept(SEED)), "{at:?} is not kept");
     }
   }
 }

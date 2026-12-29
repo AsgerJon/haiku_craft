@@ -21,6 +21,7 @@
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rodio::{Decoder, Source};
 
@@ -33,14 +34,12 @@ use crate::SAMPLE_RATE_HZ;
 // Constants
 // --------------------------------------------------------------------------
 
-/// The lowest playback pitch of a sound (L6259).
-const PITCH_MIN: f64 = 0.5;
-
-/// The highest playback pitch of a sound (L6259).
-const PITCH_MAX: f64 = 2.0;
-
 /// The splitmix64 increment, the golden-ratio constant (R452).
 const SPLITMIX_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The most seconds that one clip lasts. APPROX: our own bound, so that a
+/// file of a resource pack cannot take all the memory (R580).
+const CLIP_SECONDS: usize = 600;
 
 // --------------------------------------------------------------------------
 // Types
@@ -51,7 +50,7 @@ const SPLITMIX_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
 pub struct StepPack {
   /// The clips of each pool, by family index and then gait index. Each
   /// clip is mono at `SAMPLE_RATE_HZ`. A run pool may be empty.
-  pools: Vec<[Vec<Vec<f32>>; 2]>,
+  pools: Vec<[Vec<Arc<[f32]>>; 2]>,
   /// The clip index each pool played last, by family index and then
   /// gait index. `None` before the pool's first step.
   last: RefCell<Vec<[Option<usize>; 2]>>,
@@ -63,7 +62,7 @@ pub struct StepPack {
 
 impl StepPack {
   /// Loads and decodes the footstep clips of every family from `folder`,
-  /// which holds the folders that `StepSet::folders` names (R452).
+  /// which holds the folders that `StepSet::folder` names (R452).
   ///
   /// The folder is the caller's choice, and nothing is read from a fixed
   /// path. Every clip of a walk or run pool is decoded now.
@@ -97,13 +96,14 @@ impl StepPack {
       .sum()
   }
 
-  /// The clip that `step` plays, at the step's pitch, mono at
-  /// `SAMPLE_RATE_HZ` (R452). The clip is picked, and the pick is kept
-  /// as the pool's last clip.
-  pub fn render(&self, step: &Footstep) -> Vec<f32> {
+  /// The clip that `step` plays, mono at `SAMPLE_RATE_HZ` (R452), shared
+  /// and not copied; the voice that plays it reads it at the step's pitch
+  /// (R608). The clip is picked, and the pick is kept as the pool's last
+  /// clip.
+  pub fn render(&self, step: &Footstep) -> Arc<[f32]> {
     let (gait, index) = self.pick(step);
     let clip = &self.pools[step.family.index()][gait.index()][index];
-    at_pitch(clip, step.pitch)
+    Arc::clone(clip)
   }
 
   /// Picks the pool that `step` plays from, and the clip index in it, and
@@ -136,16 +136,15 @@ fn load_pool(
   root: &Path,
   set: StepSet,
   gait: Gait,
-) -> Result<Vec<Vec<f32>>, AudioError> {
+) -> Result<Vec<Arc<[f32]>>, AudioError> {
   let mut clips = Vec::new();
-  for folder in set.folders() {
-    let kinds: &[&str] = match gait {
-      Gait::Walk => walk_kinds(folder),
-      Gait::Run => &[RUN_KIND],
-    };
-    for path in clip_files(&root.join(folder), folder, kinds)? {
-      clips.push(decode_clip(&path)?);
-    }
+  let folder = set.folder();
+  let kinds: &[&str] = match gait {
+    Gait::Walk => walk_kinds(folder),
+    Gait::Run => &[RUN_KIND],
+  };
+  for path in clip_files(&root.join(folder), folder, kinds)? {
+    clips.push(Arc::from(decode_clip(&path)?));
   }
   if gait == Gait::Walk && clips.is_empty() {
     let reason = format!("the walk pool of {set:?} is empty");
@@ -206,16 +205,30 @@ fn clip_files(
 ///
 /// # Errors
 ///
-/// `AudioError::StepPack` when the file cannot be read or decoded, or
-/// when it decodes to no samples.
+/// `AudioError::StepPack` when the file cannot be read or decoded, when
+/// it decodes to no samples, or when it lasts more than `CLIP_SECONDS`.
 pub(crate) fn decode_clip(path: &Path) -> Result<Vec<f32>, AudioError> {
+  decode_within(path, CLIP_SECONDS)
+}
+
+/// As `decode_clip`, with room for `seconds` seconds. What lies past them
+/// is not decoded.
+fn decode_within(
+  path: &Path,
+  seconds: usize,
+) -> Result<Vec<f32>, AudioError> {
   let file = File::open(path)
     .map_err(|e| step_error(path, format!("cannot be read: {e}")))?;
   let decoder = Decoder::try_from(file)
     .map_err(|e| step_error(path, format!("cannot be decoded: {e}")))?;
   let channels = usize::from(decoder.channels().get());
   let rate = decoder.sample_rate().get();
-  let interleaved: Vec<f32> = decoder.collect();
+  let room = seconds * rate as usize * channels;
+  let interleaved: Vec<f32> = decoder.take(room + 1).collect();
+  if interleaved.len() > room {
+    let reason = format!("lasts more than {seconds} seconds");
+    return Err(step_error(path, reason));
+  }
   let mono = mix_to_mono(&interleaved, channels);
   let clip = resample(&mono, rate, SAMPLE_RATE_HZ);
   if clip.is_empty() {
@@ -244,27 +257,11 @@ fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     .collect()
 }
 
-/// The clip `clip` at playback `pitch` (R452): read at `pitch` times the
-/// speed, with the pitch clamped to 0.5 to 2.0 first (L6259). The result
-/// lasts `1 / pitch` of the clip. Reads between samples interpolate
-/// linearly (APPROX, our choice).
-///
-/// # Panics
-///
-/// Panics if `pitch` is not finite.
-pub(crate) fn at_pitch(clip: &[f32], pitch: f32) -> Vec<f32> {
-  assert!(pitch.is_finite(), "pitch is {pitch}");
-  let rate = f64::from(pitch).clamp(PITCH_MIN, PITCH_MAX);
-  let count = (clip.len() as f64 / rate).ceil() as usize;
-  (0..count)
-    .map(|i| interpolate(clip, i as f64 * rate))
-    .collect()
-}
-
-/// The sample at `position` in `samples`, between its two neighbours
-/// with linear interpolation. Past the end, a sample reads as silence.
-fn interpolate(samples: &[f32], position: f64) -> f32 {
-  let index = position.floor() as usize;
+/// The sample at `position`, 0 or more, in `samples`, between its two
+/// neighbours with linear interpolation. Past the end, a sample reads as
+/// silence.
+pub(crate) fn interpolate(samples: &[f32], position: f64) -> f32 {
+  let index = position as usize;
   let fraction = (position - index as f64) as f32;
   let here = samples.get(index).copied().unwrap_or(0.0);
   let next = samples.get(index + 1).copied().unwrap_or(0.0);
@@ -322,6 +319,7 @@ mod tests {
   use super::*;
   use crate::block_sound::BlockSound;
   use crate::step_set::WALK_KIND;
+  use crate::voice_source::one_ear;
 
   /// The most decoded bytes the pack may hold: 64 MB (R452). APPROX: our
   /// own memory bound, since the spec names no sound files.
@@ -359,9 +357,8 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("haiku_r452_{name}"));
     let _ = fs::remove_dir_all(&dir);
     for set in StepSet::ALL {
-      for folder in set.folders() {
-        fs::create_dir_all(dir.join(folder)).expect("a scratch folder");
-      }
+      let folder = dir.join(set.folder());
+      fs::create_dir_all(folder).expect("a scratch folder");
     }
     dir
   }
@@ -389,6 +386,20 @@ mod tests {
     let bytes = pack.sample_count() * 4;
     eprintln!("r452: the decoded footstep clips hold {bytes} bytes");
     assert!(bytes <= MAX_DECODED_BYTES, "{bytes} bytes");
+  }
+
+  #[test]
+  fn r580_a_clip_that_lasts_too_long_is_an_error() {
+    // One step of stone lasts more than no seconds and less than ten.
+    let clip = sound_folder().join("stone").join("stone_walk1.ogg");
+    match decode_within(&clip, 0) {
+      Err(AudioError::StepPack { path, reason }) => {
+        assert_eq!(path, clip);
+        assert_eq!(reason, "lasts more than 0 seconds");
+      }
+      other => panic!("there is no room, got {other:?}"),
+    }
+    assert_eq!(decode_within(&clip, 10), decode_clip(&clip));
   }
 
   #[test]
@@ -501,7 +512,7 @@ mod tests {
   #[test]
   fn r452_metal_pitch_1_5_shortens_the_clip() {
     let clip = ramp(1500);
-    let fast = at_pitch(&clip, 1.5);
+    let fast = one_ear(&clip, 1.5);
     assert_eq!(fast.len(), 1000);
     assert_eq!(fast[2], 3.0);
     let pack = real_pack();
@@ -509,7 +520,7 @@ mod tests {
     metal.pitch = BlockSound::Metal.pitch();
     let (gait, index) = pack.pick(&metal);
     let played = &pack.pools[StepSet::Metal.index()][gait.index()][index];
-    let shorter = at_pitch(played, metal.pitch);
+    let shorter = one_ear(played, metal.pitch);
     assert!(shorter.len() < played.len());
     let expected = (played.len() as f64 / 1.5).ceil() as usize;
     assert_eq!(shorter.len(), expected);
@@ -518,18 +529,18 @@ mod tests {
   #[test]
   fn r452_the_pitch_is_clamped_to_half_and_double() {
     let clip = ramp(400);
-    assert_eq!(at_pitch(&clip, 1.0), clip);
-    assert_eq!(at_pitch(&clip, 2.0).len(), 200);
-    assert_eq!(at_pitch(&clip, 3.0), at_pitch(&clip, 2.0));
-    assert_eq!(at_pitch(&clip, 0.5).len(), 800);
-    assert_eq!(at_pitch(&clip, 0.1), at_pitch(&clip, 0.5));
+    assert_eq!(one_ear(&clip, 1.0), clip);
+    assert_eq!(one_ear(&clip, 2.0).len(), 200);
+    assert_eq!(one_ear(&clip, 3.0), one_ear(&clip, 2.0));
+    assert_eq!(one_ear(&clip, 0.5).len(), 800);
+    assert_eq!(one_ear(&clip, 0.1), one_ear(&clip, 0.5));
   }
 
   #[test]
   fn r452_the_pitch_reads_between_the_samples() {
     let clip = [0.0_f32, 2.0, 4.0, 6.0];
-    assert_eq!(at_pitch(&clip, 2.0), vec![0.0, 4.0]);
-    assert_eq!(at_pitch(&clip, 1.5), vec![0.0, 3.0, 6.0]);
+    assert_eq!(one_ear(&clip, 2.0), vec![0.0, 4.0]);
+    assert_eq!(one_ear(&clip, 1.5), vec![0.0, 3.0, 6.0]);
   }
 
   #[test]

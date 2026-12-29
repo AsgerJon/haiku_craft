@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use crate::{ItemKind, PropertyKey};
+use crate::{ItemKind, PropertyKey, ToolKind};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -17,14 +17,17 @@ use crate::{ItemKind, PropertyKey};
 /// The loot rule of a block, read by `Content::block_drops`.
 ///
 /// Every rule gives nothing when the block requires a tool and the
-/// tool is not correct (L1444). Silk touch and fortune are DEFER, so
-/// every count is the fortune 0, no-silk-touch value (S04). Counts are
-/// inclusive ranges; a roll of 0 drops nothing (R73).
+/// tool is not correct (L1444). A count or a chance is the one without
+/// Silk Touch and Fortune; `SilkRule` and `FortuneRule` beside it in the
+/// row say what the two change (R675). Counts are inclusive ranges; a
+/// roll of 0 drops nothing (R73).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BlockLoot {
   /// One of the block's own item (L1465).
   Itself,
-  /// Nothing.
+  /// Nothing; Silk Touch still gives the block, when it has an item
+  /// (glass, L1696; ice, L1612). `SilkRule::NoDifference` beside it makes
+  /// a block that is not to be had at all (R675).
   Nothing,
   /// `min..=max` of `item` (Stone drops Cobblestone (L1575)).
   Item {
@@ -35,10 +38,9 @@ pub enum BlockLoot {
     /// Largest count.
     max: u8,
   },
-  /// `min..=max` of `item` with probability `chance`, else nothing
-  /// (Gilded Blackstone: 2 to 5 Gold Nuggets at 0.10 (L1581)). Fortune
-  /// raises the chance and is DEFER; silk touch gives the block (L1581),
-  /// also DEFER.
+  /// `min..=max` of `item` with probability `chance`, else one of the
+  /// block's own item (Gilded Blackstone: 2 to 5 Gold Nuggets at 0.10,
+  /// "otherwise itself" (L1581; R675)).
   ItemChance {
     /// The dropped item.
     item: ItemKind,
@@ -74,6 +76,22 @@ pub enum BlockLoot {
     min: u8,
     /// Largest count without shears.
     max: u8,
+  },
+  /// With one of `tools`, `count` of `item`; broken in any other way,
+  /// `otherwise_count` of `otherwise` (R675): an Amethyst Cluster gives
+  /// more to a pickaxe (L1590), and a Decorated Pot falls to bricks under
+  /// a tool (L2758).
+  ToolOr {
+    /// The tools that give `item`.
+    tools: &'static [ToolKind],
+    /// The drop with one of them.
+    item: ItemKind,
+    /// How many of it.
+    count: u8,
+    /// The drop in any other way.
+    otherwise: ItemKind,
+    /// How many of that.
+    otherwise_count: u8,
   },
   /// Leaves (L1677): with shears the leaf itself; otherwise each part
   /// rolls separately: one `sapling` at `sapling_chance`, 1 to 2
@@ -128,7 +146,7 @@ pub enum BlockLoot {
     seed: ItemKind,
   },
   /// One of its own item per unit of `key`: Wildflowers and Leaf
-  /// Litter drop their amount (L1685).
+  /// Litter drop their amount (L1685), candles as many as stand there.
   Amount {
     /// The integer property that counts the units.
     key: PropertyKey,

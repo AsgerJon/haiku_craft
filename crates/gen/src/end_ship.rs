@@ -22,7 +22,7 @@
 use std::ops::Range;
 
 use haiku_content::BlockKind;
-use haiku_core::{BlockPos, ChunkPos, CHUNK_WIDTH};
+use haiku_core::{BlockPos, ChunkPos, ChunkRect, CHUNK_WIDTH};
 use haiku_world::{ChestLoot, ChunkRegion};
 
 use crate::cell_box::CellBox;
@@ -40,16 +40,20 @@ use crate::structure_set::StructureSet;
 /// (R567). APPROX: the spec allows a city in the End Highlands and the
 /// End Midlands and in no other End biome [L1013]; those biomes are not
 /// built, so the small islands stand for the biomes that are left out.
-const MIN_RADIUS: i32 = 10;
+pub(crate) const MIN_RADIUS: i32 = 10;
 
 /// The lowest flat top of an island that carries a ship (R567). APPROX:
 /// "high enough to carry it" is read as no lower than the top of the
 /// central island, layer 64 (R391). The spec gives no height.
-const MIN_TOP: i32 = 64;
+pub(crate) const MIN_TOP: i32 = 64;
 
 /// The regions searched on each side of the asker's own region for the
 /// nearest ship (R567). APPROX: 16 regions of 20 chunks are 5,120 blocks.
 const LOCATE_REACH: i32 = 16;
+
+/// The chunks from a candidate to the farthest column of its box (see
+/// `EndShip::meeting`).
+const BOX_REACH: i32 = 13;
 
 // --------------------------------------------------------------------------
 // Types
@@ -125,6 +129,24 @@ impl EndShip {
     out
   }
 
+  /// The ships whose boxes share a cell with `area`, for the great ships,
+  /// which keep clear of them (R600).
+  pub(crate) fn touching(seed: i64, area: &CellBox) -> Vec<EndShip> {
+    let set = end_cities();
+    let round = |corner: [i32; 3], by: i32| {
+      let chunk = BlockPos::new(corner[0], 0, corner[2]).chunk();
+      set.region_of(ChunkPos::new(chunk.x + by, chunk.z + by))
+    };
+    ChunkRect {
+      lo: round(area.lo, -BOX_REACH),
+      hi: round(area.hi, BOX_REACH),
+    }
+    .positions()
+    .filter_map(|region| EndShip::in_region(seed, region))
+    .filter(|ship| ship.bounds().intersects(area))
+    .collect()
+  }
+
   /// The ship whose mooring lies nearest to column (`x`, `z`), among the
   /// regions within `LOCATE_REACH` of the column's own, or `None` when
   /// none of them holds a ship (R567). Of two ships at the same distance
@@ -151,10 +173,14 @@ impl EndShip {
   /// `region` (R567). Each chunk writes its own columns of a ship, so a
   /// ship across chunk borders is whole once its chunks are decorated.
   ///
+  /// The generator does not call it any more, so new land has none of these
+  /// ships. Those of older worlds stand in their saved chunks (R605). It is
+  /// here to build the land of such a world.
+  ///
   /// # Panics
   ///
   /// As `write`.
-  pub(crate) fn decorate(region: &mut ChunkRegion, seed: i64) {
+  pub fn decorate(region: &mut ChunkRegion, seed: i64) {
     for ship in EndShip::meeting(seed, region.center()) {
       ship.write(region);
     }
@@ -350,8 +376,8 @@ mod tests {
     world
   }
 
-  /// Decorates `chunks` of `world` in the order given, and returns the
-  /// chests that the decoration left pending.
+  /// Decorates `chunks` of `world` in the order given, as they were before
+  /// R605, and returns the chests that the decoration left pending.
   fn decorate_in(
     g: &Generator,
     world: &mut World,
@@ -361,6 +387,7 @@ mod tests {
     for &pos in chunks {
       let mut region = world.take_region(pos).expect("the ring is loaded");
       g.decorate(&mut region);
+      EndShip::decorate(&mut region, SEED);
       chests.extend(region.take_pending_chests());
       world.put_region(region);
     }
@@ -471,6 +498,27 @@ mod tests {
   }
 
   #[test]
+  fn r600_a_box_that_touches_a_ship_lists_her_from_every_side() {
+    for ship in ships(SEED, 3) {
+      let b = ship.bounds();
+      // One cell at each of two opposite corners, and one beyond.
+      for corner in [b.lo, b.hi] {
+        let cell = CellBox::new(corner, corner);
+        assert!(EndShip::touching(SEED, &cell).contains(&ship));
+      }
+      let beyond = [b.lo[0] - 1, b.lo[1], b.lo[2]];
+      let cell = CellBox::new(beyond, beyond);
+      assert!(!EndShip::touching(SEED, &cell).contains(&ship));
+      // A long box that only its middle brings near her.
+      let wide = CellBox::new(
+        [b.lo[0] - 900, b.lo[1], b.lo[2]],
+        [b.hi[0] + 900, b.hi[1], b.hi[2]],
+      );
+      assert!(EndShip::touching(SEED, &wide).contains(&ship));
+    }
+  }
+
+  #[test]
   fn r567_a_ship_across_chunk_borders_is_whole_in_any_order() {
     let c = Content::get();
     let g = end_generator();
@@ -493,6 +541,23 @@ mod tests {
       }
     }
     assert!(written > 3000, "only {written} cells of the ship");
+  }
+
+  #[test]
+  fn r605_new_land_has_no_small_ship() {
+    let g = end_generator();
+    let ship = first_ship();
+    let mut world = terrain_round(&g, &ship);
+    let bare = world.clone();
+    for pos in chunks_of(&ship) {
+      let mut region = world.take_region(pos).expect("the ring is loaded");
+      g.decorate(&mut region);
+      assert!(region.take_pending_chests().is_empty(), "{pos:?}");
+      world.put_region(region);
+    }
+    for at in ship.bounds().cells() {
+      assert_eq!(world.block(at), bare.block(at), "at {at:?}");
+    }
   }
 
   #[test]

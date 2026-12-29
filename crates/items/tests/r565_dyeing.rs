@@ -193,11 +193,11 @@ fn r565_the_craft_keeps_every_other_property_of_the_item() {
 }
 
 #[test]
-fn r565_an_issued_piece_is_dyed_and_stays_issued() {
-  let issued = leather(ArmorPiece::Leggings).with_issued();
-  let g = grid(2, &[(0, issued), (1, dye(DyeColor::Cyan, 1))]);
-  let out = crafted(&g).expect("dyeing is no work of design 10.4");
-  assert!(out.issued, "the mark is kept");
+fn r666_a_piece_of_a_kit_is_dyed_and_keeps_its_curse() {
+  let piece = leather(ArmorPiece::Leggings).with_vanishing(content());
+  let g = grid(2, &[(0, piece), (1, dye(DyeColor::Cyan, 1))]);
+  let out = crafted(&g).expect("it is dyed as any other");
+  assert!(out.vanishes_on_death(), "the curse is kept");
   assert_eq!(out.dyed, Some(DyeColor::Cyan.diffuse()));
 }
 

@@ -43,6 +43,8 @@ pub(crate) struct WornPiece {
   pub(crate) dyed: Option<Rgb>,
   /// The trim, or None.
   pub(crate) trim: Option<ArmorTrim>,
+  /// Whether the shimmer of an enchanted item lies over it (R590).
+  pub(crate) shimmers: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -61,6 +63,7 @@ impl WornPiece {
       material,
       dyed: stack.dyed,
       trim: stack.trim,
+      shimmers: stack.shimmers(content),
     })
   }
 
@@ -144,6 +147,7 @@ mod tests {
       material,
       dyed: None,
       trim: None,
+      shimmers: false,
     }
   }
 
@@ -161,6 +165,19 @@ mod tests {
     assert_eq!((worn.dyed, worn.trim), (Some(DYE), Some(TRIM)));
     let wings = ItemStack::of(ItemKind::Elytra, 1, c);
     assert_eq!(WornPiece::of(&wings, c), None, "wings are no armour");
+  }
+
+  #[test]
+  fn r590_an_enchanted_piece_shimmers_and_a_plain_one_does_not() {
+    let c = Content::get();
+    let kind = ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Iron);
+    let boots = ItemStack::of(kind, 1, c);
+    let worn = |stack: &ItemStack| {
+      WornPiece::of(stack, c).expect("boots are armour").shimmers
+    };
+    assert!(!worn(&boots));
+    let falling = haiku_content::Enchantment::FeatherFalling;
+    assert!(worn(&boots.with_enchants(vec![(falling, 4)], c)));
   }
 
   #[test]

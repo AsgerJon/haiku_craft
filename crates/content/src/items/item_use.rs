@@ -19,7 +19,8 @@ use crate::{ArmorPiece, FluidKind, MobKind, ThrownKind, WoodType};
 pub enum ItemUse {
   /// No use action.
   None,
-  /// Thrown as a projectile, such as an ender pearl (L3843).
+  /// Thrown as a projectile, as an ender pearl is (L3843) and the Super
+  /// Ender Pearl, which a throw does not use up (R694).
   ThrowPearl,
   /// Thrown as a projectile of the kind given (L2610; R367). A Wind Charge
   /// has a 10 tick cooldown (L2386).
@@ -65,6 +66,9 @@ pub enum ItemUse {
   /// Sets a boat or raft of this wood with a chest in it on water or
   /// land (Spec 8.10.4 (L3828); R568).
   PlaceChestBoat(WoodType),
+  /// Opens the book that the item is (end ship design 7.1; R600). Nothing
+  /// answers it yet: the reading is R601.
+  ReadBook,
 }
 
 // --------------------------------------------------------------------------

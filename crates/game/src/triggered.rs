@@ -16,23 +16,29 @@
 //! like a dropper" (L2277) says. The spec's last bullet (L2278) can be read
 //! as an item thrown out in front, so a chest in front of a dispenser may
 //! take nothing (a reading to check).
-//! A hopper in front keeps a store (R308), so the item goes into it. Gaps
+//! A hopper in front keeps a store (R308), so the item goes into it.
+//!
+//! A Dispenser sets a shulker box down as a block (L2277; R681), with what
+//! it holds. The box is set against the dispenser, so its lid opens away
+//! from it, as that of any box does from what it was set against.
+//!
+//! Gaps
 //! (R307): a furnace in front (its input and fuel choice is not built, so
-//! the item is thrown out), the special behaviours of a Dispenser's items
-//! (L2277), and the sounds, including the click of an empty dispenser
-//! (L2275, L6276).
+//! the item is thrown out), the other special behaviours of a Dispenser's
+//! items (L2277), and the sounds, including the click of an empty dispenser
+//! (L2275, L6276) and that of a box it sets down.
 
 // --------------------------------------------------------------------------
 // Imports
 // --------------------------------------------------------------------------
 
 use haiku_content::{BlockKind, PropertyKey};
-use haiku_core::{BlockPos, Direction, Rng};
+use haiku_core::{Aabb, BlockPos, Direction, Rng, Vec3};
 use haiku_items::{
   BlockEntities, BlockEntity, Container, CraftingGrid, ItemStack,
 };
 use haiku_mobs::EntityStore;
-use haiku_world::World;
+use haiku_world::{PlaceContext, World};
 
 use crate::session::block_centre;
 
@@ -60,18 +66,23 @@ const GRID_CELLS: usize = 9;
 /// moves; the click is a sound, a gap. A cell that holds no Dispenser or
 /// Dropper any more does nothing (`triggered_cell`).
 ///
+/// A shulker box from a Dispenser becomes a block in front, where the cell
+/// is free and neither a creature nor the player, whose box is `player`,
+/// stands in it (R681). Else it is ejected as any other item.
+///
 /// # Panics
 ///
 /// When `pos` lies outside a loaded chunk, which a triggered tick never
 /// does.
 pub(crate) fn dispense(
   pos: BlockPos,
-  world: &World,
+  world: &mut World,
   blocks: &mut BlockEntities,
   entities: &mut EntityStore,
   rng: &mut Rng,
+  player: Aabb,
 ) {
-  let Some((kind, front)) = triggered_cell(pos, world) else {
+  let Some((kind, facing)) = triggered_cell(pos, world) else {
     return;
   };
   if kind == BlockKind::Crafter {
@@ -88,7 +99,64 @@ pub(crate) fn dispense(
     let pick = filled[rng.below(n) as usize];
     grid.take_one(pick).expect("the slot holds an item")
   };
+  let front = pos.offset(facing);
+  if kind == BlockKind::Dispenser {
+    let corner =
+      Vec3::new(f64::from(front.x), f64::from(front.y), f64::from(front.z));
+    let cell = Aabb::new(corner, corner + Vec3::new(1.0, 1.0, 1.0));
+    let mut standing = entities.boxes_in(cell);
+    standing.push(player);
+    if set_box(&item, (pos, facing), world, blocks, standing) {
+      return;
+    }
+  }
   eject(front, item, world, blocks, entities, rng);
+}
+
+/// Sets the shulker box `item` down as a block, with what it holds, in the
+/// cell before the Dispenser that `from` tells, its cell and its facing
+/// (L2277; R681). Returns false, and changes nothing, for any other item,
+/// and when the block cannot be placed: the cell is taken or warded, or one
+/// of `standing` is in it.
+fn set_box(
+  item: &ItemStack,
+  from: (BlockPos, Direction),
+  world: &mut World,
+  blocks: &mut BlockEntities,
+  standing: Vec<Aabb>,
+) -> bool {
+  let content = world.content();
+  let places = item.def(content).places;
+  let Some(block) = places.filter(|kind| kind.is_shulker_box()) else {
+    return false;
+  };
+  let (pos, face) = from;
+  let front = pos.offset(face);
+  // A container that went in this very tick still has its entry, which the
+  // session empties when it hears of the loss.
+  if blocks.get(front).is_some() {
+    return false;
+  }
+  // A box goes by the face it is set against and not by a look.
+  let placing = PlaceContext {
+    block,
+    pos: front,
+    against: pos,
+    face,
+    hit: front.center(),
+    yaw: 0.0,
+    pitch: 0.0,
+    sneaking: false,
+    blockers: standing,
+  };
+  if world.place_block(&placing).is_err() {
+    return false;
+  }
+  if let Some(slots) = &item.contents {
+    let store = Container::from_slots(slots.clone());
+    blocks.insert(front, BlockEntity::Chest(store));
+  }
+  true
 }
 
 /// Runs the check of the Crafter at `pos` (Spec 5.8.11, L2241; R307): its
@@ -109,12 +177,13 @@ pub(crate) fn craft(
   rng: &mut Rng,
 ) {
   let content = world.content();
-  let Some((kind, front)) = triggered_cell(pos, world) else {
+  let Some((kind, facing)) = triggered_cell(pos, world) else {
     return;
   };
   if kind != BlockKind::Crafter {
     return;
   }
+  let front = pos.offset(facing);
   let (result, leftovers) = {
     let store = store_at(pos, BlockKind::Crafter, blocks);
     let mut grid = CraftingGrid::new(GRID_WIDTH);
@@ -136,8 +205,8 @@ pub(crate) fn craft(
   }
 }
 
-/// The kind of the triggered block at `pos`, and the cell in front of it:
-/// the cell its six-way facing points to (L2276). `None` when the cell
+/// The kind of the triggered block at `pos`, and its six-way facing, which
+/// points to the cell in front of it (L2276). `None` when the cell
 /// holds no triggered block any more: the trigger fires in the block ticks,
 /// and the player or a blast can take the block away before the session
 /// routes the event in the same tick (R572).
@@ -149,7 +218,7 @@ pub(crate) fn craft(
 fn triggered_cell(
   pos: BlockPos,
   world: &World,
-) -> Option<(BlockKind, BlockPos)> {
+) -> Option<(BlockKind, Direction)> {
   let content = world.content();
   let state = world.block(pos).expect("a triggered block is loaded");
   let kind = content.blocks.kind_of(state);
@@ -160,8 +229,7 @@ fn triggered_cell(
     .blocks
     .value(state, PropertyKey::Facing)
     .expect("a triggered block has a six-way facing");
-  let front = pos.offset(Direction::from_index(usize::from(facing)));
-  Some((kind, front))
+  Some((kind, Direction::from_index(usize::from(facing))))
 }
 
 /// Whether a block of `kind` keeps the container an ejected stack goes
@@ -205,7 +273,7 @@ pub(crate) fn store_at(
 /// Puts `stack` into the store of the block at `front` when that block keeps
 /// one, and throws what does not fit out as an item entity at the front
 /// cell (L2276; R307). A block with no store takes nothing, so the stack is
-/// thrown out.
+/// thrown out, and so is a shulker box before a shulker box (R733).
 fn eject(
   front: BlockPos,
   stack: ItemStack,
@@ -219,7 +287,9 @@ fn eject(
     .block(front)
     .map(|state| content.blocks.kind_of(state));
   let rest = match kind {
-    Some(kind) if keeps_store(kind) => {
+    Some(kind)
+      if keeps_store(kind) && stack.may_lie_in(kind, content) =>
+    {
       store_at(front, kind, blocks).insert(stack, content)
     }
     _ => Some(stack),

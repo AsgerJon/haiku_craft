@@ -5,8 +5,8 @@
 // --------------------------------------------------------------------------
 
 use crate::{
-  BlockKind, BlockLoot, BlockModel, BlockStateId, Flammability, HarvestTier,
-  PropertyKey, PropertySpec, ToolKind,
+  BlockKind, BlockLoot, BlockModel, BlockStateId, Flammability, FortuneRule,
+  HarvestTier, PropertyKey, PropertySpec, SilkRule, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -49,6 +49,10 @@ pub struct BlockDef {
   pub harvest_tier: HarvestTier,
   /// The loot rule (Spec 4.1.3).
   pub loot: BlockLoot,
+  /// What Silk Touch changes about the drop (Spec 4.1.3; R675).
+  pub silk: SilkRule,
+  /// What Fortune changes about the drop (Spec 4.1.3; R675).
+  pub fortune: FortuneRule,
   /// Experience on mining, inclusive (Spec 4.4.4).
   pub xp: Option<(u8, u8)>,
   /// Fire odds, `None` for blocks that never burn (Spec 4.1.5).

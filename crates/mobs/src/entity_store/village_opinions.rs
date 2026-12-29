@@ -175,6 +175,7 @@ mod tests {
       smite: 0,
       bane: 0,
       looting: 0,
+      sweep: None,
     };
     let outcome = store.melee(id, &swing, &mut ctx);
     assert!(outcome.is_some(), "the blow lands");

@@ -1,5 +1,5 @@
-//! Listener: where the player hears from, and the stereo levels of a
-//! sound at a source (architecture R381).
+//! Listener: where the player hears from, and how a sound at a source
+//! reaches his two ears (architecture R381, R608).
 //!
 //! The pan follows the source's bearing from the listener's yaw: a
 //! source on the listener's right plays in the right channel, and a
@@ -7,6 +7,12 @@
 //! linearly with distance to zero at the audible range. The spec gives
 //! the fall-off and the stereo toggle but no numbers (L6263, L5753,
 //! L6358), so the pan law and the range are APPROX.
+//!
+//! The levels alone tell left from right and near from far. Three small
+//! things more tell the back from the front and keep headphones from
+//! feeling one-sided (R608): what lies behind is duller, the ear on the
+//! far side hears a little later, and it keeps a share of the sound. Their
+//! three numbers are constants of this file.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -17,6 +23,8 @@ use std::f64::consts::FRAC_PI_4;
 use haiku_core::Vec3;
 
 use crate::gains::Gains;
+use crate::heard::Heard;
+use crate::SAMPLE_RATE_HZ;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -32,6 +40,20 @@ pub(crate) const AUDIBLE_RANGE_BLOCKS: f64 = 16.0;
 
 /// The up direction of the world, +Y.
 const UP: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+
+/// The least share of the louder ear's level that the other ear hears, a
+/// quarter, 12 dB below it, for a sound that comes straight from one side
+/// (APPROX, own value, R608). Without it that ear would hear nothing, which
+/// no sound in a room does.
+const FAR_EAR_SHARE: f32 = 0.25;
+
+/// How much later the far ear hears a sound from straight one side, in
+/// seconds: the way round a head (APPROX, own value, R608).
+const EAR_DELAY_SECONDS: f64 = 0.0006;
+
+/// How clear a sound from straight behind is (`Heard::clear`): 0.35 puts
+/// the corner of the low pass at some 3 kHz (APPROX, own value, R608).
+const BACK_CLEAR: f64 = 0.35;
 
 // --------------------------------------------------------------------------
 // Types
@@ -87,26 +109,36 @@ impl Listener {
     self.yaw
   }
 
-  /// The stereo levels of a sound at `source`, or `None` when the source
-  /// is at or beyond the audible range and the sound is silent.
+  /// How the two ears hear a sound at `source` that falls silent `range`
+  /// blocks from it (R608), or `None` when the source is at or beyond that
+  /// range: the levels of `gains_within`, of which the far ear keeps
+  /// `FAR_EAR_SHARE`, that ear's delay, and the dullness of what is behind.
+  pub(crate) fn hear(&self, source: Vec3, range: f64) -> Option<Heard> {
+    let Gains { left, right } = self.gains_within(source, range)?;
+    let least = left.max(right) * FAR_EAR_SHARE;
+    let offset = source - self.position;
+    let delay = EAR_DELAY_SECONDS * f64::from(SAMPLE_RATE_HZ);
+    Some(Heard {
+      gains: Gains {
+        left: left.max(least),
+        right: right.max(least),
+      },
+      left_lag: (self.pan(offset) * delay) as f32,
+      clear: (1.0 - (1.0 - BACK_CLEAR) * self.behind(offset)) as f32,
+    })
+  }
+
+  /// The stereo levels of a sound at `source` that falls silent `range`
+  /// blocks from it, or `None` when the source is at or beyond that range.
+  /// A sound played louder than 1 carries farther than
+  /// `AUDIBLE_RANGE_BLOCKS` (R524).
   ///
   /// The pan is an equal-power law. The pan in -1 to +1 maps to an angle
   /// from 0 to a right angle; the left level is its cosine and the right
   /// level its sine, so a centred source plays at about 0.707 in each
-  /// channel (APPROX; the spec gives no pan law). A source with no
-  /// horizontal offset, above, below, or at the listener, is centred.
-  pub(crate) fn gains_at(&self, source: Vec3) -> Option<Gains> {
-    self.gains_within(source, AUDIBLE_RANGE_BLOCKS)
-  }
-
-  /// As `gains_at`, for a sound that falls silent `range` blocks from
-  /// its source (R524): a sound played louder than 1 carries farther
-  /// than `AUDIBLE_RANGE_BLOCKS`.
-  pub(crate) fn gains_within(
-    &self,
-    source: Vec3,
-    range: f64,
-  ) -> Option<Gains> {
+  /// channel (APPROX; the spec gives no pan law). A source above, below, or
+  /// at the listener is centred.
+  fn gains_within(&self, source: Vec3, range: f64) -> Option<Gains> {
     let offset = source - self.position;
     let level = attenuation(offset.length(), range)?;
     let angle = (self.pan(offset) + 1.0) * FRAC_PI_4;
@@ -119,15 +151,30 @@ impl Listener {
   /// The pan of `offset`, the vector from the listener to a source:
   /// -1 fully left, 0 centred, and +1 fully right.
   ///
-  /// Only the horizontal part of `offset` counts. Front and back are not
-  /// told apart, so a source behind plays as centred as one ahead.
+  /// It is the part of the whole way that goes to the right, so what flies
+  /// over the head comes from no side, and passes from one ear to the other
+  /// by degrees (R608: before, only the horizontal part of the way counted,
+  /// and a sound right overhead sprang from ear to ear). A source behind
+  /// plays as centred as one ahead; `behind` tells the two apart.
   fn pan(&self, offset: Vec3) -> f64 {
-    let horizontal = offset.horizontal_length();
-    if horizontal == 0.0 {
+    let far = offset.length();
+    if far == 0.0 {
       return 0.0;
     }
     let right = Vec3::from_angles(self.yaw, 0.0).cross(UP);
-    (offset.dot(right) / horizontal).clamp(-1.0, 1.0)
+    (offset.dot(right) / far).clamp(-1.0, 1.0)
+  }
+
+  /// How much of the way `offset` to a source goes straight back: 0 for
+  /// one ahead or at the side, and 1 for one right behind (R608). The pitch
+  /// of the look does not count (APPROX).
+  fn behind(&self, offset: Vec3) -> f64 {
+    let far = offset.length();
+    if far == 0.0 {
+      return 0.0;
+    }
+    let ahead = Vec3::from_angles(self.yaw, 0.0);
+    (-offset.dot(ahead) / far).clamp(0.0, 1.0)
   }
 }
 
@@ -157,6 +204,13 @@ mod tests {
   /// The level of a centred source at zero distance, from the equal-power
   /// law: the cosine and the sine of an eighth turn, 1 over root 2.
   const CENTRE_LEVEL: f32 = FRAC_1_SQRT_2;
+
+  impl Listener {
+    /// The stereo levels of a sound with the range of a footstep.
+    fn gains_at(&self, source: Vec3) -> Option<Gains> {
+      self.gains_within(source, AUDIBLE_RANGE_BLOCKS)
+    }
+  }
 
   fn listener() -> Listener {
     Listener::new(Vec3::ZERO, 0.0)
@@ -252,6 +306,75 @@ mod tests {
     let (left, right) = levels(&listener(), source);
     let power = left * left + right * right;
     assert!((power - level * level).abs() < EPS, "power {power}");
+  }
+
+  /// How a listener at the origin with the yaw `yaw` hears `source`.
+  fn heard(yaw: f32, source: Vec3) -> Heard {
+    let listener = Listener::new(Vec3::ZERO, yaw);
+    listener.hear(source, 16.0).expect("source is audible")
+  }
+
+  #[test]
+  fn r608_a_source_at_each_side_is_heard_from_that_side() {
+    // At yaw 0 the listener faces +Z and his right hand is -X.
+    let delay = 0.0006 * 44_100.0;
+    let sides = [
+      ("ahead", Vec3::new(0.0, 0.0, 4.0), 0.0, 1.0),
+      ("right", Vec3::new(-4.0, 0.0, 0.0), delay, 1.0),
+      ("behind", Vec3::new(0.0, 0.0, -4.0), 0.0, 0.35),
+      ("left", Vec3::new(4.0, 0.0, 0.0), -delay, 1.0),
+    ];
+    for (name, source, left_lag, clear) in sides {
+      let ears = heard(0.0, source);
+      assert!((ears.left_lag - left_lag).abs() < 1e-3, "{name}: {ears:?}");
+      assert!((ears.clear - clear).abs() < 1e-3, "{name}: {ears:?}");
+      let Gains { left, right } = ears.gains;
+      match name {
+        "right" => assert!((left - 0.25 * right).abs() < EPS, "{ears:?}"),
+        "left" => assert!((right - 0.25 * left).abs() < EPS, "{ears:?}"),
+        _ => assert!((left - right).abs() < EPS, "{ears:?}"),
+      }
+      // A quarter of the range away the louder ear loses a quarter.
+      let loud = if name == "ahead" || name == "behind" {
+        CENTRE_LEVEL
+      } else {
+        1.0
+      };
+      assert!((left.max(right) - 0.75 * loud).abs() < EPS, "{ears:?}");
+    }
+  }
+
+  #[test]
+  fn r608_a_turn_of_the_listener_takes_the_source_round_him() {
+    // A creeper stands at +Z. He faces it, and turns to his right by
+    // quarters: it is ahead, at his left, behind him, and at his right.
+    let creeper = Vec3::new(0.0, 0.0, 4.0);
+    let side = |yaw: f32| {
+      let ears = heard(yaw, creeper);
+      (ears.left_lag.round() as i32, ears.clear < 0.9)
+    };
+    assert_eq!(side(0.0), (0, false));
+    assert_eq!(side(90.0), (-26, false), "the right ear hears it later");
+    assert_eq!(side(180.0), (0, true), "it is duller behind him");
+    assert_eq!(side(270.0), (26, false), "the left ear hears it later");
+  }
+
+  #[test]
+  fn r608_a_source_that_passes_overhead_goes_from_ear_to_ear_by_degrees() {
+    let mut last = heard(0.0, Vec3::new(4.0, 2.0, 0.0)).left_lag;
+    for step in 1..=80 {
+      let x = 4.0 - 0.1 * f64::from(step);
+      let now = heard(0.0, Vec3::new(x, 2.0, 0.0)).left_lag;
+      assert!(now > last && now - last < 1.5, "at {x}: {last} to {now}");
+      last = now;
+    }
+  }
+
+  #[test]
+  fn r608_a_source_out_of_range_is_not_heard() {
+    let l = listener();
+    assert!(l.hear(Vec3::new(0.0, 0.0, 16.0), 16.0).is_none());
+    assert!(l.hear(Vec3::new(0.0, 0.0, 16.0), 48.0).is_some());
   }
 
   #[test]

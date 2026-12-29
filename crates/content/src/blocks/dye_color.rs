@@ -98,6 +98,28 @@ impl DyeColor {
     }
   }
 
+  /// The name of the colour as the player reads it, "Light Blue" (R652).
+  pub fn display_name(self) -> &'static str {
+    match self {
+      DyeColor::White => "White",
+      DyeColor::Orange => "Orange",
+      DyeColor::Magenta => "Magenta",
+      DyeColor::LightBlue => "Light Blue",
+      DyeColor::Yellow => "Yellow",
+      DyeColor::Lime => "Lime",
+      DyeColor::Pink => "Pink",
+      DyeColor::Gray => "Gray",
+      DyeColor::LightGray => "Light Gray",
+      DyeColor::Cyan => "Cyan",
+      DyeColor::Purple => "Purple",
+      DyeColor::Blue => "Blue",
+      DyeColor::Brown => "Brown",
+      DyeColor::Green => "Green",
+      DyeColor::Red => "Red",
+      DyeColor::Black => "Black",
+    }
+  }
+
   /// The diffuse colour of the dye, which dyeing an item mixes (elytra
   /// spec, "Dye diffuse colours"; R565). It is not the colour of a dyed
   /// block, which the renderer keeps for itself.

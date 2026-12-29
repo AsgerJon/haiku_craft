@@ -7,8 +7,10 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_game::Game;
+use haiku_game::{ChatRow, Game, Session};
 use haiku_render::{ChatLineView, HudState};
+
+use crate::ui_bridge::tuple;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -22,28 +24,40 @@ use haiku_render::{ChatLineView, HudState};
 // Implementation
 // --------------------------------------------------------------------------
 
-/// The HUD state of `game` for one frame, with the frame rate `fps` for
-/// the debug overlay.
-pub fn hud_state(game: &Game, fps: f32) -> HudState {
+/// The HUD state of `game` for one frame whose overlay has `framebuffer`
+/// pixels (width, height; `Renderer::gui_size`), with the frame rate `fps`
+/// for the debug overlay.
+pub fn hud_state(
+  game: &Game,
+  fps: f32,
+  framebuffer: (u32, u32),
+) -> HudState {
   let (debug_left, debug_right) = game.debug_lines(fps);
+  let rows = game.chat_lines(framebuffer);
+  let session = game.session();
   HudState {
-    chat: game.chat_lines().into_iter().map(chat_view).collect(),
+    chat: rows.into_iter().map(chat_view).collect(),
+    chat_scale: game.chat_scale(framebuffer.0, framebuffer.1),
     held_name: game.held_item_name(),
     debug_left,
     debug_right,
     target_lines: game.target_lines(),
     hidden: game.hud_hidden(),
+    effects_listed: game.effects_listed(),
+    boss_bars: session.map_or_else(Vec::new, Session::boss_bars),
+    boss_scale: game.boss_scale(framebuffer.0, framebuffer.1),
+    arm: session.and_then(Session::arm_rest),
   }
 }
 
-/// The render view of one chat line of the game: text, alpha, and
-/// whether the line is a system message.
-fn chat_view(line: (String, f32, bool)) -> ChatLineView {
-  let (text, alpha, system) = line;
+/// The render view of one row of the game's chat.
+fn chat_view(row: ChatRow) -> ChatLineView {
   ChatLineView {
-    text,
-    alpha,
-    system,
+    rect: tuple(row.rect),
+    stamp: row.stamp,
+    text: row.text,
+    indent: row.indent,
+    alpha: row.alpha,
   }
 }
 
@@ -54,19 +68,21 @@ fn chat_view(line: (String, f32, bool)) -> ChatLineView {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use haiku_game::UiRect;
 
   #[test]
-  fn chat_view_keeps_text_alpha_and_system_flag() {
-    let view = chat_view(("hi".to_string(), 0.5, true));
-    assert_eq!(view.text, "hi");
-    assert_eq!(view.alpha, 0.5);
-    assert!(view.system);
-  }
-
-  #[test]
-  fn chat_view_keeps_a_player_line() {
-    let view = chat_view(("<steve> yo".to_string(), 1.0, false));
+  fn r592_a_row_of_the_chat_keeps_its_place_its_time_and_its_text() {
+    let view = chat_view(ChatRow {
+      rect: UiRect::new(2, 307, 320, 10),
+      stamp: "[14:07]".to_string(),
+      text: "<steve> yo".to_string(),
+      indent: 48,
+      alpha: 0.5,
+      system: false,
+    });
+    assert_eq!(view.rect, (2, 307, 320, 10));
+    assert_eq!(view.stamp, "[14:07]");
     assert_eq!(view.text, "<steve> yo");
-    assert!(!view.system);
+    assert_eq!((view.indent, view.alpha), (48, 0.5));
   }
 }

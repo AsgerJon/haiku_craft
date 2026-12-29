@@ -6,7 +6,7 @@
 
 use haiku_core::WorldSeed;
 use haiku_player::GameMode;
-use haiku_world::Difficulty;
+use haiku_world::{Difficulty, FlatPreset, WorldType};
 
 use crate::game_error::GameError;
 
@@ -39,6 +39,9 @@ pub struct CreateWorldOptions {
   /// Whether the player has turned Allow Commands himself. Until then it
   /// has the default of the game mode (L345, R572).
   pub commands_chosen: bool,
+  /// The land of the Overworld: that of the seed, or superflat (the
+  /// playtest report of 2026-12-28, issue 13; R665).
+  pub world_type: WorldType,
   /// The save folder name. `None` picks a unique folder from the name
   /// (L342). `Some` names exactly this folder, which must be absent or
   /// empty (headless creation).
@@ -52,7 +55,8 @@ pub struct CreateWorldOptions {
 impl CreateWorldOptions {
   /// The options the creation screen starts with.
   ///
-  /// Survival, Normal difficulty, and commands off (L343, L344, L345).
+  /// Survival, Normal difficulty, commands off (L343, L344, L345), and the
+  /// normal world type.
   pub fn defaults() -> CreateWorldOptions {
     CreateWorldOptions {
       name: DEFAULT_NAME.to_string(),
@@ -61,6 +65,7 @@ impl CreateWorldOptions {
       difficulty: Difficulty::Normal,
       commands_allowed: false,
       commands_chosen: false,
+      world_type: WorldType::Normal,
       folder: None,
     }
   }
@@ -83,6 +88,22 @@ impl CreateWorldOptions {
   pub fn toggle_commands(&mut self) {
     self.commands_allowed = !self.commands_allowed;
     self.commands_chosen = true;
+  }
+
+  /// Turns superflat on, with the first preset, or off (R665).
+  pub fn toggle_flat(&mut self) {
+    self.world_type = match self.world_type {
+      WorldType::Normal => WorldType::Flat(FlatPreset::CLASSIC),
+      WorldType::Flat(_) => WorldType::Normal,
+    };
+  }
+
+  /// Chooses the next preset of a superflat world, and leaves a normal one
+  /// as it is (R665).
+  pub fn next_preset(&mut self) {
+    if let WorldType::Flat(preset) = self.world_type {
+      self.world_type = WorldType::Flat(preset.next());
+    }
   }
 
   /// The world seed: the seed text, or `random` when the text is blank.
@@ -139,6 +160,7 @@ mod tests {
     assert_eq!(options.difficulty, Difficulty::Normal);
     assert!(!options.commands_allowed);
     assert!(!options.commands_chosen);
+    assert_eq!(options.world_type, WorldType::Normal);
     assert_eq!(options.folder, None);
     assert!(options.validate().is_ok());
   }
@@ -157,6 +179,20 @@ mod tests {
     options.toggle_commands();
     options.choose_mode(GameMode::Creative);
     assert!(!options.commands_allowed, "off stays off as well");
+  }
+
+  #[test]
+  fn r665_superflat_starts_with_classic_flat() {
+    let mut options = CreateWorldOptions::defaults();
+    options.next_preset();
+    assert_eq!(options.world_type, WorldType::Normal, "nothing to choose");
+    options.toggle_flat();
+    assert_eq!(options.world_type, WorldType::Flat(FlatPreset::CLASSIC));
+    options.next_preset();
+    let redstone = WorldType::Flat(FlatPreset::REDSTONE_READY);
+    assert_eq!(options.world_type, redstone);
+    options.toggle_flat();
+    assert_eq!(options.world_type, WorldType::Normal);
   }
 
   #[test]

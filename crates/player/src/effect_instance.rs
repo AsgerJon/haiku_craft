@@ -13,11 +13,13 @@ use haiku_core::Rng;
 // Constants
 // --------------------------------------------------------------------------
 
-/// Cycle length of the `elapsed` counter, 300 ticks (own value, R91).
+/// Cycle length of the `elapsed` counter, 600 ticks (own value, R91).
 ///
-/// A multiple of every period of Spec 10.9.2 (50, 25, 12, 6, 3, and 1),
-/// so wrapping the counter keeps each periodic effect on its phase.
-pub(crate) const PHASE_PERIOD: u32 = 300;
+/// A multiple of every period of Spec 10.9.2 (50, 25, 12, 6, 3 and 1, and
+/// for Wither 40, 20, 10, 5, 2 and 1), so wrapping the counter keeps each
+/// periodic effect on its phase. It was 300 before Wither came (R596), and
+/// a saved counter is below either.
+pub(crate) const PHASE_PERIOD: u32 = 600;
 
 // --------------------------------------------------------------------------
 // Types
@@ -45,11 +47,11 @@ pub struct EffectInstance {
   pub show_icon: bool,
   /// The weaker or shorter instance this one hides, if any.
   pub hidden: Option<Box<EffectInstance>>,
-  /// Ticks since the instance started, modulo 300.
+  /// Ticks since the instance started, modulo 600.
   ///
   /// APPROX: our own phase counter for the periodic actions of Spec
-  /// 10.9.2, which give the intervals but no counter. Wrapping at 300
-  /// keeps every phase, since 300 is a multiple of each interval.
+  /// 10.9.2, which give the intervals but no counter. Wrapping at 600
+  /// keeps every phase, since 600 is a multiple of each interval.
   pub elapsed: u32,
 }
 
@@ -118,6 +120,10 @@ impl EffectInstance {
 
   /// Merges a new instance of the same effect into this one (10.9.1).
   ///
+  /// APPROX (V): that a weaker instance with more time left waits, and then
+  /// continues for whatever is left of its own time, is not confirmed for a
+  /// player (suspicious stew document, 7.1 and 11.1; R596).
+  ///
   /// Returns true when the active instance started or strengthened,
   /// which is when an effect with an on-start rule applies it.
   pub(crate) fn absorb(&mut self, new: EffectInstance) -> bool {
@@ -160,9 +166,16 @@ impl EffectInstance {
     }
   }
 
-  /// Whether the countdown has reached 0.
-  pub(crate) fn is_spent(&self) -> bool {
+  /// Whether the countdown has reached 0. Of the effects that
+  /// `ActiveEffects::shown` lists, these are the ones that have ended.
+  pub fn is_spent(&self) -> bool {
     self.duration == Some(0)
+  }
+
+  /// Whether the effect has an icon: one whose particles are hidden has
+  /// none (SS 8; R597).
+  pub(crate) fn shows_icon(&self) -> bool {
+    self.show_icon && self.show_particles
   }
 
   /// The instance that takes over once this one has run out.

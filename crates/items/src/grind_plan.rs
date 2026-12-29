@@ -52,18 +52,12 @@ impl GrindPlan {
 /// Two items combine when they are one damageable kind (L3064), and one
 /// enchanted item alone loses its non-curse enchantments (L3065). Items
 /// that cannot combine, and stacks of more than one, give no result
-/// (L3067). A piece of issued armour gives no result either, alone or
-/// with another piece (design 10.4; R535).
+/// (L3067).
 pub fn plan_grindstone(
   top: Option<&ItemStack>,
   bottom: Option<&ItemStack>,
   c: &Content,
 ) -> Option<GrindPlan> {
-  // R535 (design 10.4): the grindstone refuses issued armour, alone or
-  // beside another piece.
-  if top.into_iter().chain(bottom).any(|s| s.is_issued_armour(c)) {
-    return None;
-  }
   match (top, bottom) {
     (None, None) => None,
     (Some(a), Some(b)) => combine(a, b, c),
@@ -250,21 +244,22 @@ mod tests {
   }
 
   #[test]
-  fn r535_the_grindstone_gives_nothing_for_issued_armour() {
+  fn r666_the_gear_of_a_kit_is_ground_as_any_other_and_keeps_its_curse() {
     use haiku_content::{ArmorMaterial, ArmorPiece};
     let c = content();
     let kind = ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Iron);
+    let bare = ItemStack::of(kind, 1, c).with_vanishing(c);
     let enchanted = ItemStack::of(kind, 1, c)
       .with_enchants(vec![(Enchantment::Protection, 1)], c)
-      .with_issued();
-    assert!(plan_grindstone(Some(&enchanted), None, c).is_none());
-    let mut a = ItemStack::of(kind, 1, c).with_issued();
-    a.damage = 10;
-    let b = a.clone();
-    assert!(plan_grindstone(Some(&a), Some(&b), c).is_none());
+      .with_vanishing(c);
+    // [L3065]: the curse is all that stays.
+    let plan = plan_grindstone(Some(&enchanted), None, c).expect("ground");
+    assert_eq!(plan.result(), &bare);
+    assert!(plan_grindstone(Some(&bare), None, c).is_none());
+    let mut worn = bare.clone();
+    worn.damage = 100;
     let free = ItemStack::of(kind, 1, c);
-    assert!(plan_grindstone(Some(&a), Some(&free), c).is_none());
-    let both = plan_grindstone(Some(&free), Some(&free.clone()), c);
-    assert!(both.is_some(), "two free pieces still combine");
+    let plan = plan_grindstone(Some(&worn), Some(&free), c).expect("one");
+    assert_eq!(plan.result(), &bare, "it has the curse of either");
   }
 }

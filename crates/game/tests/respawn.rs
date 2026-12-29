@@ -12,9 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use haiku_audio::Audio;
-use haiku_content::Content;
-use haiku_core::Vec3;
+use haiku_content::{Content, DamageSource, DamageType, StatusEffect};
+use haiku_core::{Rng, Vec3};
 use haiku_game::{CreateWorldOptions, Game, GameConfig};
+use haiku_player::EffectInstance;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -111,6 +112,36 @@ fn a_respawn_after_a_far_teleport_waits_for_the_spawn_area() {
     reach <= LANDING_REACH,
     "the respawn landed {reach:.1} blocks from the spawn"
   );
+}
+
+#[test]
+fn r597_l7_a_death_and_the_respawn_after_it_leave_no_effect_icon() {
+  let mut game = open("effect_icons");
+  wait_until(&mut game, "the spawn to load", |g| {
+    g.session().is_some_and(|s| s.spawn_ready())
+  });
+  {
+    let session = game.session_mut().expect("world");
+    let player = &mut session.player;
+    player.effects.add(EffectInstance::timed(StatusEffect::Speed, 0, 9000));
+    player.effects.add(EffectInstance::timed(StatusEffect::Luck, 0, 1));
+    player.effects.tick(false);
+    assert_eq!(player.shown_effects(true).len(), 2, "one of them in red");
+    let blow = DamageSource::new(DamageType::GenericKill);
+    player.hurt(&blow, 1000.0, &mut session.world, &mut Rng::new(1));
+    assert!(player.dead, "the blow kills");
+  }
+  game.tick().expect("the game ticks");
+  let shown = |game: &Game| {
+    let player = &game.session().expect("world").player;
+    player.shown_effects(true).len()
+  };
+  assert_eq!(shown(&game), 0, "the death takes the icons");
+  game.session_mut().expect("world").respawn();
+  wait_until(&mut game, "the respawn", |g| {
+    g.session().is_some_and(|s| !s.player.dead)
+  });
+  assert_eq!(shown(&game), 0, "nothing of the first life lingers");
 }
 
 #[test]

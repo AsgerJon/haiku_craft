@@ -52,6 +52,8 @@ pub(crate) const GLASS: &[BlockRow] = &[
     hardness: 0.3,
     resistance: 0.3,
     opacity: 15,
+    // The packs have it half clear, which a cutout would drop (R615).
+    render_layer: RenderLayer::Translucent,
     ..CLEAR_RULE
   },
   // [L1696][L6045] Glass Pane 0.3 (one value, read as hardness and

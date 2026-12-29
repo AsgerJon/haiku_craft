@@ -76,6 +76,11 @@ impl PerfCounters {
     }
   }
 
+  /// The time that the tick in progress has recorded for `phase` so far.
+  pub fn in_tick(&self, phase: Phase) -> Duration {
+    self.pending[phase.index()]
+  }
+
   /// Adds `n` to `counter` in the span.
   pub fn add(&mut self, counter: Counter, n: u64) {
     self.interval.add_counter(counter, n);
@@ -277,6 +282,25 @@ mod tests {
     let interval = perf.take_interval();
     assert_eq!(interval.total(Phase::Other), ms(4));
     assert_eq!(interval.count(Phase::ChunkDecorate), 1);
+  }
+
+  #[test]
+  fn r720_a_change_of_dimension_is_in_no_other_phase() {
+    let mut perf = PerfCounters::new();
+    perf.begin_tick();
+    assert_eq!(perf.in_tick(Phase::Travel), Duration::ZERO);
+    perf.record(Phase::TravelLand, ms(6));
+    perf.record(Phase::Travel, ms(8));
+    // It happened as chunks were loaded, which took 9 with it.
+    assert_eq!(perf.in_tick(Phase::Travel), ms(8));
+    perf.record(Phase::ChunkLoad, ms(9) - perf.in_tick(Phase::Travel));
+    perf.end_tick(ms(12));
+    let breakdown = perf.last_breakdown();
+    assert!(breakdown.contains(&(Phase::Travel, ms(8))));
+    assert!(breakdown.contains(&(Phase::ChunkLoad, ms(1))));
+    assert!(breakdown.contains(&(Phase::Other, ms(3))));
+    perf.begin_tick();
+    assert_eq!(perf.in_tick(Phase::Travel), Duration::ZERO);
   }
 
   #[test]

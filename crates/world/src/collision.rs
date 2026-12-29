@@ -25,7 +25,7 @@ const CELL_EPS: f64 = 1e-7;
 
 /// A fully opaque cell suffocates (Spec 9.4 (L4034)); opacity 15, Spec
 /// 1.7.1 (L293).
-const OPAQUE: u8 = 15;
+pub(crate) const OPAQUE: u8 = 15;
 
 // --------------------------------------------------------------------------
 // Types

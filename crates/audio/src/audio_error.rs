@@ -34,12 +34,20 @@ pub enum AudioError {
     /// Why it did not load, for example that it is missing.
     reason: String,
   },
-  /// The clips of a sound effect were not found (R523). The path names
-  /// the folder, and the reason names the sound.
+  /// The sound table of the folder cannot be used (R523): it cannot be
+  /// read, or has no event for a sound of the game.
   SoundBank {
-    /// The folder that holds no clip of the sound, or cannot be listed.
+    /// The table file or its folder.
     path: PathBuf,
-    /// Which sound has no clip, or why the folder cannot be listed.
+    /// Which sound has no event, or what is wrong with the table.
+    reason: String,
+  },
+  /// A clip file that a resource pack names (R580), or that the sound
+  /// table lists (R608), did not load. The game goes on without its sound.
+  Clip {
+    /// The clip file.
+    path: PathBuf,
+    /// Why it did not load, for example that it is missing.
     reason: String,
   },
 }
@@ -59,6 +67,9 @@ impl fmt::Display for AudioError {
       }
       AudioError::SoundBank { path, reason } => {
         write!(f, "sound folder {} has {reason}", path.display())
+      }
+      AudioError::Clip { path, reason } => {
+        write!(f, "sound file {} did not load: {reason}", path.display())
       }
     }
   }

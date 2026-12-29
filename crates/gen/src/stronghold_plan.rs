@@ -8,6 +8,7 @@
 use haiku_core::BlockPos;
 
 use crate::cell_box::CellBox;
+use crate::gatehouse_tower::GatehouseTower;
 use crate::plan_box::PlanBox;
 use crate::plan_builder::PlanBuilder;
 use crate::plan_fill::PlanFill;
@@ -50,6 +51,9 @@ pub struct StrongholdPlan {
   points: Vec<PlanPoint>,
   /// The cells made see-through so that every window sees the fire.
   sight: Vec<BlockPos>,
+  /// The tower of the Gatehouse, whose rows over the table are asked for
+  /// cell by cell; a sanctuary has none (R627).
+  tower: Option<GatehouseTower>,
 }
 
 // --------------------------------------------------------------------------
@@ -90,6 +94,7 @@ impl StrongholdPlan {
       boxes,
       points,
       sight,
+      tower: (!sanctuary).then(|| GatehouseTower::of(&site)),
     }
   }
 
@@ -103,22 +108,48 @@ impl StrongholdPlan {
     self.sanctuary
   }
 
-  /// The box of cells the plan covers: the site's box (`bounds` of the
-  /// site, `sanctuary_bounds` for a sanctuary), the boat landing on piers
-  /// included.
+  /// The box of cells the plan's table covers: the site's box (`bounds` of
+  /// the site, `sanctuary_bounds` for a sanctuary), the boat landing on
+  /// piers included. The tower goes on over it, see `tower_over` (R627).
   pub fn bounds(&self) -> CellBox {
     self.grid.area()
   }
 
-  /// The role of the cell `p`, or `None` outside `bounds`, where the plan
-  /// has no say. One table lookup, never a scan of the fills.
+  /// The role of the cell `p`, or `None` where the plan has no say. In
+  /// `bounds` it is one table lookup, never a scan of the fills; over them
+  /// the tower answers for the cells of its own box (R627).
   pub fn role_at(&self, p: BlockPos) -> Option<StrongholdRole> {
-    self.grid.get(p)
+    self
+      .grid
+      .get(p)
+      .or_else(|| self.tower.as_ref().and_then(|t| t.role_at(p)))
+  }
+
+  /// The tower of the Gatehouse, or `None` for a sanctuary (R627).
+  pub fn tower(&self) -> Option<&GatehouseTower> {
+    self.tower.as_ref()
+  }
+
+  /// The cells of the tower that lie over `bounds`: the rest of its box up
+  /// to the top layer of the world. `None` for a sanctuary, and where the
+  /// plaza lies so high that the whole tower is in the table (R627).
+  pub fn tower_over(&self) -> Option<CellBox> {
+    let mut over = self.tower.as_ref()?.bounds();
+    over.lo[1] = self.bounds().hi[1] + 1;
+    (over.lo[1] <= over.hi[1]).then_some(over)
+  }
+
+  /// Whether the cell `p` belongs to the plan: to its table or to the box of
+  /// the tower over it (R627).
+  pub fn holds(&self, p: BlockPos) -> bool {
+    self.bounds().contains(p)
+      || self.tower_over().is_some_and(|over| over.contains(p))
   }
 
   /// The role of `p` read from the ordered fill list: the last fill that
-  /// holds `p`. `role_at` agrees with this everywhere, and this scans the
-  /// whole list: it is the oracle of the tests, not a query for a writer.
+  /// holds `p`. `role_at` agrees with this everywhere in `bounds`, and this
+  /// scans the whole list: it is the oracle of the tests, not a query for a
+  /// writer.
   pub fn role_from_fills(&self, p: BlockPos) -> Option<StrongholdRole> {
     self
       .fills

@@ -28,7 +28,8 @@
 //! layer across the open 9 by 9 at the floor of every level and the last
 //! one in the deep hall's ceiling. A flight falls one cell to a cell, a
 //! side is 4 or 3 flights long (the first turn falls 4 a side, so 16 in
-//! all), the landings are the corners and the first 8 cells of the south
+//! all), the landings are the corners, with one cell more on three sides
+//! (R629, `FOOT_ROOM`), and the first 8 cells of the south
 //! side, and the ward of a level is a plane across the east end of that
 //! landing, 4 wide and 11 high: it fills the whole channel up to the
 //! floor of the turn above, since a plane of 4 would let a player who
@@ -42,6 +43,7 @@
 
 use haiku_core::Direction;
 
+use crate::gatehouse_tower::GatehouseTower;
 use crate::plan_builder::PlanBuilder;
 use crate::plan_part::PlanPart;
 use crate::stronghold_role::StrongholdRole;
@@ -69,7 +71,8 @@ const LEVEL_WARD_HEIGHT: i32 = LEVEL_DROP - 1;
 /// closes the channel four cells above the floor.
 const FINAL_WARD_HEIGHT: i32 = 4;
 
-/// The height of the rails round the head of the stair, in cells.
+/// The height of the rails beside the last flight, in cells: too high to
+/// jump over.
 const RAIL_HEIGHT: i32 = 2;
 
 /// The `y`, above the deep hall's floor, of the top stair of the last
@@ -83,6 +86,19 @@ const FINAL_FLIGHT_LEN: i32 = 11;
 
 /// The free cells over a stair block of the last flight's alcove.
 const ALCOVE_CLEAR: i32 = 4;
+
+/// The flat cells between the bottom step of a flight and the corner of
+/// the ring on the west, north and east side (R629): with the 4 cells of
+/// the corner that is 5 free cells behind the flight. The south side has
+/// none and keeps the 4 cells of its corner, since a step one cell further
+/// east stands in a line of sight from a window to the front fire
+/// (`builder_sight.rs`), and in the first turn before the doorway.
+const FOOT_ROOM: i32 = 1;
+
+/// The deepest fall in cells that hurts nobody. A step of the last flight
+/// that lies higher over the ground of the deep hall has a rail on both
+/// sides (R629).
+const SAFE_FALL: i32 = 3;
 
 // --------------------------------------------------------------------------
 // Types
@@ -105,8 +121,14 @@ impl PlanBuilder {
     self.name_box(PlanPart::WellStair, 0, 0, stair, (0, 0));
     let tower = self.bx((-9, 9), (g, g + 23), (-9, 9));
     self.name_box(PlanPart::Gatehouse, 0, 0, tower, (g, 0));
-    let platform = self.bx((6, 9), (g - 1, g - 1), (6, 9));
+    // The platform in the south-east corner, from which the Well stair goes
+    // down and the stair of the tower goes up: it reaches under the bottom
+    // stair of that one, and a lamp lies in its middle as in every corner
+    // of the stair (R627).
+    let edge = GatehouseTower::of(&self.site).platform_edge();
+    let platform = self.bx((6, 9), (g - 1, g - 1), (edge, 9));
     self.detail(platform, StrongholdRole::Paving);
+    self.detail_cell((8, g - 1, 8), StrongholdRole::Lamp);
     for turn in 0..=self.floors.len() {
       let (start, fall) = if turn == 0 {
         (g, FIRST_TURN_FALL)
@@ -154,36 +176,40 @@ impl PlanBuilder {
     }
     let s1 = start - fall;
     self.ring_floor((-9, -6), (6, 9), s1, None);
+    // The other three sides are alike: a flat strip, the steps, and the
+    // foot room before the next corner (R629).
+    let (first, room) = (fall - 5 + FOOT_ROOM, FOOT_ROOM);
     // West side, going north: v from 5 down to -5.
-    self.ring_floor((-9, -6), (fall - 5, 5), s1, None);
+    self.ring_floor((-9, -6), (first, 5), s1, None);
     for k in 1..=fall {
-      let v = fall - 5 - k;
+      let v = first - k;
       self.ring_floor((-9, -6), (v, v), s1 - k, Some(Direction::North));
     }
     let s2 = s1 - fall;
-    self.ring_floor((-9, -6), (-9, -6), s2, None);
+    self.ring_floor((-9, -6), (-9, room - 6), s2, None);
     // North side, going east: u from -5 up to 5.
-    self.ring_floor((-5, 5 - fall), (-9, -6), s2, None);
+    self.ring_floor((-5, -first), (-9, -6), s2, None);
     for k in 1..=fall {
-      let u = 5 - fall + k;
+      let u = k - first;
       self.ring_floor((u, u), (-9, -6), s2 - k, Some(Direction::East));
     }
     let s3 = s2 - fall;
-    self.ring_floor((6, 9), (-9, -6), s3, None);
+    self.ring_floor((6 - room, 9), (-9, -6), s3, None);
     // East side, going south: v from -5 up to 5.
-    self.ring_floor((6, 9), (-5, 5 - fall), s3, None);
+    self.ring_floor((6, 9), (-5, -first), s3, None);
     for k in 1..=fall {
-      let v = 5 - fall + k;
+      let v = k - first;
       self.ring_floor((6, 9), (v, v), s3 - k, Some(Direction::South));
     }
     let end = s3 - fall;
-    self.ring_floor((6, 9), (6, 9), end, None);
+    self.ring_floor((6, 9), (6 - room, 9), end, None);
   }
 
   /// The Well: grate sides from the deep hall's ceiling up to a
-  /// parapet two cells above the plaza, a grate layer at every level,
-  /// the last grating in the deep hall's ceiling, and rails where the
-  /// head of the stair would drop into the ring (design 8.2, 8.6).
+  /// parapet two cells above the plaza, a grate layer at every level and
+  /// the last grating in the deep hall's ceiling (design 8.2, 8.6). The
+  /// rail that kept a walker from the drop beside the platform is gone: the
+  /// first flight of the tower's stair stands there (R627).
   fn well(&mut self) {
     let (g, d) = (self.g, self.deep);
     let top = g + 1;
@@ -202,8 +228,6 @@ impl PlanBuilder {
       let layer = self.bx((-4, 4), (f, f), (-4, 4));
       self.detail(layer, StrongholdRole::Grate);
     }
-    let rail = self.bx((6, 9), (g, g + RAIL_HEIGHT - 1), (5, 5));
-    self.detail(rail, StrongholdRole::Grate);
     let well = self.bx((-5, 5), (d + 13, top), (-5, 5));
     self.name_box(PlanPart::Well, 0, 0, well, (0, 0));
   }
@@ -246,6 +270,10 @@ impl PlanBuilder {
   /// ceiling, closed above by a cap, so that the alcove opens into the
   /// deep hall only and the ward at its east end is the one way in from
   /// the ring.
+  ///
+  /// Below the ceiling the flight crosses the open hall. A rail of grate
+  /// stands on both sides of it as far as a fall onto the apron or the
+  /// terrace would hurt (R629), so that the hall stays in view.
   fn final_flight(&mut self) {
     let d = self.deep;
     for t in 0..FINAL_FLIGHT_LEN {
@@ -261,6 +289,17 @@ impl PlanBuilder {
       let step = self.bx((u, u), (y, y), (6, 9));
       let facing = Direction::West;
       self.detail(step, StrongholdRole::Stair { facing });
+      // One stands at `d + 3` on the ground on both sides. In the layer of
+      // the ceiling and above it the alcove has its walls.
+      let feet = y + 1;
+      let ceiling = d + FINAL_FLIGHT_TOP;
+      if feet < ceiling && feet - (d + 3) > SAFE_FALL {
+        let high = (feet + RAIL_HEIGHT - 1).min(ceiling - 1);
+        for v in [5, 10] {
+          let rail = self.bx((u, u), (feet, high), (v, v));
+          self.detail(rail, StrongholdRole::Grate);
+        }
+      }
     }
     let top = d + FINAL_FLIGHT_TOP + ALCOVE_CLEAR + 1;
     let flight = self.bx((-5, 5), (d + 3, top - 1), (6, 9));

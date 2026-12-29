@@ -8,6 +8,10 @@
 //! stone, polished blackstone, and wooden plates (L2137, L2138), and 10
 //! ticks for the weighted plates (L2139, L2140). A weighted plate gives its
 //! entity count as its signal, which is kept in its `Power` state.
+//!
+//! A plate clicks when it comes on and when it is released, by
+//! `WorldEvent::PartMoved`, and not when its count changes in between
+//! (L6277; R612).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -128,6 +132,9 @@ pub(crate) fn settle(
       w.cancel_tick(pos, block);
       let next = w.with(s, PropertyKey::Power, signal);
       if next != s {
+        if w.value(s, PropertyKey::Power) == 0 {
+          w.part_moved(pos.center(), s, true);
+        }
         w.put(pos, next);
       }
       return true;
@@ -148,6 +155,7 @@ pub(crate) fn settle(
   if count > 0 {
     w.cancel_tick(pos, block);
     if !powered {
+      w.part_moved(pos.center(), s, true);
       let next = w.with(s, PropertyKey::Powered, 1);
       w.put(pos, next);
     }
@@ -181,6 +189,7 @@ pub(crate) fn release_tick(w: &mut World, pos: BlockPos) {
     }
     w.with(s, PropertyKey::Powered, 0)
   };
+  w.part_moved(pos.center(), s, false);
   w.put(pos, next);
 }
 
@@ -191,7 +200,7 @@ pub(crate) fn release_tick(w: &mut World, pos: BlockPos) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::world::tests::{all_chunks, flat_world, put_kind};
+  use crate::world::tests::{all_chunks, flat_world, moved, put_kind};
   use haiku_content::{RockKind, WoodType};
 
   /// Advances `n` game ticks, running the due scheduled ticks.
@@ -328,5 +337,32 @@ mod tests {
     w.put(plate, on);
     run_ticks(&mut w, 25);
     assert!(active(&w, plate), "the old release missed the new plate");
+  }
+
+  #[test]
+  fn r612_a_plate_clicks_when_it_comes_on_and_when_it_is_released() {
+    let mut w = flat_world();
+    let plate = BlockPos::new(0, 64, 0);
+    let light = BlockKind::LightWeightedPressurePlate;
+    for (kind, hold) in [
+      (BlockKind::StonePressurePlate, PLATE_HOLD_TICKS),
+      (light, WEIGHTED_HOLD_TICKS),
+    ] {
+      put_kind(&mut w, plate, kind);
+      w.drain_events();
+      settle(&mut w, plate, 1, 1);
+      assert_eq!(moved(&mut w), [(kind, true)], "pressed");
+      // He stands on it, somebody joins him, and he is alone again.
+      for count in [1, 1, 2, 3, 1] {
+        run_ticks(&mut w, 1);
+        settle(&mut w, plate, count, count);
+      }
+      assert!(moved(&mut w).is_empty(), "{kind:?}: no more clicks");
+      settle(&mut w, plate, 0, 0);
+      run_ticks(&mut w, hold - 1);
+      assert!(moved(&mut w).is_empty(), "{kind:?} is held");
+      run_ticks(&mut w, 1);
+      assert_eq!(moved(&mut w), [(kind, false)], "released");
+    }
   }
 }

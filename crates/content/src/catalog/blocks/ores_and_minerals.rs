@@ -14,8 +14,8 @@
 
 use crate::blocks::block_row::BlockRow;
 use crate::{
-  BlockKind, BlockLoot, BlockModel, Flammability, HarvestTier, ItemKind,
-  MineralKind, OreKind, PropertySpec, ToolKind,
+  BlockKind, BlockLoot, BlockModel, Flammability, FortuneRule, HarvestTier,
+  ItemKind, MineralKind, OreKind, PropertySpec, SilkRule, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -44,6 +44,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((0, 2)),
     ..PICKAXE
   },
@@ -59,6 +60,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((0, 2)),
     ..PICKAXE
   },
@@ -75,6 +77,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 2,
       max: 5,
     },
+    fortune: FortuneRule::Multiplies,
     ..PICKAXE
   },
   // [L1622] Deepslate Copper Ore 4.5 / 3, stone tier; as Copper Ore.
@@ -90,6 +93,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 2,
       max: 5,
     },
+    fortune: FortuneRule::Multiplies,
     ..PICKAXE
   },
   // [L1623] Iron Ore 3 / 3, stone tier; Raw Iron.
@@ -105,6 +109,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     ..PICKAXE
   },
   // [L1624] Deepslate Iron Ore 4.5 / 3, stone tier; Raw Iron.
@@ -120,6 +125,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     ..PICKAXE
   },
   // [L1625] Gold Ore 3 / 3, iron tier; Raw Gold.
@@ -135,6 +141,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     ..PICKAXE
   },
   // [L1626] Deepslate Gold Ore 4.5 / 3, iron tier; Raw Gold.
@@ -150,11 +157,12 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     ..PICKAXE
   },
   // [L1627] Nether Gold Ore 3 / 3, wood tier; 2 to 6 Gold Nuggets, 0 to 1
-  // xp. NOT IMPLEMENTED: fortune on the nugget count, and smelting to Gold
-  // Ingot (L2932), which is a separate recipe row.
+  // xp. NOT IMPLEMENTED: smelting to Gold Ingot (L2932), which is a
+  // separate recipe row.
   BlockRow {
     kind: BlockKind::NetherGoldOre,
     name: "nether_gold_ore",
@@ -166,6 +174,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 2,
       max: 6,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((0, 1)),
     ..PICKAXE
   },
@@ -182,6 +191,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 4,
       max: 9,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((2, 5)),
     ..PICKAXE
   },
@@ -198,10 +208,12 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 4,
       max: 9,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((2, 5)),
     ..PICKAXE
   },
-  // [L1630][L1638] Redstone Ore 3 / 3, iron tier; lit, light 9.
+  // [L1630][L1638] Redstone Ore 3 / 3, iron tier; lit, light 9. Fortune
+  // adds to its dust ("plus fortune bonus") and does not multiply it.
   BlockRow {
     kind: BlockKind::Ore(OreKind::Redstone),
     name: "redstone_ore",
@@ -214,6 +226,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 4,
       max: 5,
     },
+    fortune: FortuneRule::Adds { most: None },
     xp: Some((1, 5)),
     properties: PropertySpec::LIT,
     light: 9,
@@ -232,6 +245,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 4,
       max: 5,
     },
+    fortune: FortuneRule::Adds { most: None },
     xp: Some((1, 5)),
     properties: PropertySpec::LIT,
     light: 9,
@@ -250,6 +264,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((3, 7)),
     ..PICKAXE
   },
@@ -266,6 +281,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((3, 7)),
     ..PICKAXE
   },
@@ -282,6 +298,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((3, 7)),
     ..PICKAXE
   },
@@ -298,19 +315,19 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((3, 7)),
     ..PICKAXE
   },
   // [L1636] Nether Quartz Ore 3 / 3, wood tier (the default
   // HarvestTier::None); Nether Quartz, 2 to 5 xp. R255 lifts the R75 and
-  // R222 deferral. APPROX: the drop count is 1, since L1636 gives none
-  // (fortune is not built, so every drop uses fortune 0); the model is a
-  // cube and light 0, as the light lists (L1725, L1726) do not name it;
+  // R222 deferral. APPROX: the drop count is 1, since L1636 gives none.
+  // APPROX: the model is a cube and light 0, as the light lists (L1725,
+  // L1726) do not name it;
   // the solid, opaque, no-spawn, and no-conduction flags come from the
   // SOLID template, as the spec names none of them for ores.
-  // NOT IMPLEMENTED: silk touch (which drops the ore itself, L1638),
-  // smelting to Quartz (L2932), blasting (L2940), and the Nether
-  // worldgen placement (L910 names the feature, with no count).
+  // NOT IMPLEMENTED: smelting to Quartz (L2932), blasting (L2940), and the
+  // Nether worldgen placement (L910 names the feature, with no count).
   BlockRow {
     kind: BlockKind::NetherQuartzOre,
     name: "nether_quartz_ore",
@@ -322,6 +339,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
       min: 1,
       max: 1,
     },
+    fortune: FortuneRule::Multiplies,
     xp: Some((2, 5)),
     ..PICKAXE
   },
@@ -457,8 +475,11 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     resistance: 1.5,
     ..PICKAXE
   },
-  // [L1590] Amethyst Cluster 1.5 / 1.5, light 5, drops 2 Amethyst Shards.
-  // APPROX: the 4 shards of max harvest and fortune are not built, and the
+  // [L1590] Amethyst Cluster 1.5 / 1.5, light 5, drops 4 Amethyst Shards
+  // to a pickaxe, times the factor of Fortune, and 2 where it falls off or
+  // is blown up (R675). APPROX: every pickaxe counts, as the spec names a
+  // tag for them and not its members. APPROX: the factor is that of the
+  // ores (L1467), as the spec names one without a figure. APPROX: the
   // cluster stands on the block below only (R224).
   BlockRow {
     kind: BlockKind::AmethystCluster,
@@ -468,18 +489,21 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     resistance: 1.5,
     model: BlockModel::CrystalCluster,
     light: 5,
-    loot: BlockLoot::Item {
+    loot: BlockLoot::ToolOr {
+      tools: &[ToolKind::Pickaxe],
       item: ItemKind::AmethystShard,
-      min: 2,
-      max: 2,
+      count: 4,
+      otherwise: ItemKind::AmethystShard,
+      otherwise_count: 2,
     },
+    fortune: FortuneRule::Multiplies,
     mineable: Some(ToolKind::Pickaxe),
     // CSV (textures/minecraft_mining_data.csv): min_tier any.
     requires_tool: true,
     ..BlockRow::PLANT
   },
-  // [L1590] Large Amethyst Bud, light 4. Drops nothing, as silk touch is not
-  // built. Hardness 1.5 is APPROX: the spec gives the cluster's (R224).
+  // [L1590] Large Amethyst Bud, light 4. Drops nothing except with Silk
+  // Touch. Hardness 1.5 is APPROX: the spec gives the cluster's (R224).
   BlockRow {
     kind: BlockKind::LargeAmethystBud,
     name: "large_amethyst_bud",
@@ -534,6 +558,7 @@ pub(crate) const ORES_AND_MINERALS: &[BlockRow] = &[
     hardness: 1.5,
     resistance: 1.5,
     loot: BlockLoot::Nothing,
+    silk: SilkRule::NoDifference,
     ..PICKAXE
   },
 ];

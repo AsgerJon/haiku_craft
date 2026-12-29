@@ -1,6 +1,6 @@
-//! Gains: the level of a sound in the left and right channels, and the
-//! mix of a mono sound into interleaved stereo at those levels
-//! (architecture R381).
+//! Gains: the level of a sound in the left and right channels
+//! (architecture R381). A `VoiceSource` takes them to a playing clip
+//! (R608).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -37,17 +37,15 @@ impl Gains {
     }
   }
 
-  /// Mixes the mono samples `mono` into interleaved stereo at these
-  /// levels: the left and right sample of each input sample, in turn.
-  ///
-  /// The result holds two samples for every input sample.
-  pub(crate) fn interleave(self, mono: &[f32]) -> Vec<f32> {
-    let mut stereo = Vec::with_capacity(mono.len() * 2);
-    for sample in mono {
-      stereo.push(*sample * self.left);
-      stereo.push(*sample * self.right);
+  /// These levels, held to a loudness of 1 (L6259): louder ones are turned
+  /// down alike, so that the sound keeps its place between the ears (R609).
+  pub(crate) fn held(self) -> Gains {
+    let loudness = self.left.hypot(self.right);
+    if loudness > 1.0 {
+      self.scaled(1.0 / loudness)
+    } else {
+      self
     }
-    stereo
   }
 }
 
@@ -58,36 +56,6 @@ impl Gains {
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  /// Full volume in both channels, centred.
-  const CENTRE_FULL: Gains = Gains {
-    left: 1.0,
-    right: 1.0,
-  };
-
-  #[test]
-  fn r381_the_centre_full_gains_copy_the_mono_sound_to_both_channels() {
-    let mono = [0.5_f32, -0.25];
-    let stereo = CENTRE_FULL.interleave(&mono);
-    assert_eq!(stereo, vec![0.5, 0.5, -0.25, -0.25]);
-  }
-
-  #[test]
-  fn r381_each_channel_takes_its_own_level() {
-    let gains = Gains {
-      left: 1.0,
-      right: 0.5,
-    };
-    let stereo = gains.interleave(&[0.5, -0.25]);
-    assert_eq!(stereo, vec![0.5, 0.25, -0.25, -0.125]);
-  }
-
-  #[test]
-  fn r381_a_stereo_mix_has_two_samples_per_mono_sample() {
-    let mono = [0.1_f32; 7];
-    let stereo = CENTRE_FULL.interleave(&mono);
-    assert_eq!(stereo.len(), 2 * mono.len());
-  }
 
   #[test]
   fn r385_a_footstep_gain_scales_both_channels() {
@@ -101,12 +69,14 @@ mod tests {
   }
 
   #[test]
-  fn r381_a_silent_level_gives_silence() {
+  fn r609_a_raised_sound_is_held_to_1_and_keeps_its_place() {
     let gains = Gains {
-      left: 0.0,
-      right: 0.0,
+      left: 0.6,
+      right: 0.8,
     };
-    let stereo = gains.interleave(&[0.9, -0.9, 0.3]);
-    assert!(stereo.iter().all(|s| *s == 0.0));
+    assert_eq!(gains.scaled(0.5).held(), gains.scaled(0.5), "a quiet one");
+    let held = gains.scaled(2.0).held();
+    assert!((held.left - 0.6).abs() < 1e-6, "{}", held.left);
+    assert!((held.right - 0.8).abs() < 1e-6, "{}", held.right);
   }
 }

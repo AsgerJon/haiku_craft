@@ -16,7 +16,7 @@ use super::*;
 use crate::nine_slice::{fit_axis, NineSlice};
 use crate::pack_glyph::CELL_UNITS;
 use crate::window_art::{
-  BREW_BOX, BUBBLE_BOX, LIT_BOX, SHEET_UNITS, WINDOW_UNITS,
+  BREW_BOX, BUBBLE_BOX, LIT_BOX, OFFHAND_BOX, SHEET_UNITS, WINDOW_UNITS,
 };
 
 // --------------------------------------------------------------------------
@@ -60,7 +60,7 @@ impl<'a> GuiPainter<'a> {
       .and_then(|art| self.ui_sprite(art.sprite).map(|image| (art, image)));
     let Some((art, image)) = found else {
       self.pictured = None;
-      self.panel(r);
+      self.solid_panel(r);
       return;
     };
     let (x, y, _, _) = r;
@@ -71,6 +71,21 @@ impl<'a> GuiPainter<'a> {
     let rest = (0, foot, WINDOW_UNITS, lower);
     self.blit_part(image, SHEET_UNITS, rest, (x, y + upper));
     self.pictured = Some((x, y, kind));
+  }
+
+  /// Draws the cell of the slot made for the Super Ender Pearl over the
+  /// picture of the inventory, with its top left corner at (`x`, `y`): the
+  /// cell that the picture has for the off hand, once more. So the two look
+  /// alike in every pack and at every scale (R694).
+  ///
+  /// # Panics
+  ///
+  /// When the pack has no picture of the inventory.
+  pub(super) fn pearl_cell(&mut self, x: i32, y: i32) {
+    let image = self
+      .ui_sprite(UiSprite::WindowInventory)
+      .expect("the window was drawn from its picture");
+    self.blit_part(image, SHEET_UNITS, OFFHAND_BOX, (x, y));
   }
 
   /// Draws the button picture of the pack for the state of a button
@@ -438,7 +453,7 @@ fn bubble_rows(fraction: f32, high: i32) -> i32 {
 mod tests {
   use super::*;
   use crate::gui_skin::{atlas_of, png_of};
-  use haiku_content::CookingStation;
+  use haiku_content::{BlockKind, CookingStation, RockKind};
 
   /// The alpha byte of an opaque texel, 0xAARRGGBB.
   const OPAQUE: u32 = 0xFF_00_00_00;
@@ -630,6 +645,30 @@ mod tests {
   }
 
   #[test]
+  fn r617_the_letters_of_the_dream_are_drawn_with_a_font_of_a_pack_too() {
+    // A sheet has a cell for each code up to 255, and what lies in those
+    // past the tilde goes by a table that we do not read. This one is white
+    // in all of them, and the two letters are the built-in ones.
+    let sheet = font_png(8, |ch, x, y| ch > '~' && x < 5 && y < 7);
+    let pack = font_atlas("font_dream", sheet);
+    let plain = TextureAtlas::build(Content::get());
+    let shown = |atlas: &TextureAtlas| {
+      painted(atlas, (12, 7), 1, |painter| {
+        painter.text(0, 0, "\u{c6}\u{e6}", TEXT_WHITE, false, 1);
+      })
+    };
+    let letters = shown(&pack);
+    assert_eq!(letters, shown(&plain));
+    // The top row of the capital is " ####", and of the small letter the
+    // third row is the first one: "## # ".
+    assert_eq!(letters[0], 0);
+    assert_eq!(letters[1], WHITE);
+    assert_eq!(letters[6], 0);
+    assert_eq!(letters[2 * 12 + 6], WHITE);
+    assert_eq!(letters[2 * 12 + 8], 0);
+  }
+
+  #[test]
   fn r569_the_ink_of_a_glyph_is_the_colour_times_the_texel() {
     assert_eq!(glyph_ink(WHITE, 0x80_12_34_56), 0x80_12_34_56);
     assert_eq!(glyph_ink(0, WHITE), 0);
@@ -793,6 +832,31 @@ mod tests {
   }
 
   #[test]
+  fn r694_the_slot_of_the_pearl_has_the_cell_of_the_off_hand_in_a_picture() {
+    let picture = png_of(256, 256, placed);
+    let files = vec![(UiSprite::WindowInventory.path(), picture)];
+    let atlas = atlas_of("window_pearl", &files);
+    let shown = |own: bool| {
+      painted(&atlas, (176, 166), 1, |painter| {
+        painter.window((0, 0, 176, 167), MenuKind::Inventory);
+        if own {
+          painter.pearl_place(95, 62);
+        }
+        painter.slot(95, 62, None, false);
+      })
+    };
+    let (plain, own) = (shown(false), shown(true));
+    let at = |x: usize, y: usize| own[y * 176 + x];
+    assert_eq!(at(94, 61), placed(76, 61), "the corners of the cell");
+    assert_eq!(at(111, 61), placed(93, 61));
+    assert_eq!(at(94, 78), placed(76, 78));
+    assert_eq!(at(111, 78), placed(93, 78));
+    assert_ne!(at(101, 64), placed(83, 64), "the outline lies over it");
+    let changed = plain.iter().zip(&own).filter(|(a, b)| a != b).count();
+    assert_eq!(changed, 18 * 18, "nothing round it is painted over");
+  }
+
+  #[test]
   fn r569_a_window_picture_of_twice_the_size_is_sampled_to_the_screen() {
     // 512 texels for the 256 units of the sheet, as Faithful's.
     let picture = png_of(512, 512, placed_fine);
@@ -868,6 +932,44 @@ mod tests {
     assert_eq!(at(8, 84), SLOT_DARK);
     assert_eq!(at(9, 85), SLOT_FILL);
     assert_eq!(at(25, 101), SLOT_LIGHT);
+  }
+
+  #[test]
+  fn r589_a_window_with_slots_is_solid_and_a_list_as_the_pack_has_it() {
+    let files = vec![(
+      UiSprite::MenuListBackground.path(),
+      solid(16, 16, 0x70_00_00_00),
+    )];
+    let atlas = atlas_of("solid_window", &files);
+    let r = (0, 0, 176, 167);
+    let window = painted(&atlas, (176, 167), 1, |painter| {
+      painter.window(r, MenuKind::Crafting);
+    });
+    assert_eq!(window[176 + 1], PANEL_FILL);
+    let list = painted(&atlas, (176, 167), 1, |painter| painter.panel(r));
+    assert_ne!(list[176 + 1], PANEL_FILL);
+  }
+
+  #[test]
+  fn r589_a_solid_highlight_lies_behind_the_item() {
+    let c = Content::get();
+    let stone = ItemKind::Block(BlockKind::Rock(RockKind::Stone));
+    let stack = ItemStack::of(stone, 1, c);
+    let middle = |name: &str, argb: u32, hovered: bool| {
+      let picture = solid(24, 24, argb);
+      let files = vec![(UiSprite::SlotHighlightFront.path(), picture)];
+      let atlas = atlas_of(name, &files);
+      let out = painted(&atlas, (18, 18), 1, |painter| {
+        painter.slot(0, 0, Some(&stack), hovered);
+      });
+      (out[0], out[9 * 18 + 9])
+    };
+    let red = 0xFF_FF_00_00;
+    let (_, item) = middle("rest_slot", red, false);
+    assert_eq!(middle("solid_front", red, true), (red, item));
+    // One that lets the item through lies over it, as the pack asks.
+    let (_, veiled) = middle("clear_front", 0x40_FF_00_00, true);
+    assert_ne!(veiled, item);
   }
 
   #[test]

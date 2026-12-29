@@ -19,9 +19,12 @@ use crate::ItemStack;
 /// What a `Menu::click` hands back to the game.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClickResult {
-  /// Stacks the player throws out (drop key, a click outside the
-  /// window, crafting remainders with no room).
+  /// Stacks that found no room, such as a crafting remainder. They fall
+  /// at the player's feet.
   pub dropped: Vec<ItemStack>,
+  /// The stack the player throws out on purpose, with the drop key over a
+  /// slot or a click outside the window. It lands out of his reach (R579).
+  pub thrown: Option<ItemStack>,
   /// Experience released by taking furnace output (Spec 7.4.1) or a
   /// grindstone result (Spec 7.8; R403).
   pub xp: u32,
@@ -34,6 +37,9 @@ pub struct ClickResult {
   /// (Spec 7.7.3, L3059; R401). The game turns the anvil at the menu's
   /// target into its next state, and a Damaged Anvil is destroyed.
   pub anvil_wear: bool,
+  /// How many banners the click took out of the Loom, each with a layer
+  /// more (R652). The game sounds the taking of them.
+  pub woven: u8,
 }
 
 // --------------------------------------------------------------------------

@@ -23,7 +23,10 @@ use crate::stronghold_op::StrongholdOp;
 const ARENA_NAMES: [&str; 3] = ["first rank", "second rank", "champion"];
 
 /// The reply to `locate` and `stronghold` in a dimension without any.
-const NONE_HERE: &str = "There is no stronghold in the End";
+const NONE_HERE: &str = "There is no stronghold in this dimension";
+
+/// The reply to `locate` and `stronghold` in a superflat world (R665).
+const NONE_IN_FLAT: &str = "There is no stronghold in a superflat world";
 
 // --------------------------------------------------------------------------
 // Types
@@ -38,7 +41,15 @@ impl Session {
   /// the player in the Overworld, the site whose sanctuary is nearest
   /// in the Nether. The nearest site is also the one the player is
   /// inside, when inside one.
+  ///
+  /// # Errors
+  ///
+  /// `Failed` in the End and in the dream, and in a superflat world, which
+  /// has no strongholds and no sanctuaries (R665).
   fn nearest_site(&self) -> Result<StrongholdSite, CommandError> {
+    if !self.generator.has_strongholds() {
+      return Err(CommandError::Failed(NONE_IN_FLAT.to_owned()));
+    }
     let at = BlockPos::containing(self.player.body.pos);
     match self.dimension {
       DimensionId::Overworld => {
@@ -47,7 +58,9 @@ impl Session {
       DimensionId::Nether => {
         Ok(self.generator.sanctuary_site_nearest(at.x, at.z))
       }
-      DimensionId::End => Err(CommandError::Failed(NONE_HERE.to_owned())),
+      DimensionId::End | DimensionId::Aether => {
+        Err(CommandError::Failed(NONE_HERE.to_owned()))
+      }
     }
   }
 
@@ -167,9 +180,12 @@ door at {} {} {}",
       } else {
         won.join(", ")
       };
-      let paid = if record.paid(i, level) { "paid" } else { "unpaid" };
-      lines.push(format!("Level {level}: won {won}; reward {paid}"));
+      lines.push(format!("Level {level}: won {won}"));
     }
+    // R669: one reward, behind the last level.
+    let paid = record.paid(i, STRONGHOLD_LEVELS);
+    let paid = if paid { "paid" } else { "unpaid" };
+    lines.push(format!("Reward: {paid}"));
     let revealed = if record.revealed(i) { "yes" } else { "no" };
     lines.push(format!("Portal revealed: {revealed}"));
     let due: Vec<String> = (0..STRONGHOLD_PLACES)

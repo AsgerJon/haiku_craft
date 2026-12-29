@@ -16,6 +16,8 @@ pub(crate) mod tool_materials;
 pub(crate) mod tools;
 pub(crate) mod utility;
 pub(crate) mod trims;
+pub(crate) mod patterns;
+pub(crate) mod super_pearl;
 
 // --------------------------------------------------------------------------
 // Constants

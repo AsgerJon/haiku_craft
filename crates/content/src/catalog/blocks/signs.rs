@@ -28,8 +28,11 @@ const SIGN_STACK: u8 = 16;
 
 /// Shared sign rule (L1667, L1779, L1496): 1 / 1 hardness and resistance,
 /// mined with an axe (L1779, L2433), and ignited by lava like its wood
-/// (L1496). APPROX: the spec names no flags for signs, so the row sets none
-/// (no solid, conductor, or washed-away flag, L1862). The Cutout layer is
+/// (L1496). APPROX: the spec names no flags for signs, so the row sets no
+/// solid, conductor, or washed-away flag (L1862). The one flag says that it
+/// has a block entity, which holds its text, so that the world tells when a
+/// sign is gone and the next one in its cell begins without the text and
+/// the glow of the last (R668). The Cutout layer is
 /// APPROX, as the picture has cut-out parts (R374). Opacity 0 is APPROX, as
 /// a sign's board is not a cube.
 const SIGN_WOOD: BlockRow = BlockRow {
@@ -39,7 +42,7 @@ const SIGN_WOOD: BlockRow = BlockRow {
   ignited_by_lava: true,
   collision: CollisionRule::Empty,
   opacity: 0,
-  flags: StateFlags::NONE,
+  flags: StateFlags::HAS_BLOCK_ENTITY,
   render_layer: RenderLayer::Cutout,
   ..BlockRow::SOLID
 };

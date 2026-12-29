@@ -5,10 +5,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use std::collections::HashSet;
-
 use haiku_content::{BlockKind, BlockStateId, PropertyKey};
-use haiku_core::{Axis, BlockPos, DimensionType, Direction};
+use haiku_core::{Axis, BlockPos, DimensionType, Direction, PosSet};
 
 use crate::block_updates::solid_face;
 use crate::portal_frame::{along_of, offset, PortalFrame};
@@ -51,6 +49,10 @@ const BUILT_WIDTH: i32 = 2;
 
 /// The interior height of a built portal (Spec 1.3.5 (L158)).
 const BUILT_HEIGHT: i32 = 3;
+
+/// The blocks of clear air over the platform of a built portal, 3 (the
+/// playtest report of 2026-12-28, issue 7; R660).
+const FOOTING_CLEARANCE: i32 = 3;
 
 // --------------------------------------------------------------------------
 // Types
@@ -234,7 +236,7 @@ pub(crate) fn is_warded_portal(w: &World, pos: BlockPos) -> bool {
   // The queue keeps the walk in order; the set answers "seen before"
   // in constant time, so a large surface costs one visit per cell.
   let mut queue = vec![pos];
-  let mut seen = HashSet::from([pos]);
+  let mut seen = PosSet::from_iter([pos]);
   let mut next = 0;
   while next < queue.len() && queue.len() <= SURFACE_WALK {
     let at = queue[next];
@@ -292,9 +294,11 @@ pub(crate) fn frame_at(w: &World, pos: BlockPos) -> Option<PortalFrame> {
 ///
 /// The search runs in square rings out to 16 blocks, and in each column
 /// from the top of the travel layer down. A site first needs solid ground
-/// and clear air three cells deep; then the portal's own plane is enough.
-/// With no site, a frame on a small Obsidian platform is forced in at a
-/// clamped height, clearing the cells around it (APPROX, R249).
+/// and clear air three cells deep, so there is ground before the portal and
+/// behind it. Then the portal's own plane is enough, and with no site at
+/// all the frame is forced in at a clamped height, in the middle of the air
+/// or of the rock (APPROX, R249). In these two cases the portal gets a
+/// platform to step out on (`lay_footing`; R660).
 ///
 /// # Panics
 ///
@@ -305,17 +309,12 @@ pub(crate) fn create(
   target: BlockPos,
   axis: Axis,
 ) -> PortalFrame {
-  let site = [true, false]
-    .into_iter()
-    .find_map(|strict| find_site(w, target, axis, strict));
-  let corner = match site {
-    Some(corner) => corner,
-    None => {
-      let corner = forced_corner(w, target);
-      clear_platform(w, corner, axis);
-      corner
-    }
-  };
+  if let Some(corner) = find_site(w, target, axis, true) {
+    return build(w, corner, axis);
+  }
+  let corner = find_site(w, target, axis, false)
+    .unwrap_or_else(|| forced_corner(w, target));
+  lay_footing(w, corner, axis);
   build(w, corner, axis)
 }
 
@@ -351,6 +350,9 @@ fn travel_span(d: &DimensionType) -> (i32, i32) {
 /// Whether a portal with its opening's corner at `corner` fits: solid
 /// ground under the 4 wide footprint and air in the 4 by 4 cells above
 /// it, in the portal's plane and, when `strict`, one cell to each side.
+///
+/// The bottom of the frame takes the place of the ground, so ground that
+/// nobody may change is no site (`is_kept`; R660).
 fn site_ok(w: &World, corner: BlockPos, axis: Axis, strict: bool) -> bool {
   let along = along_of(axis);
   let side = side_of(axis);
@@ -361,7 +363,8 @@ fn site_ok(w: &World, corner: BlockPos, axis: Axis, strict: bool) -> bool {
       let floor = column.offset(Direction::Down);
       let ground = w.is_loaded(floor)
         && w.content().blocks.info(state(w, floor)).fluid.is_none()
-        && solid_face(w, floor, Direction::Up);
+        && solid_face(w, floor, Direction::Up)
+        && !is_kept(w, floor);
       if !ground {
         return false;
       }
@@ -385,27 +388,42 @@ fn forced_corner(w: &World, target: BlockPos) -> BlockPos {
   BlockPos::new(target.x, target.y.clamp(floor, high), target.z)
 }
 
-/// Lays a 4 by 3 Obsidian platform under a forced portal and clears the
-/// cells above it (Spec 1.3.5 (L158); the platform shape is APPROX).
-fn clear_platform(w: &mut World, corner: BlockPos, axis: Axis) {
+/// Lays the platform of a portal whose site has no ground on both sides:
+/// Obsidian level with the bottom of the frame, as wide as the opening and
+/// three deep, with one row before the portal, one in line with it and one
+/// behind, and three blocks of clear air over all of it (the playtest report
+/// of 2026-12-28, issue 7; R660).
+///
+/// What nobody may change stays as it is (`is_kept`).
+fn lay_footing(w: &mut World, corner: BlockPos, axis: Axis) {
   let along = along_of(axis);
   let side = side_of(axis);
   let obsidian = w.state_of(BlockKind::Obsidian);
   let mut cells = Vec::new();
   for d in -1..=1 {
-    for a in -1..=BUILT_WIDTH {
+    for a in 0..BUILT_WIDTH {
       let column = offset(offset(corner, along, a), side, d);
-      let floor = column.offset(Direction::Down);
-      w.put_quiet(floor, obsidian);
-      cells.push(floor);
-      for up in 0..=BUILT_HEIGHT {
+      for up in -1..FOOTING_CLEARANCE {
         let cell = offset(column, Direction::Up, up);
-        w.put_quiet(cell, BlockStateId::AIR);
+        if is_kept(w, cell) {
+          continue;
+        }
+        let s = if up < 0 { obsidian } else { BlockStateId::AIR };
+        w.put_quiet(cell, s);
         cells.push(cell);
       }
     }
   }
   w.notify(&cells);
+}
+
+/// Whether nobody may change the block at the loaded `pos`: it is in a ward
+/// (`World::set_wards`), or it is one that no tool breaks, such as Bedrock
+/// and the warded blocks of a stronghold (R660).
+fn is_kept(w: &World, pos: BlockPos) -> bool {
+  let blocks = &w.content().blocks;
+  blocks.def(blocks.block_of(state(w, pos))).hardness < 0.0
+    || w.is_warded(pos)
 }
 
 /// Writes a minimal portal, frame and opening, with its opening's corner
@@ -496,6 +514,9 @@ fn ring(r: i32) -> Vec<(i32, i32)> {
 mod tests {
   use super::*;
   use crate::world::tests::{flat_world, put_kind, SURFACE};
+  use crate::Chunk;
+  use haiku_content::Content;
+  use haiku_core::{ChunkPos, DimensionHeights, Rng};
 
   /// Builds the Obsidian of a frame with an opening of `width` by
   /// `height` along `axis`, its corner at `corner`.
@@ -594,6 +615,141 @@ mod tests {
     }
     let below = built.corner.offset(Direction::Down);
     assert_eq!(w.kind_at(below), Some(BlockKind::Obsidian));
+  }
+
+  /// The cells before and behind the opening of `frame` with the one in
+  /// line, `up` over its bottom row; -1 is the floor.
+  fn footing(frame: &PortalFrame, up: i32) -> Vec<BlockPos> {
+    let side = side_of(frame.axis);
+    (-1..=1)
+      .flat_map(|d| (0..frame.width).map(move |a| (d, a)))
+      .map(|(d, a)| {
+        let column = offset(offset(frame.corner, frame.along(), a), side, d);
+        offset(column, Direction::Up, up)
+      })
+      .collect()
+  }
+
+  /// Checks that a player can step out of `frame` on both sides: Obsidian
+  /// to stand on, and three cells of room over it.
+  fn assert_footing(w: &World, frame: &PortalFrame) {
+    for p in footing(frame, -1) {
+      assert_eq!(w.kind_at(p), Some(BlockKind::Obsidian), "{p:?}");
+    }
+    for up in 0..3 {
+      for p in footing(frame, up) {
+        let kind = w.kind_at(p);
+        let free =
+          matches!(kind, Some(BlockKind::Air | BlockKind::NetherPortal));
+        assert!(free, "no room at {p:?}: {kind:?}");
+      }
+    }
+  }
+
+  /// A world of 5 by 5 lit chunks around the origin with nothing in them.
+  fn empty_world() -> World {
+    let mut w = World::new(1, Rng::new(1), Content::get());
+    for cz in -2..=2 {
+      for cx in -2..=2 {
+        let pos = ChunkPos::new(cx, cz);
+        w.insert_chunk(Chunk::new(pos, DimensionHeights::OVERWORLD));
+      }
+    }
+    for pos in w.chunk_positions() {
+      w.finish_chunk(pos);
+    }
+    w.process_light(usize::MAX);
+    w
+  }
+
+  #[test]
+  fn r660_a_portal_in_the_middle_of_the_air_gets_a_platform() {
+    for axis in [Axis::X, Axis::Z] {
+      let mut w = empty_world();
+      let target = BlockPos::new(8, 90, 8);
+      let built = create(&mut w, target, axis);
+      assert_eq!(built.corner, target, "it is forced in at the target");
+      assert_footing(&w, &built);
+      // Two wide and three deep, and no more.
+      let side = side_of(axis);
+      for d in [-1, 1] {
+        for a in [-1, built.width] {
+          let column = offset(offset(target, built.along(), a), side, d);
+          let floor = column.offset(Direction::Down);
+          assert_eq!(w.kind_at(floor), Some(BlockKind::Air), "{floor:?}");
+        }
+      }
+      for p in built.cells() {
+        assert_eq!(w.kind_at(p), Some(BlockKind::NetherPortal), "{p:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn r660_a_portal_on_a_narrow_ledge_gets_a_platform() {
+    // A wall one block thick is a site for the frame alone. Before R660
+    // the player stepped out into the air on both sides.
+    let mut w = empty_world();
+    for x in 4..=12 {
+      put_kind(&mut w, BlockPos::new(x, 80, 8), BlockKind::Dirt);
+    }
+    let built = create(&mut w, BlockPos::new(8, 90, 8), Axis::X);
+    assert_eq!((built.corner.y, built.corner.z), (81, 8), "on the wall");
+    assert_footing(&w, &built);
+  }
+
+  #[test]
+  fn r660_a_portal_on_open_ground_gets_no_platform() {
+    let mut w = flat_world();
+    let target = BlockPos::new(8, SURFACE + 30, 8);
+    let before = w.kind_at(BlockPos::new(8, SURFACE, 9));
+    assert_ne!(before, Some(BlockKind::Obsidian));
+    let built = create(&mut w, target, Axis::X);
+    let side = side_of(Axis::X);
+    for d in [-1, 1] {
+      let floor = offset(built.corner.offset(Direction::Down), side, d);
+      assert_eq!(w.kind_at(floor), before, "the ground stays: {floor:?}");
+    }
+  }
+
+  #[test]
+  fn r660_a_platform_leaves_alone_what_nobody_may_change() {
+    let mut w = empty_world();
+    let target = BlockPos::new(8, 90, 8);
+    // Before the portal lies a block that no tool breaks, and behind it is
+    // a ward with a block in it.
+    let hard = BlockPos::new(8, 89, 7);
+    let warded = BlockPos::new(9, 90, 9);
+    put_kind(&mut w, hard, BlockKind::Bedrock);
+    put_kind(&mut w, warded, BlockKind::Dirt);
+    w.set_wards(vec![(warded, warded)]);
+    create(&mut w, target, Axis::X);
+    assert_eq!(w.kind_at(hard), Some(BlockKind::Bedrock));
+    assert_eq!(w.kind_at(warded), Some(BlockKind::Dirt));
+    let other = BlockPos::new(9, 89, 7);
+    assert_eq!(w.kind_at(other), Some(BlockKind::Obsidian));
+  }
+
+  #[test]
+  fn r660_no_frame_takes_the_place_of_ground_that_nobody_may_change() {
+    // Ground of Bedrock, and a floor of dirt further off: the portal goes
+    // to the dirt.
+    let mut w = empty_world();
+    for z in 4..=16 {
+      for x in 4..=16 {
+        let kind = if z < 12 {
+          BlockKind::Bedrock
+        } else {
+          BlockKind::Dirt
+        };
+        put_kind(&mut w, BlockPos::new(x, 80, z), kind);
+      }
+    }
+    let built = create(&mut w, BlockPos::new(8, 81, 8), Axis::X);
+    assert_eq!(built.corner.y, 81);
+    assert!(built.corner.z >= 13, "{:?}", built.corner);
+    let floor = built.corner.offset(Direction::Down);
+    assert_eq!(w.kind_at(floor), Some(BlockKind::Obsidian));
   }
 
   /// Builds a frame of `kind` and fills its opening with portal blocks

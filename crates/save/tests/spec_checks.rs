@@ -19,8 +19,8 @@ use haiku_content::Content;
 use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng};
 use haiku_player::GameMode;
 use haiku_save::{
-  ChunkLoad, ChunkRecord, FileHeader, LevelData, RegionPos, SaveError,
-  SaveLayout, VersionCheck, VersionEntry, WorldSave,
+  write_atomic, ChunkCapture, ChunkLoad, FileHeader, LevelData, RegionPos,
+  SaveError, SaveLayout, VersionCheck, VersionEntry, WorldSave,
 };
 use haiku_world::{Chunk, Clock, Difficulty, GameRules, Weather};
 
@@ -109,6 +109,10 @@ fn sample_level(name: &str) -> LevelData {
     dimension: haiku_core::DimensionId::Overworld,
     portals: Vec::new(),
     strongholds: haiku_save::StrongholdRecord::new(),
+    end: haiku_save::EndRecord::default(),
+    dream: haiku_save::DreamRecord::default(),
+    world_type: haiku_world::WorldType::Normal,
+    dragon: haiku_core::DragonRecord::default(),
   }
 }
 
@@ -122,10 +126,15 @@ fn chunk_at(x: i32, z: i32) -> Chunk {
   Chunk::new(ChunkPos::new(x, z), heights)
 }
 
-/// A captured record of an empty chunk at the given coordinates.
-fn record_at(x: i32, z: i32) -> ChunkRecord {
-  let chunk = chunk_at(x, z);
-  ChunkRecord::capture(&chunk, &[], &[], 0, Vec::new(), Content::get())
+/// A capture of an empty chunk at the given coordinates.
+fn record_at(x: i32, z: i32) -> ChunkCapture {
+  ChunkCapture {
+    chunk: chunk_at(x, z),
+    block_entities: Vec::new(),
+    ticks: Vec::new(),
+    game_time: 0,
+    entity_blob: Vec::new(),
+  }
 }
 
 /// Region that holds the chunk at the given coordinates.
@@ -366,6 +375,31 @@ fn spec_11_5_1_backup_goes_to_backups_folder() {
   assert!(backup.exists(), "spec 11.5.1 backup must exist on disk");
 }
 
+#[test]
+fn r606_the_picture_of_a_world_goes_where_its_world_goes() {
+  let root = TempRoot::new("r606_picture");
+  let layout = layout_in(&root);
+  let ws = create_world(&layout, "delta", &sample_level("Delta"));
+  // The game writes it while the world is open, and after it has closed.
+  let picture = layout.world_dir("delta").join("thumbnail.png");
+  write_atomic(&picture, b"picture").expect("write beside the lock");
+  assert_eq!(listed_lock(&layout, "delta"), Some(true));
+  ws.close().expect("close world");
+  assert_eq!(listed_lock(&layout, "delta"), Some(false));
+  // A new name keeps the folder, and so the picture.
+  let (mut ws, mut level) = reopen_world(&layout, "delta");
+  level.world_name = "Epsilon".to_string();
+  ws.save_level(&level).expect("save the new name");
+  ws.close().expect("close world");
+  assert_eq!(fs::read(&picture).expect("read"), b"picture");
+  let backup = layout.backup_world("delta").expect("backup world");
+  let copy = fs::read(backup.join("thumbnail.png")).expect("read copy");
+  assert_eq!(copy, b"picture");
+  layout.delete_world("delta").expect("delete world");
+  assert!(!picture.exists());
+  assert_eq!(listed_lock(&layout, "delta"), None);
+}
+
 // Spec 11.5.2: chunk storage.
 
 #[test]
@@ -419,11 +453,13 @@ fn spec_11_5_2_unload_queue_writes_200_per_tick() {
   let root = TempRoot::new("spec_11_5_2_unload_queue");
   let layout = layout_in(&root);
   let mut ws = create_world(&layout, "queue", &sample_level("Queue"));
-  let records: Vec<ChunkRecord> =
+  let records: Vec<ChunkCapture> =
     (0..250).map(|i| record_at(i, 0)).collect();
   ws.queue_unloaded(records);
   assert_eq!(ws.queued_len(), 250, "spec 11.5.2 queued before write");
-  ws.write_queued(UNLOAD_PER_TICK).expect("write one tick");
+  ws.write_queued(UNLOAD_PER_TICK);
+  // The save thread writes them (R585).
+  ws.wait_until(0).expect("write one tick");
   assert_eq!(ws.queued_len(), 50, "spec 11.5.2 200 saved per tick");
   ws.close().expect("close world");
 }

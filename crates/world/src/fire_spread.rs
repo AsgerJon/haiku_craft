@@ -104,15 +104,17 @@ pub(crate) fn schedule(w: &mut World, pos: BlockPos, s: BlockStateId) {
 }
 
 /// Whether fire may spread at `pos`: within the fire spread radius of
-/// a player, or anywhere with radius -1 (Spec 5.1 (L1833)).
+/// a player, anywhere with radius -1, and nowhere with 0 (Spec 5.1 (L1833);
+/// the playtest of 28 December 2026, 6; R659). Fire elsewhere is frozen: it
+/// burns nothing and does not go out.
 pub(crate) fn fire_may_spread(
   w: &World,
   pos: BlockPos,
   players: &[Vec3],
 ) -> bool {
   let r = w.rules.fire_spread_radius;
-  if r < 0 {
-    return true;
+  if r <= 0 {
+    return r < 0;
   }
   let r = f64::from(r);
   let c = pos.center();
@@ -127,8 +129,12 @@ pub(crate) fn fire_can_survive(w: &World, pos: BlockPos) -> bool {
 }
 
 /// Places fire of `age` at a loaded `pos`. Fire that spreads into the
-/// opening of a complete Obsidian frame lights it (Spec 1.3.3 (L143)).
+/// opening of a complete Obsidian frame lights it (Spec 1.3.3 (L143)). A
+/// warded cell is not set alight (R602).
 pub(crate) fn place_fire(w: &mut World, pos: BlockPos, age: u8) {
+  if w.is_warded(pos) {
+    return;
+  }
   let fire = w.state_of(BlockKind::Fire);
   let s = w.with(fire, PropertyKey::Age, age.min(MAX_AGE));
   w.put(pos, s);
@@ -137,9 +143,9 @@ pub(crate) fn place_fire(w: &mut World, pos: BlockPos, age: u8) {
 
 /// Lights the cell in front of the hit face when the hit block is
 /// flammable, as a Fire Charge does (L2011; R367). The cell must be air
-/// inside the height range (L70, R572) and must let fire stand
-/// (`can_survive`). The fire then follows the ordinary spread. Returns
-/// `false` when no fire is placed.
+/// inside the height range (L70, R572), must let fire stand
+/// (`can_survive`) and must not be warded (R602). The fire then follows
+/// the ordinary spread. Returns `false` when no fire is placed.
 pub(crate) fn ignite_front(w: &mut World, hit: BlockHit) -> bool {
   if !flammable(w, hit.pos) {
     return false;
@@ -149,7 +155,7 @@ pub(crate) fn ignite_front(w: &mut World, hit: BlockHit) -> bool {
     return false;
   }
   let fire = w.content().blocks.default_state(BlockKind::Fire);
-  if !w.can_survive(fire, front) {
+  if !w.can_survive(fire, front) || w.is_warded(front) {
     return false;
   }
   w.set_block(front, fire, SetBlockFlags::DEFAULT)
@@ -213,13 +219,14 @@ pub(crate) fn fire_tick(w: &mut World, pos: BlockPos, players: &[Vec3]) {
   spread(w, pos, age);
 }
 
-/// Step 7: burns the block at `n` away or into fire; TNT is primed.
+/// Step 7: burns the block at `n` away or into fire; TNT is primed. A
+/// warded block stays as it is (R602).
 fn try_burn(w: &mut World, n: BlockPos, denominator: u32, age: u8) {
   if !w.is_loaded(n) {
     return;
   }
   let odds = burn_odds(w, n);
-  if w.rng().below(denominator) >= u32::from(odds) {
+  if w.rng().below(denominator) >= u32::from(odds) || w.is_warded(n) {
     return;
   }
   let s = w.block(n).expect("loaded");
@@ -479,6 +486,36 @@ mod tests {
     assert!(fire_may_spread(&w, at(0, 0), &[near]));
   }
 
+  #[test]
+  fn r659_radius_0_stops_fire_also_where_the_player_stands() {
+    let mut w = flat_world();
+    w.rules.fire_spread_radius = 0;
+    let here = at(0, 0).center();
+    assert!(!fire_may_spread(&w, at(0, 0), &[here]));
+  }
+
+  #[test]
+  fn r659_far_fire_is_frozen_until_a_player_comes_back() {
+    // On bare stone a fire soon goes out, but not while nobody is near.
+    let mut w = flat_world();
+    let pos = at(0, 0);
+    place_fire(&mut w, pos, 0);
+    let fire = w.block(pos).expect("loaded");
+    let far = Vec3::new(500.0, 64.0, 0.0);
+    for _ in 0..200 {
+      fire_tick(&mut w, pos, &[far]);
+    }
+    assert_eq!(w.block(pos), Some(fire), "not even older");
+    let near = Vec3::new(10.0, 64.0, 0.0);
+    for _ in 0..200 {
+      if w.block(pos) == Some(BlockStateId::AIR) {
+        return;
+      }
+      fire_tick(&mut w, pos, &[near]);
+    }
+    panic!("it goes on once somebody is near");
+  }
+
   /// A hit on the east face of the block at `block`.
   fn east_hit(block: BlockPos) -> BlockHit {
     BlockHit {
@@ -555,5 +592,41 @@ mod tests {
         .expect("loaded");
       fire_tick(&mut w, fire, &[fire.center()]);
     }
+  }
+
+  #[test]
+  fn r602_fire_enters_no_ward_and_burns_nothing_that_stands_there() {
+    let mut w = flat_world();
+    let (empty, planks, tnt) = (at(0, 0), at(1, 0), at(2, 0));
+    put_kind(&mut w, planks, BlockKind::Planks(WoodType::Oak));
+    put_kind(&mut w, tnt, BlockKind::Tnt);
+    let burn = |w: &mut World| {
+      for cell in [planks, tnt] {
+        try_burn(w, cell, VERTICAL_BURN, MAX_AGE);
+      }
+    };
+    let hit = BlockHit {
+      pos: planks,
+      face: Direction::West,
+      point: planks.center(),
+    };
+    w.set_wards(vec![(empty, tnt)]);
+    place_fire(&mut w, empty, 0);
+    assert!(!ignite_front(&mut w, hit), "a Fire Charge");
+    for _ in 0..5_000 {
+      burn(&mut w);
+    }
+    assert_eq!(w.kind_at(empty), Some(BlockKind::Air));
+    assert_eq!(w.kind_at(planks), Some(BlockKind::Planks(WoodType::Oak)));
+    assert_eq!(w.kind_at(tnt), Some(BlockKind::Tnt));
+    assert!(!w.drain_events().contains(&WorldEvent::TntPrimed { pos: tnt }));
+    // On free ground the same burns both.
+    w.set_wards(Vec::new());
+    assert!(ignite_front(&mut w, hit));
+    for _ in 0..5_000 {
+      burn(&mut w);
+    }
+    assert_ne!(w.kind_at(planks), Some(BlockKind::Planks(WoodType::Oak)));
+    assert!(w.drain_events().contains(&WorldEvent::TntPrimed { pos: tnt }));
   }
 }

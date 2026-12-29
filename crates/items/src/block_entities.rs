@@ -45,14 +45,27 @@ impl BlockEntities {
     self.entries.keys().map(|&k| pos_of(k)).collect()
   }
 
-  /// The positions of the spawners, in the order of `positions` (R540).
-  pub fn spawner_positions(&self) -> Vec<BlockPos> {
+  /// The positions of the entries that `wanted` picks, in the order of
+  /// `positions`.
+  ///
+  /// It goes over the store once. To list every position and ask for each
+  /// entry costs a search of the store for each, which the steps of a tick
+  /// cannot afford with thousands of generated chests loaded (R584).
+  pub fn positions_where(
+    &self,
+    wanted: impl Fn(&BlockEntity) -> bool,
+  ) -> Vec<BlockPos> {
     self
       .entries
       .iter()
-      .filter(|(_, e)| matches!(e, BlockEntity::Spawner(_)))
+      .filter(|(_, e)| wanted(e))
       .map(|(&k, _)| pos_of(k))
       .collect()
+  }
+
+  /// The positions of the spawners, in the order of `positions` (R540).
+  pub fn spawner_positions(&self) -> Vec<BlockPos> {
+    self.positions_where(|e| matches!(e, BlockEntity::Spawner(_)))
   }
 
   /// The entry at `p`.
@@ -189,6 +202,19 @@ mod tests {
     e.insert(b, BlockEntity::Spawner(SpawnerEntity::new(MobKind::Vex)));
     assert_eq!(e.spawner_positions(), vec![b, a], "chunk order");
     assert!(BlockEntities::new().spawner_positions().is_empty());
+  }
+
+  #[test]
+  fn r584_positions_where_keeps_the_order_of_positions() {
+    let mut e = BlockEntities::new();
+    let east = BlockPos::new(20, 5, 1);
+    let west = BlockPos::new(-20, 70, 1);
+    e.insert(east, chest());
+    e.insert(BlockPos::new(1, 1, 1), furnace());
+    e.insert(west, chest());
+    let chests = e.positions_where(|e| matches!(e, BlockEntity::Chest(_)));
+    assert_eq!(chests, vec![west, east]);
+    assert!(e.positions_where(|_| false).is_empty());
   }
 
   #[test]

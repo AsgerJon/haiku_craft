@@ -4,9 +4,12 @@
 //! Kit k is the gear a diligent player would own at the stage of the game
 //! where he first meets the creatures of level k. Every kit has the same
 //! five parts: armour (a full set of the kit's grade), weapons (one for
-//! close combat and one ranged with ammunition), tools, an aid and food.
-//! Every stack of a kit is issued (it vanishes when its holder dies) and
-//! no armour of a kit is of the top grade: diamond is the best.
+//! close combat and one ranged with ammunition) with a shield (the owner;
+//! R650), tools, an aid and food.
+//! Its armour, weapons, shield and tools bear the Curse of Vanishing (the
+//! owner; R666), so they are gone when their holder dies; its supplies do
+//! not, so that they stack with those he finds (the owner; R628). No armour
+//! of a kit is of the top grade: diamond is the best.
 //!
 //! APPROX: the design names the rule and the parts and gives no content.
 //! Every grade, count and enchantment below is our choice, listed row by
@@ -56,6 +59,8 @@ struct Row {
   efficiency: u8,
   /// The Power level on the bow, 0 for none.
   power: u8,
+  /// The Unbreaking level on the shield, 0 for none (APPROX, R650).
+  unbreaking: u8,
   /// The arrows.
   arrows: u8,
   /// The cobblestone for placing and bridging cells.
@@ -80,6 +85,7 @@ const ROWS: [Row; KIT_COUNT as usize] = [
     sharpness: 0,
     efficiency: 0,
     power: 0,
+    unbreaking: 0,
     arrows: 16,
     stone: 32,
     food: (FoodKind::Bread, 6),
@@ -92,6 +98,7 @@ const ROWS: [Row; KIT_COUNT as usize] = [
     sharpness: 0,
     efficiency: 0,
     power: 0,
+    unbreaking: 0,
     arrows: 24,
     stone: 48,
     food: (FoodKind::CookedPorkchop, 8),
@@ -104,6 +111,7 @@ const ROWS: [Row; KIT_COUNT as usize] = [
     sharpness: 0,
     efficiency: 0,
     power: 0,
+    unbreaking: 0,
     arrows: 32,
     stone: 64,
     food: (FoodKind::CookedBeef, 10),
@@ -116,6 +124,7 @@ const ROWS: [Row; KIT_COUNT as usize] = [
     sharpness: 2,
     efficiency: 2,
     power: 2,
+    unbreaking: 1,
     arrows: 40,
     stone: 64,
     food: (FoodKind::CookedBeef, 12),
@@ -128,6 +137,7 @@ const ROWS: [Row; KIT_COUNT as usize] = [
     sharpness: 2,
     efficiency: 2,
     power: 3,
+    unbreaking: 2,
     arrows: 48,
     stone: 64,
     food: (FoodKind::CookedBeef, 14),
@@ -140,6 +150,7 @@ const ROWS: [Row; KIT_COUNT as usize] = [
     sharpness: 3,
     efficiency: 3,
     power: 4,
+    unbreaking: 3,
     arrows: 64,
     stone: 64,
     food: (FoodKind::CookedBeef, 16),
@@ -155,7 +166,7 @@ const ROWS: [Row; KIT_COUNT as usize] = [
 // Implementation
 // --------------------------------------------------------------------------
 
-/// The kit a provision place issues: 1 to 5 for the staging halls before
+/// The kit a provision place gives: 1 to 5 for the staging halls before
 /// levels 1 to 5 (places 0 to 4), 6 for the camp and the sanctuary
 /// (places 5 and 6, design 10.3).
 ///
@@ -170,8 +181,9 @@ pub fn kit_of_place(place: u8) -> u8 {
   }
 }
 
-/// The full kit `level` (1 to 6) as a list of issued stacks, armour
-/// first, then weapons, tools, aid and food (design 10.3, 10.4; R535).
+/// The full kit `level` (1 to 6) as a list of stacks, armour first, then
+/// weapons, tools, aid and food (design 10.3, 10.4; R535). What wears out
+/// has the Curse of Vanishing, and the supplies have not (R628, R666).
 ///
 /// # Panics
 ///
@@ -189,7 +201,7 @@ pub fn kit(level: u8, c: &Content) -> Vec<ItemStack> {
   tools(row, c, &mut out);
   aid(level, c, &mut out);
   food(row, c, &mut out);
-  out.into_iter().map(ItemStack::with_issued).collect()
+  out.into_iter().map(|stack| stack.with_vanishing(c)).collect()
 }
 
 /// The four armour pieces of the row's grade, with its Protection.
@@ -205,7 +217,7 @@ fn armour(row: &Row, c: &Content, out: &mut Vec<ItemStack>) {
   }
 }
 
-/// The sword and the bow with its arrows.
+/// The sword, the bow with its arrows, and the shield (R650).
 fn weapons(row: &Row, c: &Content, out: &mut Vec<ItemStack>) {
   let sword =
     ItemStack::of(ItemKind::Tool(ToolKind::Sword, row.tool), 1, c);
@@ -213,6 +225,8 @@ fn weapons(row: &Row, c: &Content, out: &mut Vec<ItemStack>) {
   let bow = ItemStack::of(ItemKind::Bow, 1, c);
   out.push(enchanted(bow, Enchantment::Power, row.power, c));
   out.push(ItemStack::of(ItemKind::Arrow, row.arrows, c));
+  let shield = ItemStack::of(ItemKind::Shield, 1, c);
+  out.push(enchanted(shield, Enchantment::Unbreaking, row.unbreaking, c));
 }
 
 /// The pickaxe, axe and shovel, and stone to place.
@@ -295,18 +309,31 @@ mod tests {
   }
 
   #[test]
-  fn r535_there_are_six_kits_and_every_stack_is_issued() {
+  fn r666_there_are_six_kits_and_only_their_gear_bears_the_curse() {
     let c = content();
     for level in 1..=KIT_COUNT {
       let stacks = kit(level, c);
       assert!(!stacks.is_empty());
       assert!(stacks.len() <= KIT_MAX_STACKS, "kit {level}");
-      assert!(stacks.iter().all(|s| s.issued), "kit {level} is issued");
+      // Four pieces of armour, a sword, a bow, a shield and three tools.
+      let cursed = stacks.iter().filter(|s| s.vanishes_on_death()).count();
+      assert_eq!(cursed, 10, "kit {level}");
+      for stack in &stacks {
+        let gear = stack.def(c).max_damage > 0;
+        assert_eq!(stack.vanishes_on_death(), gear, "kit {level}");
+      }
+      // R628: the supplies stack with what he finds.
+      let stone = ItemKind::Block(BlockKind::Rock(RockKind::Cobblestone));
+      for kind in [ItemKind::Arrow, stone] {
+        let supplies = stacks.iter().find(|s| s.def(c).kind == kind);
+        let found = ItemStack::of(kind, 1, c);
+        assert!(supplies.expect("in every kit").stacks_with(&found));
+      }
     }
   }
 
   #[test]
-  fn r535_no_issued_armour_is_netherite_and_diamond_is_the_best() {
+  fn r535_no_armour_of_a_kit_is_netherite_and_diamond_is_the_best() {
     let c = content();
     let mut best = ArmorMaterial::Leather;
     for level in 1..=KIT_COUNT {
@@ -360,6 +387,26 @@ mod tests {
       assert!(kinds.contains(&ItemKind::Potion), "kit {level} aid");
       let food = kinds.iter().any(|k| matches!(k, ItemKind::Food(_)));
       assert!(food, "kit {level} food");
+    }
+  }
+
+  #[test]
+  fn r650_every_kit_has_one_shield_after_the_weapons() {
+    let c = content();
+    for (level, unbreaking) in (1..=KIT_COUNT).zip([0, 0, 0, 1, 2, 3]) {
+      let stacks = kit(level, c);
+      let kinds = kinds(&stacks);
+      let shields = kinds.iter().filter(|k| **k == ItemKind::Shield);
+      assert_eq!(shields.count(), 1, "kit {level}");
+      let at = kinds
+        .iter()
+        .position(|k| *k == ItemKind::Shield)
+        .expect("counted above");
+      assert_eq!(kinds[at - 1], ItemKind::Arrow, "after the weapons");
+      let shield = &stacks[at];
+      assert!(shield.vanishes_on_death(), "kit {level}");
+      assert_eq!(shield.level_of(Enchantment::Unbreaking), unbreaking);
+      assert_eq!(shield.enchants.len(), 1 + usize::from(unbreaking > 0));
     }
   }
 

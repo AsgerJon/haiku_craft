@@ -5,23 +5,31 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use std::cell::RefCell;
+
 use haiku_content::{
-  ArmorMaterial, ArmorPiece, Content, DyeColor, ItemKind, MobKind,
-  StatusEffect, ThrownKind,
+  ArmorMaterial, ArmorPiece, BannerArms, Coat, Content, DyeColor, ItemKind,
+  MobKind, StatusEffect, ThrownKind,
 };
 use haiku_core::{mix64, Aabb, Rgb, Vec3};
-use haiku_items::{EquipmentSlot, ItemStack};
+use haiku_items::{EquipmentSlot, Hand, ItemStack};
 use haiku_mobs::{Entity, EntityKind, Mob};
 use haiku_player::{MainHand, Player, Pose};
 use haiku_world::World;
 
+use crate::archer_pose::{ArcherPose, Stance};
 use crate::armour_looks::ArmourLooks;
 use crate::armour_texture::armour_skin;
 use crate::camera::Camera;
 use crate::display_pose::{
   DisplayPose, FIRST_PERSON_BLOCK, FIRST_PERSON_FLAT,
 };
+use crate::arms_key::ArmsKey;
+use crate::arms_looks::ArmsLooks;
+use crate::arms_page::ArmsPage;
+use crate::banner_model::{push_banner, STILL};
 use crate::dye_look::pale;
+use crate::fight_pictures::{fits, plain_picture, FIGHT};
 use crate::flat_batch::FlatBatch;
 use crate::gui_painter::name_hue;
 use crate::hand_frame::HandFrame;
@@ -37,6 +45,11 @@ use crate::pack_image::PackImage;
 use crate::potion_look::tint_texel;
 use crate::texture_atlas::dye;
 use crate::renderer::{view_basis, Axes};
+use crate::scene::seen_look;
+use crate::shield_model::{
+  arm_pitch, arm_point, held_light, held_pose, holds_shield, plain_shield,
+  push_shield, SHIELD_SHEET,
+};
 use crate::skin::{Skin, SKIN_SIDE};
 use crate::skin_faces::{push_faces, push_tinted_faces};
 use crate::skin_key::SkinKey;
@@ -232,10 +245,10 @@ const PLAYER_LAYOUT: [usize; 6] = [0, 1, 2, 3, 4, 5];
 const BIPED_LAYOUT: [usize; 6] = [0, 1, 2, 4, 5, 3];
 
 /// The index of the right arm among the boxes of `biped_parts` (R511).
-const BIPED_RIGHT_ARM: usize = 4;
+pub(crate) const BIPED_RIGHT_ARM: usize = 4;
 
 /// The index of the left arm among the boxes of `biped_parts` (R511).
-const BIPED_LEFT_ARM: usize = 5;
+pub(crate) const BIPED_LEFT_ARM: usize = 5;
 
 /// How far worn armour stands off the body, in blocks: one texel (own
 /// art, R164).
@@ -271,6 +284,10 @@ const ITEM_CUBE: f64 = 0.25;
 /// The side of a block-shaped entity, 0.98 (own art, R21).
 const BLOCK_CUBE: f64 = 0.98;
 
+/// The Super Ender Pearl in the air without a picture: the middle of its
+/// lime (`LIMES` of texture_pack.rs; APPROX, R725).
+const SUPER_PEARL_RGB: Rgb = Rgb::from_hex(0x84_D6_16);
+
 /// The experience orb colour (own palette, R21).
 const ORB_RGB: Rgb = Rgb::from_hex(0x7F_FF_2F);
 
@@ -282,6 +299,16 @@ const HEART_RGB: Rgb = Rgb::from_hex(0xFF_5A_8C);
 /// villager document names angry particles and no colour; own palette,
 /// R575).
 const ANGRY_RGB: Rgb = Rgb::from_hex(0x8C_1C_14);
+
+/// The colour of the puffs of a mooshroom that refused a flower. APPROX:
+/// the stew document names smoke (6.2, V) and gives no look, and there is
+/// no particle system, so they rise as the hearts do (own art, R596).
+const SMOKE_RGB: Rgb = Rgb::from_hex(0x5A_5A_5A);
+
+/// The body and the leg colour of a brown mooshroom that no pack has a
+/// picture of (own palette, R21, R596).
+const BROWN_MOOSHROOM: (Rgb, Rgb) =
+  (Rgb::from_hex(0x8A_6A_50), Rgb::from_hex(0x5C_46_34));
 
 /// The side of a love heart in blocks (APPROX, own art, R448).
 const HEART_CUBE: f64 = 0.2;
@@ -434,6 +461,19 @@ const SWING_CHOP_DEG: f64 = -81.0;
 /// as `SWING_MOVE`).
 const SWING_TURN_DEG: f64 = 34.0;
 
+/// A banner in the hand, in the frame of the hand and in units of its model:
+/// upright at the edge of the view, its front toward the player (APPROX,
+/// R652).
+const HELD_BANNER: DisplayPose = DisplayPose {
+  rotation: [-8.0, -30.0, -8.0],
+  translation: Vec3::new(0.64, -0.50, -0.95),
+  scale: 0.0165,
+};
+
+/// How far up its pole the hand holds a banner, in units of its model
+/// (APPROX, R652).
+const BANNER_GRIP: f64 = 14.0;
+
 /// The turn of the first-person arm for a swing: the rest pitch plus the
 /// swing turn (R212).
 fn hand_angle(swing: f64) -> f64 {
@@ -561,6 +601,11 @@ pub struct EntityModel {
   wool: Vec<(DyeColor, PackImage)>,
   /// The picture of the wings on the player's back (R558).
   wings: PackImage,
+  /// The picture of the shield in his hand (R650).
+  shield: PackImage,
+  /// The side of his main hand, which his shield in the other hand is
+  /// opposite of (R211; R650).
+  main_hand: MainHand,
   /// The pictures of armour and wings that are dyed or trimmed. There
   /// is always one of each leather piece and of the wings (R565, R566).
   armour_looks: ArmourLooks,
@@ -574,6 +619,12 @@ pub struct EntityModel {
   /// The wool of a lamb in each colour, or nothing without a picture
   /// (R571).
   baby_wool: Vec<(DyeColor, PackImage)>,
+  /// The composed pictures of banners and of shields with arms, which are
+  /// made when they are first seen (`arms_model.rs`, R652).
+  pub(crate) arms: RefCell<ArmsPage>,
+  /// The pictures of the story of the dragon: one of each key of `FIGHT`,
+  /// that of a pack or the plain one (R641).
+  fight: Vec<(SkinKey, PackImage)>,
 }
 
 // --------------------------------------------------------------------------
@@ -591,6 +642,9 @@ impl EntityModel {
       wool: Vec::new(),
       armour_looks: whole_looks(ArmourLooks::default(), &wings),
       wings,
+      shield: plain_shield(),
+      main_hand: MainHand::Right,
+      arms: RefCell::new(ArmsPage::new(ArmsLooks::default())),
       skin_revision: 0,
       armour: ArmorPiece::ALL
         .iter()
@@ -602,6 +656,7 @@ impl EntityModel {
         .collect(),
       looks: Vec::new(),
       baby_wool: Vec::new(),
+      fight: Vec::from(FIGHT.map(|key| (key, plain_picture(key)))),
     }
   }
 
@@ -667,6 +722,56 @@ impl EntityModel {
     self.skin_revision += 1;
   }
 
+  /// Sets the picture of the shield, or None for the plain one (R650).
+  ///
+  /// # Panics
+  ///
+  /// When the picture is no sheet of the shield (`holds_shield`), which
+  /// `TexturePack::load` gives none of.
+  pub fn set_shield(&mut self, picture: Option<PackImage>) {
+    let picture = picture.unwrap_or_else(plain_shield);
+    assert!(
+      holds_shield(&picture),
+      "a shield of {} by {} texels is in no shield layout",
+      picture.width(),
+      picture.height()
+    );
+    self.shield = picture;
+    self.skin_revision += 1;
+  }
+
+  /// Sets the side of the player's main hand, which the shield on his arm
+  /// goes by (R211; R650).
+  pub(crate) fn set_main_hand(&mut self, side: MainHand) {
+    self.main_hand = side;
+  }
+
+  /// Sets the picture of the story of the dragon that `key` names, or None
+  /// for the plain one (R641): the crystals, the figures on the island or
+  /// the fireballs. She herself has none since R649.
+  ///
+  /// # Panics
+  ///
+  /// When the picture is not a whole number of times as large as its sheet,
+  /// or `key` is no picture of that story. `TexturePack::load` gives no
+  /// such picture, so no pack brings one here.
+  pub fn set_fight_picture(
+    &mut self,
+    key: SkinKey,
+    picture: Option<PackImage>,
+  ) {
+    let picture = picture.unwrap_or_else(|| plain_picture(key));
+    assert!(
+      fits(key, &picture),
+      "a picture of {} by {} texels is in no layout of {key:?}",
+      picture.width(),
+      picture.height()
+    );
+    self.fight.retain(|(held, _)| *held != key);
+    self.fight.push((key, picture));
+    self.skin_revision += 1;
+  }
+
   /// Sets the pictures that dyed and trimmed armour is drawn with (R565,
   /// R566). A leather piece without one takes the built-in picture, made
   /// light. Stitches and trims without one are not drawn. The pale wings
@@ -703,15 +808,23 @@ impl EntityModel {
   }
 
   /// A count that rises whenever a picture of the models changes (lag
-  /// stage 16).
+  /// stage 16), or the page of the arms grows. A new design on the page does
+  /// not raise it, since it is sent to the GPU by itself (R652).
   pub(crate) fn skin_revision(&self) -> u64 {
-    self.skin_revision
+    self.skin_revision + self.arms.borrow().grown()
+  }
+
+  /// Raises the count of `skin_revision` by `by`.
+  pub(crate) fn raise_revision(&mut self, by: u64) {
+    self.skin_revision += by;
   }
 
   /// The key of every picture the models hold: the player's skin when
-  /// there is one, every armour texture, the wings, every picture of dyed
-  /// and trimmed armour, every mob picture, the wool, and last the looks
-  /// and the wool of lambs (lag stage 16; R565, R571).
+  /// there is one, every armour texture, the wings, the shield, the wood and
+  /// the page of the banners, the three of the story of the dragon, every
+  /// picture of dyed and trimmed armour, every mob picture, the wool, and
+  /// last the looks and the wool of lambs (lag stage 16; R565, R571, R641,
+  /// R650, R652).
   pub(crate) fn skin_keys(&self) -> Vec<SkinKey> {
     let player = self.skin.iter().map(|_| SkinKey::Player);
     let armour = self
@@ -720,8 +833,14 @@ impl EntityModel {
       .map(|((piece, material), _)| SkinKey::Armour(*piece, *material));
     let mobs = self.mob_skins.iter().map(|(kind, _)| SkinKey::Mob(*kind));
     let wool = self.wool.iter().map(|(colour, _)| SkinKey::Wool(*colour));
-    let wings = std::iter::once(SkinKey::Wings);
-    let worn = player.chain(armour).chain(wings);
+    let carried = [
+      SkinKey::Wings,
+      SkinKey::Shield,
+      SkinKey::Banner,
+      SkinKey::Arms,
+    ];
+    let fight = self.fight.iter().map(|(key, _)| *key);
+    let worn = player.chain(armour).chain(carried).chain(fight);
     let worn = worn.chain(self.armour_looks.keys());
     // R571: the looks and the wool of lambs come last.
     let looks = self.looks.iter().map(|(look, _)| SkinKey::Look(*look));
@@ -760,6 +879,13 @@ impl EntityModel {
         (picture.width(), picture.height())
       }
       SkinKey::Wings => (self.wings.width(), self.wings.height()),
+      SkinKey::Shield => (self.shield.width(), self.shield.height()),
+      SkinKey::Banner => {
+        let page = self.arms.borrow();
+        let sheet = &page.looks().sheet;
+        (sheet.width(), sheet.height())
+      }
+      SkinKey::Arms => self.arms.borrow().size(),
       SkinKey::Look(look) => {
         let picture = self.look_picture(look);
         (picture.width(), picture.height())
@@ -773,6 +899,12 @@ impl EntityModel {
       | SkinKey::PaleWings
       | SkinKey::Trim(..) => {
         let picture = self.look(key);
+        (picture.width(), picture.height())
+      }
+      SkinKey::Crystal
+      | SkinKey::Shade
+      | SkinKey::Ball => {
+        let picture = self.fight_picture(key);
         (picture.width(), picture.height())
       }
     }
@@ -801,6 +933,9 @@ impl EntityModel {
         .texel(x, y),
       SkinKey::Wool(colour) => self.wool_picture(colour).texel(x, y),
       SkinKey::Wings => self.wings.texel(x, y),
+      SkinKey::Shield => self.shield.texel(x, y),
+      SkinKey::Banner => self.arms.borrow().looks().sheet.texel(x, y),
+      SkinKey::Arms => self.arms.borrow().texel(x, y),
       SkinKey::Look(look) => self.look_picture(look).texel(x, y),
       SkinKey::BabyWool(colour) => {
         self.baby_wool_picture(colour).texel(x, y)
@@ -809,7 +944,22 @@ impl EntityModel {
       | SkinKey::Stitches(_)
       | SkinKey::PaleWings
       | SkinKey::Trim(..) => self.look(key).texel(x, y),
+      SkinKey::Crystal
+      | SkinKey::Shade
+      | SkinKey::Ball => self.fight_picture(key).texel(x, y),
     }
+  }
+
+  /// The picture of the story of the dragon that `key` names (R641).
+  ///
+  /// # Panics
+  ///
+  /// When `key` is no picture of that story.
+  fn fight_picture(&self, key: SkinKey) -> &PackImage {
+    let found = self.fight.iter().find(|(held, _)| *held == key);
+    &found
+      .unwrap_or_else(|| panic!("no picture of {key:?} in the End"))
+      .1
   }
 
   /// The picture of dyed or trimmed armour of `key` (R565, R566).
@@ -891,6 +1041,8 @@ impl EntityModel {
           None
         };
         let stance = (feet, yaw, roll);
+        // One that aims with a bow has a hand at the string (R691).
+        let pose = ArcherPose::of(mob, self.content);
         let body = if hidden {
           0
         } else {
@@ -903,11 +1055,19 @@ impl EntityModel {
               batch,
               (mob.kind, picture),
               stance,
-              &parts,
+              (&parts, pose),
               overlay,
             ),
             (None, None) => {
-              draw_parts(batch, feet, yaw, roll, &parts, overlay)
+              let mut count = 0;
+              for (index, part) in parts.iter().enumerate() {
+                let stance =
+                  ArcherPose::stance_of(pose, stance, index, part.2);
+                let (feet, yaw, roll) = stance;
+                count +=
+                  draw_parts(batch, feet, yaw, roll, &[*part], overlay);
+              }
+              count
             }
           };
           skin
@@ -919,7 +1079,7 @@ impl EntityModel {
           + self.mob_armour(
             batch,
             mob,
-            (feet, yaw, roll),
+            (stance, pose),
             (&parts, unit),
             overlay,
           );
@@ -934,6 +1094,10 @@ impl EntityModel {
         let angry = mob.villager().is_some_and(|v| v.is_angry());
         for born in love_hearts(angry && !dying, entity.age) {
           count += draw_love_heart(batch, feet, size, age, born, ANGRY_RGB);
+        }
+        // A mooshroom smokes when it has refused a flower (R596).
+        for born in love_hearts(mob.is_smoking() && !dying, entity.age) {
+          count += draw_love_heart(batch, feet, size, age, born, SMOKE_RGB);
         }
         // One that can get to none of its places shows a sign (R577).
         let stranded = mob.villager().is_some_and(|v| v.is_stranded());
@@ -977,11 +1141,17 @@ impl EntityModel {
         let part: Part = (arrow_box(), ARROW_RGB, Vec3::ZERO, pitch);
         draw_parts(batch, centre, yaw, 0.0, &[part], None)
       }
-      EntityKind::EnderPearl(_) => {
-        // A pearl is a small cube in its name's colour (APPROX, own art).
+      EntityKind::EnderPearl(pearl) => {
+        // A pearl is a small cube in its name's colour, and the Super Ender
+        // Pearl is lime (R725; APPROX, own art).
         const PEARL_CUBE: f64 = 0.25;
         let centre = feet + Vec3::new(0.0, 0.5 * PEARL_CUBE, 0.0);
-        cube(batch, centre, PEARL_CUBE, name_hue("ender_pearl"), 0.0)
+        let colour = if pearl.lasts {
+          SUPER_PEARL_RGB
+        } else {
+          name_hue("ender_pearl")
+        };
+        cube(batch, centre, PEARL_CUBE, colour, 0.0)
       }
       EntityKind::Thrown(thrown) => {
         // A thrown item is a small cube in its item's colour (APPROX, own
@@ -1043,7 +1213,22 @@ impl EntityModel {
         let baby = if look.baby { mob.kind.baby_scale() } else { 1.0 };
         look_parts(look, model_scale(mob.kind) * scale / baby, swing)
       }
-      None => mob_parts(mob.kind, (height, def.height), swing),
+      None => {
+        let mut parts = mob_parts(mob.kind, (height, def.height), swing);
+        if mob.coat() == Coat::Brown {
+          turn_brown(&mut parts);
+        }
+        // R691: both arms of one that aims with a bow are up, and follow
+        // its target.
+        if let Some(pose) = ArcherPose::of(mob, self.content) {
+          let body = &entity.body;
+          let tilt = lerp_angle(body.prev_pitch, body.pitch, partial);
+          let (bow, string) = ArcherPose::pitches(tilt);
+          parts[pose.bow_arm].3 = bow;
+          parts[pose.string_arm].3 = string;
+        }
+        parts
+      }
     };
     (width, height, parts)
   }
@@ -1114,7 +1299,8 @@ impl EntityModel {
 
   /// Records the armour a creature wears over the boxes of its body, as
   /// the player's armour is recorded (R537). `stance` is the feet, the
-  /// yaw and the roll, `model` the boxes of `mob_model` and the size of a
+  /// yaw and the roll, and the pose of its arms while it aims with a bow
+  /// (R691), `model` the boxes of `mob_model` and the size of a
   /// texel of the creature in blocks, and `overlay` the colour its body
   /// is blended with. A creature that wears nothing records nothing.
   /// Returns the number of triangles recorded.
@@ -1122,7 +1308,7 @@ impl EntityModel {
     &self,
     batch: &mut FlatBatch,
     mob: &Mob,
-    stance: (Vec3, f64, f64),
+    (stance, pose): (Stance, Option<ArcherPose>),
     model: (&[Part], f64),
     overlay: Overlay,
   ) -> u32 {
@@ -1136,7 +1322,7 @@ impl EntityModel {
     push_armour(
       (batch, self),
       &worn,
-      parts,
+      (parts, pose),
       &BIPED_LAYOUT,
       stance,
       (scale, BOOT_HEIGHT * scale),
@@ -1156,12 +1342,15 @@ impl EntityModel {
     partial: f32,
     env: (&TextureAtlas, &World),
   ) -> u32 {
-    match self.mob_hand(entity, partial) {
-      Some((hand, left, stack)) => {
-        push_mob_held(batches, &hand, left, stack, env)
-      }
-      None => 0,
-    }
+    let EntityKind::Mob(mob) = &entity.kind else {
+      return 0;
+    };
+    let Some((hand, left, stack)) = self.mob_hand(entity, partial) else {
+      return 0;
+    };
+    // R691: the bow of one that aims shows how far the shot is.
+    let stage = mob.bow_stage(self.content);
+    push_mob_held(batches, (&hand, left), stack, stage, env)
   }
 
   /// The place of the hand that holds the main-hand item of the mob of
@@ -1218,7 +1407,12 @@ impl EntityModel {
     Some((frame, equipment.left_handed(), stack))
   }
 
-  /// Records the player in third person at its partial-tick position.
+  /// Records the player in third person at its partial-tick position. It
+  /// looks along `look`, the look of the scene, so that it turns with the
+  /// camera behind it (`seen_look`, R586).
+  ///
+  /// `bed` is the yaw from the pillow to the foot of the bed that he sleeps
+  /// in, if he does (`Player::bed_yaw`; R672).
   ///
   /// `time` is the game time in ticks plus the partial tick, which
   /// drives the walk swing. Dead players record nothing. Returns the
@@ -1227,6 +1421,7 @@ impl EntityModel {
     &self,
     batch: &mut FlatBatch,
     player: &Player,
+    (look, bed): (Option<(f32, f32)>, Option<f32>),
     time: f64,
     partial: f32,
   ) -> u32 {
@@ -1234,14 +1429,12 @@ impl EntityModel {
       return 0;
     }
     let feet = player.body.lerp_pos(partial);
-    let yaw = lerp_angle(player.body.prev_yaw, player.body.yaw, partial);
+    let (yaw, pitch) = seen_look(player, look, partial);
+    let yaw = f64::from(yaw).to_radians();
     let scale = player_scale(player);
     let spread = f64::from(player.wing_spread(partial));
-    // The body's pitch is positive when looking down, and it is interpolated
-    // with the partial tick like the camera's. The head's argument is
-    // positive when looking up (R175).
-    let body = &player.body;
-    let pitch = body.prev_pitch + (body.pitch - body.prev_pitch) * partial;
+    // The pitch is that of the camera, positive when looking down. The
+    // head's argument is positive when looking up (R175).
     // A glider keeps its legs and arms still, and tips over as its wings
     // open. A swimmer lies flat at once (R558).
     let (lying, speed) = match player.pose {
@@ -1252,21 +1445,32 @@ impl EntityModel {
     let look = f64::from(pitch);
     let nod = lying_turn(lying, look) - look;
     let mut parts = player_parts(scale, time, speed, nod as f32);
+    let guard = player.guard();
+    let hold =
+      |hand| (guard.share(hand, partial), guard.jolt(hand, partial));
+    self.raise_arms(&mut parts, player, hold);
     if lying > 0.0 {
       lie_down(&mut parts, lying, look);
+    }
+    // R672: a sleeper lies on his back, his head on the pillow.
+    if let Some(along) = bed {
+      let feet = lie_in_bed(&mut parts, feet, along, PLAYER_HEIGHT);
+      let stance = (feet, f64::from(along).to_radians(), 0.0);
+      return self.draw_model(batch, player, stance, 0.0, &parts, hold);
     }
     // A glider leans about the middle of its low box (R559).
     let roll = -f64::from(player.bank(partial)).to_radians();
     let stance = (leaning_feet(feet, yaw, roll), yaw, roll);
-    self.draw_model(batch, player, stance, spread, &parts)
+    self.draw_model(batch, player, stance, spread, &parts, hold)
   }
 
   /// Records the player for the inventory screen into `batch`.
   ///
   /// The model stands at the origin of the preview camera (see
   /// `preview_camera`) and turns toward the pointer offset `look_x` and
-  /// `look_y`, each from -1 to 1. Returns the number of triangles
-  /// recorded.
+  /// `look_y`, each from -1 to 1. A shield hangs on its arm, since nobody
+  /// raises one while a screen is open (R650). Returns the number of
+  /// triangles recorded.
   pub fn draw_preview(
     &self,
     batch: &mut FlatBatch,
@@ -1278,7 +1482,106 @@ impl EntityModel {
     let parts = player_parts(scale, 0.0, 0.0, (-look_y * 20.0) as f32);
     let yaw = (look_x.clamp(-1.0, 1.0) * PREVIEW_TURN_DEG).to_radians();
     let stance = (Vec3::ZERO, yaw, 0.0);
-    self.draw_model(batch, player, stance, 0.0, &parts)
+    self.draw_model(batch, player, stance, 0.0, &parts, |_| (0.0, 0.0))
+  }
+
+  /// The shield in `hand` of `player`, if it holds one (R650).
+  fn shield_in<'p>(
+    &self,
+    player: &'p Player,
+    hand: Hand,
+  ) -> Option<&'p ItemStack> {
+    let held = player.inventory.hand(hand)?;
+    (held.def(self.content).kind == ItemKind::Shield).then_some(held)
+  }
+
+  /// The index of the arm of `hand` among the parts of a player, and whether
+  /// it is the left one (R211; R650).
+  fn arm_of(&self, hand: Hand) -> (usize, bool) {
+    let side = match hand {
+      Hand::Main => self.main_hand,
+      Hand::Off => self.main_hand.opposite(),
+    };
+    match side {
+      MainHand::Right => (PART_RIGHT_ARM, false),
+      MainHand::Left => (PART_LEFT_ARM, true),
+    }
+  }
+
+  /// Raises the arms of the standing player `parts` that hold a shield, by
+  /// what `hold` gives for a hand: how far its shield is raised and how far
+  /// it is thrown back, each from 0 to 1 (R650).
+  fn raise_arms(
+    &self,
+    parts: &mut [Part],
+    player: &Player,
+    hold: impl Fn(Hand) -> (f64, f64),
+  ) {
+    for hand in [Hand::Main, Hand::Off] {
+      if self.shield_in(player, hand).is_some() {
+        let (share, jolt) = hold(hand);
+        let arm = &mut parts[self.arm_of(hand).0];
+        arm.3 = arm_pitch(arm.3, share, jolt);
+      }
+    }
+  }
+
+  /// Records the shields on the arms of `player`, whose `parts` stand as
+  /// `raise_arms` and the pose have left them; `hold` is as there. The
+  /// shimmer lies over an enchanted one (R590, R650). Returns the number of
+  /// triangles recorded.
+  fn push_arm_shields(
+    &self,
+    batch: &mut FlatBatch,
+    player: &Player,
+    (feet, yaw, roll): (Vec3, f64, f64),
+    parts: &[Part],
+    hold: impl Fn(Hand) -> (f64, f64),
+  ) -> u32 {
+    let unit = TEXEL * player_scale(player);
+    let mut count = 0;
+    for hand in [Hand::Main, Hand::Off] {
+      let Some(stack) = self.shield_in(player, hand) else {
+        continue;
+      };
+      let (arm, left) = self.arm_of(hand);
+      let (share, _) = hold(hand);
+      let (_, _, pivot, pitch) = parts[arm];
+      // The right arm holds the mirror image of the left one, so the plate
+      // is turned round for it, or its arms would be mirrored too (R652).
+      let across = if left { 1.0 } else { -1.0 };
+      let turned = |p: Vec3| Vec3::new(p.x * across, p.y, p.z);
+      let to_world = |p: Vec3| {
+        let on_arm = arm_point(turned(p), share, left) * unit + pivot;
+        place(feet, yaw, roll, on_arm, pivot, pitch)
+      };
+      count += self.push_shield_of(batch, stack, to_world, light);
+    }
+    count
+  }
+
+  /// Records the shield `stack` with the arms on its plate, if it bears any
+  /// (R652), and with the shimmer over an enchanted one (R590). `to_world`
+  /// and `light` are as for `push_shield`. Returns the number of triangles
+  /// recorded.
+  pub(crate) fn push_shield_of(
+    &self,
+    batch: &mut FlatBatch,
+    stack: &ItemStack,
+    to_world: impl Fn(Vec3) -> Vec3,
+    light: impl Fn(Vec3) -> f32,
+  ) -> u32 {
+    let fine = self.shield.width() / SHIELD_SHEET;
+    let arms = stack.arms.map(|arms| {
+      let key = ArmsKey::Plate(arms);
+      (self.arms_fine(key), self.arms_origin(key))
+    });
+    let start = batch.mark();
+    let count = push_shield(batch, fine, arms, to_world, light);
+    if stack.shimmers(self.content) {
+      batch.shimmer_since(start, fine);
+    }
+    count
   }
 
   /// Records the body of the player and its worn armour (R173).
@@ -1288,8 +1591,8 @@ impl EntityModel {
   /// armour follows, with the texels of its material's texture, over the
   /// boxes it covers. Every part is placed at `feet`, turned by `yaw` and
   /// `roll`, and posed by `parts`. Worn wings are open by `spread`, from 0
-  /// to 1
-  /// (R558).
+  /// to 1 (R558), and a shield is held by what `hold` gives for its hand
+  /// (`raise_arms`, R650).
   fn draw_model(
     &self,
     batch: &mut FlatBatch,
@@ -1297,6 +1600,7 @@ impl EntityModel {
     (feet, yaw, roll): (Vec3, f64, f64),
     spread: f64,
     parts: &[Part],
+    hold: impl Fn(Hand) -> (f64, f64),
   ) -> u32 {
     let mut count = 0;
     for (index, region) in PLAYER_SKIN_REGIONS.iter().enumerate() {
@@ -1336,7 +1640,7 @@ impl EntityModel {
     count += push_armour(
       (batch, self),
       &worn,
-      parts,
+      (parts, None),
       &PLAYER_LAYOUT,
       (feet, yaw, roll),
       (1.0, boots),
@@ -1348,14 +1652,16 @@ impl EntityModel {
     if let Some(wings) = wings {
       let body = (&parts[PART_BODY], scale);
       let stance = (feet, yaw, roll);
-      count += self.push_wings(batch, stance, body, spread, wings.dyed);
+      count += self.push_wings(batch, stance, body, spread, wings);
     }
-    count
+    let stance = (feet, yaw, roll);
+    count + self.push_arm_shields(batch, player, stance, parts, hold)
   }
 
   /// Records both wings on the back of `body`, the trunk of a player model
   /// of `scale` at the feet, yaw and roll of `stance`, open by `spread`
-  /// (R558). Dyed wings are the pale picture in the colour `dyed` (R565).
+  /// (R558). They are the item `wings`: dyed ones are the pale picture in
+  /// their colour (R565), and the shimmer lies over enchanted ones (R590).
   /// Returns the number of triangles recorded.
   fn push_wings(
     &self,
@@ -1363,7 +1669,59 @@ impl EntityModel {
     (feet, yaw, roll): (Vec3, f64, f64),
     (body, scale): (&Part, f64),
     spread: f64,
+    wings: &ItemStack,
+  ) -> u32 {
+    let start = batch.mark();
+    let &(_, _, pivot, pitch) = body;
+    // The trunk of a standing player turns about the feet, so its pivot is
+    // also how far it was moved.
+    let to_world = |p: Vec3| {
+      let on_body = p * (TEXEL * scale) + pivot;
+      place(feet, yaw, roll, on_body, pivot, pitch)
+    };
+    let count =
+      self.push_wing_pair(batch, spread, wings.dyed, to_world, light);
+    if wings.shimmers(self.content) {
+      batch.shimmer_since(start, self.wings.width() / WING_SHEET);
+    }
+    count
+  }
+
+  /// Records the pair of wings that hangs from `hook` on the wall of a great
+  /// End ship, at full spread and `scale` times the size of worn ones, seen
+  /// from behind as on a back (the End ship design, 7.8; R600).
+  ///
+  /// `yaw` is that of a body with these wings that faces the wall. No light
+  /// is asked for: every face has the full brightness of its picture, so the
+  /// wings are the first thing seen in the dark store. Returns the number of
+  /// triangles recorded.
+  pub(crate) fn push_wing_mount(
+    &self,
+    batch: &mut FlatBatch,
+    hook: Vec3,
+    yaw: f64,
+    scale: f64,
+  ) -> u32 {
+    let (_, root) = wing_box();
+    let to_world = |p: Vec3| {
+      let from_root = (p - root) * (TEXEL * scale);
+      place(hook, yaw, 0.0, from_root, Vec3::ZERO, 0.0)
+    };
+    self.push_wing_pair(batch, 1.0, None, to_world, |_| 1.0)
+  }
+
+  /// Records the right and the left wing, open by `spread` from 0 to 1, in
+  /// their own picture or, dyed, in the pale one and the colour `dyed`
+  /// (R565). `to_world` places a point of `wing_point`, which is in units
+  /// from the feet, and `bright` maps the normal of a face to its
+  /// brightness. Returns the number of triangles recorded.
+  fn push_wing_pair(
+    &self,
+    batch: &mut FlatBatch,
+    spread: f64,
     dyed: Option<Rgb>,
+    to_world: impl Fn(Vec3) -> Vec3,
+    bright: impl Fn(Vec3) -> f32,
   ) -> u32 {
     let key = match dyed {
       Some(_) => SkinKey::PaleWings,
@@ -1372,23 +1730,16 @@ impl EntityModel {
     let fine = self.wings.width() / WING_SHEET;
     let net = (WING_NET.0 * fine, WING_NET.1 * fine);
     let size = WING_SIZE.map(|s| s * fine);
-    let &(_, _, pivot, pitch) = body;
     let mut count = 0;
     for left in [false, true] {
-      // The trunk of a standing player turns about the feet, so its pivot
-      // is also how far it was moved.
-      let to_world = |p: Vec3| {
-        let on_body = wing_point(p, spread, left) * (TEXEL * scale);
-        place(feet, yaw, roll, on_body + pivot, pivot, pitch)
-      };
       count += push_tinted_faces(
         batch,
         (key, dyed, None),
         wing_box(),
         0.0,
         (net, size),
-        to_world,
-        light,
+        |p: Vec3| to_world(wing_point(p, spread, left)),
+        &bright,
       );
     }
     count
@@ -1550,6 +1901,44 @@ impl EntityModel {
     }
   }
 
+  /// Records the shield `stack` held in first person in the hand on `side`
+  /// (R211), raised by `share` and thrown back by `jolt`, each from 0 to 1,
+  /// at the swing `swing` (R216). It is drawn at the fixed hand field, as a
+  /// held item is (spec 5917), and with the shades of one. Returns the
+  /// number of triangles recorded (R650).
+  pub(crate) fn push_held_shield(
+    &self,
+    batch: &mut FlatBatch,
+    cam: &Camera,
+    side: MainHand,
+    (share, jolt): (f64, f64),
+    swing: f64,
+    stack: &ItemStack,
+  ) -> u32 {
+    let pose = held_pose(share, jolt);
+    let to_world = held_body(cam, side, pose, swing);
+    self.push_shield_of(batch, stack, to_world, held_shade(cam, side))
+  }
+
+  /// Records a banner with `arms` held in first person in the hand on
+  /// `side`, at the swing `swing`, as `push_held_shield` does a shield. Its
+  /// front looks at the player, and its cloth hangs still. Returns the
+  /// number of triangles recorded (R652).
+  pub(crate) fn push_held_banner(
+    &self,
+    batch: &mut FlatBatch,
+    cam: &Camera,
+    side: MainHand,
+    arms: BannerArms,
+    swing: f64,
+  ) -> u32 {
+    let in_hand = held_body(cam, side, HELD_BANNER, swing);
+    // The hand is this far up the pole.
+    let to_world = |p: Vec3| in_hand(p - Vec3::new(0.0, BANNER_GRIP, 0.0));
+    let how = (&STILL[..], true);
+    push_banner(batch, self, arms, how, to_world, held_shade(cam, side))
+  }
+
   /// Records the wireframe of a hitbox in white (12.10.2, F3+B).
   pub fn draw_hitbox(&self, batch: &mut FlatBatch, aabb: Aabb) {
     draw_wire_box(batch, aabb, HITBOX_RGB);
@@ -1665,7 +2054,8 @@ pub(crate) fn preview_camera() -> Camera {
 
 /// Records the twelve edges of `aabb` in `colour` into `batch`.
 ///
-/// Serves the hitbox and the block outline (12.10.2).
+/// Serves the hitbox (12.10.2). The outline of a block has the edges of its
+/// own shape (`block_outline.rs`; R631).
 pub(crate) fn draw_wire_box(batch: &mut FlatBatch, aabb: Aabb, colour: Rgb) {
   let corners = box_corners(aabb);
   for (a, b) in EDGES {
@@ -1937,6 +2327,16 @@ fn creature_parts(kind: MobKind, scale: f64, swing: f64) -> Vec<Part> {
     .collect()
 }
 
+/// Gives the boxes of a mooshroom the colours of a brown one in place of
+/// those of the red one, for a pack without its picture (R596).
+fn turn_brown(parts: &mut [Part]) {
+  let (_, _, red_leg) = mob_colours(MobKind::Mooshroom);
+  let (body, leg) = BROWN_MOOSHROOM;
+  for part in parts {
+    part.1 = if part.1 == red_leg { leg } else { body };
+  }
+}
+
 /// The body, head, and leg colours of a mob (our own palette, R21).
 fn mob_colours(kind: MobKind) -> (Rgb, Rgb, Rgb) {
   match kind {
@@ -2059,6 +2459,13 @@ fn mob_colours(kind: MobKind) -> (Rgb, Rgb, Rgb) {
       Rgb::from_hex(0x3A_20_54),
       Rgb::from_hex(0xA0_84_70),
       Rgb::from_hex(0x4A_3C_30),
+    ),
+    // APPROX: the red mooshroom, by the pack's picture; the brown one has
+    // `BROWN_MOOSHROOM` (R21, R596).
+    MobKind::Mooshroom => (
+      Rgb::from_hex(0xA8_30_2A),
+      Rgb::from_hex(0xB8_48_40),
+      Rgb::from_hex(0x6E_1C_18),
     ),
   }
 }
@@ -2227,33 +2634,39 @@ fn worn_pieces<'a>(
 }
 
 /// Records worn armour pieces over the boxes `parts` of a model with the
-/// armour's pictures (R164, R172, R177, R537). `layout` gives the box of
-/// each `PART_` index, `stance` the feet, the yaw and the roll, and
+/// armour's pictures (R164, R172, R177, R537). With the boxes comes the pose
+/// of the arms of a creature that aims with a bow (R691). `layout` gives the
+/// box of each `PART_` index, `stance` the feet, the yaw and the roll, and
 /// `scales` the factor the growth of a piece is multiplied by and the
 /// height of boots in blocks. `overlay` is blended over every texel.
 ///
 /// A dyed or a trimmed piece is several pictures over the same boxes,
-/// each a little larger than the one below it (R565, R566).
+/// each a little larger than the one below it (R565, R566). The shimmer
+/// lies over every picture of an enchanted piece, by its place on the box,
+/// so it runs on from one picture to the next (R590).
 /// Returns the number of triangles recorded.
 fn push_armour(
   (batch, models): (&mut FlatBatch, &EntityModel),
   worn: &[WornPiece],
-  parts: &[Part],
+  (parts, pose): (&[Part], Option<ArcherPose>),
   layout: &[usize; 6],
-  stance: (Vec3, f64, f64),
+  stance: Stance,
   scales: (f64, f64),
   overlay: Overlay,
 ) -> u32 {
-  let (feet, yaw, roll) = stance;
   let (grow_scale, boot_height) = scales;
   let mut count = 0;
   for piece in worn {
     let boots = matches!(piece.piece, ArmorPiece::Boots);
     for (key, tint, lift) in piece.layers(&models.armour_looks) {
       let fine = models.armour_scale(key);
+      let start = batch.mark();
       for &(index, grow) in armour_boxes(piece.piece) {
         let grow = grow * grow_scale;
-        let (aabb, _, pivot, pitch) = parts[layout[index]];
+        let part = layout[index];
+        let (aabb, _, pivot, pitch) = parts[part];
+        let (feet, yaw, roll) =
+          ArcherPose::stance_of(pose, stance, part, pivot);
         let to_world = |p: Vec3| place(feet, yaw, roll, p, pivot, pitch);
         // Boots stand from the feet to the boot height; their growth goes
         // on the sides, not below the feet (R177).
@@ -2287,6 +2700,9 @@ fn push_armour(
           to_world,
           light,
         );
+      }
+      if piece.shimmers {
+        batch.shimmer_since(start, fine);
       }
     }
   }
@@ -2345,6 +2761,47 @@ fn hand_axes(cam: &Camera, side: MainHand) -> Axes {
   }
 }
 
+/// The placement of a body that the hand on `side` holds as `pose` has it,
+/// at the swing `swing`, as a function of the model point (R650). A swing
+/// chops and turns it about its own middle, as `held_point` does with an
+/// item about the anchor.
+///
+/// The left hand holds what the right one does seen in a mirror. The body is
+/// turned round for it, so that arms on it are not mirrored (R652).
+fn held_body(
+  cam: &Camera,
+  side: MainHand,
+  pose: DisplayPose,
+  swing: f64,
+) -> impl Fn(Vec3) -> Vec3 {
+  let (axes, eye, field) = (hand_axes(cam, side), cam.eye, hand_field(cam));
+  let middle = pose.translation + SWING_MOVE * swing;
+  let turn = DisplayPose {
+    translation: Vec3::ZERO,
+    ..pose
+  };
+  let turned = turn.placement();
+  let chop = (SWING_CHOP_DEG * swing).to_radians();
+  let twist = (SWING_TURN_DEG * swing).to_radians();
+  let across = if side == MainHand::Left { -1.0 } else { 1.0 };
+  move |p: Vec3| {
+    let q = turned(Vec3::new(p.x * across, p.y, p.z));
+    let q = rot_y(rot_x(q, chop), twist) + middle;
+    hand_to_world(axes, eye, field, q)
+  }
+}
+
+/// The brightness of a face of a body in the hand on `side`, by its normal
+/// in the world (R650). It is taken in the frame of the hand, whose x and y
+/// are stretched by the field on their way into the world.
+fn held_shade(cam: &Camera, side: MainHand) -> impl Fn(Vec3) -> f32 {
+  let ((ahead, right, up), field) = (hand_axes(cam, side), hand_field(cam));
+  move |n: Vec3| {
+    let (x, y) = (n.dot(right) * field, n.dot(up) * field);
+    held_light(Vec3::new(x, y, -n.dot(ahead)).normalized())
+  }
+}
+
 /// Rotates `v` about the X axis by `a` radians (the Y and Z plane).
 fn rot_x(v: Vec3, a: f64) -> Vec3 {
   let (s, c) = a.sin_cos();
@@ -2366,7 +2823,7 @@ fn rot_z(v: Vec3, a: f64) -> Vec3 {
 
 /// The world point of a model-space point, after the part's pivot turn
 /// and the entity's roll and yaw about its feet.
-fn place(
+pub(crate) fn place(
   feet: Vec3,
   yaw: f64,
   roll: f64,
@@ -2419,21 +2876,23 @@ fn draw_parts(
 /// upright mob whose picture holds its layout takes each box from its
 /// own place in the picture (`picture_regions`, R511). Otherwise the
 /// picture is laid over every box at the one density of `mob_density`.
-/// Each texel takes `overlay` as `draw_parts` blends a colour. Returns
-/// the number of triangles recorded.
+/// Each texel takes `overlay` as `draw_parts` blends a colour. With the
+/// parts comes the pose of the arms of one that aims with a bow (R691).
+/// Returns the number of triangles recorded.
 fn draw_skinned_parts(
   batch: &mut FlatBatch,
   skin: (MobKind, &PackImage),
-  stance: (Vec3, f64, f64),
-  parts: &[Part],
+  stance: Stance,
+  (parts, pose): (&[Part], Option<ArcherPose>),
   overlay: Overlay,
 ) -> u32 {
   let (kind, picture) = skin;
-  let (feet, yaw, roll) = stance;
   let regions = picture_regions(kind, picture);
   let density = mob_density(picture, parts);
   let mut count = 0;
   for (index, &(aabb, _, pivot, pitch)) in parts.iter().enumerate() {
+    let (feet, yaw, roll) =
+      ArcherPose::stance_of(pose, stance, index, pivot);
     let to_world = |p: Vec3| place(feet, yaw, roll, p, pivot, pitch);
     let texels = match &regions {
       Some(list) => list[index],
@@ -2848,7 +3307,7 @@ mod tests {
     let mut model = EntityModel::new(content);
     model.set_skin(Some(Skin::from_texels(texels)));
     let mut batch = FlatBatch::new();
-    model.draw_player(&mut batch, &player, 0.0, 0.0);
+    model.draw_player(&mut batch, &player, (None, None), 0.0, 0.0);
     let drawn = batch.expanded(&model);
     let mean_x = |red: bool| {
       let picked: Vec<f64> = drawn
@@ -2974,7 +3433,8 @@ mod tests {
     let mut model = EntityModel::new(Content::get());
     model.set_skin(Some(solid_skin([0xE0, 0x00, 0x00])));
     let mut batch = FlatBatch::new();
-    let drawn = model.draw_player(&mut batch, &player, 0.0, 0.0);
+    let drawn =
+      model.draw_player(&mut batch, &player, (None, None), 0.0, 0.0);
     assert!(drawn > 0, "the third-person model drew nothing");
     assert!(!batch.faces().is_empty(), "the skin recorded no face");
     // Every texel is red, so no triangle has green or blue light in it.
@@ -3113,11 +3573,11 @@ mod tests {
     let mut model = EntityModel::new(content);
     model.set_skin(Some(solid_skin([0xE0, 0x10, 0x10])));
     let mut bare = FlatBatch::new();
-    model.draw_player(&mut bare, &player, 0.0, 0.0);
+    model.draw_player(&mut bare, &player, (None, None), 0.0, 0.0);
     let chest = ItemKind::Armor(ArmorPiece::Chestplate, ArmorMaterial::Iron);
     *player.inventory.slot_mut(37) = Some(ItemStack::of(chest, 1, content));
     let mut worn = FlatBatch::new();
-    model.draw_player(&mut worn, &player, 0.0, 0.0);
+    model.draw_player(&mut worn, &player, (None, None), 0.0, 0.0);
     let worn_tris = worn.expanded(&model);
     let grey = worn_tris
       .iter()
@@ -3138,11 +3598,11 @@ mod tests {
     let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
     let model = EntityModel::new(content);
     let mut bare = FlatBatch::new();
-    model.draw_player(&mut bare, &player, 0.0, 0.0);
+    model.draw_player(&mut bare, &player, (None, None), 0.0, 0.0);
     let wings = ItemStack::of(ItemKind::Elytra, 1, content);
     *player.inventory.slot_mut(37) = Some(wings);
     let mut worn = FlatBatch::new();
-    model.draw_player(&mut worn, &player, 0.0, 0.0);
+    model.draw_player(&mut worn, &player, (None, None), 0.0, 0.0);
     assert_eq!(bare.faces().len(), 0);
     let faces = worn.faces();
     assert!(faces.len() >= 8, "{} faces", faces.len());
@@ -3157,7 +3617,7 @@ mod tests {
     assert_eq!(model.skin_texel(SkinKey::Wings, 40, 10), 0xFF_00_80_00);
     player.pose = Pose::Swimming;
     let mut flat = FlatBatch::new();
-    model.draw_player(&mut flat, &player, 0.0, 0.0);
+    model.draw_player(&mut flat, &player, (None, None), 0.0, 0.0);
     let high = flat
       .expanded(&model)
       .iter()
@@ -3165,6 +3625,298 @@ mod tests {
       .map(|c| c.y)
       .fold(f64::MIN, f64::max);
     assert!(high < 1.0, "a lying player reaches {high} up");
+  }
+
+  /// A player at the origin who looks along +z, with a shield in the off
+  /// hand (R650).
+  fn shield_bearer() -> Player {
+    let content = Content::get();
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    *player.inventory.hand_mut(Hand::Off) =
+      Some(ItemStack::of(ItemKind::Shield, 1, content));
+    player
+  }
+
+  /// What `model` records of `player` in the third person.
+  fn third_person(model: &EntityModel, player: &Player) -> FlatBatch {
+    let mut batch = FlatBatch::new();
+    model.draw_player(&mut batch, player, (None, None), 0.0, 0.0);
+    batch
+  }
+
+  #[test]
+  fn r650_a_shield_hangs_on_the_arm_of_the_other_hand() {
+    let content = Content::get();
+    let mut player = shield_bearer();
+    let mut model = EntityModel::new(content);
+    // The body has no skin here, so the faces are those of the shield.
+    let left = third_person(&model, &player);
+    assert_eq!(left.faces().len(), 5 * 6);
+    for face in left.faces() {
+      assert_eq!((face.key, face.glint), (SkinKey::Shield, None));
+      // The left of one who looks along +z is +x (R178).
+      assert!(face.corners.iter().all(|c| c.x > 0.2), "{face:?}");
+    }
+    let mut preview = FlatBatch::new();
+    model.draw_preview(&mut preview, &player, 0.0, 0.0);
+    assert_eq!(preview.faces().len(), 5 * 6, "the inventory shows it too");
+    // With the main hand on the left the shield is on the right arm.
+    model.set_main_hand(MainHand::Left);
+    let right = third_person(&model, &player);
+    for face in right.faces() {
+      assert!(face.corners.iter().all(|c| c.x < -0.2), "{face:?}");
+    }
+    let lasting = vec![(haiku_content::Enchantment::Unbreaking, 1)];
+    let shield = ItemStack::of(ItemKind::Shield, 1, content);
+    *player.inventory.hand_mut(Hand::Off) =
+      Some(shield.with_enchants(lasting, content));
+    let lit = third_person(&model, &player);
+    assert!(lit.faces().iter().all(|f| f.glint == Some(1)));
+  }
+
+  #[test]
+  fn r650_a_raised_shield_comes_before_the_body() {
+    let content = Content::get();
+    let model = EntityModel::new(content);
+    let mut player = shield_bearer();
+    let farthest = |batch: &FlatBatch| {
+      let corners = batch.faces().iter().flat_map(|f| f.corners);
+      corners.map(|c| c.z).fold(f64::MIN, f64::max)
+    };
+    assert!(farthest(&third_person(&model, &player)) < 0.45, "at rest");
+    let mut world = World::new(0, Rng::new(1), content);
+    world.insert_chunk(haiku_world::Chunk::new(
+      haiku_core::ChunkPos::new(0, 0),
+      haiku_core::DimensionHeights::OVERWORLD,
+    ));
+    let mut blocks = haiku_items::BlockEntities::new();
+    let mut rng = Rng::new(2);
+    let place = Vec3::new(8.0, 80.0, 8.0);
+    player.body.pos = place;
+    let hold = haiku_player::PlayerInput {
+      use_item: true,
+      use_held: true,
+      ..haiku_player::PlayerInput::default()
+    };
+    for _ in 0..4 {
+      let mut ctx = haiku_player::PlayerTickContext {
+        world: &mut world,
+        block_entities: &mut blocks,
+        target: None,
+        entity_boxes: &[],
+        rng: &mut rng,
+        enchant_seed: 0,
+      };
+      player.tick(&hold, &mut ctx);
+    }
+    assert_eq!(player.guard().share(Hand::Off, 0.0), 1.0, "it is up");
+    let raised = third_person(&model, &player);
+    // The six faces of the plate come first. All of it is before the arm and
+    // the body, and it covers the middle of the body.
+    let plate = &raised.faces()[..6];
+    let corners: Vec<Vec3> =
+      plate.iter().flat_map(|f| f.corners).map(|c| c - place).collect();
+    assert!(corners.iter().all(|c| c.z > 0.5), "{corners:?}");
+    assert!(corners.iter().any(|c| c.x < 0.0), "{corners:?}");
+    assert!(corners.iter().any(|c| c.x > 0.3), "{corners:?}");
+  }
+
+  #[test]
+  fn r650_a_held_shield_is_on_its_side_and_keeps_its_light() {
+    let model = EntityModel::new(Content::get());
+    let shield = ItemStack::of(ItemKind::Shield, 1, Content::get());
+    let faces = |fov: f32, side: MainHand, share: f64| {
+      let mut batch = FlatBatch::new();
+      let cam = hand_camera(fov);
+      let hold = (share, 0.0);
+      let drawn = model
+        .push_held_shield(&mut batch, &cam, side, hold, 0.0, &shield);
+      assert_eq!(drawn, 2 * 5 * 6);
+      batch.faces().to_vec()
+    };
+    let (_, right, _) = view_basis(&hand_camera(70.0));
+    for share in [0.0, 0.5, 1.0] {
+      let left_hand = faces(70.0, MainHand::Left, share);
+      let right_hand = faces(70.0, MainHand::Right, share);
+      let side = |f: &crate::skin_face::SkinFace| {
+        f.corners.map(|c| c.dot(right))
+      };
+      assert!(left_hand.iter().flat_map(side).all(|x| x < 0.0));
+      assert!(right_hand.iter().flat_map(side).all(|x| x > 0.0));
+      // A wide field of view stretches the corners in the world and leaves
+      // the shades as they are.
+      let wide = faces(110.0, MainHand::Left, share);
+      for (narrow, wide) in left_hand.iter().zip(&wide) {
+        assert!((narrow.light - wide.light).abs() < 1e-5);
+        assert!((0.5..=1.0).contains(&narrow.light));
+      }
+    }
+  }
+
+  /// Whether the texels of `face`, which looks at the viewer, run toward
+  /// `right`, the right of the viewer, and not mirrored.
+  fn reads(face: &crate::skin_face::SkinFace, right: Vec3) -> bool {
+    let [left_end, right_end, _, _] = face.corners;
+    (right_end - left_end).dot(right) > 0.0
+  }
+
+  #[test]
+  fn r652_a_banner_in_either_hand_shows_its_front_unmirrored() {
+    use haiku_content::DyeColor;
+    let model = EntityModel::new(Content::get());
+    let arms = BannerArms::plain(DyeColor::Red);
+    let cam = hand_camera(70.0);
+    let (ahead, right, up) = view_basis(&cam);
+    for (side, sign) in [(MainHand::Right, 1.0), (MainHand::Left, -1.0)] {
+      let mut batch = FlatBatch::new();
+      model.push_held_banner(&mut batch, &cam, side, arms, 0.0);
+      let front = batch
+        .faces()
+        .iter()
+        .find(|f| f.key == SkinKey::Arms && f.rect.2 == 20 && f.rect.0 == 1)
+        .expect("the front of the cloth");
+      assert!(reads(front, right), "{side:?}");
+      for face in batch.faces() {
+        for corner in face.corners {
+          let d = corner - cam.eye;
+          assert!(d.dot(right) * sign > 0.0, "on its side");
+          assert!(d.dot(ahead) > 0.1, "before the near plane");
+        }
+      }
+      let high = |f: &crate::skin_face::SkinFace| {
+        f.corners.map(|c| (c - cam.eye).dot(up))
+      };
+      let top = batch.faces().iter().flat_map(high).fold(-9.0, f64::max);
+      assert!(top < 0.3, "it leaves the view free: {top}");
+    }
+  }
+
+  #[test]
+  fn r652_the_arms_on_the_shield_of_either_arm_are_not_mirrored() {
+    use haiku_content::DyeColor;
+    let content = Content::get();
+    let mut model = EntityModel::new(content);
+    let mut player = shield_bearer();
+    let red = BannerArms::plain(DyeColor::Red);
+    let shield = ItemStack::of(ItemKind::Shield, 1, content);
+    *player.inventory.hand_mut(Hand::Off) =
+      Some(shield.with_arms(red, content));
+    for main in [MainHand::Right, MainHand::Left] {
+      model.set_main_hand(main);
+      let batch = third_person(&model, &player);
+      // The front of the plate is the first of its faces. Whatever way it
+      // looks, its rows run down and its columns to the right of one who
+      // looks at it: the two and its normal are a left-handed three.
+      let front = batch
+        .faces()
+        .iter()
+        .find(|f| f.key == SkinKey::Arms)
+        .expect("the plate has arms");
+      let [tl, tr, _, bl] = front.corners;
+      let middle = (tl + front.corners[2]) * 0.5;
+      let back = batch
+        .faces()
+        .iter()
+        .filter(|f| f.key == SkinKey::Arms)
+        .nth(1)
+        .expect("the back of the plate");
+      let behind = (back.corners[0] + back.corners[2]) * 0.5;
+      let out = middle - behind;
+      let turn = (tr - tl).cross(bl - tl).dot(out);
+      assert!(turn < 0.0, "{main:?}: the arms are mirrored");
+    }
+  }
+
+  #[test]
+  fn r650_the_picture_of_the_shield_can_be_changed() {
+    let mut model = EntityModel::new(Content::get());
+    let plain = plain_shield();
+    let before = model.skin_revision();
+    // A sheet twice as fine, with the same shield on it.
+    let (w, h) = (plain.width() * 2, plain.height() * 2);
+    let texels = (0..w * h)
+      .map(|i| plain.texel(i % w / 2, i / w / 2) | 0x01)
+      .collect();
+    model.set_shield(Some(PackImage::new(w, h, texels)));
+    assert_eq!(model.skin_revision(), before + 1);
+    assert_eq!(model.skin_size(SkinKey::Shield), (w, h));
+    let batch = third_person(&model, &shield_bearer());
+    assert_eq!(batch.faces()[0].rect, (2, 2, 24, 44));
+    model.set_shield(None);
+    let size = (plain.width(), plain.height());
+    assert_eq!(model.skin_size(SkinKey::Shield), size);
+  }
+
+  #[test]
+  fn r590_enchanted_armour_and_wings_shimmer_and_the_body_does_not() {
+    use haiku_content::Enchantment;
+    let content = Content::get();
+    let mut model = EntityModel::new(content);
+    model.set_skin(Some(solid_skin([0xE0, 0x10, 0x10])));
+    // Wings with two texels to a 16th of a block.
+    let sheet = vec![0xFF_40_40_40; 128 * 64];
+    model.set_wings(Some(PackImage::new(128, 64, sheet)));
+    let one = |kind: ItemKind| ItemStack::of(kind, 1, content);
+    let armour =
+      |piece| one(ItemKind::Armor(piece, ArmorMaterial::Diamond));
+    let helmet = armour(ArmorPiece::Helmet)
+      .with_enchants(vec![(Enchantment::Protection, 4)], content);
+    let wings = one(ItemKind::Elytra)
+      .with_enchants(vec![(Enchantment::Unbreaking, 3)], content);
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    // Armour slots 36 to 39 hold the head, chest, legs, and feet (R161).
+    *player.inventory.slot_mut(36) = Some(helmet);
+    *player.inventory.slot_mut(37) = Some(wings);
+    *player.inventory.slot_mut(39) = Some(armour(ArmorPiece::Boots));
+    let mut world = FlatBatch::new();
+    model.draw_player(&mut world, &player, (None, None), 0.0, 0.0);
+    let mut preview = FlatBatch::new();
+    model.draw_preview(&mut preview, &player, 0.0, 0.0);
+    for batch in [world, preview] {
+      let (mut worn, mut flying, mut plain) = (0, 0, 0);
+      for face in batch.faces() {
+        let wanted = match face.key {
+          SkinKey::Armour(ArmorPiece::Helmet, _) => {
+            worn += 1;
+            Some(1)
+          }
+          SkinKey::Wings => {
+            flying += 1;
+            Some(2)
+          }
+          _ => {
+            plain += 1;
+            None
+          }
+        };
+        assert_eq!(face.glint, wanted, "{:?}", face.key);
+      }
+      // One box of the helmet, two wings, and the skin with the boots.
+      assert_eq!((worn, flying), (6, 12));
+      assert!(plain > 0, "the skin and the boots");
+    }
+  }
+
+  #[test]
+  fn r590_the_shimmer_lies_over_every_picture_of_a_piece() {
+    use haiku_content::Enchantment;
+    let content = Content::get();
+    let model = EntityModel::new(content);
+    let kind = ItemKind::Armor(ArmorPiece::Boots, ArmorMaterial::Leather);
+    let boots = ItemStack::of(kind, 1, content)
+      .with_dyed(Rgb::from_hex(0x3C_44_AA), content)
+      .with_enchants(vec![(Enchantment::FeatherFalling, 1)], content);
+    let mut player = Player::new(Vec3::ZERO, GameMode::Survival, content);
+    *player.inventory.slot_mut(39) = Some(boots);
+    let mut batch = FlatBatch::new();
+    model.draw_player(&mut batch, &player, (None, None), 0.0, 0.0);
+    // Without a skin and a pack the leather is all that has a picture.
+    assert_eq!(batch.faces().len(), 12, "two boots");
+    for face in batch.faces() {
+      assert_eq!(face.key, SkinKey::Leather(ArmorPiece::Boots));
+      assert_eq!(face.glint, Some(1));
+      assert_eq!(face.tint, Some(Rgb::from_hex(0x3C_44_AA)));
+    }
   }
 
   #[test]
@@ -3798,8 +4550,11 @@ mod tests {
     let mut model = EntityModel::new(Content::get());
     let armour = ArmorPiece::ALL.len() * ArmorMaterial::ALL.len();
     // R558: the wings always have a picture, as the armour does. So do
-    // the leather of each piece and the wings that a dye colours (R565).
-    let first = armour + 1 + ArmorPiece::ALL.len() + 1;
+    // the leather of each piece and the wings that a dye colours (R565),
+    // all that belongs to the story of the dragon (R641), the shield
+    // (R650), and the wood and the page of the banners (R652).
+    let carried = 1 + 1 + 2 + FIGHT.len();
+    let first = armour + carried + ArmorPiece::ALL.len() + 1;
     assert_eq!(model.skin_keys().len(), first, "worn things only at first");
     model.set_skin(Some(solid_skin([1, 2, 3])));
     model.set_mob_skin(MobKind::Pig, Some(solid_image(64, 32, 0)));
@@ -4244,6 +4999,115 @@ mod tests {
     assert!(hand.origin().y < 0.9, "{:?}", hand.origin());
   }
 
+  /// A skeleton at (8.5, 100, 8.5) after `ticks` ticks in which a player
+  /// stood 10 blocks east of it on its level, with its bow in the left hand
+  /// when `left`. A fall between two ticks is undone.
+  fn archer_after(ticks: u32, left: bool) -> Entity {
+    let content = Content::get();
+    let mut world = World::new(0, Rng::new(1), content);
+    let feet = Vec3::new(8.5, 100.0, 8.5);
+    let east = feet + Vec3::new(10.0, 0.0, 0.0);
+    let mut player = Player::new(east, GameMode::Survival, content);
+    let mut rng = Rng::new(691);
+    let mut entity = mob_entity(MobKind::Skeleton);
+    for _ in 0..ticks {
+      entity.body.pos = feet;
+      entity.body.velocity = Vec3::ZERO;
+      let mut ctx = haiku_mobs::MobTickContext {
+        world: &mut world,
+        player: &mut player,
+        ticking: &[],
+        live: &[],
+        rng: &mut rng,
+      };
+      let EntityKind::Mob(mob) = &mut entity.kind else {
+        panic!("a skeleton is a mob");
+      };
+      mob.set_left_handed(left);
+      mob.tick(entity.id, &mut entity.body, &mut ctx, None);
+    }
+    entity.body.pos = feet;
+    entity.body.prev_pos = feet;
+    entity
+  }
+
+  #[test]
+  fn r691_one_that_aims_holds_the_bow_out_and_draws_with_the_other_hand() {
+    let content = Content::get();
+    let model = EntityModel::new(content);
+    // The ticks of the draw at which the string is a little, half and all
+    // the way back.
+    for (ticks, left) in [(5, false), (16, false), (20, false), (20, true)] {
+      let entity = archer_after(ticks, left);
+      let EntityKind::Mob(mob) = &entity.kind else {
+        panic!("a skeleton is a mob");
+      };
+      let pose = ArcherPose::of(mob, content).expect("it aims");
+      let (_, _, parts) = model.mob_model(&entity, mob, 1.0);
+      let yaw = f64::from(entity.body.yaw).to_radians();
+      // The middle of the lower end of the arm `index`, in the world.
+      let hand = |index: usize| {
+        let (aabb, _, pivot, pitch) = parts[index];
+        let end = Vec3::new(
+          0.5 * (aabb.min.x + aabb.max.x),
+          aabb.min.y,
+          0.5 * (aabb.min.z + aabb.max.z),
+        );
+        let stance = (entity.body.pos, yaw, 0.0);
+        let (feet, yaw, roll) =
+          ArcherPose::stance_of(Some(pose), stance, index, pivot);
+        place(feet, yaw, roll, end, pivot, pitch)
+      };
+      let (bow, string) = (hand(pose.bow_arm), hand(pose.string_arm));
+      let (held, is_left, _) = model.mob_hand(&entity, 1.0).expect("a bow");
+      assert!((held.origin() - bow).length() < 1e-9 && is_left == left);
+      // The bow is out toward the player, at the height of the shoulders.
+      let out = bow - entity.body.pos;
+      assert!(out.x > 0.6 && (1.3..1.7).contains(&out.y), "{out:?}");
+      // The hand at the string is behind the bow, on the line of the arrow.
+      let line = Vec3::from_angles(entity.body.yaw, entity.body.pitch);
+      let back = string - bow;
+      let along = back.dot(line);
+      let beside = (back - line * along).length();
+      assert!((-0.6..-0.2).contains(&along), "{ticks}: {along}");
+      assert!(beside < 0.12, "{ticks}: {beside} beside the arrow");
+    }
+  }
+
+  #[test]
+  fn r691_without_a_target_and_once_dead_its_arms_hang() {
+    let content = Content::get();
+    let model = EntityModel::new(content);
+    let mut entity = archer_after(20, false);
+    let low = |entity: &Entity| {
+      let hand = model.mob_hand(entity, 1.0).expect("a bow").0.origin();
+      hand.y - entity.body.pos.y < 0.9
+    };
+    assert!(!low(&entity), "it aims");
+    let EntityKind::Mob(mob) = &mut entity.kind else {
+      panic!("a skeleton is a mob");
+    };
+    mob.health = 0.0;
+    assert!(low(&entity), "it is dead");
+    assert!(low(&mob_entity(MobKind::Skeleton)), "it has no target");
+  }
+
+  #[test]
+  fn r691_a_pictured_archer_draws_as_many_faces_as_one_at_rest() {
+    // The pose costs no triangle: only the places differ.
+    let content = Content::get();
+    let mut model = EntityModel::new(content);
+    let sheet = solid_image(128, 64, 0x80_80_80);
+    model.set_mob_skin(MobKind::Skeleton, Some(sheet));
+    let faces = |entity: &Entity| {
+      let mut batch = FlatBatch::new();
+      let count = model.draw_entity(&mut batch, entity, 1.0);
+      (count, batch.faces().len())
+    };
+    let calm = faces(&mob_entity(MobKind::Skeleton));
+    assert_eq!(faces(&archer_after(20, false)), calm);
+  }
+
   #[test]
   fn r537_the_held_item_follows_the_swing_of_the_arm() {
     let model = EntityModel::new(Content::get());
@@ -4359,6 +5223,45 @@ mod tests {
       assert!(!model.set_look_skin(look, Some(odd)), "{look:?}");
       assert!(model.look_skin(look).is_none(), "{look:?}");
     }
+  }
+
+  /// The look of a grown mooshroom in `coat` (R596).
+  fn mooshroom(coat: Coat) -> MobLook {
+    MobLook {
+      coat,
+      ..temperate(MobKind::Mooshroom, false)
+    }
+  }
+
+  #[test]
+  fn r596_a_brown_mooshroom_without_a_picture_is_brown_and_not_red() {
+    let model = EntityModel::new(Content::get());
+    let of = |coat: Coat| {
+      drawn_colours(&model, &look_entity(mooshroom(coat)))
+    };
+    let (red, brown) = (of(Coat::Temperate), of(Coat::Brown));
+    assert_eq!(red.len(), brown.len());
+    // The red channel of the red one is over twice the green one.
+    let is_red = |c: &Rgb| u32::from(c.r) > 2 * u32::from(c.g);
+    assert!(!red.is_empty() && red.iter().all(is_red));
+    assert!(brown.iter().all(|c| !is_red(c) && c.r > c.g && c.g > c.b));
+  }
+
+  #[test]
+  fn r596_each_mooshroom_is_drawn_with_the_picture_of_its_colour() {
+    let kind = MobKind::Mooshroom;
+    let brown = mooshroom(Coat::Brown);
+    let red = look_entity(mooshroom(Coat::Temperate));
+    let mut model = EntityModel::new(Content::get());
+    model.set_mob_skin(kind, Some(solid_image(64, 64, 0xA0_20_20)));
+    let sheet = solid_image(64, 64, 0x80_60_40);
+    assert!(model.set_look_skin(brown, Some(sheet)));
+    // The ten boxes of the cow, six faces each.
+    let own = SkinKey::Look(brown);
+    let faces = faces_of(&model, &look_entity(brown), own);
+    assert_eq!(faces.len(), 10 * 6);
+    assert_eq!(faces_of(&model, &red, SkinKey::Mob(kind)).len(), 10 * 6);
+    assert!(faces_of(&model, &red, own).is_empty());
   }
 
   #[test]
@@ -4553,15 +5456,31 @@ mod tests {
     assert!(height < 0.5, "the sleeper's box is {height} high");
     assert!((player_scale(&player) - 1.0).abs() < 1e-12);
     let model = EntityModel::new(content);
-    let mut batch = FlatBatch::new();
-    model.draw_player(&mut batch, &player, 0.0, 0.0);
-    let high = batch
-      .expanded(&model)
-      .iter()
-      .flat_map(|t| t.corners)
-      .map(|c| c.y)
-      .fold(f64::MIN, f64::max);
-    assert!(high > 1.0, "a sleeper is drawn only {high} blocks high");
+    let ends = |bed: Option<f32>| {
+      let mut batch = FlatBatch::new();
+      model.draw_player(&mut batch, &player, (None, bed), 0.0, 0.0);
+      let all: Vec<Vec3> = batch
+        .expanded(&model)
+        .iter()
+        .flat_map(|t| t.corners)
+        .collect();
+      let first = all[0];
+      all.iter().fold((first, first), |(low, high), c| {
+        let least =
+          Vec3::new(low.x.min(c.x), low.y.min(c.y), low.z.min(c.z));
+        let most =
+          Vec3::new(high.x.max(c.x), high.y.max(c.y), high.z.max(c.z));
+        (least, most)
+      })
+    };
+    // One who is just waking has no bed that he lies along.
+    let (_, high) = ends(None);
+    assert!(high.y > 1.0, "a sleeper is drawn only {} high", high.y);
+    // R672: one who sleeps lies on the mattress, from the pillow to the
+    // foot, which is south of it here.
+    let (low, high) = ends(Some(0.0));
+    assert!(low.y > 0.0 && high.y < 0.7, "{low:?} to {high:?}");
+    assert!(low.z > -0.5 && high.z > 1.0 && high.z < 1.5, "{high:?}");
   }
 
   #[test]
@@ -4664,7 +5583,7 @@ mod tests {
       Player::new(Vec3::ZERO, GameMode::Survival, Content::get());
     *player.inventory.slot_mut(slot) = Some(stack);
     let mut batch = FlatBatch::new();
-    model.draw_player(&mut batch, &player, 0.0, 0.0);
+    model.draw_player(&mut batch, &player, (None, None), 0.0, 0.0);
     batch.faces().to_vec()
   }
 
@@ -4854,5 +5773,40 @@ mod tests {
       let (width, height) = model.skin_size(key);
       model.skin_texel(key, width - 1, height - 1);
     }
+  }
+
+  #[test]
+  fn r641_a_picture_of_her_story_is_taken_in_every_size_of_its_sheet() {
+    let mut model = EntityModel::new(Content::get());
+    let before = model.skin_revision();
+    assert_eq!(model.skin_size(SkinKey::Crystal), (128, 64), "a plain one");
+    let fine = solid_image(256, 128, 0x12_34_56);
+    model.set_fight_picture(SkinKey::Crystal, Some(fine));
+    assert_eq!(model.skin_revision(), before + 1);
+    assert_eq!(model.skin_size(SkinKey::Crystal), (256, 128));
+    let texel = model.skin_texel(SkinKey::Crystal, 255, 100);
+    assert_eq!(texel, 0xFF_12_34_56);
+    // Each of the three is there once, whichever is set.
+    for key in FIGHT {
+      let held = model.skin_keys().into_iter().filter(|k| *k == key);
+      assert_eq!(held.count(), 1, "{key:?}");
+    }
+    model.set_fight_picture(SkinKey::Crystal, None);
+    assert_eq!(model.skin_size(SkinKey::Crystal), (128, 64));
+  }
+
+  #[test]
+  #[should_panic(expected = "300 by 300 texels is in no layout of Crystal")]
+  fn r641_a_picture_of_her_story_of_the_wrong_size_is_refused() {
+    let mut model = EntityModel::new(Content::get());
+    let odd = solid_image(300, 300, 0x12_34_56);
+    model.set_fight_picture(SkinKey::Crystal, Some(odd));
+  }
+
+  #[test]
+  #[should_panic(expected = "is no picture of the story of the dragon")]
+  fn r641_the_wings_of_the_player_are_no_picture_of_the_dragon() {
+    let mut model = EntityModel::new(Content::get());
+    model.set_fight_picture(SkinKey::Wings, None);
   }
 }

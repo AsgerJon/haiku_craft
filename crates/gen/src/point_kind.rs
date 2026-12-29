@@ -17,6 +17,14 @@ pub const CENTRAL_LAMP_SLOTS: u8 = 40;
 /// The slots reserved to each arena for its defender places (R541).
 pub const ARENA_PLACE_SLOTS: u8 = 20;
 
+/// The slot of the `Former` point where a level above the last had a vault
+/// (R669).
+pub const FORMER_VAULT: u8 = 0;
+
+/// The slot of the `Former` point where the sign of a level stood free in
+/// the room (R668).
+pub const FORMER_SIGN: u8 = 1;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -48,11 +56,13 @@ pub enum PointKind {
   BedFoot,
   /// A provision chest; `slot` numbers the chests of a place.
   ProvisionChest,
-  /// The reward vault of a level.
+  /// The reward vault, on the last level alone (R669).
   Vault,
   /// A brazier beside a staging hall door; `slot` is its number.
   Brazier,
-  /// The lore fragment of a level.
+  /// One of the two signs with the lore fragment of a level, on the wall
+  /// that faces the way in (R668): `slot` 0 the upper one with the first
+  /// half, 1 the lower one with the second.
   Lore,
   /// A frame cell of a Nether portal; `level` 0 the deep hall, 1 the
   /// sanctuary.
@@ -97,6 +107,10 @@ pub enum PointKind {
   /// central lamps from 0. The cell holds a role `Lamp`: it is part of
   /// no record, and no fight puts it out.
   CentralLamp,
+  /// A cell of a reward room where land that was written before R669 holds a
+  /// thing which the plan has no more, for the code that takes it away:
+  /// `slot` is `FORMER_VAULT` or `FORMER_SIGN`. The plan has air there.
+  Former,
 }
 
 // --------------------------------------------------------------------------

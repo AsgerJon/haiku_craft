@@ -10,6 +10,10 @@ use super::*;
 // Constants
 // --------------------------------------------------------------------------
 
+/// How far fire lies off the block that it clings to, in blocks: next to
+/// nothing, but so far that the two do not flicker (own tunable, R658).
+const FIRE_GAP: f32 = 1.0 / 32.0;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -23,9 +27,9 @@ impl MeshBuilder<'_> {
   ///
   /// A cactus is the inset box of its shape table, so its faces are culled
   /// like any other box: its bottom is hidden by a full cube beneath it,
-  /// its sides show the side tile, and its top shows the top tile. Fire is
-  /// two crossed planes (Spec 13.2.1) that show its static tile; it is not
-  /// animated.
+  /// its sides show the side tile, and its top shows the top tile. Fire
+  /// that stands on something is two crossed planes (Spec 13.2.1), and fire
+  /// that only clings to something lies flat against it (R658).
   ///
   /// # Panics
   ///
@@ -43,9 +47,73 @@ impl MeshBuilder<'_> {
         let front = self.front_of(state);
         self.shaped(cell, info, front);
       }
-      BlockModel::Fire => self.cross(cell, info),
+      BlockModel::Fire => {
+        let faces = self.fire_clings_to(cell);
+        if faces.is_empty() {
+          self.cross(cell, info);
+          return;
+        }
+        let texture =
+          TextureId::for_face(info.block, Direction::North, None);
+        let sheets: Vec<[[f32; 3]; 4]> =
+          faces.into_iter().map(fire_sheet).collect();
+        self.planes(cell, info, texture, &sheets, WHITE);
+      }
       other => panic!("{other:?} is not a cactus or fire model"),
     }
+  }
+
+  /// The sides on which the fire at `cell` has a block that burns, when
+  /// nothing under it carries it (the playtest of 28 December 2026, 4;
+  /// R658). It is carried by a block with a whole top and by one that burns,
+  /// as `fire_can_survive` of the world has it. None when it is carried.
+  fn fire_clings_to(&self, cell: [usize; 3]) -> Vec<Direction> {
+    let blocks = &self.content.blocks;
+    let beside = |side: Direction| {
+      *blocks.info(self.state_at(offset_cell(cell, offset_of(side))))
+    };
+    let burns = |side: Direction| {
+      beside(side).flags.contains(StateFlags::FLAMMABLE)
+    };
+    let below = blocks.shape(beside(Direction::Down).collision);
+    let whole = [0.0, 1.0, 0.0, 1.0];
+    let carried =
+      covers_area(whole, &flush_areas(below, Direction::Down));
+    if carried || burns(Direction::Down) {
+      return Vec::new();
+    }
+    Direction::HORIZONTAL
+      .into_iter()
+      .chain([Direction::Up])
+      .filter(|side| burns(*side))
+      .collect()
+  }
+}
+
+/// The corners of the fire that lies against the face of the block on the
+/// side `side`, in the order of `CROSS_UV`, with its foot down. Under a
+/// ceiling its foot is in the south.
+fn fire_sheet(side: Direction) -> [[f32; 3]; 4] {
+  let (near, far) = (FIRE_GAP, 1.0 - FIRE_GAP);
+  match side {
+    Direction::North => {
+      let [a, b] = [0.0, 1.0].map(|y| [[0.0, y, near], [1.0, y, near]]);
+      [a[0], a[1], b[1], b[0]]
+    }
+    Direction::South => {
+      [[0.0, 0.0, far], [1.0, 0.0, far], [1.0, 1.0, far], [0.0, 1.0, far]]
+    }
+    Direction::West => {
+      let [a, b] = [0.0, 1.0].map(|y| [[near, y, 0.0], [near, y, 1.0]]);
+      [a[0], a[1], b[1], b[0]]
+    }
+    Direction::East => {
+      [[far, 0.0, 0.0], [far, 0.0, 1.0], [far, 1.0, 1.0], [far, 1.0, 0.0]]
+    }
+    Direction::Up => {
+      [[0.0, far, 1.0], [1.0, far, 1.0], [1.0, far, 0.0], [0.0, far, 0.0]]
+    }
+    Direction::Down => panic!("fire stands on what is under it"),
   }
 }
 
@@ -57,7 +125,7 @@ impl MeshBuilder<'_> {
 mod tests {
   use super::*;
   use crate::section_snapshot::SIDE;
-  use haiku_content::RockKind;
+  use haiku_content::{Biome, RockKind};
   use haiku_core::SectionPos;
 
   /// A snapshot of section (0, 0, 0) with open sky and the given cells
@@ -172,6 +240,40 @@ mod tests {
         "axis {axis}: {high}"
       );
     }
+  }
+
+  /// Fire beside a log and with nothing under it lies flat against the log,
+  /// and under one flat against its underside (R658).
+  #[test]
+  fn r658_fire_that_only_clings_lies_against_what_burns() {
+    let fire = default_of(BlockKind::Fire);
+    let log = default_of(BlockKind::Log(haiku_content::WoodType::Oak));
+    let stone = default_of(BlockKind::Rock(RockKind::Stone));
+    // The log, the axis across the sheet, and its place in the section.
+    for (at, axis, place) in [
+      ([9, 9, 8], 2, 8.0 + FIRE_GAP),
+      ([9, 9, 10], 2, 9.0 - FIRE_GAP),
+      ([8, 9, 9], 0, 8.0 + FIRE_GAP),
+      ([10, 9, 9], 0, 9.0 - FIRE_GAP),
+      ([9, 10, 9], 1, 9.0 - FIRE_GAP),
+    ] {
+      let mesh = mesh_of(&[([9, 9, 9], fire), (at, log)]);
+      let cutout = mesh.layer(RenderLayer::Cutout);
+      assert_eq!(cutout.len(), 2 * 6, "one sheet, seen from both sides");
+      for v in cutout {
+        let off = (v.position[axis] - place).abs();
+        assert!(off < 1e-6, "{at:?}: {:?}", v.position);
+      }
+      // On a floor it stands upright, whatever burns beside it.
+      for floor in [stone, log] {
+        let cells = [([9, 9, 9], fire), (at, log), ([9, 8, 9], floor)];
+        let cutout = mesh_of(&cells);
+        assert_eq!(cutout.layer(RenderLayer::Cutout).len(), 2 * 2 * 6);
+      }
+    }
+    // Between two logs it is on both, and stone alone does not carry it.
+    let logs = [([9, 9, 9], fire), ([9, 9, 8], log), ([8, 9, 9], log)];
+    assert_eq!(mesh_of(&logs).layer(RenderLayer::Cutout).len(), 4 * 6);
   }
 
   /// Fire alone draws two crossed planes in the cutout layer, all on its

@@ -265,12 +265,15 @@ impl Boat {
     v.x *= drag;
     v.z *= drag;
     self.spin *= drag as f32;
-    v.y -= GRAVITY;
+    // The lift is a share of the weight, so she floats as deep where the
+    // dimension leaves less of it (R626).
+    let weight = w.dimension.pull(GRAVITY);
+    v.y -= weight;
     if let Some(depth) = depth {
       // At `REST_SHARE` of the hull the lift equals the weight, and it
       // grows with the hull under water.
       let share = (depth / BOAT_HEIGHT).min(1.0);
-      v.y = (v.y + GRAVITY * share / REST_SHARE) * FLOAT_SETTLE;
+      v.y = (v.y + weight * share / REST_SHARE) * FLOAT_SETTLE;
     }
     v = v + self.row(body.yaw, steer);
     body.yaw += self.spin;

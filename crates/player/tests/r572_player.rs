@@ -8,8 +8,9 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{
-  BedPart, BlockKind, BlockStateId, Content, DamageSource, DamageType,
-  DyeColor, FoodKind, ItemKind, MobKind, PropertyKey, RockKind,
+  ArmorMaterial, ArmorPiece, BedPart, BlockKind, BlockStateId, Content,
+  DamageSource, DamageType, DyeColor, FoodKind, ItemKind, MobKind,
+  PropertyKey, RockKind, ToolKind, ToolMaterial,
 };
 use haiku_core::{BlockPos, ChunkPos, DimensionHeights, Rng, Vec3};
 use haiku_items::{BlockEntities, Hand, ItemStack};
@@ -387,6 +388,40 @@ fn r572_a_spectator_uses_and_drops_nothing() {
   assert!(events.is_empty(), "{events:?}");
   assert!(room.player.menu.is_none(), "the chest stays shut");
   assert_eq!(room.held(), 2, "the pearls stay");
+}
+
+#[test]
+fn r595_tools_armour_and_totems_are_dropped_with_control_only() {
+  let one = || PlayerInput {
+    drop: Some(false),
+    ..PlayerInput::default()
+  };
+  let all = || PlayerInput {
+    drop: Some(true),
+    ..PlayerInput::default()
+  };
+  let mut room = Room::new(GameMode::Survival);
+  room.hold(ItemKind::Stick, 5);
+  room.tick(one());
+  assert_eq!(room.held(), 4, "the key alone drops one");
+  room.tick(all());
+  assert_eq!(room.held(), 0, "with Control all of them go");
+  let kept = [
+    ItemKind::Tool(ToolKind::Pickaxe, ToolMaterial::Iron),
+    ItemKind::Tool(ToolKind::Sword, ToolMaterial::Wood),
+    ItemKind::Armor(ArmorPiece::Helmet, ArmorMaterial::Iron),
+    ItemKind::Bow,
+    ItemKind::Elytra,
+    ItemKind::TotemOfUndying,
+  ];
+  for kind in kept {
+    room.hold(kind, 1);
+    let events = room.tick(one());
+    assert!(events.is_empty(), "{kind:?}: {events:?}");
+    assert_eq!(room.held(), 1, "{kind:?} was dropped");
+    room.tick(all());
+    assert_eq!(room.held(), 0, "{kind:?} was not dropped");
+  }
 }
 
 #[test]

@@ -128,11 +128,11 @@ impl FallingBlock {
   /// Takes one tick of the falling block and returns true when it is
   /// gone.
   ///
-  /// A landing places the block when its space is replaceable and the
-  /// state can survive there (L1989). Otherwise the item drops when the
-  /// block-drops rule is on (L1989). Landing in water turns concrete
-  /// powder into concrete and waterlogs the state where it can (L1990,
-  /// L1993). A timeout drops the item (L1991).
+  /// A landing places the block when its space is replaceable, the state
+  /// can survive there (L1989) and no ward lies on it (R602). Otherwise
+  /// the item drops when the block-drops rule is on (L1989). Landing in
+  /// water turns concrete powder into concrete and waterlogs the state
+  /// where it can (L1990, L1993). A timeout drops the item (L1991).
   ///
   /// # Panics
   ///
@@ -172,7 +172,10 @@ impl FallingBlock {
       .expect("a falling block lands in a loaded chunk");
     let flags = c.blocks.info(here).flags;
     let replaceable = flags.contains(StateFlags::REPLACEABLE);
-    if !replaceable || !w.can_survive(self.state, cell) {
+    if !replaceable
+      || !w.can_survive(self.state, cell)
+      || w.is_warded(cell)
+    {
       self.drop_item(w, drops);
       return true;
     }

@@ -44,6 +44,9 @@ const DEFAULT_RENDER_SCALE: u32 = 2;
 /// Default main hand, the right hand (R211).
 const DEFAULT_MAIN_HAND: MainHand = MainHand::Right;
 
+/// Default for the lingering effect indicator, on (SS 2; R597).
+const DEFAULT_LINGERING_EFFECTS: bool = true;
+
 // --------------------------------------------------------------------------
 // Types
 // --------------------------------------------------------------------------
@@ -69,14 +72,20 @@ pub struct RenderSettings {
   pub fancy_clouds: bool,
   /// Brightness from 0 to 1, where 0.5 is the default (L5976).
   pub gamma: f32,
-  /// Internal render scale: the framebuffer is the window size
-  /// divided by this, then scaled up (R22).
+  /// Internal render scale: the picture of the world has the pixels of the
+  /// window divided by this on each side, and is then scaled up (R22). 1
+  /// gives every pixel of the window. The GUI follows it in a window of
+  /// Full HD or less, and in a larger one it has fewer pixels in any case
+  /// (`FrameSizes`, R706).
   pub render_scale: u32,
   /// Fade-in time of newly drawn chunks in seconds (L5973).
   pub chunk_fade_seconds: f32,
   /// The side the first-person arm and held item are drawn on, set by the
   /// Skin menu (R211).
   pub main_hand: MainHand,
+  /// Whether the icon of an effect that has run out stays for a while in
+  /// red (SS 2, SS 9; R597).
+  pub lingering_effects: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -98,6 +107,7 @@ impl Default for RenderSettings {
       render_scale: DEFAULT_RENDER_SCALE,
       chunk_fade_seconds: DEFAULT_CHUNK_FADE_SECONDS,
       main_hand: DEFAULT_MAIN_HAND,
+      lingering_effects: DEFAULT_LINGERING_EFFECTS,
     }
   }
 }

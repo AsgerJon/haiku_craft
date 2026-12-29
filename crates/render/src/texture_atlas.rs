@@ -5,24 +5,30 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::ops::RangeInclusive;
 
 use haiku_content::{
   BlockId, BlockKind, Content, CopperStage, CoralKind, CropKind, DyeColor,
   ItemId, ItemKind, LeafType, MineralKind, OreKind, RockKind, SmallFlower,
-  TallFlower, WoodType,
+  StatusEffect, TallFlower, WoodType,
 };
 use haiku_core::{mix64, Direction};
 
 use crate::compass_art::compass_texels;
 use crate::compass_needle::{COMPASS_TILES, NEEDLE_FRAMES};
+use crate::gate_art::gate_texels;
+use crate::glass_art::{
+  glass_kinds, joined_pictures, pane_edge, GLASS_SETS, GLASS_SET_TILES,
+};
 use crate::gui_skin::GuiSkin;
 use crate::item_model::ItemModel;
 use crate::look_tiles::{look_model, LOOK_TILES};
 use crate::moving_tile::MovingTile;
 use crate::pack_image::PackImage;
 use crate::sheet_builder::{put_slot, slot_origin, SheetBuilder};
+use crate::tally_tiles::{TallyTiles, TALLY_TILES};
 use crate::texture_id::{
   TextureId, ROLES_PER_BLOCK, ROLE_BASE, ROLE_CRACKED_SLIGHT,
   ROLE_CRACKED_VERY, ROLE_FILLED_SIDE, ROLE_FRONT, ROLE_FRONT_LIT,
@@ -142,7 +148,8 @@ const PORTAL_BASE: u32 = 0x6A_22_B8;
 const PORTAL_ACCENT: u32 = 0xE0_A8_FF;
 
 /// Near-black of the End Portal's void, 0x00RRGGBB (APPROX, own art,
-/// R392: the spec's end portal shader, L6225, is a gap).
+/// R392). It is seen on the CPU path only: on the card the shader draws a
+/// starfield over it (L6225; R662).
 const END_PORTAL_BASE: u32 = 0x0B_08_14;
 
 /// Teal of the End Portal's starry speckle (APPROX, own art, R392).
@@ -173,9 +180,13 @@ pub(crate) const LIQUID_TILES: usize = 2;
 /// the first pull to the full draw (L6101; R553).
 pub(crate) const BOW_TILES: usize = 3;
 
+/// The pictures of the arc of a sweep, in their order (R671).
+pub(crate) const SWEEP_TILES: usize = 8;
+
 /// The pictures of small entities after the drawn bows: the side of an
-/// arrow and an experience orb (R556).
-pub(crate) const ENTITY_TILES: usize = 3;
+/// arrow, an experience orb and worn wings (R556, R558), and the arc of a
+/// sweep (R671).
+pub(crate) const ENTITY_TILES: usize = 3 + SWEEP_TILES;
 
 /// The number of destroy stages a block passes through while it breaks,
 /// as in the pack's `destroy_stage_0` to `destroy_stage_9` (R155).
@@ -235,6 +246,10 @@ pub struct TextureAtlas {
   /// Whether any tile of each block is holed, by block id (R564).
   holed_blocks: Vec<bool>,
   tinted: Vec<bool>,
+  /// The tile of the surface of an End Portal (R662).
+  end_portal: TextureId,
+  /// The tile of the upper face of water (R713).
+  water_face: TextureId,
   /// The tile of each item's sprite, by item id, where the pack gives one.
   item_tiles: Vec<Option<TextureId>>,
   /// The extruded model of each item's sprite, by item id (R161).
@@ -264,8 +279,16 @@ pub struct TextureAtlas {
   /// The model of each look picture, by its place in look_tiles.rs, or
   /// None when the pack gives none (R565, R566). The tint is set on use.
   look_models: Vec<Option<ItemModel>>,
+  /// The first of the tiles of joined glass that each block shows, by block
+  /// id, or None for a block that is no glass (R615).
+  glass: Vec<Option<TextureId>>,
+  /// The index of the first tile of the gates before the challenge rooms
+  /// (R696).
+  tally_base: usize,
   /// The interface pictures of the pack, by `UiSprite` index (R195).
   ui: Vec<Option<PackImage>>,
+  /// The pictures of the status effects that the pack gives (R597).
+  effects: HashMap<StatusEffect, PackImage>,
   /// The slot that the Nether Portal's swirl repaints each frame, or None
   /// when the pack gives the portal its picture (R254).
   portal: Option<usize>,
@@ -339,6 +362,8 @@ impl TextureAtlas {
       let replaced = pack.and_then(|p| p.tile(index));
       let picture = match replaced {
         Some(texels) => texels.to_vec(),
+        // A wing gate is one picture over its tiles (R632).
+        None if kind == BlockKind::WingGate => gate_texels(role),
         None => art(|x, y| texel(pattern, base, accent, seed, x, y)),
       };
       if kind == BlockKind::NetherPortal && replaced.is_none() {
@@ -455,7 +480,7 @@ impl TextureAtlas {
       // An orb takes the colour it pulses in.
       tinted.push(place == 1);
     }
-    // The look pictures of dyed and trimmed items are last (R565, R566).
+    // The look pictures of dyed and trimmed items follow (R565, R566).
     // One the pack lacks is a clear tile and has no model.
     let look_base = entity_base + ENTITY_TILES;
     let mut look_models = Vec::with_capacity(LOOK_TILES);
@@ -470,10 +495,49 @@ impl TextureAtlas {
       look_models.push(model);
       tinted.push(false);
     }
+    // The pictures of joined glass follow, for each kind of glass those of
+    // `GlassPicture` and the edge of its pane (R615). A kind that the
+    // pack has none for has them made from the picture of a lone block.
+    let glass_base = look_base + LOOK_TILES;
+    let mut glass = vec![None; blocks.len()];
+    for set in 0..GLASS_SETS {
+      let (block, pane) = glass_kinds(set);
+      let first = TextureId::from_index(glass_base + set * GLASS_SET_TILES);
+      let whole = first_tile(content, block) + ROLE_SIDE;
+      let whole = sheet.picture(whole).to_vec();
+      let pictures = match pack.and_then(|p| p.glass(set)) {
+        Some(own) => own.to_vec(),
+        None => joined_pictures(&whole),
+      };
+      for picture in pictures {
+        sheet.push(picture);
+        tinted.push(false);
+      }
+      // Tinted glass has no pane, and nothing shows its edge.
+      let thin = first_tile(content, pane.unwrap_or(block));
+      sheet.push(pane_edge(
+        &whole,
+        sheet.picture(thin + ROLE_SIDE),
+        sheet.picture(thin + ROLE_TOP),
+      ));
+      tinted.push(false);
+      for kind in std::iter::once(block).chain(pane) {
+        glass[content.blocks.id(kind).index()] = Some(first);
+      }
+    }
+    // The gates before the challenge rooms are last. They are our own art,
+    // and no pack has pictures of them (R696).
+    let tally_base = glass_base + GLASS_SETS * GLASS_SET_TILES;
+    for picture in TallyTiles::make().pictures {
+      sheet.push(picture);
+      tinted.push(false);
+    }
     let ui = match pack {
       Some(pack) => pack.ui_images().to_vec(),
       None => vec![None; UiSprite::ALL.len()],
     };
+    let effects =
+      pack.map_or_else(HashMap::new, |p| p.effect_images().clone());
     let skin = pack.map_or_else(GuiSkin::none, |p| p.gui_skin().clone());
     // A strip is bound to the slot of its own tiles, not to whatever
     // slot shows its first frame (R564).
@@ -501,6 +565,16 @@ impl TextureAtlas {
       veiled,
       holed_blocks,
       tinted,
+      end_portal: TextureId::for_face(
+        content.blocks.id(BlockKind::EndPortal),
+        Direction::Up,
+        None,
+      ),
+      water_face: TextureId::for_face(
+        content.blocks.id(BlockKind::Water),
+        Direction::Up,
+        None,
+      ),
       item_tiles,
       item_models,
       destroy_base: block_tiles,
@@ -513,7 +587,10 @@ impl TextureAtlas {
       entity_tiles,
       look_base,
       look_models,
+      glass,
+      tally_base,
       ui,
+      effects,
       portal,
       moving,
       skin,
@@ -525,6 +602,12 @@ impl TextureAtlas {
   /// has none.
   pub fn ui(&self, sprite: UiSprite) -> Option<&PackImage> {
     self.ui.get(sprite.index()).and_then(Option::as_ref)
+  }
+
+  /// The picture of the status effect `effect` in the resource pack, or
+  /// None when the pack gives none (R597). The built-in sheet has none.
+  pub(crate) fn effect(&self, effect: StatusEffect) -> Option<&PackImage> {
+    self.effects.get(&effect)
   }
 
   /// The scalings of the interface pictures of the pack and its font
@@ -656,6 +739,17 @@ impl TextureAtlas {
     self.entity_tiles[2]
   }
 
+  /// The tile of picture `step` of the arc of a sweep, or None when the pack
+  /// has no picture of it (R671).
+  ///
+  /// # Panics
+  ///
+  /// When `step` is not below `SWEEP_TILES`.
+  pub(crate) fn sweep_tile(&self, step: usize) -> Option<TextureId> {
+    assert!(step < SWEEP_TILES, "{step} is no picture of a sweep");
+    self.entity_tiles[ENTITY_TILES - SWEEP_TILES + step]
+  }
+
   /// The tile and the model of the look picture at `place`, as
   /// look_tiles.rs orders them, or None when the pack has no picture for
   /// it (R565, R566).
@@ -671,6 +765,28 @@ impl TextureAtlas {
     Some((TextureId::from_index(self.look_base + place), model))
   }
 
+  /// The first tile of the joined glass that `block` shows, or None when it
+  /// is no glass (R615). The tiles of `GlassPicture` follow it by number,
+  /// and the edge of the pane is `GLASS_EDGE` tiles after it.
+  ///
+  /// # Panics
+  ///
+  /// When `block` is not a block of this sheet.
+  pub(crate) fn glass(&self, block: BlockId) -> Option<TextureId> {
+    self.glass[block.index()]
+  }
+
+  /// Tile `number` of the gates before the challenge rooms, as
+  /// `TallyTiles` counts them (R696). The others follow it by number.
+  ///
+  /// # Panics
+  ///
+  /// When `number` is not below `TALLY_TILES`.
+  pub(crate) fn tally_tile(&self, number: usize) -> TextureId {
+    assert!(number < TALLY_TILES, "{number} is no tile of a gate");
+    TextureId::from_index(self.tally_base + number)
+  }
+
   /// Number of tiles in the sheet.
   pub fn tile_count(&self) -> usize {
     self.tinted.len()
@@ -683,6 +799,19 @@ impl TextureAtlas {
   /// When `id` is not a tile of this sheet.
   pub fn is_tinted(&self, id: TextureId) -> bool {
     self.tinted[id.index()]
+  }
+
+  /// Whether tile `id` is the surface of an End Portal, on which the shader
+  /// of the land draws a starfield (R662).
+  pub(crate) fn is_end_portal(&self, id: TextureId) -> bool {
+    id == self.end_portal
+  }
+
+  /// Whether tile `id` is the upper face of water, which shows the sky of an
+  /// evening and the grey of a shut one (`water_face`, R713). The sides and
+  /// the bottom of water have tiles of their own.
+  pub(crate) fn is_water_face(&self, id: TextureId) -> bool {
+    id == self.water_face
   }
 
   /// Whether tile `id` has a hole: a texel that the cutout drops. A face
@@ -772,6 +901,17 @@ impl TextureAtlas {
     average(covered.into_iter())
   }
 
+  /// Whether the picture of tile `id` moves with time (`animate`).
+  ///
+  /// # Panics
+  ///
+  /// When `id` is not in the sheet.
+  pub(crate) fn moves(&self, id: TextureId) -> bool {
+    let slot = self.slots[id.index()];
+    self.portal == Some(slot)
+      || self.moving.iter().any(|(at, _, _)| *at == slot)
+  }
+
   /// Shows every moving tile as it is at `seconds`: the frames of the
   /// pack's strips (R556) and the swirl of the built-in Nether Portal
   /// (R254). Returns the top-left texels of the slots that changed, which
@@ -796,6 +936,11 @@ impl TextureAtlas {
     }
     changed
   }
+}
+
+/// The index of the first tile of the block of `kind`.
+fn first_tile(content: &Content, kind: BlockKind) -> usize {
+  content.blocks.id(kind).index() * ROLES_PER_BLOCK
 }
 
 /// The texels of a tile that shows the game's own picture: texel (`x`, `y`)
@@ -1477,12 +1622,10 @@ pub(crate) fn look(kind: BlockKind, role: usize) -> Look {
     }
     BlockKind::DeadCoralWallFan(k) => coral_look(k, true),
     // [L1582] Crimson Nylium: APPROX colours, own art. Spread onto
-    // Netherrack (a random tick) and silk touch giving the Nylium
-    // itself are not built.
+    // Netherrack (a random tick) is not built.
     BlockKind::CrimsonNylium => (0x5E2A20, 0x8A3B2C, PAT_SPOTS, false),
     // [L1582] Warped Nylium: APPROX colours, own art. Spread onto
-    // Netherrack (a random tick) and silk touch giving the Nylium
-    // itself are not built.
+    // Netherrack (a random tick) is not built.
     BlockKind::WarpedNylium => (0x2A7F78, 0x145C57, PAT_SPOTS, false),
     // [L1759] Nether Wart Block: APPROX colours, own art. Slow sliding
     // (L3804) is outside this row.
@@ -1516,7 +1659,7 @@ pub(crate) fn look(kind: BlockKind, role: usize) -> Look {
     BlockKind::PaleMossCarpet => (0x8A9182, 0x6C7566, PAT_PLAIN, false),
     BlockKind::Sculk => (0x122B31, 0x0B1C21, PAT_SPOTS, false),
     // APPROX colours, own art (R228): the pack has the textures.
-    BlockKind::SculkCatalyst => (0x1B4E57, 0x0E3A42, PAT_SPOTS, false),
+    BlockKind::SculkCatalyst => sculk_catalyst(role),
     BlockKind::SculkShrieker => (0x1F3B42, 0x0D2328, PAT_HOLES, false),
     BlockKind::SculkSensor => (0x14363D, 0x0A2026, PAT_SPOTS, false),
     BlockKind::CalibratedSculkSensor => {
@@ -1645,6 +1788,51 @@ pub(crate) fn look(kind: BlockKind, role: usize) -> Look {
     BlockKind::ProvisionChest => (0x8A6230, 0x6A4A22, PAT_GRAIN, false),
     // The Warded Lamp looks as the Redstone Lamp (R531).
     BlockKind::WardedLamp => redstone_lamp(role),
+    // The blocks of the great End ship (R600, APPROX): each looks as the
+    // blocks whose files it takes (texture_pack.rs).
+    BlockKind::ShipLamp => ship_crystal(role == ROLE_LIT),
+    BlockKind::WingLoom => wing_loom(role),
+    BlockKind::WingMount => {
+      (mineral(MineralKind::Gold), 0x000000, PAT_PLAIN, false)
+    }
+    BlockKind::Helm => stripped_log(WoodType::Cherry, role),
+    // Its metal. Its tiles are pictures of their own (`gate_art.rs`, R632).
+    BlockKind::WingGate => (0x18_14_23, 0x27_20_37, PAT_PLAIN, false),
+    // A tally gate is in no mesh, and its pictures lie in a section of their
+    // own, so these tiles are seen nowhere (R695, APPROX): the stone of its
+    // wall.
+    BlockKind::TallyGate => rock(RockKind::StoneBricks),
+  }
+}
+
+/// The look of the crystal of a great End ship, in her lamps and in the top
+/// of her Wing Loom (R600, APPROX): violet stone while it is dark, so that
+/// the vein in the floor is seen from the first visit, and a pale light
+/// while it is lit.
+fn ship_crystal(lit: bool) -> Look {
+  if lit {
+    look(BlockKind::PearlescentFroglight, ROLE_SIDE)
+  } else {
+    look(BlockKind::AmethystBlock, ROLE_SIDE)
+  }
+}
+
+/// The look of a Wing Loom (R600, APPROX): purpur sides, and the crystal of
+/// the ship on its top, which is the filled top while it works.
+fn wing_loom(role: usize) -> Look {
+  match role {
+    ROLE_TOP => ship_crystal(false),
+    ROLE_TOP_FILLED => ship_crystal(true),
+    _ => rock(RockKind::PurpurPillar),
+  }
+}
+
+/// The look of a Sculk Catalyst (R228, R679): APPROX colours, own art. In
+/// bloom its top and its sides are bright.
+fn sculk_catalyst(role: usize) -> Look {
+  match role {
+    ROLE_TOP_FILLED | ROLE_LIT => (0x2FA9A6, 0xB9F2E4, PAT_SPOTS, false),
+    _ => (0x1B4E57, 0x0E3A42, PAT_SPOTS, false),
   }
 }
 
@@ -1923,7 +2111,6 @@ fn rock(r: RockKind) -> Look {
     // [L1581] Chiseled Polished Blackstone: APPROX colour, own art.
     RockKind::ChiseledPolishedBlackstone => (0x3D3745, 0x000000, PAT_PLAIN),
     // [L1581] Gilded Blackstone: APPROX colours, own art, gold flecks.
-    // Gold nugget drop, fortune not built.
     RockKind::GildedBlackstone => (0x2B2730, 0xE8C542, PAT_SPOTS),
     // [L1582] Basalt: APPROX colours, own art.
     RockKind::Basalt => (0x47474D, 0x2F2F35, PAT_SPOTS),
@@ -2173,6 +2360,7 @@ fn copper(s: CopperStage) -> u32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::glass_art::GLASS_EDGE;
   use crate::texture_pack_image::encode_png;
 
   #[test]
@@ -2199,6 +2387,18 @@ mod tests {
   }
 
   #[test]
+  fn r586_the_portal_tile_moves_and_that_of_stone_does_not() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let moves = |kind: BlockKind| {
+      let block = content.blocks.id(kind);
+      atlas.moves(TextureId::for_face(block, Direction::North, None))
+    };
+    assert!(moves(BlockKind::NetherPortal));
+    assert!(!moves(BlockKind::Rock(haiku_content::RockKind::Stone)));
+  }
+
+  #[test]
   fn atlas_has_one_tile_per_block_and_role() {
     let content = Content::get();
     let atlas = TextureAtlas::build(content);
@@ -2213,7 +2413,9 @@ mod tests {
         + LIQUID_TILES
         + BOW_TILES
         + ENTITY_TILES
-        + LOOK_TILES;
+        + LOOK_TILES
+        + GLASS_SETS * GLASS_SET_TILES
+        + TALLY_TILES;
     assert_eq!(atlas.tile_count(), sheet);
     assert!(atlas.width() >= TILE_SIDE);
     assert!(atlas.height() >= TILE_SIDE);
@@ -2346,7 +2548,9 @@ mod tests {
         + LIQUID_TILES
         + BOW_TILES
         + ENTITY_TILES
-        + LOOK_TILES;
+        + LOOK_TILES
+        + GLASS_SETS * GLASS_SET_TILES
+        + TALLY_TILES;
     assert_eq!(atlas.tile_count(), sheet);
     for index in 0..atlas.tile_count() {
       let (x, y) = atlas.tile_origin(TextureId::from_index(index));
@@ -2904,6 +3108,37 @@ mod tests {
   }
 
   #[test]
+  fn r632_the_tiles_of_a_wing_gate_are_its_picture() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let first = first_tile(content, BlockKind::WingGate);
+    for role in 0..ROLES_PER_BLOCK {
+      let tile = TextureId::from_index(first + role);
+      let shown: Vec<u32> = (0..TILE_SIDE * TILE_SIDE)
+        .map(|i| atlas.texel(tile, i % TILE_SIDE, i / TILE_SIDE))
+        .collect();
+      assert_eq!(shown, gate_texels(role), "role {role}");
+      assert!(!atlas.is_tinted(tile), "role {role}");
+    }
+  }
+
+  #[test]
+  fn r696_the_last_tiles_are_the_gates_before_the_challenge_rooms() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let last = atlas.tally_tile(TALLY_TILES - 1);
+    assert_eq!(last.index() + 1, atlas.tile_count());
+    let pictures = TallyTiles::make().pictures;
+    for (number, picture) in pictures.iter().enumerate() {
+      let tile = atlas.tally_tile(number);
+      let shown = (0..TILE_SIDE * TILE_SIDE)
+        .map(|i| atlas.texel(tile, i % TILE_SIDE, i / TILE_SIDE));
+      assert!(shown.eq(picture.iter().copied()), "tile {number}");
+      assert!(!atlas.is_tinted(tile) && !atlas.is_veiled(tile));
+    }
+  }
+
+  #[test]
   fn r556_the_sheet_holds_each_picture_once() {
     let content = Content::get();
     let atlas = TextureAtlas::build(content);
@@ -2915,6 +3150,48 @@ mod tests {
     assert!(used * 4 < atlas.tile_count(), "{used} slots");
     let slots = (atlas.width() / TILE_SIDE) * (atlas.height() / TILE_SIDE);
     assert!(slots as usize - used < TILES_PER_ROW, "{slots} for {used}");
+  }
+
+  #[test]
+  fn r615_the_tiles_of_joined_glass_come_before_those_of_the_gates() {
+    let content = Content::get();
+    let atlas = TextureAtlas::build(content);
+    let first = |kind| atlas.glass(content.blocks.id(kind));
+    let clear = first(BlockKind::Glass).expect("clear glass");
+    let tiles = GLASS_SETS * GLASS_SET_TILES;
+    assert_eq!(clear.index() + tiles, atlas.tally_tile(0).index());
+    assert_eq!(first(BlockKind::GlassPane), Some(clear));
+    assert_eq!(first(BlockKind::Rock(RockKind::Stone)), None);
+    for set in 0..GLASS_SETS {
+      let (kind, _) = glass_kinds(set);
+      let first = first(kind).expect("a kind of glass");
+      // Picture 0 is that of a lone block, which the icon shows too.
+      let block = content.blocks.id(kind);
+      let lone = TextureId::for_face(block, Direction::North, None);
+      assert_eq!(atlas.tile_origin(first), atlas.tile_origin(lone));
+      let open = TextureId::from_index(first.index() + 26);
+      assert_eq!(atlas.texel(open, 0, 0), atlas.texel(lone, 16, 16));
+    }
+  }
+
+  #[test]
+  fn r615_a_pack_gives_the_edge_of_a_pane() {
+    let content = Content::get();
+    let grey = |shade: u8| {
+      encode_png(16, 16, png::ColorType::Grayscale, &[shade; 256])
+    };
+    let files = vec![
+      ("glass.png".to_string(), grey(0x10)),
+      ("glass_pane_top.png".to_string(), grey(0x20)),
+    ];
+    let pack =
+      TexturePack::from_files(content, files, Vec::new()).expect("loads");
+    let atlas = TextureAtlas::with_pack(content, &pack);
+    let pane = content.blocks.id(BlockKind::GlassPane);
+    let first = atlas.glass(pane).expect("a pane is glass");
+    let edge = TextureId::from_index(first.index() + GLASS_EDGE);
+    assert_eq!(atlas.texel(edge, 5, 5), 0xFF20_2020);
+    assert_eq!(atlas.texel(first, 5, 5), 0xFF10_1010);
   }
 
   #[test]

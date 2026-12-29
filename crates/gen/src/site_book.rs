@@ -12,6 +12,7 @@ use haiku_core::ChunkPos;
 
 use crate::cell_box::CellBox;
 use crate::site_fit::fit_site;
+use crate::site_lookup::SiteLookup;
 use crate::site_ring::{ring_point, SITE_COUNT};
 use crate::stronghold_plan::StrongholdPlan;
 use crate::stronghold_site::{StrongholdSite, NETHER_SCALE};
@@ -147,25 +148,74 @@ impl SiteBook {
     nether: bool,
     surface: &dyn Fn(i32, i32) -> i32,
   ) -> StrongholdSite {
-    let dist = |p: (i32, i32)| {
-      f64::from(p.0 - x).hypot(f64::from(p.1 - z))
-    };
-    let nearest_ring = (0..SITE_COUNT)
-      .map(|i| dist(self.ring_in(i, nether)))
-      .fold(f64::INFINITY, f64::min);
-    let limit = nearest_ring + 2.0 * SiteBook::shift(nether);
     let mut best: Option<(f64, StrongholdSite)> = None;
-    for i in 0..SITE_COUNT {
-      if dist(self.ring_in(i, nether)) > limit {
-        continue;
-      }
+    for i in self.contenders((x, z), nether) {
       let site = self.site(i, surface);
-      let d = dist(SiteBook::axis_in(&site, nether));
+      let (ax, az) = SiteBook::axis_in(&site, nether);
+      let d = f64::from(ax - x).hypot(f64::from(az - z));
       if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
         best = Some((d, site));
       }
     }
     best.expect("some site is within the limit").1
+  }
+
+  /// The sites that could be the nearest one to `(x, z)` after the fit to
+  /// the land, by index: known from the ring points alone.
+  fn contenders(&self, (x, z): (i32, i32), nether: bool) -> Vec<usize> {
+    let dist = |i: usize| {
+      let (rx, rz) = self.ring_in(i, nether);
+      f64::from(rx - x).hypot(f64::from(rz - z))
+    };
+    let nearest_ring =
+      (0..SITE_COUNT).map(dist).fold(f64::INFINITY, f64::min);
+    let limit = nearest_ring + 2.0 * SiteBook::shift(nether);
+    (0..SITE_COUNT).filter(|i| dist(*i) <= limit).collect()
+  }
+
+  /// Whether the plan of some site can hold a column within `reach` cells
+  /// of `(x, z)`, on either axis of the plane, wherever the fit puts it.
+  fn may_reach(
+    &self,
+    (x, z): (i32, i32),
+    nether: bool,
+    reach: i32,
+  ) -> bool {
+    let far = f64::from(reach)
+      + SiteBook::shift(nether)
+      + if nether { SANCTUARY_REACH } else { STRONGHOLD_REACH };
+    (0..SITE_COUNT).any(|i| {
+      let (rx, rz) = self.ring_in(i, nether);
+      f64::from((rx - x).abs()) <= far && f64::from((rz - z).abs()) <= far
+    })
+  }
+
+  /// The site nearest to `(x, z)` when its plan may lie within `reach`
+  /// cells, without making the caller wait for a fit that is not needed
+  /// yet (R611).
+  ///
+  /// Far from every ring point nothing is fitted. Within reach of one the
+  /// sites that come into question must have been fitted, or the answer
+  /// is `Unfitted`; only where a plan may hold `(x, z)` itself are they
+  /// fitted here, since the land of that place needs them all the same.
+  pub(crate) fn within(
+    &self,
+    at: (i32, i32),
+    nether: bool,
+    reach: i32,
+    surface: &dyn Fn(i32, i32) -> i32,
+  ) -> SiteLookup {
+    if !self.may_reach(at, nether, reach) {
+      return SiteLookup::Nothing;
+    }
+    let known = self
+      .contenders(at, nether)
+      .into_iter()
+      .all(|i| self.slots[i].get().is_some());
+    if !known && !self.may_reach(at, nether, 0) {
+      return SiteLookup::Unfitted;
+    }
+    SiteLookup::Nearest(self.nearest(at, nether, surface))
   }
 
   /// The sites whose plan boxes meet the columns of `chunk`, in the
@@ -206,6 +256,21 @@ impl SiteBook {
       }
     }
     out
+  }
+
+  /// The plan of `site` when it is kept already, which this does not build
+  /// (R611).
+  pub(crate) fn kept_plan(
+    &self,
+    site: &StrongholdSite,
+    nether: bool,
+  ) -> Option<Arc<StrongholdPlan>> {
+    let key = (site.index, nether);
+    let kept = self.plans.lock().expect("the plan cache is not poisoned");
+    kept
+      .iter()
+      .find(|(k, plan)| *k == key && plan.site() == site)
+      .map(|(_, plan)| Arc::clone(plan))
   }
 
   /// The plan of `site`, built on first use and kept for a while.
@@ -257,6 +322,7 @@ impl SiteBook {
 #[cfg(test)]
 mod tests {
   use super::SiteBook;
+  use crate::site_lookup::SiteLookup;
   use haiku_core::ChunkPos;
 
   /// Flat dry land.
@@ -326,6 +392,17 @@ mod tests {
   }
 
   #[test]
+  fn r611_a_plan_is_told_as_kept_only_when_it_was_built() {
+    let book = SiteBook::new(24);
+    let site = book.site(12, &flat);
+    assert!(book.kept_plan(&site, false).is_none());
+    let built = book.plan(&site, false);
+    let kept = book.kept_plan(&site, false).expect("it is kept now");
+    assert!(std::sync::Arc::ptr_eq(&built, &kept));
+    assert!(book.kept_plan(&site, true).is_none(), "not the sanctuary");
+  }
+
+  #[test]
   #[should_panic(expected = "a site of another world")]
   fn r529_a_site_of_another_world_is_refused() {
     let book = SiteBook::new(18);
@@ -339,6 +416,40 @@ mod tests {
     let site = book.site(40, &flat);
     let found = book.nearest(site.axis, false, &flat);
     assert_eq!(found.index, 40);
+  }
+
+  #[test]
+  fn r611_far_from_every_ring_point_nothing_is_fitted() {
+    let book = SiteBook::new(21);
+    let none = |_: i32, _: i32| -> i32 { panic!("none is fitted here") };
+    for nether in [false, true] {
+      let found = book.within((0, 0), nether, 16, &none);
+      assert_eq!(found, SiteLookup::Nothing, "nether {nether}");
+    }
+  }
+
+  #[test]
+  fn r611_a_site_in_reach_is_named_only_when_it_is_fitted() {
+    let book = SiteBook::new(22);
+    let (x, z) = book.ring_in(33, false);
+    // Beyond the shift of 96 and the plan's 37 cells, within reach.
+    let at = (x + 200, z);
+    let none = |_: i32, _: i32| -> i32 { panic!("nobody may wait") };
+    assert_eq!(book.within(at, false, 256, &none), SiteLookup::Unfitted);
+    let site = book.nearest(at, false, &flat);
+    assert_eq!(site.index, 33);
+    assert_eq!(
+      book.within(at, false, 256, &none),
+      SiteLookup::Nearest(site)
+    );
+  }
+
+  #[test]
+  fn r611_a_site_that_may_hold_the_place_is_fitted_at_once() {
+    let book = SiteBook::new(23);
+    let at = book.ring_in(50, false);
+    let found = book.within(at, false, 256, &flat);
+    assert_eq!(found, SiteLookup::Nearest(book.site(50, &flat)));
   }
 
   #[test]

@@ -31,8 +31,9 @@ const UNDERGROUND_SALT: u64 = 90_101;
 /// keeps them out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LakeKind {
-  /// A lake open to the sky, level with the lowest ground around it
-  /// (R505) and enclosed by Stone [L875].
+  /// A lake open to the sky, level with the lowest ground around it, with
+  /// higher ground cut away to meet it (R505, R657), and enclosed by Stone
+  /// [L875].
   Surface,
   /// A lake sealed in Stone, lying 5 blocks or more under the surface
   /// [L875].

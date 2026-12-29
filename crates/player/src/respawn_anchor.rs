@@ -66,6 +66,8 @@ pub(crate) fn charges_of(c: &Content, s: BlockStateId) -> u8 {
 ///   the plain explosion type is used.
 /// - A use in the Nether sets the respawn point to the anchor when it
 ///   holds a charge (L4150, L4152). An empty anchor takes no use.
+/// - In the dream it takes no use but glowstone, and does not explode
+///   (APPROX, R616).
 ///
 /// A sneaking player holding a block places it against the anchor
 /// instead (APPROX, as at a pedestal and a vault).
@@ -95,6 +97,9 @@ pub(crate) fn use_anchor(
       }
     }
     return true;
+  }
+  if world.dimension.dream {
+    return false;
   }
   if world.dimension != DimensionType::NETHER {
     explode(world, pos, out);
@@ -438,5 +443,18 @@ mod tests {
     assert_eq!(p.respawn_dimension(), haiku_core::DimensionId::Overworld);
     let w = anchor_world(DimensionType::NETHER, 3);
     assert_eq!(p.respawn_spot(&w), None);
+  }
+
+  #[test]
+  fn r616_an_anchor_in_the_dream_takes_a_charge_and_does_nothing_else() {
+    let mut w = anchor_world(DimensionType::AETHER, 2);
+    for _ in 0..3 {
+      let (used, out, _) = use_with(&mut w, None, false, false, 1);
+      assert!(!used && out.blast.is_none() && out.respawn.is_none());
+    }
+    assert_eq!(charges_at(&w), 2, "it stands, with what it had");
+    let (used, out, _) = use_with(&mut w, glowstone(), false, false, 1);
+    assert!(used && out.blast.is_none());
+    assert_eq!(charges_at(&w), 3);
   }
 }

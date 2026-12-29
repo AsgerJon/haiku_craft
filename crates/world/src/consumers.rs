@@ -16,6 +16,8 @@
 //!   at a falling one (L2162). The rule is in `door.rs`.
 //! - Trapdoors (R373): a wooden or iron trapdoor follows the same edge rule
 //!   (L2162). The rule is in `trapdoor.rs`.
+//! - Fence gates (R625): a gate follows the same edge rule (L2162). The rule
+//!   is in `fence_gate.rs`.
 //! - Bell (R576): a rising signal rings it once (L2173). The rule is in
 //!   `bell.rs`.
 //! - TNT: primes at once when powered (L2168, 5.6.4), through the same
@@ -33,6 +35,7 @@
 
 use crate::bell;
 use crate::door;
+use crate::fence_gate;
 use crate::redstone::{self, MAX_POWER};
 use crate::trapdoor;
 use crate::{World, WorldEvent};
@@ -107,6 +110,8 @@ pub(crate) fn update(w: &mut World, pos: BlockPos, s: BlockStateId) {
     | BlockKind::WaxedCopperTrapdoor(_) => {
       trapdoor::power_update(w, pos, s);
     }
+    // R625: a fence gate opens and shuts with its power edge (L2162).
+    BlockKind::FenceGate(_) => fence_gate::power_update(w, pos, s),
     // R576: a bell rings at a rising signal (L2173).
     BlockKind::Bell => bell::power_update(w, pos, s),
     _ => {}

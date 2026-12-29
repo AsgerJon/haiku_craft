@@ -51,7 +51,8 @@ pub(crate) fn reach_of(kind: MobKind) -> Option<f64> {
     | MobKind::Camel
     | MobKind::WitherSkeleton
     | MobKind::IronGolem
-    | MobKind::Witch => None,
+    | MobKind::Witch
+    | MobKind::Mooshroom => None,
   }
 }
 

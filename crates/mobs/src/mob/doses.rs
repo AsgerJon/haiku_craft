@@ -318,13 +318,13 @@ mod tests {
   fn r548_jump_boost_raises_the_safe_fall_of_a_creature() {
     let content = Content::get();
     let mut pig = creature(MobKind::Pig);
-    pig.land(5.0, None, content);
+    pig.land(5.0, None, true, content);
     assert_eq!(pig.take_harm(), vec![(DamageType::Fall, 2.0)]);
     // Level II makes 5 blocks safe instead of 3.
     pig.take_dose(timed(StatusEffect::JumpBoost, 1, 1800), false);
-    pig.land(5.0, None, content);
+    pig.land(5.0, None, true, content);
     assert!(pig.take_harm().is_empty(), "5 blocks are safe");
-    pig.land(6.0, None, content);
+    pig.land(6.0, None, true, content);
     assert_eq!(pig.take_harm(), vec![(DamageType::Fall, 1.0)]);
   }
 

@@ -12,9 +12,11 @@ use haiku_player::Body;
 use haiku_world::{Difficulty, World};
 
 use super::villagers::living_villager;
-use super::EntityStore;
+use super::{is_living_mob, EntityStore};
 use crate::blow::Blow;
+use crate::entity_kind::EntityKind;
 use crate::golem_call::GolemCall;
+use crate::mark::Mark;
 use crate::mob::Mob;
 use crate::mob_tick_context::MobTickContext;
 use crate::prey::Prey;
@@ -126,6 +128,34 @@ impl EntityStore {
     found.filter(|other| gap(other) <= gap(&user)).or(Some(user))
   }
 
+  /// Where the creature is that `mob` with the body `body` has turned on,
+  /// since it struck it (`Mob::resent`; bow document, 8.1; R690). `None`
+  /// when there is none, or it is dead, gone, or out of the range in which
+  /// `mob` notices anybody, and on Peaceful.
+  pub(super) fn foe_of(
+    &self,
+    mob: &Mob,
+    body: &Body,
+    difficulty: Difficulty,
+  ) -> Option<Mark> {
+    let id = mob.resents()?;
+    let entity = self.entities.get(&id)?;
+    let range = self.content.mob(mob.kind).follow_range;
+    let fights = difficulty != Difficulty::Peaceful
+      && mob.health > 0.0
+      && is_living_mob(entity)
+      && (entity.body.pos - body.pos).length() <= range;
+    fights.then(|| Mark::of(id, &entity.body))
+  }
+
+  /// Whether the creature `id` has turned on the creature `other` (R690).
+  fn has_turned_on(&self, id: EntityId, other: EntityId) -> bool {
+    match self.entities.get(&id).map(|entity| &entity.kind) {
+      Some(EntityKind::Mob(mob)) => mob.resents() == Some(other),
+      _ => false,
+    }
+  }
+
   /// Deals out the strike `blow` that the creature `id` made from `from`. It
   /// pushes the victim away as every blow does. The difficulty changes its
   /// points only for the player (Spec 10.2.1).
@@ -133,7 +163,8 @@ impl EntityStore {
   /// A creature may have turned since the start of the tick, when it was
   /// chosen (villager document, 13.4 to 13.6). A strike goes from a hostile
   /// creature to a friendly one or the other way round, so one that finds
-  /// its victim on its own side now does nothing.
+  /// its victim on its own side now does nothing, unless the victim is the
+  /// one that has struck it. That one then turns on it in its place (R690).
   pub(super) fn deal_blow(
     &mut self,
     id: EntityId,
@@ -151,8 +182,15 @@ impl EntityStore {
     let side = |one: EntityId| {
       self.entities.get(&one).map(|entity| self.is_hostile(entity))
     };
-    if side(id) != side(blow.victim) {
-      self.hurt(blow.victim, &src, blow.points, ctx);
+    let feud = self.has_turned_on(id, blow.victim);
+    if !feud && side(id) == side(blow.victim) {
+      return;
+    }
+    let outcome = self.hurt(blow.victim, &src, blow.points, ctx);
+    if feud && outcome.is_some_and(|hurt| hurt.dealt > 0.0) {
+      if let Some(victim) = self.mob_mut(blow.victim) {
+        victim.resent(id);
+      }
     }
   }
 

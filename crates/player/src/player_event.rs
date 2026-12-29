@@ -8,11 +8,12 @@ use haiku_content::{
   BlockKind, BlockStateId, ItemKind, MobKind, ThrownKind, WoodType,
 };
 use haiku_core::{BlockPos, EntityId, Vec3};
-use haiku_items::{Hand, ItemStack};
+use haiku_items::{BookId, Hand, ItemStack};
 use haiku_world::Explosion;
 
 use crate::bow_shot::BowShot;
 use crate::melee_hit::MeleeHit;
+use crate::sign_work::SignWork;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -36,12 +37,15 @@ pub enum PlayerEvent {
     /// The launch velocity in blocks per tick.
     velocity: Vec3,
   },
-  /// An ender pearl was thrown from `pos` at `velocity` (L3843).
+  /// An ender pearl was thrown from `pos` at `velocity` (L3843), a plain or
+  /// a super one: from here on the two are the same (R694).
   PearlThrown {
     /// Where the pearl starts: the player's eye.
     pos: Vec3,
     /// The launch velocity in blocks per tick.
     velocity: Vec3,
+    /// Whether it is the Super Ender Pearl (R725).
+    lasts: bool,
   },
   /// A block was broken. `drops` include the contents of a block
   /// entity the player removed (R48).
@@ -99,7 +103,9 @@ pub enum PlayerEvent {
     /// Where the glider is.
     pos: Vec3,
   },
-  /// A fall or a crash in flight hurt the player (R558).
+  /// A fall or a crash in flight hurt the player (R558). In a dimension
+  /// where falls do not hurt it still tells of a landing that would have,
+  /// unless the game rule has switched fall damage off (R626).
   Fell {
     /// Its points of damage, before the player's own rules.
     points: f32,
@@ -218,6 +224,50 @@ pub enum PlayerEvent {
     /// The tipped arrow that was shot, as a stack of one. It carries the
     /// potion, and it is what a player picks up again.
     arrow: ItemStack,
+  },
+  /// A book was opened to be read (the End ship design, 7.6; R601). The
+  /// session shows its pages.
+  BookOpened {
+    /// The book.
+    book: BookId,
+    /// The lectern it lies on, or `None` for the book in the hand.
+    lectern: Option<BlockPos>,
+  },
+  /// The ship's book was laid on a bare lectern (the End ship design,
+  /// 17.3; R601). It has left the hand and lies on the stand already.
+  BookLaid {
+    /// The lectern.
+    lectern: BlockPos,
+  },
+  /// An item was set on a pedestal, where it lies already (the design of
+  /// the better stronghold, 6.1; R610). The session plays the sound of it.
+  PedestalSet {
+    /// The pedestal.
+    pos: BlockPos,
+    /// For an Eye of Ender the number of eyes that lay on the other
+    /// pedestals of its figure before, 0 to 11, and 0 where no ritual can
+    /// start (`eyes_beside`). `None` for any other item.
+    eyes: Option<usize>,
+  },
+  /// A sign was dyed, inked or waxed, or it is locked and refused the use
+  /// (R686, R692). The session plays the sound of it.
+  SignTreated {
+    /// The sign.
+    pos: BlockPos,
+    /// What was done to it.
+    work: SignWork,
+  },
+  /// An item was taken off a pedestal with an empty hand (R610).
+  PedestalTaken {
+    /// The pedestal.
+    pos: BlockPos,
+  },
+  /// A shut gate before a challenge room was used with two empty hands
+  /// (docs/challenge_gates_design.md, 7; R695). No hand opens one. The
+  /// session knows whether it is barred, and says so then.
+  TallyTouched {
+    /// The cell of the gate.
+    pos: BlockPos,
   },
 }
 

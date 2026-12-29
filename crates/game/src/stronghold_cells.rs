@@ -7,14 +7,16 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::{BlockKind, BlockStateId, Content, PropertyKey};
-use haiku_core::{BlockPos, ChunkPos, CHUNK_WIDTH};
+use haiku_core::{Aabb, BlockPos, ChunkPos, Vec3, CHUNK_WIDTH};
 use haiku_gen::{
-  CellBox, PlanPart, PointKind, StrongholdPlan, StrongholdRole,
-  ARENA_LAMP_SLOTS, CENTRAL_LAMP_SLOTS,
+  crown_cells, CellBox, PlanPart, PointKind, StrongholdPlan,
+  StrongholdRole, ARENA_LAMP_SLOTS, CENTRAL_LAMP_SLOTS,
 };
 use haiku_mobs::NoSpawnZones;
 use haiku_save::StrongholdEntry;
 use haiku_world::{ChunkStatus, SetBlockFlags, World};
+
+use crate::tally_gate::TallyGate;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -26,8 +28,10 @@ use haiku_world::{ChunkStatus, SetBlockFlags, World};
 
 /// The gate, ward and lamp cells of one plan, found once (R534).
 ///
-/// A gate is air at generation and a Warded Grate while its arena is
-/// fought; a ward is a Ward block until the record holds the credit of
+/// A gate is air at generation, and of tally gates from the first pass on,
+/// which the session opens and shuts (`session/tallies.rs`; R697): shut and
+/// barred while its arena is fought, and open for whoever comes at any other
+/// time; a ward is a Ward block until the record holds the credit of
 /// the champion above it and air after; an arena lamp is unlit until its
 /// arena is won and lit after (design 8.4, 11.1; R529, R531); a central
 /// lamp of an arena is lit whatever the record says, so that the middle
@@ -40,6 +44,8 @@ use haiku_world::{ChunkStatus, SetBlockFlags, World};
 pub struct StrongholdCells {
   /// The gate cells, by `(level, arena)`.
   gates: Vec<((u8, u8), Vec<BlockPos>)>,
+  /// The gates themselves, two to an arena, in the order of the way (R697).
+  tallies: Vec<TallyGate>,
   /// The ward cells, by the level of the champion whose credit passes.
   wards: Vec<(u8, Vec<BlockPos>)>,
   /// The lamp cells, by `(level, arena)`.
@@ -47,6 +53,9 @@ pub struct StrongholdCells {
   /// The lamp cells of the central zones, by `(level, arena)`: lit
   /// always (R544).
   central: Vec<((u8, u8), Vec<BlockPos>)>,
+  /// The cells over the gates on the side of the arenas, where land of
+  /// before R698 has corbels and the crowns of the gates stand now.
+  crowns: Vec<BlockPos>,
   /// The walls of the shrine by layer, the top layer first (R538).
   shrine: Vec<Vec<BlockPos>>,
   /// The chunks that the box of the plan reaches into, by x and then
@@ -55,12 +64,11 @@ pub struct StrongholdCells {
   chunks: Vec<ChunkPos>,
   /// The box of the plan (R549).
   bounds: CellBox,
-  /// The parts of the plan where nothing hostile may stand.
-  safe: NoSpawnZones,
+  /// The parts of the plan where nothing hostile may stand but the
+  /// defenders of a fight: all of them, the arenas too (R670).
+  swept: NoSpawnZones,
   /// Air.
   air: BlockStateId,
-  /// The Warded Grate of a closed gate.
-  grate: BlockStateId,
   /// The Ward.
   ward: BlockStateId,
   /// The lit Warded Lamp.
@@ -78,7 +86,7 @@ pub struct StrongholdCells {
 
 impl StrongholdCells {
   /// The cells of `plan`, written as the blocks of `content`. A
-  /// sanctuary plan has none of the three kinds, and only its safe
+  /// sanctuary plan has none of the three kinds, and only its swept
   /// zones.
   pub fn of(plan: &StrongholdPlan, content: &Content) -> StrongholdCells {
     let b = &content.blocks;
@@ -113,21 +121,23 @@ impl StrongholdCells {
     let bounds = plan.bounds();
     let chunks = box_chunks(&bounds);
     let boxes = plan
-      .safe_boxes()
-      .into_iter()
-      .map(|area| (area.lo, area.hi))
+      .boxes()
+      .iter()
+      .filter(|b| b.part.is_safe() || b.part.is_arena())
+      .map(|b| (b.area.lo, b.area.hi))
       .collect();
     StrongholdCells {
       gates,
+      tallies: TallyGate::all_of(plan, content),
       wards,
       lamps,
       central,
+      crowns: crown_cells(plan),
       shrine,
       chunks,
       bounds,
-      safe: NoSpawnZones::from_boxes(boxes),
+      swept: NoSpawnZones::from_boxes(boxes),
       air: BlockStateId::AIR,
-      grate: b.default_state(BlockKind::WardedGrate),
       ward: b.default_state(BlockKind::Ward),
       lit: b.with_value(lamp, PropertyKey::Lit, 1),
       unlit: lamp,
@@ -190,6 +200,12 @@ impl StrongholdCells {
       .map_or(&[][..], |(_, cells)| cells.as_slice())
   }
 
+  /// The gates before and behind the arenas, in the order of the way
+  /// (R697). None in a sanctuary.
+  pub(crate) fn tallies(&self) -> &[TallyGate] {
+    &self.tallies
+  }
+
   /// The ward cells that the credit of the champion of `level` passes.
   pub fn ward_cells(&self, credit: u8) -> &[BlockPos] {
     self
@@ -230,15 +246,16 @@ impl StrongholdCells {
     &self.chunks
   }
 
-  /// The parts of the plan where nothing hostile may stand (design
-  /// 10.1, 11.4).
-  pub fn safe_zones(&self) -> &NoSpawnZones {
-    &self.safe
+  /// The parts of the plan where nothing hostile may stand but the
+  /// defenders of a fight (design 10.1, 11.4): the safe ones, and since R670
+  /// the arenas, where no other creature may join a wave.
+  pub fn swept_zones(&self) -> &NoSpawnZones {
+    &self.swept
   }
 
-  /// The state of the closed gate and of the ward, for the tests.
-  pub fn barrier_states(&self) -> (BlockStateId, BlockStateId) {
-    (self.grate, self.ward)
+  /// The state of a ward, for the tests.
+  pub fn ward_state(&self) -> BlockStateId {
+    self.ward
   }
 
   /// One bit for each chunk of `chunks()` that is loaded and `Full`, so
@@ -272,8 +289,14 @@ impl StrongholdCells {
   /// the record `entry` and the running fight `running` say, and returns
   /// how many cells it changed.
   ///
-  /// A gate is closed when `running` is its arena and open otherwise; a
-  /// ward stands until `entry` holds the champion credit of its level; a
+  /// The gate cells hold tally gates (R697), shut when `running` is their
+  /// arena. At any other time one that stands there keeps what it is, open
+  /// or shut, since the session moves it. Whatever else is in such a cell,
+  /// the air of new land and the Warded Grates of a world that was saved in
+  /// a fight before R697, becomes a shut gate, or an open one where a body
+  /// stands: `stands` says so of the box of a cell.
+  ///
+  /// A ward stands until `entry` holds the champion credit of its level; a
   /// lamp is lit when `entry` holds the credit of its arena (design 8.4,
   /// 11.1); a central lamp is lit whatever the record and the fight say
   /// (R544). Cells of an unloaded chunk are left for the next call.
@@ -286,15 +309,13 @@ impl StrongholdCells {
     world: &mut World,
     entry: &StrongholdEntry,
     running: Option<(u8, u8)>,
+    stands: &dyn Fn(Aabb) -> bool,
   ) -> u32 {
     let mut changed = 0;
-    for ((level, arena), cells) in &self.gates {
-      let state = if running == Some((*level, *arena)) {
-        self.grate
-      } else {
-        self.air
-      };
-      changed += write_all(world, cells, state);
+    for gate in &self.tallies {
+      let (_, level, arena) = gate.key;
+      let fights = running == Some((level, arena));
+      changed += settle_gate(world, gate, fights, stands);
     }
     for (credit, cells) in &self.wards {
       let state = if entry.has_champion_credit(*credit) {
@@ -314,6 +335,47 @@ impl StrongholdCells {
     }
     for (_, cells) in &self.central {
       changed += write_all(world, cells, self.lit);
+    }
+    changed
+  }
+
+  /// Takes away the corbels that land of before R698 has over the gates of
+  /// its arenas, where the crowns of the gates stand now, and returns how
+  /// many cells changed. Nothing goes while the fight `running` is on: no
+  /// wall changes round a player who fights.
+  ///
+  /// Only masonry of the stronghold goes. Nobody can place or break that, so
+  /// where some stands in such a cell it stands since the land was written.
+  /// Everything else there is of a player and stays, and so does a torch or
+  /// a sign that he has hung on a corbel, since the neighbours of the cell
+  /// are not worked, as when a room is mended (`session/halls.rs`).
+  ///
+  /// # Panics
+  ///
+  /// When the world refuses a write in a loaded chunk, which it does not.
+  pub fn clear_crowns(
+    &self,
+    world: &mut World,
+    running: Option<(u8, u8)>,
+  ) -> u32 {
+    if running.is_some() {
+      return 0;
+    }
+    let mut changed = 0;
+    for &cell in &self.crowns {
+      if !is_full(world, cell.chunk()) {
+        continue;
+      }
+      let state = world.block(cell).expect("a full chunk holds its cells");
+      if !is_brick(world.content().blocks.kind_of(state)) {
+        continue;
+      }
+      world
+        .set_block(cell, self.air, SetBlockFlags::LIGHT)
+        .unwrap_or_else(|e| {
+          panic!("a loaded cell {cell:?} refused: {e:?}")
+        });
+      changed += 1;
     }
     changed
   }
@@ -397,7 +459,8 @@ impl StrongholdCells {
   }
 
   /// Writes the gates of one arena closed or open, whatever the record
-  /// says, in the chunks that are loaded. Returns how many cells changed.
+  /// says and whoever is in them, in the chunks that are loaded. Returns how
+  /// many cells changed.
   pub fn set_gates(
     &self,
     world: &mut World,
@@ -405,8 +468,17 @@ impl StrongholdCells {
     arena: u8,
     closed: bool,
   ) -> u32 {
-    let state = if closed { self.grate } else { self.air };
-    write_all(world, self.gate_cells(level, arena), state)
+    let mut changed = 0;
+    for gate in &self.tallies {
+      if (gate.key.1, gate.key.2) != (level, arena) {
+        continue;
+      }
+      let cells = gate.cells().into_iter().zip(gate.blocks(!closed));
+      for (at, state) in cells {
+        changed += write_all(world, &[at], state);
+      }
+    }
+    changed
   }
 }
 
@@ -455,6 +527,54 @@ fn add<K: PartialEq + Copy>(
   }
 }
 
+/// Makes the cells of `gate` that lie in a `Full` chunk tally gates, all of
+/// them shut while it `fights` (R697; `StrongholdCells::reconcile`). Returns
+/// how many cells changed.
+fn settle_gate(
+  world: &mut World,
+  gate: &TallyGate,
+  fights: bool,
+  stands: &dyn Fn(Aabb) -> bool,
+) -> u32 {
+  let mut changed = 0;
+  let states = gate.blocks(false).into_iter().zip(gate.blocks(true));
+  for (at, (shut, open)) in gate.cells().into_iter().zip(states) {
+    if !is_full(world, at.chunk()) {
+      continue;
+    }
+    let is_gate = [shut, open].map(Some).contains(&world.block(at));
+    if is_gate && !fights {
+      continue;
+    }
+    let state = if !fights && stands(cell_box(at)) {
+      open
+    } else {
+      shut
+    };
+    changed += write_all(world, &[at], state);
+  }
+  changed
+}
+
+/// The box of the cell `at`.
+fn cell_box(at: BlockPos) -> Aabb {
+  let low = Vec3::new(f64::from(at.x), f64::from(at.y), f64::from(at.z));
+  Aabb::new(low, low + Vec3::new(1.0, 1.0, 1.0))
+}
+
+/// Whether `kind` is one of the bricks of which the stronghold builds its
+/// walls and what stands against them.
+fn is_brick(kind: BlockKind) -> bool {
+  matches!(
+    kind,
+    BlockKind::WardedStoneBricks
+      | BlockKind::WardedMossyStoneBricks
+      | BlockKind::WardedCrackedStoneBricks
+      | BlockKind::WardedDeepslateBricks
+      | BlockKind::WardedCrackedDeepslateBricks
+  )
+}
+
 /// Whether the chunk at `pos` is loaded and `Full`.
 fn is_full(world: &World, pos: ChunkPos) -> bool {
   world
@@ -491,6 +611,7 @@ fn write_all(
 
 #[cfg(test)]
 mod tests {
+  use haiku_content::RockKind;
   use haiku_core::{DimensionHeights, Rng};
   use haiku_gen::StrongholdSite;
   use haiku_world::Chunk;
@@ -530,6 +651,7 @@ mod tests {
     let written: Vec<BlockPos> = keyed
       .chain(cells.wards.iter().flat_map(|(_, list)| list.iter()))
       .chain(cells.shrine.iter().flatten())
+      .chain(cells.crowns.iter())
       .copied()
       .collect();
     assert!(!written.is_empty(), "the plan has cells");
@@ -539,16 +661,113 @@ mod tests {
     }
   }
 
-  #[test]
-  fn r549_a_ward_the_plan_does_not_name_goes_and_a_ward_cell_stays() {
-    let (cells, plan) = cells_and_plan();
+  /// A world of air with every chunk of the box of `cells`.
+  fn empty_world(cells: &StrongholdCells) -> World {
     let mut world = World::new(1, Rng::new(1), Content::get());
     for pos in cells.chunks() {
       let mut chunk = Chunk::new(*pos, DimensionHeights::OVERWORLD);
       chunk.status = ChunkStatus::Full;
       world.insert_chunk(chunk);
     }
-    let (_, ward) = cells.barrier_states();
+    world
+  }
+
+  #[test]
+  fn r698_the_corbels_over_the_gates_go_but_never_in_a_fight() {
+    let (cells, plan) = cells_and_plan();
+    let mut world = empty_world(&cells);
+    let b = &Content::get().blocks;
+    let corbels = [
+      BlockKind::WardedStoneBricks,
+      BlockKind::WardedMossyStoneBricks,
+      BlockKind::WardedCrackedStoneBricks,
+      BlockKind::WardedDeepslateBricks,
+      BlockKind::WardedCrackedDeepslateBricks,
+    ]
+    .map(|kind| b.default_state(kind));
+    let raw = SetBlockFlags::RAW;
+    for (at, state) in cells.crowns.iter().zip(corbels) {
+      world.set_block(*at, state, raw).expect("the chunk is loaded");
+    }
+    // A block of the player in such a cell, his torch on a corbel, and
+    // masonry of a wall, which is none of these cells.
+    let own = cells.crowns[corbels.len()];
+    let gate = plan.boxes_of(PlanPart::Gate).next().expect("a gate");
+    let wall = BlockPos::new(
+      gate.area.lo[0],
+      gate.area.hi[1] + 1,
+      gate.area.lo[2],
+    );
+    let torch = cells.crowns[0].add(0, 0, -1);
+    let stone = BlockKind::Rock(RockKind::Cobblestone);
+    let kept = [
+      (own, b.default_state(stone)),
+      (wall, corbels[0]),
+      (torch, b.default_state(BlockKind::WallTorch)),
+    ];
+    for (at, state) in kept {
+      world.set_block(at, state, raw).expect("the chunk is loaded");
+    }
+    assert!(!cells.crowns.contains(&wall), "a wall is no crown");
+    assert_eq!(cells.clear_crowns(&mut world, Some((1, 0))), 0, "a fight");
+    assert_eq!(world.block(cells.crowns[0]), Some(corbels[0]));
+    assert_eq!(cells.clear_crowns(&mut world, None), 5, "they are gone");
+    for at in &cells.crowns[..corbels.len()] {
+      assert_eq!(world.block(*at), Some(BlockStateId::AIR), "{at:?}");
+    }
+    for (at, state) in kept {
+      assert_eq!(world.block(at), Some(state), "kept at {at:?}");
+    }
+    assert_eq!(cells.clear_crowns(&mut world, None), 0, "once is enough");
+  }
+
+  #[test]
+  fn r697_the_pass_sets_the_gates_and_an_open_one_stays_open() {
+    let (cells, _) = cells_and_plan();
+    let mut world = empty_world(&cells);
+    let blocks = &Content::get().blocks;
+    let entry = StrongholdEntry::new();
+    let nobody = |_: Aabb| false;
+    let is = |world: &World, gate: &TallyGate, open: bool| {
+      let mut cells = gate.cells().into_iter().zip(gate.blocks(open));
+      cells.all(|(at, state)| world.block(at) == Some(state))
+    };
+    // A world that was saved in the middle of a fight before R697 has grates
+    // in two gates, and air in all others.
+    let (_, level, arena) = cells.tallies[0].key;
+    let grate = blocks.default_state(BlockKind::WardedGrate);
+    let old = cells.gate_cells(level, arena).to_vec();
+    assert_eq!(write_all(&mut world, &old, grate), 24);
+    cells.reconcile(&mut world, &entry, None, &nobody);
+    assert_eq!(cells.tallies.len(), 30, "six to a level");
+    for gate in &cells.tallies {
+      assert!(is(&world, gate, false), "{gate:?}");
+    }
+    // One that the session has opened is left as it is, but in a fight.
+    assert_eq!(cells.set_gates(&mut world, level, arena, false), 24);
+    assert_eq!(cells.reconcile(&mut world, &entry, None, &nobody), 0);
+    assert!(is(&world, &cells.tallies[1], true), "it stays open");
+    let fights = Some((level, arena));
+    assert_eq!(cells.reconcile(&mut world, &entry, fights, &nobody), 24);
+    assert!(is(&world, &cells.tallies[1], false), "a fight shuts it");
+    assert_eq!(cells.reconcile(&mut world, &entry, None, &nobody), 0);
+    // Where a body stands in an opening of old land no block closes on it.
+    let gate = cells.tallies[2];
+    write_all(&mut world, &gate.cells(), BlockStateId::AIR);
+    let body = cell_box(gate.foot);
+    let stands = |area: Aabb| area.intersects(&body);
+    assert_eq!(cells.reconcile(&mut world, &entry, None, &stands), 12);
+    let at_his_feet = world.block(gate.foot);
+    assert_eq!(at_his_feet, Some(gate.blocks(true)[1]), "it lets him go");
+    let over = world.block(gate.foot.add(0, 1, 0));
+    assert_eq!(over, Some(gate.blocks(false)[4]));
+  }
+
+  #[test]
+  fn r549_a_ward_the_plan_does_not_name_goes_and_a_ward_cell_stays() {
+    let (cells, plan) = cells_and_plan();
+    let mut world = empty_world(&cells);
+    let ward = cells.ward_state();
     let last = *cells.ward_credits().last().expect("a ward");
     let low = cells
       .ward_cells(last)

@@ -1,15 +1,17 @@
 //! GpuSky: the sky drawn on the GPU, with the look of SkyRenderer::draw.
 //!
 //! Two pipelines share one uniform block. The sky pass draws a
-//! full-screen triangle that shades every pixel and writes reversed-Z
-//! depth for clouds. The star pass draws one-pixel points with depth
-//! compare GreaterEqual, so stars show only on clear sky (architecture
-//! section 8).
+//! full-screen triangle that shades every pixel, and the star pass draws
+//! one-pixel points over it, one for each pixel of a star (architecture
+//! section 8, R706). Neither writes a depth. The clouds come after the land
+//! (`GpuClouds`, R587).
 //!
 //! Both read the sky sheet too: the pictures of the sun, the moon, and
 //! the End sky that a resource pack gives, as `SkyArt` lays them out
 //! (R570). The sheet is read texel by texel, with no sampler, as the
-//! skin sheet is.
+//! skin sheet is. And both ask for the twilight (`GpuMood`, R710): the sky
+//! lays an evening over that of the day, and few stars are left beside it
+//! (R712).
 
 // --------------------------------------------------------------------------
 // Imports
@@ -18,22 +20,19 @@
 use haiku_core::Vec3;
 use wgpu::util::DeviceExt;
 
+use crate::gpu_mood::GpuMood;
 use crate::gpu_sky_uniform::{GpuSkyUniform, UNIFORM_BYTES};
 use crate::sky_art::SkyArt;
+use crate::sky_constants::{sky_shader, SkyText};
 use crate::sky_input::SkyInput;
-use crate::sky_renderer::{SkyRenderer, KEY_X, KEY_Z};
+use crate::sky_renderer::SkyRenderer;
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The first multiplier of mix64 (haiku_core rng.rs MIX_MUL_A; the
-/// render crate mirrors it, architecture section 4.9).
-const MIX_MUL_A: u64 = 0xBF58_476D_1CE4_E5B9;
-
-/// The second multiplier of mix64 (haiku_core rng.rs MIX_MUL_B;
-/// architecture section 4.9).
-const MIX_MUL_B: u64 = 0x94D0_49BB_1331_11EB;
+/// The WGSL source of the sky shader itself (`shader_source`).
+const SHADER: &str = include_str!("shaders/sky.wgsl");
 
 /// The bytes of one star vertex, one vec4 of f32 (structural, R123).
 const STAR_STRIDE: u64 = 16;
@@ -62,7 +61,8 @@ pub(crate) struct GpuSky {
   /// The layout of the one bind group, kept to bind a new sky sheet
   /// (R570).
   layout: wgpu::BindGroupLayout,
-  /// The one bind group: the uniform block and the sky sheet.
+  /// The one bind group: the uniform block, the sky sheet, and the uniform
+  /// of the twilight.
   bind_group: wgpu::BindGroup,
   /// The uniform block, rewritten by each `write`.
   uniform_buffer: wgpu::Buffer,
@@ -70,10 +70,10 @@ pub(crate) struct GpuSky {
   star_buffer: wgpu::Buffer,
   /// The number of stars in `star_buffer`.
   star_count: u32,
-  /// Whether the clouds have thickness (Fancy) or are flat (Fast).
-  fancy: bool,
   /// Whether the last `write` left any star visible.
   stars_on: bool,
+  /// The pixels on a side of a star (`set_star_side`, R706).
+  star_side: u32,
   /// The pictures of the sky whose sheet is bound, which give the
   /// uniform the places of the pictures (R570).
   art: SkyArt,
@@ -92,13 +92,14 @@ impl GpuSky {
   /// `colour_format` must be blendable, as Rgba8Unorm is, and
   /// `depth_format` a depth format, as Depth32Float is. The sky sheet
   /// starts as the art of no pack, so the sky is the built-in one until
-  /// `sync` takes the pictures of a pack (R570).
+  /// `sync` takes the pictures of a pack (R570). `mood` has the uniform of
+  /// the twilight (R710).
   pub(crate) fn new(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     colour_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
-    fancy_clouds: bool,
+    mood: &GpuMood,
   ) -> GpuSky {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
       label: Some("sky shader"),
@@ -138,10 +139,22 @@ impl GpuSky {
             },
             count: None,
           },
+          // The twilight (R710).
+          wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+              ty: wgpu::BufferBindingType::Uniform,
+              has_dynamic_offset: false,
+              min_binding_size: None,
+            },
+            count: None,
+          },
         ],
       });
     let art = SkyArt::default();
-    let bind_group = bind_art(device, queue, &layout, &uniform_buffer, &art);
+    let uniforms = (&uniform_buffer, mood);
+    let bind_group = bind_art(device, queue, &layout, uniforms, &art);
     let pipeline_layout =
       device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("sky pipeline layout"),
@@ -166,7 +179,6 @@ impl GpuSky {
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(depth_state(
           depth_format,
-          true,
           wgpu::CompareFunction::Always,
         )),
         multisample: wgpu::MultisampleState::default(),
@@ -204,7 +216,6 @@ impl GpuSky {
         },
         depth_stencil: Some(depth_state(
           depth_format,
-          false,
           wgpu::CompareFunction::GreaterEqual,
         )),
         multisample: wgpu::MultisampleState::default(),
@@ -221,7 +232,8 @@ impl GpuSky {
         multiview_mask: None,
         cache: None,
       });
-    let sky = SkyRenderer::new(fancy_clouds);
+    // The stars are the same for either style of the clouds.
+    let sky = SkyRenderer::new(true);
     let stars = sky.star_directions();
     let star_count =
       u32::try_from(stars.len()).expect("the star count fits in u32");
@@ -239,8 +251,8 @@ impl GpuSky {
       uniform_buffer,
       star_buffer,
       star_count,
-      fancy: fancy_clouds,
       stars_on: false,
+      star_side: 1,
       art,
       art_revision: None,
     }
@@ -249,39 +261,46 @@ impl GpuSky {
   /// Takes the pictures of the sky from `sky`, the CPU sky of the same
   /// renderer, when they changed since the last call (R570). The sheet
   /// is uploaded again, and the uniform of the frames that follow reads
-  /// the places of its pictures.
+  /// the places of its pictures. `mood` is what `new` was given.
   pub(crate) fn sync(
     &mut self,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     sky: &SkyRenderer,
+    mood: &GpuMood,
   ) {
     let revision = sky.art_revision();
     if self.art_revision == Some(revision) {
       return;
     }
+    let uniforms = (&self.uniform_buffer, mood);
     self.bind_group =
-      bind_art(device, queue, &self.layout, &self.uniform_buffer, sky.art());
+      bind_art(device, queue, &self.layout, uniforms, sky.art());
     self.art = sky.art().clone();
     self.art_revision = Some(revision);
   }
 
-  /// Switches between flat (Fast) and thick (Fancy) clouds.
+  /// Makes the stars of the frames that follow squares of `side` by `side`
+  /// pixels, so that they look as large in a finer world (R706). A new sky
+  /// has stars of one pixel.
   ///
-  /// Takes effect at the next `write`; no pipeline is rebuilt.
-  pub(crate) fn set_fancy_clouds(&mut self, on: bool) {
-    self.fancy = on;
+  /// The next `write` panics for a `side` of 0.
+  pub(crate) fn set_star_side(&mut self, side: u32) {
+    self.star_side = side;
   }
 
-  /// Uploads the sky uniform of one frame to `queue`.
+  /// Uploads the sky uniform of one frame to `queue`. The evening of the
+  /// frame is in the `GpuMood` that `new` was given, which has to be written
+  /// with `SkyInput::hour` for the same frame.
   ///
   /// # Panics
   ///
   /// When the input breaks a precondition of the CPU sky, as
   /// `GpuSkyUniform::of` documents.
   pub(crate) fn write(&mut self, queue: &wgpu::Queue, input: &SkyInput<'_>) {
-    let uniform =
-      GpuSkyUniform::of(input, self.fancy).with_pictures(&self.art, input);
+    let uniform = GpuSkyUniform::of(input)
+      .with_pictures(&self.art, input)
+      .with_star_side(self.star_side);
     self.stars_on = uniform.stars_on();
     queue.write_buffer(&self.uniform_buffer, 0, &uniform.to_bytes());
   }
@@ -299,20 +318,23 @@ impl GpuSky {
       pass.set_pipeline(&self.star_pipeline);
       pass.set_bind_group(0, &self.bind_group, &[]);
       pass.set_vertex_buffer(0, self.star_buffer.slice(..));
-      pass.draw(0..self.star_count, 0..1);
+      // One instance of all the stars for each pixel of a star (R706).
+      pass.draw(0..self.star_count, 0..self.star_side * self.star_side);
     }
   }
 }
 
-/// The bind group of the sky: the uniform block `uniform`, and a new
-/// texture that holds the sheet of `art`, four bytes a texel (R570).
+/// The bind group of the sky: the uniform block, a new texture that holds
+/// the sheet of `art`, four bytes a texel (R570), and the uniform of the
+/// twilight. `uniforms` is the first and what holds the last (R710).
 fn bind_art(
   device: &wgpu::Device,
   queue: &wgpu::Queue,
   layout: &wgpu::BindGroupLayout,
-  uniform: &wgpu::Buffer,
+  uniforms: (&wgpu::Buffer, &GpuMood),
   art: &SkyArt,
 ) -> wgpu::BindGroup {
+  let (uniform, mood) = uniforms;
   let (width, height) = art.size();
   let extent = wgpu::Extent3d {
     width,
@@ -358,19 +380,29 @@ fn bind_art(
         binding: 1,
         resource: wgpu::BindingResource::TextureView(&view),
       },
+      wgpu::BindGroupEntry {
+        binding: 2,
+        resource: mood.twilight(),
+      },
     ],
   })
 }
 
-/// The depth state of a sky pass or a star pass.
+/// The shader source: the figures of the look, the twilight, and then the
+/// sky itself (R710).
+fn shader_source() -> String {
+  sky_shader(&[SkyText::Twilight], SHADER)
+}
+
+/// The depth state of a sky pass or a star pass, neither of which writes a
+/// depth.
 fn depth_state(
   format: wgpu::TextureFormat,
-  writes: bool,
   compare: wgpu::CompareFunction,
 ) -> wgpu::DepthStencilState {
   wgpu::DepthStencilState {
     format,
-    depth_write_enabled: Some(writes),
+    depth_write_enabled: Some(false),
     depth_compare: Some(compare),
     stencil: wgpu::StencilState::default(),
     bias: wgpu::DepthBiasState::default(),
@@ -392,26 +424,6 @@ fn star_blend() -> wgpu::BlendState {
       operation: wgpu::BlendOperation::Add,
     },
   }
-}
-
-/// The shader source: a header of the 64-bit constants, then the WGSL.
-fn shader_source() -> String {
-  let mut source = String::new();
-  source.push_str(&pair_const("KEY_X", KEY_X));
-  source.push_str(&pair_const("KEY_Z", KEY_Z));
-  source.push_str(&pair_const("MIX_MUL_A", MIX_MUL_A));
-  source.push_str(&pair_const("MIX_MUL_B", MIX_MUL_B));
-  source.push_str(include_str!("shaders/sky.wgsl"));
-  source
-}
-
-/// A 64-bit constant as a WGSL vec2<u32> of (hi, lo).
-fn pair_const(name: &str, value: u64) -> String {
-  format!(
-    "const {name}: vec2<u32> = vec2<u32>(0x{:08X}u, 0x{:08X}u);\n",
-    value >> 32,
-    value & 0xFFFF_FFFF,
-  )
 }
 
 /// The star directions as little-endian vec4 vertices.
@@ -446,11 +458,10 @@ mod tests {
   use crate::framebuffer::Framebuffer;
   use crate::gpu_device::GpuDevice;
   use crate::gpu_error::GpuError;
-  use crate::sky_renderer::{
-    cloud_cell_present, CLOUD_CELL, CLOUD_COVER, CLOUD_HEIGHT,
-  };
+  use crate::sky_mood::SkyMood;
   use crate::write_png;
-  use haiku_core::{mix64, Rgb};
+  use haiku_core::Rgb;
+  use haiku_mobs::EndMood;
   use haiku_world::Clock;
   use std::path::PathBuf;
 
@@ -474,127 +485,14 @@ mod tests {
   /// value, R122).
   const SHOT_FOV_DEGREES: f32 = 70.0;
 
-  /// The shot scenes: name, total ticks, yaw, pitch, and fancy clouds
-  /// (own test values, R122). The eye is at the origin, where the CPU
-  /// projects a star or a disc along its direction.
-  const SHOT_SCENES: [(&str, u64, f32, f32, bool); 3] = [
-    ("noon", 4_500, 270.0, -40.0, true),
-    ("midnight", 18_000, 270.0, -60.0, false),
-    ("dusk", 2 * 24_000 + 12_600, 270.0, -15.0, true),
+  /// The shot scenes: name, total ticks, yaw, and pitch (own test values,
+  /// R122). The eye is at the origin, where the CPU projects a star or a
+  /// disc along its direction.
+  const SHOT_SCENES: [(&str, u64, f32, f32); 3] = [
+    ("noon", 4_500, 270.0, -40.0),
+    ("midnight", 18_000, 270.0, -60.0),
+    ("dusk", 2 * 24_000 + 12_600, 270.0, -15.0),
   ];
-
-  /// The split of a 64-bit word into (hi, lo), the WGSL pair.
-  type Pair = (u32, u32);
-
-  fn split(x: u64) -> Pair {
-    ((x >> 32) as u32, x as u32)
-  }
-
-  fn join(p: Pair) -> u64 {
-    (u64::from(p.0) << 32) | u64::from(p.1)
-  }
-
-  /// The 32 by 32 bit product, as WGSL mul_full builds it.
-  fn mul_full(a: u32, b: u32) -> Pair {
-    let a0 = a & 0xffff;
-    let a1 = a >> 16;
-    let b0 = b & 0xffff;
-    let b1 = b >> 16;
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let mid = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff);
-    let lo = (p00 & 0xffff) | (mid << 16);
-    let hi = p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16);
-    (hi, lo)
-  }
-
-  /// The 64-bit product modulo 2^64, as WGSL mul64 builds it.
-  fn mul64(a: Pair, b: Pair) -> Pair {
-    let full = mul_full(a.1, b.1);
-    let hi = full
-      .0
-      .wrapping_add(a.1.wrapping_mul(b.0))
-      .wrapping_add(a.0.wrapping_mul(b.1));
-    (hi, full.1)
-  }
-
-  /// The 64-bit right shift, as WGSL shr64 builds it.
-  fn shr64(a: Pair, s: u32) -> Pair {
-    (a.0 >> s, (a.1 >> s) | (a.0 << (32 - s)))
-  }
-
-  /// The 64-bit exclusive or, as WGSL `^` on vec2<u32> gives it.
-  fn xor(a: Pair, b: Pair) -> Pair {
-    (a.0 ^ b.0, a.1 ^ b.1)
-  }
-
-  /// The mix64 of a pair, line for line as the WGSL mix64.
-  fn mix64_pair(x: Pair) -> Pair {
-    let mut z = xor(x, shr64(x, 30));
-    z = mul64(z, split(MIX_MUL_A));
-    z = xor(z, shr64(z, 27));
-    z = mul64(z, split(MIX_MUL_B));
-    xor(z, shr64(z, 31))
-  }
-
-  /// The two's complement pair of a 32-bit index, as sign_extend.
-  fn sign_extend(v: i32) -> Pair {
-    let hi = if v < 0 { u32::MAX } else { 0 };
-    (hi, v as u32)
-  }
-
-  /// Whether a cloud cell holds cloud, by the WGSL cell_present steps.
-  fn pair_cell_present(ix: i32, iz: i32) -> bool {
-    let key = xor(
-      mul64(sign_extend(ix), split(KEY_X)),
-      mul64(sign_extend(iz), split(KEY_Z)),
-    );
-    let m = mix64_pair(key);
-    let fraction = (m.0 >> 8) as f32 / 16_777_216.0;
-    fraction < CLOUD_COVER as f32
-  }
-
-  #[test]
-  fn pair_mix64_matches_haiku_core() {
-    let mut keys = vec![0_u64, 1, u64::MAX, 1 << 63, KEY_X, KEY_Z];
-    for i in 0..200_000_u64 {
-      keys.push(i);
-      keys.push(mix64(i));
-      keys.push(i.wrapping_mul(KEY_X));
-    }
-    for key in keys {
-      assert_eq!(join(mix64_pair(split(key))), mix64(key), "key {key:#x}");
-    }
-  }
-
-  #[test]
-  fn pair_sign_extension_matches_the_i64_cast() {
-    for ix in [-3_i32, -1, 0, 1, 7, i32::MIN, i32::MAX] {
-      let want = (i64::from(ix) as u64).wrapping_mul(KEY_X);
-      let got = join(mul64(sign_extend(ix), split(KEY_X)));
-      assert_eq!(got, want, "index {ix}");
-    }
-  }
-
-  #[test]
-  fn pair_cell_cover_matches_the_cpu() {
-    for ix in -150_i32..150 {
-      for iz in -150_i32..150 {
-        let at = Vec3::new(
-          f64::from(ix) * CLOUD_CELL + 1.0,
-          CLOUD_HEIGHT,
-          f64::from(iz) * CLOUD_CELL + 1.0,
-        );
-        assert_eq!(
-          pair_cell_present(ix, iz),
-          cloud_cell_present(at),
-          "cell {ix} {iz}"
-        );
-      }
-    }
-  }
 
   /// Renders the sky into an offscreen target and reads it back.
   fn render_gpu(
@@ -766,14 +664,15 @@ mod tests {
     std::fs::create_dir_all(&dir)
       .expect("the shot directory should be creatable");
     let device = GpuDevice::new()?;
+    let mood = GpuMood::new(&device.device, &device.queue);
     let mut sky = GpuSky::new(
       &device.device,
       &device.queue,
       wgpu::TextureFormat::Rgba8Unorm,
       wgpu::TextureFormat::Depth32Float,
-      true,
+      &mood,
     );
-    for (name, ticks, yaw, pitch, fancy) in SHOT_SCENES {
+    for (name, ticks, yaw, pitch) in SHOT_SCENES {
       let mut clock = Clock::new();
       clock.set(ticks);
       println!(
@@ -799,12 +698,14 @@ mod tests {
         size: (SHOT_WIDTH, SHOT_HEIGHT),
         plain: false,
         end_sky: false,
+        mood: EndMood::STILL,
+        dream: false,
+        hour: &SkyMood::PLAIN,
       };
-      sky.set_fancy_clouds(fancy);
       let gpu = render_gpu(&device, &mut sky, &input)?;
       let mut cpu = Framebuffer::new(SHOT_WIDTH, SHOT_HEIGHT);
       cpu.clear(Rgb::from_hex(0));
-      SkyRenderer::new(fancy).draw(
+      SkyRenderer::new(true).draw(
         &mut cpu,
         &cam,
         &clock,
@@ -864,22 +765,19 @@ mod tests {
       "moon_shape",
       "zenith",
       "horizon",
-      "cloud_bright",
-      "cloud_side",
       "sun_disc",
       "moon_disc",
       "glow",
-      "cloud",
       "params",
-      "flags",
       "sun_art",
       "moon_art",
       "end_art",
       "art_right",
       "art_up",
       "art_params",
+      "end_tint",
     ];
-    let fields = uniform_fields(include_str!("shaders/sky.wgsl"));
+    let fields = uniform_fields(SHADER);
     assert_eq!(fields, rows);
     // Each field is one vec4 of f32: 16 bytes, aligned to 16, so the
     // struct has no gap and is as long as the bytes written.
@@ -887,14 +785,138 @@ mod tests {
   }
 
   #[test]
+  fn r712_the_pattern_of_the_evening_is_that_of_the_processor() {
+    // The figures of `STEPS` in sky_renderer.rs, row by row.
+    for line in [
+      "0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0,",
+      "3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0",
+      "let at = vec2<u32>(pixel) & vec2<u32>(3u);",
+      "(steps[at.y * 4u + at.x] + 0.5) / 16.0;",
+      "min(floor(shown + vec3<f32>(more)), vec3<f32>(255.0));",
+    ] {
+      assert!(SHADER.contains(line), "the shader holds: {line}");
+    }
+  }
+
+  #[test]
+  #[ignore = "needs a GPU; run with --ignored"]
+  fn r712_both_ways_draw_the_same_evening() -> Result<(), GpuError> {
+    use crate::cloud_sky::rain_sky;
+    use crate::sky_hour::SkyHour;
+    use haiku_world::SkyLevels;
+    let sun = shot_picture(16, 0xFFFF_FFD9);
+    let moon = shot_picture(16, 0xFF60_6060);
+    let mut cpu_sky = SkyRenderer::new(true);
+    let moons = [Some(&moon); MOON_PHASES];
+    cpu_sky.set_art(SkyArt::new(Some(&sun), moons, None));
+    let device = GpuDevice::new()?;
+    let mut mood = GpuMood::new(&device.device, &device.queue);
+    let half = SkyLevels {
+      rain: 0.5,
+      gather: 0.75,
+      cover: 0.8,
+      ..SkyLevels::CLEAR
+    };
+    // The low sun, the height of an evening, its last red, a morning, and
+    // clouds that have shut half of the sky.
+    let scenes = [
+      (SkyLevels::CLEAR, 11_800, 90.0),
+      (SkyLevels::CLEAR, 12_300, 90.0),
+      (SkyLevels::CLEAR, 12_300, 270.0),
+      (SkyLevels::CLEAR, 13_400, 60.0),
+      (SkyLevels::CLEAR, 23_800, 270.0),
+      (half, 12_000, 90.0),
+    ];
+    // With the pictures and with the built-in discs.
+    for bare in [false, true] {
+      let art = if bare {
+        SkyArt::default()
+      } else {
+        cpu_sky.art().clone()
+      };
+      cpu_sky.set_art(art);
+      let mut sky = GpuSky::new(
+        &device.device,
+        &device.queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Depth32Float,
+        &mood,
+      );
+      sky.sync(&device.device, &device.queue, &cpu_sky, &mood);
+      for (levels, time, yaw) in scenes {
+        let mut clock = Clock::new();
+        clock.set(4 * 24_000 + time);
+        let hour = SkyMood::of(levels, &SkyHour::reference(&clock));
+        let grey = |own: Rgb| rain_sky(own, hour.closed, hour.storm);
+        let cam = Camera {
+          eye: Vec3::new(0.0, 90.0, 0.0),
+          yaw,
+          pitch: -10.0,
+          roll: 0.0,
+          fov_y_degrees: SHOT_FOV_DEGREES,
+          near: 0.05,
+          far: 512.0,
+        };
+        let input = SkyInput {
+          cam: &cam,
+          clock: &clock,
+          rain: hour.closed,
+          colours: (grey(SHOT_SKY), grey(SHOT_FOG)),
+          partial: 0.0,
+          size: (160, 90),
+          plain: false,
+          end_sky: false,
+          mood: EndMood::STILL,
+          dream: false,
+          hour: &hour,
+        };
+        mood.write(&device.queue, &hour);
+        let gpu = render_gpu(&device, &mut sky, &input)?;
+        let mut cpu = Framebuffer::new(160, 90);
+        cpu_sky.draw_hour(&mut cpu, &input);
+        report(&format!("tick {time}"), &gpu, &cpu);
+        let unlike = gpu.color.iter().zip(&cpu.color).filter(|(g, c)| {
+          let apart = |shift: u32| {
+            let byte = |px: u32| ((px >> shift) & 0xFF) as u8;
+            byte(**g).abs_diff(byte(**c))
+          };
+          apart(16).max(apart(8)).max(apart(0)) > 2
+        });
+        // The edge of a body and a star may be a pixel off.
+        let wrong = unlike.count();
+        assert!(wrong <= 160 * 90 / 50, "{wrong} differ at tick {time}");
+      }
+    }
+    Ok(())
+  }
+
+  #[test]
+  fn r706_a_star_is_a_square_of_pixels_about_its_place() {
+    // An instance is a pixel of the square: its column and its row, from
+    // half the square before the place of the star.
+    for line in [
+      "@builtin(instance_index) part: u32,",
+      "let side = u32(sky.params.x);",
+      "let back = (sky.params.x - 1.0) * 0.5;",
+      "floor((1.0 + x) * 0.5 * w - back) + f32(part % side);",
+      "floor((1.0 - y) * 0.5 * h - back) + f32(part / side);",
+    ] {
+      assert!(SHADER.contains(line), "the shader holds: {line}");
+    }
+  }
+
+  #[test]
   fn r570_the_shader_binds_the_sky_sheet_beside_the_uniform() {
     // The bind group layout of `GpuSky::new` has the uniform block at
-    // binding 0 and the sky sheet at binding 1 of group 0.
-    let source = include_str!("shaders/sky.wgsl");
+    // binding 0, the sky sheet at binding 1, and the twilight at binding 2
+    // of group 0.
     let uniform = "@group(0) @binding(0) var<uniform> sky: SkyUniform;";
     let sheet = "@group(0) @binding(1) var sky_sheet: texture_2d<f32>;";
-    assert!(source.contains(uniform), "the uniform block is binding 0");
-    assert!(source.contains(sheet), "the sky sheet is binding 1");
+    assert!(SHADER.contains(uniform), "the uniform block is binding 0");
+    assert!(SHADER.contains(sheet), "the sky sheet is binding 1");
+    let twilight =
+      "@group(0) @binding(2) var<uniform> twilight: Twilight;";
+    assert!(SHADER.contains(twilight), "the twilight is binding 2");
   }
 
   /// A picture of `side` by `side` texels for the shots with pictures:
@@ -940,19 +962,20 @@ mod tests {
     let mut cpu_sky = SkyRenderer::new(true);
     cpu_sky.set_art(SkyArt::new(Some(&sun), moon, Some(&end)));
     let device = GpuDevice::new()?;
+    let mood = GpuMood::new(&device.device, &device.queue);
     let mut sky = GpuSky::new(
       &device.device,
       &device.queue,
       wgpu::TextureFormat::Rgba8Unorm,
       wgpu::TextureFormat::Depth32Float,
-      true,
+      &mood,
     );
-    sky.sync(&device.device, &device.queue, &cpu_sky);
+    sky.sync(&device.device, &device.queue, &cpu_sky, &mood);
     // The scenes of the Overworld, then the first one again in the End.
-    let end_scene: [(&str, u64, f32, f32, bool); 1] =
-      [("end", 4_500, 270.0, -40.0, false)];
+    let end_scene: [(&str, u64, f32, f32); 1] =
+      [("end", 4_500, 270.0, -40.0)];
     let scenes = SHOT_SCENES.iter().chain(&end_scene);
-    for &(name, ticks, yaw, pitch, fancy) in scenes {
+    for &(name, ticks, yaw, pitch) in scenes {
       let end_sky = name == "end";
       let mut clock = Clock::new();
       clock.set(ticks);
@@ -974,14 +997,15 @@ mod tests {
         size: (SHOT_WIDTH, SHOT_HEIGHT),
         plain: false,
         end_sky,
+        mood: EndMood::ANGER,
+        dream: false,
+        hour: &SkyMood::PLAIN,
       };
-      sky.set_fancy_clouds(fancy);
-      cpu_sky.set_fancy_clouds(fancy);
       let gpu = render_gpu(&device, &mut sky, &input)?;
       let mut cpu = Framebuffer::new(SHOT_WIDTH, SHOT_HEIGHT);
       cpu.clear(Rgb::from_hex(0));
       if end_sky {
-        cpu_sky.draw_end(&mut cpu, &cam);
+        cpu_sky.draw_end(&mut cpu, &cam, &EndMood::ANGER);
       } else {
         let colours = (SHOT_SKY, SHOT_FOG);
         cpu_sky.draw(&mut cpu, &cam, &clock, 0.0, colours, 0.0);

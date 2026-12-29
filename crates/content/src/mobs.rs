@@ -27,6 +27,9 @@ pub(crate) mod coat;
 pub(crate) mod activity;
 pub(crate) mod place_kind;
 pub(crate) mod villager_food;
+pub(crate) mod mob_cue;
+pub(crate) mod mob_sound;
+pub(crate) mod voice_plan;
 
 // --------------------------------------------------------------------------
 // Constants

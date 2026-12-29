@@ -6,9 +6,12 @@
 
 use std::path::PathBuf;
 
-use haiku_game::{MAX_RENDER_DISTANCE, MIN_RENDER_DISTANCE};
+use haiku_game::{
+  MAX_FOV, MAX_RENDER_DISTANCE, MIN_FOV, MIN_RENDER_DISTANCE,
+};
 
 use crate::app_error::AppError;
+use crate::bench_weather::BenchWeather;
 use crate::cli_mode::CliMode;
 use crate::frame_bench_options::FrameBenchOptions;
 
@@ -25,9 +28,12 @@ usage: haiku_craft [--help] [--no-audio] [--cpu-present]
                    [--time <t>] [--gpu] [--resource-pack <a;b>]
        haiku_craft --gen-bench <n> [--seed <s>]
        haiku_craft --frame-bench <frames> [--seed <s>] [--size WxH]
-                   [--time <t>] [--distance <chunks>] [--mobs <n>]
-                   [--cpu] [--gatehouse] [--shot <out.png>]
-                   [--resource-pack <a;b>]";
+                   [--time <t>] [--weather <rain|showers|thunder>]
+                   [--distance <chunks>] [--fov <degrees>] [--mobs <n>]
+                   [--cpu] [--gatehouse | --sail <ticks> | --bench-aether
+                   | --height <y>]
+                   [--shot <out.png>] [--resource-pack <a;b>]
+                   [--render-scale <n>]";
 
 /// The flag that prints the usage text. Own addition, R130.
 const HELP_FLAG: &str = "--help";
@@ -97,6 +103,11 @@ const MOBS_FLAG: &str = "--mobs";
 /// flag, R133.
 const SHOT_FLAG: &str = "--shot";
 
+/// The flag for how many pixels of the window one of the world covers on
+/// each side in a frame bench, as `render_scale` of the options file (R706).
+/// Own flag.
+const RENDER_SCALE_FLAG: &str = "--render-scale";
+
 /// The switch that draws the frames of a frame bench on the CPU. Own
 /// flag, R133.
 const CPU_FLAG: &str = "--cpu";
@@ -105,9 +116,29 @@ const CPU_FLAG: &str = "--cpu";
 /// Gatehouse (R542). Own flag.
 const GATEHOUSE_FLAG: &str = "--gatehouse";
 
+/// The flag that puts a frame bench aboard an End ship, so many ticks on
+/// her way (R605). Own flag.
+const SAIL_FLAG: &str = "--sail";
+
+/// The switch that has a frame bench dream, and look at the sea of clouds
+/// from the end of the pier there (R617). Own flag.
+const AETHER_FLAG: &str = "--bench-aether";
+
+/// The flag for the weather that the frames of a frame bench are in (R710).
+/// Own flag.
+const WEATHER_FLAG: &str = "--weather";
+
+/// The flag for the height at which the eye of a frame bench hangs over the
+/// spawn (R710). Own flag.
+const HEIGHT_FLAG: &str = "--height";
+
+/// The flag for the field of view of a frame bench in degrees (R710). Own
+/// flag.
+const FOV_FLAG: &str = "--fov";
+
 /// The flags that take no value.
 /// Own flag list, R133.
-const SWITCH_FLAGS: [&str; 7] = [
+const SWITCH_FLAGS: [&str; 8] = [
   HELP_FLAG,
   HEADLESS_FLAG,
   GPU_FLAG,
@@ -115,6 +146,7 @@ const SWITCH_FLAGS: [&str; 7] = [
   CPU_FLAG,
   CPU_PRESENT_FLAG,
   GATEHOUSE_FLAG,
+  AETHER_FLAG,
 ];
 
 /// The switches that go with the window, which no mode flag selects.
@@ -123,12 +155,13 @@ const WINDOW_FLAGS: [&str; 2] = [NO_AUDIO_FLAG, CPU_PRESENT_FLAG];
 
 /// The flags that take a value.
 /// Own flag list, R133.
-const VALUE_FLAGS: [&str; 12] = [
+const VALUE_FLAGS: [&str; 17] = [
   WORLD_FLAG,
   SEED_FLAG,
   TICKS_FLAG,
   SCREENSHOT_FLAG,
   SIZE_FLAG,
+  RENDER_SCALE_FLAG,
   TIME_FLAG,
   GEN_BENCH_FLAG,
   RESOURCE_PACK_FLAG,
@@ -136,6 +169,10 @@ const VALUE_FLAGS: [&str; 12] = [
   DISTANCE_FLAG,
   MOBS_FLAG,
   SHOT_FLAG,
+  SAIL_FLAG,
+  WEATHER_FLAG,
+  HEIGHT_FLAG,
+  FOV_FLAG,
 ];
 
 /// The flags that select a mode.
@@ -422,8 +459,11 @@ fn gen_bench_mode(flags: &[(String, String)]) -> Result<CliMode, AppError> {
 ///
 /// # Errors
 ///
-/// The value errors of `--frame-bench`, `--seed`, `--size`, `--time`,
-/// `--distance`, `--mobs`, and `--shot`. `--cpu` takes no value.
+/// The value errors of `--frame-bench`, `--seed`, `--size`,
+/// `--render-scale`, `--time`, `--weather`, `--distance`, `--fov`,
+/// `--mobs`, `--sail`, `--height`, and `--shot`. `--cpu` takes no value.
+/// `AppError::ConflictingModes` for two of `--gatehouse`, `--sail`,
+/// `--bench-aether` and `--height`, which lead to different places.
 fn frame_bench_mode(
   flags: &[(String, String)],
 ) -> Result<CliMode, AppError> {
@@ -434,17 +474,26 @@ fn frame_bench_mode(
       FRAME_BENCH_FLAG,
       SEED_FLAG,
       SIZE_FLAG,
+      RENDER_SCALE_FLAG,
       TIME_FLAG,
       DISTANCE_FLAG,
       MOBS_FLAG,
       CPU_FLAG,
       GATEHOUSE_FLAG,
+      SAIL_FLAG,
+      AETHER_FLAG,
+      WEATHER_FLAG,
+      HEIGHT_FLAG,
+      FOV_FLAG,
       SHOT_FLAG,
       RESOURCE_PACK_FLAG,
     ],
   )?;
   let frames = required(flags, FRAME_BENCH_FLAG, FRAME_BENCH_FLAG)?;
   let size = value_of(flags, SIZE_FLAG).map(parse_size).transpose()?;
+  let render_scale = value_of(flags, RENDER_SCALE_FLAG)
+    .map(|value| parse_positive(RENDER_SCALE_FLAG, value, "pixels"))
+    .transpose()?;
   let time = value_of(flags, TIME_FLAG)
     .map(|value| parse_count(TIME_FLAG, value))
     .transpose()?;
@@ -455,6 +504,25 @@ fn frame_bench_mode(
     Some(value) => parse_amount(MOBS_FLAG, value, "mobs")?,
     None => 0,
   };
+  let gatehouse = has(flags, GATEHOUSE_FLAG);
+  let sail = value_of(flags, SAIL_FLAG)
+    .map(|value| parse_amount(SAIL_FLAG, value, "ticks"))
+    .transpose()?;
+  let weather =
+    value_of(flags, WEATHER_FLAG).map(parse_weather).transpose()?;
+  let height = value_of(flags, HEIGHT_FLAG).map(parse_height).transpose()?;
+  let fov = value_of(flags, FOV_FLAG).map(parse_fov).transpose()?;
+  let places: Vec<&str> =
+    [GATEHOUSE_FLAG, SAIL_FLAG, AETHER_FLAG, HEIGHT_FLAG]
+      .into_iter()
+      .filter(|place| has(flags, place))
+      .collect();
+  if let [first, second, ..] = places.as_slice() {
+    return Err(AppError::ConflictingModes {
+      first: first.to_string(),
+      second: second.to_string(),
+    });
+  }
   let shot = value_of(flags, SHOT_FLAG)
     .map(|value| path_of(SHOT_FLAG, value))
     .transpose()?;
@@ -462,11 +530,17 @@ fn frame_bench_mode(
     frames: u64::from(parse_positive(FRAME_BENCH_FLAG, frames, "frames")?),
     seed: seed_of(flags)?,
     size,
+    render_scale,
     time,
     distance,
     mobs,
     cpu: has(flags, CPU_FLAG),
-    gatehouse: has(flags, GATEHOUSE_FLAG),
+    gatehouse,
+    sail,
+    aether: has(flags, AETHER_FLAG),
+    weather,
+    height,
+    fov,
     shot,
     resource_packs: value_of(flags, RESOURCE_PACK_FLAG).map(packs_of),
   }))
@@ -582,6 +656,48 @@ fn parse_distance(value: &str) -> Result<u32, AppError> {
          {MAX_RENDER_DISTANCE}"
       );
       bad_value(DISTANCE_FLAG, value, &expected)
+    })
+}
+
+/// The weather of a frame bench, by its name (R710).
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is no name of one.
+fn parse_weather(value: &str) -> Result<BenchWeather, AppError> {
+  BenchWeather::from_name(value).ok_or_else(|| {
+    let names = BenchWeather::ALL.map(BenchWeather::name).join(", ");
+    bad_value(WEATHER_FLAG, value, &format!("one of {names}"))
+  })
+}
+
+/// The height of an eye in the world, in blocks (R710).
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is not a finite number.
+fn parse_height(value: &str) -> Result<f64, AppError> {
+  value
+    .parse::<f64>()
+    .ok()
+    .filter(|y| y.is_finite())
+    .ok_or_else(|| bad_value(HEIGHT_FLAG, value, "a height in blocks"))
+}
+
+/// A field of view in degrees, within the range of the game's setting
+/// (R710).
+///
+/// # Errors
+///
+/// `AppError::BadValue` when `value` is not a number in the range.
+fn parse_fov(value: &str) -> Result<f32, AppError> {
+  value
+    .parse::<f32>()
+    .ok()
+    .filter(|degrees| (MIN_FOV..=MAX_FOV).contains(degrees))
+    .ok_or_else(|| {
+      let expected = format!("degrees from {MIN_FOV} to {MAX_FOV}");
+      bad_value(FOV_FLAG, value, &expected)
     })
 }
 
@@ -727,11 +843,17 @@ mod tests {
       frames: 120,
       seed: None,
       size: Some((1280, 720)),
+      render_scale: None,
       time: None,
       distance: Some(6),
       mobs: 80,
       cpu: false,
       gatehouse: false,
+      sail: None,
+      aether: false,
+      weather: None,
+      height: None,
+      fov: None,
       shot: Some(PathBuf::from("last.png")),
       resource_packs: None,
     };
@@ -750,6 +872,93 @@ mod tests {
     match plain {
       CliMode::FrameBench(options) => assert!(!options.gatehouse),
       other => panic!("not a frame bench: {other:?}"),
+    }
+  }
+
+  #[test]
+  fn r605_frame_bench_goes_aboard_a_ship_so_many_ticks_on_her_way() {
+    let mode = mode_of_args(&["--frame-bench", "1", "--sail", "2000"])
+      .expect("the bench parses");
+    match mode {
+      CliMode::FrameBench(options) => {
+        assert_eq!(options.sail, Some(2_000));
+        assert!(!options.gatehouse);
+      }
+      other => panic!("not a frame bench: {other:?}"),
+    }
+    let bad = mode_of_args(&["--frame-bench", "1", "--sail", "far"]);
+    assert!(matches!(bad, Err(AppError::BadValue { .. })));
+    let both = ["--frame-bench", "1", "--sail", "0", "--gatehouse"];
+    let both = mode_of_args(&both);
+    assert!(matches!(both, Err(AppError::ConflictingModes { .. })));
+  }
+
+  #[test]
+  fn r617_frame_bench_goes_to_the_pier_of_the_dream_when_asked() {
+    let mode = mode_of_args(&["--frame-bench", "300", "--bench-aether"])
+      .expect("the bench parses");
+    match mode {
+      CliMode::FrameBench(options) => {
+        assert!(options.aether);
+        assert!(!options.gatehouse && options.sail.is_none());
+      }
+      other => panic!("not a frame bench: {other:?}"),
+    }
+    // A run has one place, so no other one goes with it.
+    let others: [&[&str]; 2] = [&["--gatehouse"], &["--sail", "0"]];
+    for other in others {
+      let mut args = vec!["--frame-bench", "1", "--bench-aether"];
+      args.extend_from_slice(other);
+      let both = mode_of_args(&args);
+      assert!(matches!(both, Err(AppError::ConflictingModes { .. })));
+    }
+    // It is a switch of the frame bench and no mode.
+    let alone = mode_of_args(&["--bench-aether"]);
+    assert!(matches!(alone, Err(AppError::NeedsMode { .. })));
+    assert!(USAGE.contains("--bench-aether"));
+  }
+
+  #[test]
+  fn r710_frame_bench_takes_a_weather_a_height_and_a_field_of_view() {
+    let mode = mode_of_args(&[
+      "--frame-bench",
+      "300",
+      "--time",
+      "12300",
+      "--weather",
+      "showers",
+      "--height",
+      "240",
+      "--fov",
+      "109.6",
+    ])
+    .expect("the bench parses");
+    match mode {
+      CliMode::FrameBench(options) => {
+        assert_eq!(options.weather, Some(BenchWeather::Showers));
+        assert_eq!(options.height, Some(240.0));
+        assert_eq!(options.fov, Some(109.6));
+        assert_eq!(options.time, Some(12_300));
+      }
+      other => panic!("not a frame bench: {other:?}"),
+    }
+    for (flag, value) in [
+      ("--weather", "clear"),
+      ("--height", "high"),
+      ("--height", "inf"),
+      ("--fov", "120"),
+      ("--fov", "wide"),
+    ] {
+      let bad = mode_of_args(&["--frame-bench", "1", flag, value]);
+      let refused = matches!(bad, Err(AppError::BadValue { .. }));
+      assert!(refused, "{flag} {value} was accepted");
+    }
+    // The eye hangs over the spawn, so no other place goes with it.
+    let both = ["--frame-bench", "1", "--height", "75", "--gatehouse"];
+    let both = mode_of_args(&both);
+    assert!(matches!(both, Err(AppError::ConflictingModes { .. })));
+    for flag in ["--weather", "--height", "--fov"] {
+      assert!(USAGE.contains(flag), "the usage text names {flag}");
     }
   }
 
@@ -793,6 +1002,37 @@ mod tests {
       CliMode::FrameBench(options) => assert_eq!(options.mobs, 0),
       other => panic!("not a frame bench: {other:?}"),
     }
+  }
+
+  #[test]
+  fn r706_frame_bench_draws_the_world_at_the_render_scale_asked_for() {
+    let sharp = [
+      "--frame-bench",
+      "300",
+      "--size",
+      "3840x2160",
+      "--render-scale",
+      "1",
+    ];
+    match mode_of_args(&sharp).expect("the bench parses") {
+      CliMode::FrameBench(options) => {
+        assert_eq!(options.render_scale, Some(1));
+        assert_eq!(options.size, Some((3840, 2160)));
+      }
+      other => panic!("not a frame bench: {other:?}"),
+    }
+    for bad in ["0", "half", "-1"] {
+      let result =
+        mode_of_args(&["--frame-bench", "3", "--render-scale", bad]);
+      assert!(
+        matches!(result, Err(AppError::BadValue { .. })),
+        "--render-scale {bad} was accepted"
+      );
+    }
+    let other = ["--screenshot", "a.png", "--render-scale", "1"];
+    let other = mode_of_args(&other);
+    assert!(matches!(other, Err(AppError::FlagNotAllowed { .. })));
+    assert!(USAGE.contains("[--render-scale <n>]"));
   }
 
   #[test]

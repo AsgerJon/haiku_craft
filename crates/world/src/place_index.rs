@@ -6,8 +6,7 @@
 // --------------------------------------------------------------------------
 
 use haiku_content::PlaceKind;
-use haiku_core::{BlockPos, ChunkPos};
-use std::collections::HashMap;
+use haiku_core::{BlockPos, ChunkPos, PosMap};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -24,7 +23,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PlaceIndex {
   /// The places of each loaded chunk that holds one.
-  by_chunk: HashMap<ChunkPos, HashMap<BlockPos, PlaceKind>>,
+  by_chunk: PosMap<ChunkPos, PosMap<BlockPos, PlaceKind>>,
   /// The cells whose place went away since the last `take_lost`.
   lost: Vec<BlockPos>,
 }
@@ -80,6 +79,15 @@ impl PlaceIndex {
     }
   }
 
+  /// The places of `chunk`, in no fixed order (R644).
+  pub(crate) fn in_chunk(
+    &self,
+    chunk: ChunkPos,
+  ) -> Vec<(BlockPos, PlaceKind)> {
+    let places = self.by_chunk.get(&chunk).into_iter().flatten();
+    places.map(|(pos, kind)| (*pos, *kind)).collect()
+  }
+
   /// The place at `pos`, if one is known there.
   pub(crate) fn at(&self, pos: BlockPos) -> Option<PlaceKind> {
     self.by_chunk.get(&pos.chunk())?.get(&pos).copied()
@@ -87,7 +95,7 @@ impl PlaceIndex {
 
   /// The places whose cell lies within `range` cells of `centre`, nearest
   /// first, ties by x, y, z. The order is fixed because the order of a map
-  /// is another one in each run.
+  /// follows from what was put in and taken out before.
   pub(crate) fn near(
     &self,
     centre: BlockPos,

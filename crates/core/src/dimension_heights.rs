@@ -48,12 +48,23 @@ impl DimensionHeights {
     logical_height: 128,
   };
 
-  /// The End: layers 0 to 255, logical height 256 (Spec 1.1.2; the
-  /// height is the R390 user ruling).
+  /// The End: layers 0 to 319, logical height 320 (APPROX, R640).
   ///
-  /// The limits of `DimensionType::END` (R390). Its terrain is built in
-  /// `haiku_gen` (R391); its travel is not built.
+  /// The spec gives it 256 layers (1.1.2 [L67]; R390). The 64 on top are
+  /// our own: they hold the stage of the dragon, whose crystals end in the
+  /// highest layer, 128 blocks over the harbour (section 4 of
+  /// docs/dragon_design.md). No layer changed its number by them. A chunk
+  /// that was saved with 256 layers is grown as it is read
+  /// (`Chunk::grown_to` of haiku_world).
   pub const END: Self = DimensionHeights {
+    min_y: 0,
+    height: 320,
+    logical_height: 320,
+  };
+
+  /// The dream of the Aether: layers 0 to 255, logical height 256 (APPROX,
+  /// R616). It has limits of its own since the End grew (R640).
+  pub const AETHER: Self = DimensionHeights {
     min_y: 0,
     height: 256,
     logical_height: 256,
@@ -138,11 +149,20 @@ mod tests {
 
   #[test]
   fn spec_1_1_2_end_height_limits() {
+    // The spec gives 256 layers; the 64 above them are R640.
     let h = DimensionHeights::END;
     assert_eq!(h.min_y, 0);
-    assert_eq!(h.height, 256);
-    assert_eq!(h.max_y(), 255);
-    assert_eq!(h.logical_height, 256);
+    assert_eq!(h.height, 320);
+    assert_eq!(h.max_y(), 319);
+    assert_eq!(h.logical_height, 320);
+  }
+
+  #[test]
+  fn r640_the_dream_keeps_the_256_layers_that_the_end_had() {
+    let h = DimensionHeights::AETHER;
+    assert_eq!((h.min_y, h.max_y()), (0, 255));
+    assert_eq!((h.logical_height, h.section_count()), (256, 16));
+    assert_eq!(h.min_section(), DimensionHeights::END.min_section());
   }
 
   #[test]
@@ -151,6 +171,7 @@ mod tests {
       DimensionHeights::OVERWORLD,
       DimensionHeights::NETHER,
       DimensionHeights::END,
+      DimensionHeights::AETHER,
     ];
     for h in all {
       assert_eq!(h.min_y % 16, 0);
@@ -163,7 +184,7 @@ mod tests {
   fn spec_1_1_2_nether_travel_layer_stops_at_127() {
     assert_eq!(logical_top(&DimensionHeights::NETHER), 127);
     assert_eq!(logical_top(&DimensionHeights::OVERWORLD), 319);
-    assert_eq!(logical_top(&DimensionHeights::END), 255);
+    assert_eq!(logical_top(&DimensionHeights::END), 319);
   }
 
   #[test]
@@ -188,9 +209,10 @@ mod tests {
   }
 
   #[test]
-  fn spec_1_1_3_nether_and_end_have_16_sections() {
+  fn spec_1_1_3_the_nether_has_16_sections_and_the_end_20() {
     assert_eq!(DimensionHeights::NETHER.section_count(), 16);
-    assert_eq!(DimensionHeights::END.section_count(), 16);
+    // 16 by the spec, and four of R640 on top.
+    assert_eq!(DimensionHeights::END.section_count(), 20);
     assert_eq!(DimensionHeights::NETHER.min_section(), 0);
     assert_eq!(DimensionHeights::END.min_section(), 0);
   }

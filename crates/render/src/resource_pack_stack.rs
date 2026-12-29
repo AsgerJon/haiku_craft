@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use crate::texture_pack_error::TexturePackError;
 use crate::texture_pack_source::TEXTURES_FOLDER;
+use crate::totem_packs::may_bring_totems;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -44,7 +45,8 @@ impl ResourcePackStack {
   /// # Errors
   ///
   /// `Io` when a layer cannot be read, `NotAPack` when a layer is not a
-  /// folder, and `NoTextures` when a layer has no textures folder.
+  /// folder, and `NoTextures` when a layer has no textures folder and is
+  /// no pack of totem animations either (R580).
   pub fn new(
     layers: Vec<PathBuf>,
   ) -> Result<ResourcePackStack, TexturePackError> {
@@ -59,7 +61,9 @@ impl ResourcePackStack {
           path: layer.clone(),
         });
       }
-      if !layer.join(TEXTURES_FOLDER).is_dir() {
+      let used =
+        layer.join(TEXTURES_FOLDER).is_dir() || may_bring_totems(layer);
+      if !used {
         return Err(TexturePackError::NoTextures {
           path: layer.clone(),
         });
@@ -93,5 +97,22 @@ mod tests {
     let missing = PathBuf::from("no/such/resource/pack/layer");
     let result = ResourcePackStack::new(vec![missing]);
     assert!(matches!(result, Err(TexturePackError::Io { .. })));
+  }
+
+  #[test]
+  fn r580_a_pack_of_totem_animations_needs_no_other_textures() {
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_totem_layer_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let spaces =
+      [("other", false), ("trollingofundying", true), ("haiku_craft", true)];
+    for (space, is_pack) in spaces {
+      fs::create_dir_all(dir.join("assets").join(space)).expect("a folder");
+      let result = ResourcePackStack::new(vec![dir.clone()]);
+      fs::remove_dir_all(&dir).expect("remove the pack folder");
+      assert_eq!(result.is_ok(), is_pack, "{space}");
+    }
   }
 }

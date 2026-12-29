@@ -34,6 +34,9 @@ pub struct StateInfo {
   pub collision: ShapeId,
   /// Boxes the crosshair targets.
   pub outline: ShapeId,
+  /// Boxes the mesh of a section draws: the outline, but for a chest or a
+  /// shulker box only the part below the lid (R223, R681).
+  pub drawn: ShapeId,
   /// The fluid in the cell, if any.
   pub fluid: Option<FluidState>,
   /// The draw pass.

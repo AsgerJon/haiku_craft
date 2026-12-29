@@ -16,9 +16,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use haiku_content::Content;
 use haiku_core::{BlockPos, Rgb};
-use haiku_game::{Game, InputEvent, Key, Settings, WorldCounts};
+use haiku_game::{
+  Game, InputEvent, Key, Session, UiFrame, WorldCounts,
+};
 use haiku_render::{
-  write_png, RenderParts, RenderSettings, Renderer, Scene, Shown, Skin,
+  write_png, HudState, RenderParts, RenderSettings, Renderer, Scene, Shown,
+  Skin,
 };
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
@@ -32,13 +35,21 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::app_error::AppError;
+use crate::frame_clock::FrameClock;
+use crate::frame_pace::FramePace;
+use crate::frame_pacer::FramePacer;
+use crate::headless::scene_of;
 use crate::hud_bridge::hud_state;
+use crate::island_pictures::IslandPictures;
 use crate::key_map::{key_of_button, key_of_physical};
+use crate::picture_clock::PictureClock;
 use crate::skin_fetch::load_skin;
 use crate::texture_setup::{
-  apply_armour, apply_mob_looks, apply_mob_skins, load_textures,
+  apply_armour, apply_fight, apply_mob_looks, apply_mob_skins,
+  apply_totems, load_textures,
 };
 use crate::ui_bridge::paint_frame;
+use crate::world_pictures::WorldPictures;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -62,20 +73,39 @@ const MIN_CANVAS_HEIGHT: u32 = 240;
 /// The fade-in time of a loaded chunk, in seconds (L5973).
 const CHUNK_FADE_SECONDS: f32 = 0.75;
 
+/// The chunks round the player that must be drawn before his eyes open after
+/// a trip into the dream or home from it (docs/aether_design.md, 8.4;
+/// APPROX, R618). At a render distance of 32 the whole land takes some
+/// seconds more, and it comes in behind the colour that clears.
+pub(crate) const EYES_OPEN_REACH: u32 = 12;
+
 /// The colour behind the screens that have no world. Own value, R129.
 const BACKGROUND: Rgb = Rgb::from_hex(0x000000);
 
-/// The time between redraws, about 60 per second. Own value, R129.
+/// The least time to the next redraw when no frame went to the GPU surface,
+/// about 60 per second: with `--cpu-present`, and while there is nothing to
+/// show a frame in or the window is known to be hidden. Own value, R129.
+/// Every other frame follows the options (`FramePace`, R586).
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// The longest wait for the surface that is part of the time of the world.
+/// The surface of a window that nobody sees may hold a frame up for as long
+/// as a second, and the ticks of a longer wait than this one would run in
+/// one burst. APPROX: our own value, five ticks; a screen that is drawn 60
+/// times a second holds a frame for 33 ms at most (R586).
+const LONGEST_WAIT: Duration = Duration::from_millis(250);
 
 /// The wall time that the main-thread chunk work of one tick may take in
 /// the window, once each of its steps has done one item (lag stage 24).
-/// APPROX: our own tunable, since the game rules give no such limit. 4 ms
-/// is a quarter of the 16.7 ms between two redraws, so a tick that loads
-/// chunks leaves most of a frame to the rest of the tick and the drawing.
-/// It is a first value and not a measured one: the chunk step timers of
-/// the lag log are there to tune it.
-const CHUNK_BUDGET: Duration = Duration::from_millis(4);
+/// APPROX: our own tunable, since the game rules give no such limit. 6 ms
+/// is what a glide needs (R584): at 33 blocks a second at 45 degrees to the
+/// chunk grid some 190 chunks a second come into sight at a render distance
+/// of 32, in rows of 65 along two sides, and each costs this thread about
+/// 0.6 ms by the owner's lag logs. With 4 ms the edge of the land would
+/// come closer the longer he flies. The slow work is with the terrain
+/// workers, so a tick runs past the limit by about 1 ms and not by a whole
+/// decoration. The chunk step timers of the lag log are there to tune it.
+pub(crate) const CHUNK_BUDGET: Duration = Duration::from_millis(6);
 
 /// The span over which the frame rate is measured. Own value, R129.
 const FPS_SPAN: Duration = Duration::from_secs(1);
@@ -138,8 +168,33 @@ pub struct App {
   renderer: Option<Renderer>,
   /// Whether the cursor is currently captured for looking around.
   grabbed: bool,
-  /// The next time a redraw is requested.
-  next_frame: Instant,
+  /// Whether the window system says that nobody sees the window.
+  hidden: bool,
+  /// When the next redraw is requested (R586).
+  pacer: FramePacer,
+  /// The moment of the world that the frames show (R586).
+  clock: FrameClock,
+  /// The time between two refreshes of the screen that the window is on,
+  /// or None when the window system does not tell it. It is read again
+  /// with the frame rate, since the window may move to another screen.
+  refresh: Option<Duration>,
+  /// The primitives of the screens in the last frame, which are painted
+  /// again only when they change (R586).
+  shown_ui: Option<UiFrame>,
+  /// The pictures of the worlds for the list of worlds (R606).
+  pictures: WorldPictures,
+  /// The pictures of the islands, while the screen of the bath is open
+  /// (R620).
+  islands: IslandPictures,
+  /// When the open world gets its first picture (R606).
+  picture_clock: PictureClock,
+  /// Whether the last frame showed the pop of a totem, which the frame
+  /// after it has to paint away (R580, R586).
+  pop_shown: bool,
+  /// Where the pointer was last seen, in pixels of the window (R589).
+  pointer: Option<PhysicalPosition<f64>>,
+  /// The GUI scale of the last frame, 0 before the first (R589).
+  shown_scale: u32,
   /// Frames drawn since the frame rate was last measured.
   fps_frames: u32,
   /// The start of the current frame rate measurement.
@@ -212,7 +267,17 @@ impl App {
       renderer: None,
       world_serial: 0,
       grabbed: false,
-      next_frame: now,
+      hidden: false,
+      pacer: FramePacer::new(now),
+      clock: FrameClock::new(now),
+      refresh: None,
+      shown_ui: None,
+      pictures: WorldPictures::start(),
+      islands: IslandPictures::default(),
+      picture_clock: PictureClock::default(),
+      pop_shown: false,
+      pointer: None,
+      shown_scale: 0,
       fps_frames: 0,
       fps_since: now,
       fps: 0.0,
@@ -288,7 +353,7 @@ impl App {
     let textures = load_textures(self.content, &self.pack_layers())?;
     let mut renderer = Renderer::with_atlas(
       self.content,
-      render_settings(&self.game.settings),
+      render_settings(&self.game),
       size.width,
       size.height,
       textures.sheet,
@@ -302,13 +367,22 @@ impl App {
     apply_armour(&mut renderer, &textures.armour);
     renderer.set_wool(textures.wool.as_ref());
     renderer.set_wings(textures.wings.clone());
+    renderer.set_shield(textures.shield.clone());
+    apply_fight(&mut renderer, &textures.fight);
     renderer.set_sky_art(textures.sky.clone());
+    renderer.set_glint(textures.glint.clone());
     renderer.set_armour_looks(textures.armour_looks);
+    renderer.set_arms_looks(textures.arms_looks);
+    apply_totems(&mut self.game, &mut renderer, textures.totems);
+    self.game.set_book_texts(textures.books.texts);
     renderer.set_skin(self.player_skin());
     if self.cpu_present {
       renderer
         .use_gpu()
         .map_err(|err| window_error("starting the GPU renderer", err))?;
+      // Every frame is read back and scaled on the CPU, so the world keeps
+      // to the pixels that this way was made for (R160, R706).
+      renderer.limit_world();
     } else {
       // The display goes to the GPU instance and the window to its
       // surface, so the two always name the same display.
@@ -321,7 +395,8 @@ impl App {
       .gpu_adapter()
       .map(|adapter| format!("{} ({})", adapter.name, adapter.backend));
     self.game.set_gpu_label(gpu);
-    let (fb_w, fb_h) = renderer.frame_size();
+    let (fb_w, fb_h) = renderer.gui_size();
+    self.refresh = refresh_time(&window);
     self.window = Some(window);
     self.window_has_area = has_area(size);
     self.renderer = Some(renderer);
@@ -341,7 +416,9 @@ impl App {
   }
 
   /// Applies the outcome of one event: stops on an error, shuts the game
-  /// down when it asked to quit, and keeps the cursor state in step.
+  /// down when it asked to quit, and keeps the cursor state in step. A
+  /// world that the event left, for the title screen or with the game, has
+  /// its picture taken while it is still open (R606).
   fn settle(
     &mut self,
     event_loop: &ActiveEventLoop,
@@ -351,14 +428,65 @@ impl App {
       return;
     }
     let outcome = result.and_then(|()| self.sync_cursor());
+    if let Some(file) = self.game.take_last_picture() {
+      self.picture_world(file);
+    }
     match outcome {
       Err(err) => self.stop(event_loop, Some(err)),
       Ok(()) if self.game.wants_quit() => {
+        if let Some(file) = self.game.open_world_picture() {
+          self.picture_world(file);
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+          self.pictures.fetch_world(renderer, true);
+        }
         let shut = self.game.shutdown().map_err(AppError::Game);
+        // The thread writes the picture while the world is saved.
+        self.pictures.finish();
         self.stop(event_loop, shut.err());
       }
       Ok(()) => {}
     }
+  }
+
+  /// Draws the open world once more as the player sees it now, without his
+  /// hand and the outline of a block, and has it kept as the picture
+  /// `file` of that world (R606). The window goes on showing the last
+  /// frame. Nothing waits for the GPU here, so by estimate it costs what
+  /// the drawing of a frame costs this thread, 2 to 5 ms. While the land
+  /// at the eyes of the player is not there it does nothing.
+  fn picture_world(&mut self, file: PathBuf) {
+    let (Some(session), Some(renderer)) =
+      (self.game.session(), self.renderer.as_mut())
+    else {
+      return;
+    };
+    if !land_at_eyes(session) {
+      return;
+    }
+    let partial_tick = self.game.partial_tick(Instant::now());
+    let ships = session.ship_sights();
+    let sight = session.end_sight(partial_tick);
+    let gates = session.gate_sights();
+    let tallies = session.tally_sights();
+    let seconds = self.started.elapsed().as_secs_f64();
+    let scene = Scene {
+      partial_tick,
+      look: Some(self.game.view_look(partial_tick)),
+      target: None,
+      hide_hand: true,
+      ..scene_of(
+        session,
+        &ships,
+        sight.as_ref(),
+        &gates,
+        &tallies,
+        seconds,
+      )
+    };
+    renderer.keep_world();
+    renderer.draw_world(&scene);
+    self.pictures.expect_world(file);
   }
 
   /// Sends one input event to the game.
@@ -403,7 +531,8 @@ impl App {
   /// Follows a window resize: the renderer takes the window size, and
   /// with it the GPU surface, which is configured once when the next
   /// frame is shown. The softbuffer surface of `--cpu-present` is resized
-  /// at once. The game takes the framebuffer size.
+  /// at once. The game takes the size of the overlay, into which its
+  /// screens are painted (`Renderer::gui_size`, R706).
   ///
   /// A size with a zero side, as of a minimised window, changes nothing
   /// but `window_has_area`: the renderer keeps its last size, and no
@@ -424,7 +553,7 @@ impl App {
     }
     let renderer = self.renderer.as_mut().expect(NOT_STARTED);
     renderer.resize(size.width, size.height);
-    let (fb_w, fb_h) = renderer.frame_size();
+    let (fb_w, fb_h) = renderer.gui_size();
     self.send(InputEvent::Resized {
       width: fb_w,
       height: fb_h,
@@ -472,36 +601,75 @@ impl App {
     self.send(InputEvent::Wheel(notches))
   }
 
-  /// Handles the cursor, sent to the game in canvas units.
+  /// Handles the cursor, sent to the game in canvas units: those of the
+  /// overlay, which the window shows from edge to edge (R706).
   fn cursor(
     &mut self,
     position: PhysicalPosition<f64>,
   ) -> Result<(), AppError> {
+    self.pointer = Some(position);
     let window = self.window.as_ref().expect(NOT_STARTED);
     let size = window.inner_size();
     if size.width == 0 || size.height == 0 {
       return Ok(());
     }
     let renderer = self.renderer.as_ref().expect(NOT_STARTED);
-    let (fb_w, fb_h) = renderer.frame_size();
+    let (fb_w, fb_h) = renderer.gui_size();
     let gui = f64::from(self.game.gui_scale(fb_w, fb_h));
     let x = position.x * f64::from(fb_w) / f64::from(size.width) / gui;
     let y = position.y * f64::from(fb_h) / f64::from(size.height) / gui;
     self.send(InputEvent::Cursor { x, y })
   }
 
+  /// Tells the game anew where the pointer is when the GUI scale is another
+  /// one than in the last frame, as when an inventory opens: the game keeps
+  /// the place in canvas units (R589).
+  ///
+  /// # Errors
+  ///
+  /// The errors of the game for an event.
+  fn follow_scale(&mut self) -> Result<(), AppError> {
+    let renderer = self.renderer.as_ref().expect(NOT_STARTED);
+    let (fb_w, fb_h) = renderer.gui_size();
+    let scale = self.game.gui_scale(fb_w, fb_h);
+    if scale == self.shown_scale {
+      return Ok(());
+    }
+    self.shown_scale = scale;
+    match self.pointer {
+      Some(position) => self.cursor(position),
+      None => Ok(()),
+    }
+  }
+
   /// Keeps the renderer and the game in step before the game's frame: a
   /// new world starts with no meshes of the old one, and the game's
-  /// loading screen waits for the terrain the last frame built (R139).
+  /// loading screen waits for the terrain the last frame built (R139), or
+  /// for the part of it near the player (R618).
   fn sync_world_gate(&mut self) {
     let serial = self.game.session_serial();
     let renderer = self.renderer.as_mut().expect(NOT_STARTED);
     if serial != self.world_serial {
       self.world_serial = serial;
       renderer.begin_world();
+      // The clouds of the world are made beside the loading of its land, and
+      // not in the first frame that shows them (R710). After a trip to
+      // another dimension they are there already.
+      if let Some(session) = self.game.session() {
+        renderer.begin_sky(session.world.seed);
+      }
     }
     self.game.set_terrain_built(renderer.terrain_built());
+    self.game.set_near_built(renderer.near_built(EYES_OPEN_REACH));
     self.game.set_terrain_progress(renderer.terrain_progress());
+  }
+
+  /// The pace of the frames from the options and the screen. The old way
+  /// of presenting waits for no screen, so VSync says nothing there.
+  fn pace(&self) -> FramePace {
+    let settings = &self.game.settings;
+    let vsync = settings.vsync && !self.cpu_present;
+    FramePace::of(vsync, settings.frame_limit(), self.refresh)
   }
 
   /// Runs the frame: the due ticks, the world and HUD, the menus, the
@@ -516,7 +684,11 @@ impl App {
   ///
   /// A frame is read back in the default way too when a screenshot was
   /// asked for, on that frame only: the picture is that of the composed
-  /// frame at frame size, as before.
+  /// frame at frame size, with every pixel of the world (R706).
+  ///
+  /// The ticks run up to the moment of the frame clock, and the view shows
+  /// that moment, with the mouse of this very frame (R586). The HUD and
+  /// the screens are painted only when they show something new.
   ///
   /// While the window has a zero side, as when it is minimised, the
   /// frame is drawn and not shown, and the game runs on. When the
@@ -538,58 +710,156 @@ impl App {
   fn draw(&mut self, now: Instant) -> Result<(), AppError> {
     let frame_started = Instant::now();
     self.sync_world_gate();
-    self.game.frame(now).map_err(AppError::Game)?;
+    let pace = self.pace();
+    let moment = self.clock.begin(now, pace.period);
+    self.game.frame_at(now, moment).map_err(AppError::Game)?;
+    self.follow_scale()?;
+    // A world without a picture gets one some seconds after it is in view,
+    // so that it has one after a crash too (R606). Without the land at the
+    // eyes, as after a far teleport, no world is drawn below, and the time
+    // starts again.
+    let serial = self.game.session_serial();
+    let in_view = self.game.world_in_view()
+      && self.game.session().is_some_and(land_at_eyes);
+    let first_picture = if self.picture_clock.is_due(serial, in_view, now) {
+      let file = self.game.open_world_picture();
+      file.filter(|file| !file.exists())
+    } else {
+      None
+    };
     let renderer = self.renderer.as_mut().expect(NOT_STARTED);
+    self.pictures.fetch_world(renderer, false);
     for pos in self.game.drain_unloaded() {
       renderer.forget_chunk(pos);
     }
-    renderer.set_settings(render_settings(&self.game.settings));
-    let (fb_w, fb_h) = renderer.frame_size();
+    renderer.set_settings(render_settings(&self.game));
+    renderer.set_vsync(self.game.settings.vsync);
+    let (fb_w, fb_h) = renderer.gui_size();
     let gui = self.game.gui_scale(fb_w, fb_h);
+    let hud_gui = self.game.hud_scale(fb_w, fb_h);
     let canvas_w = canvas_units(fb_w, gui);
     let canvas_h = canvas_units(fb_h, gui);
-    let ui = self.game.ui_frame(canvas_w, canvas_h);
-    let hud = hud_state(&self.game, self.fps);
+    let mut ui = self.game.ui_frame(canvas_w, canvas_h);
+    // The sky behind the menus lies under the overlay and turns there, so
+    // it does not have the menu painted anew (R592).
+    let menu_sky = ui.take_panorama();
+    // A row of the list of worlds is painted anew when the picture of its
+    // world has come (R606).
+    let new_pictures = self
+      .pictures
+      .follow(&ui, |folder| self.game.world_picture(folder));
+    // The same goes for an island of the screen of the bath. Each frame
+    // paints one picture at the most, and the pictures are kept while he
+    // chooses where he wakes (R620).
+    let bather = self.game.session().filter(|open| open.is_choosing());
+    let new_island = match bather {
+      Some(open) => self.islands.follow(
+        &ui,
+        |at| open.land_map(at),
+        |map, light| renderer.island(map, light),
+      ),
+      None => {
+        self.islands.clear();
+        false
+      }
+    };
+    let new_ui = new_pictures
+      || new_island
+      || self.shown_ui.as_ref() != Some(&ui);
+    let pop_was_shown = std::mem::take(&mut self.pop_shown);
+    // The evening sky of the dream turns behind that screen, in the place of
+    // the world, and there is no HUD: a line of the chat that fades does not
+    // have the islands painted anew (R620).
+    let dream_sky = self.game.dream_sky();
+    let hud = match dream_sky {
+      Some(_) => HudState::default(),
+      None => hud_state(&self.game, self.fps, (fb_w, fb_h)),
+    };
     let render_started = Instant::now();
     // Terrain loads on worker threads, so the first frames can come before
     // the chunk under the eyes exists. The renderer requires that chunk, so
     // until it arrives only the loading screen is drawn (spec 12.2.6).
-    let loaded = self.game.session().filter(|session| {
-      let eye = BlockPos::containing(session.player.eye_pos());
-      session.world.biome(eye).is_some()
-    });
-    // The world's timing is None on the loading screen, which draws no
-    // world. The painting is timed from its start: the HUD and the GUI of
-    // either screen, with the emptying of the overlay they are painted
-    // into.
+    let loaded = self
+      .game
+      .session()
+      .filter(|open| dream_sky.is_none() && land_at_eyes(open));
+    // The world's timing is None on the loading screen and on the screen of
+    // the bath, which draw no world. The painting is timed from its start:
+    // the HUD and the GUI of either screen, with the emptying of the overlay
+    // they are painted into.
     let (world_timing, painting_started) = match loaded {
       Some(session) => {
+        // Where the screen does not keep the pace of the frames, the view
+        // shows the moment after the ticks of this frame, since a frame
+        // with a tick in it is shown that much later (R582, R586).
+        let shown_at = self.clock.shown_at(Instant::now());
+        let partial_tick = self.game.partial_tick(shown_at);
+        let look = self.game.view_look(partial_tick);
+        let ships = session.ship_sights();
+        let sight = session.end_sight(partial_tick);
+        let gates = session.gate_sights();
+        let tallies = session.tally_sights();
         let scene = Scene {
           world: &session.world,
           player: &session.player,
           entities: &session.entities,
           block_entities: &session.block_entities,
-          partial_tick: self.game.partial_tick(now),
-          target: session.target,
+          partial_tick,
+          look: Some(look),
+          target: self.game.view_target(look),
           show_hitboxes: self.game.hitboxes_shown(),
           show_chunk_borders: self.game.chunk_borders_shown(),
           hide_hand: self.game.hand_hidden(),
           seconds: self.started.elapsed().as_secs_f64(),
           portal: session.portal_progress(),
+          ships: &ships,
+          gates: &gates,
+          tallies: &tallies,
+          eye_drift: session.eye_drift(),
+          veil: session.veil(partial_tick),
+          sight: sight.as_ref(),
         };
+        if let Some(file) = first_picture {
+          renderer.keep_world();
+          self.pictures.expect_world(file);
+        }
         let world = renderer.draw_world(&scene);
         let hud_started = Instant::now();
-        renderer.draw_hud(&scene, &hud, gui);
-        paint_frame(&mut renderer.gui(gui), &ui, Some(&session.player));
+        // The pop of a totem lies over the HUD and under a screen (R580).
+        // It moves in every frame, and the frame after it paints it away.
+        let pop = session.totem_views(partial_tick);
+        let new_paint = new_ui || pop_was_shown || !pop.is_empty();
+        self.pop_shown = !pop.is_empty();
+        if renderer.paint_needed(Some(&scene), &hud, gui, new_paint) {
+          renderer.draw_hud(&scene, &hud, hud_gui);
+          renderer.draw_totem(&pop);
+          let mut painter = renderer.gui(gui);
+          let player = Some(&session.player);
+          let (worlds, islands) = (&self.pictures, &self.islands);
+          paint_frame(&mut painter, &ui, player, worlds, islands);
+        }
         (Some(world), hud_started)
       }
       None => {
         let gui_started = Instant::now();
-        renderer.clear_gui_background(BACKGROUND);
-        paint_frame(&mut renderer.gui(gui), &ui, None);
+        match (dream_sky, menu_sky) {
+          (Some(seconds), _) => renderer.draw_dream_sky(seconds),
+          (None, Some(seconds)) => renderer.draw_panorama(seconds),
+          (None, None) => renderer.clear_gui_background(BACKGROUND),
+        }
+        let new_paint = new_ui || pop_was_shown;
+        if renderer.paint_needed(None, &hud, gui, new_paint) {
+          // Until the land round the player is there the inventory can
+          // open already, after a teleport for one, and it shows him.
+          let player = self.game.session().map(|open| &open.player);
+          let mut painter = renderer.gui(gui);
+          let (worlds, islands) = (&self.pictures, &self.islands);
+          paint_frame(&mut painter, &ui, player, worlds, islands);
+        }
         (None, gui_started)
       }
     };
+    self.shown_ui = Some(ui);
     // The frame is composed and read back only when its picture is wanted
     // on the CPU: for the old way of presenting, and for a screenshot.
     let screenshot = self.game.take_screenshot_request();
@@ -663,11 +933,24 @@ impl App {
         );
         painted.saturating_sub(composed.covered())
       }
-      // The loading screen records no parts, so the steps of its
-      // composite stay in its HUD time: the readback when it was read
-      // back, and the overlay upload of its showing.
+      // The loading screen and that of the bath record no parts, so the
+      // steps of their composite stay in their HUD time: the readback when
+      // the frame was read back, and the overlay upload of its showing.
       None => painted + upload,
     };
+    if present_time > LONGEST_WAIT {
+      self.game.leave_out(present_time);
+    }
+    if matches!(shown, Shown::Presented { .. }) {
+      // Neither the old way of presenting nor a window that nobody sees
+      // waits for the screen.
+      let least = if self.cpu_present || self.hidden {
+        FRAME_INTERVAL
+      } else {
+        Duration::ZERO
+      };
+      self.pacer.shown(Instant::now(), pace.interval.max(least));
+    }
     self.game.record_present_time(present_time);
     self.game.record_hud_time(hud_time);
     self
@@ -684,7 +967,8 @@ impl App {
     Ok(())
   }
 
-  /// Counts one drawn frame and updates the frame rate once per span.
+  /// Counts one drawn frame and updates the frame rate once per span, and
+  /// with it the refresh of the screen that the window is on.
   fn count_frame(&mut self, now: Instant) {
     self.fps_frames += 1;
     let span = now.duration_since(self.fps_since);
@@ -692,6 +976,7 @@ impl App {
       self.fps = self.fps_frames as f32 / span.as_secs_f32();
       self.fps_frames = 0;
       self.fps_since = now;
+      self.refresh = self.window.as_deref().and_then(refresh_time);
     }
   }
 }
@@ -718,6 +1003,10 @@ impl ApplicationHandler for App {
       WindowEvent::CloseRequested => self.send(InputEvent::CloseRequested),
       WindowEvent::Resized(size) => self.resize(size),
       WindowEvent::Focused(false) => self.send(InputEvent::FocusLost),
+      WindowEvent::Occluded(hidden) => {
+        self.hidden = hidden;
+        Ok(())
+      }
       WindowEvent::KeyboardInput { event, .. } => self.keyboard(&event),
       WindowEvent::MouseInput { state, button, .. } => {
         self.button(state, button)
@@ -753,13 +1042,14 @@ impl ApplicationHandler for App {
       return;
     }
     let now = Instant::now();
-    if now >= self.next_frame {
-      self.next_frame = now + FRAME_INTERVAL;
+    if self.pacer.is_due(now) {
+      self.pacer.begin(now, FRAME_INTERVAL);
       if let Some(window) = self.window.as_ref() {
         window.request_redraw();
       }
     }
-    event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+    let next = self.pacer.next_due();
+    event_loop.set_control_flow(ControlFlow::WaitUntil(next));
   }
 }
 
@@ -774,6 +1064,21 @@ fn window_error(step: &str, err: impl Display) -> AppError {
 /// zero. A minimised window has none.
 fn has_area(size: PhysicalSize<u32>) -> bool {
   size.width > 0 && size.height > 0
+}
+
+/// Whether the chunk at the eyes of the player of `session` is loaded. The
+/// renderer draws no world without it. For one aboard an End ship it is a
+/// chunk of the docks, where he is, and not the land that he sees (R603).
+fn land_at_eyes(session: &Session) -> bool {
+  let eye = BlockPos::containing(session.player.eye_pos());
+  session.world.biome(eye).is_some()
+}
+
+/// The time between two refreshes of the screen that `window` is on, or
+/// None when the window system does not tell it.
+fn refresh_time(window: &Window) -> Option<Duration> {
+  let rate = window.current_monitor()?.refresh_rate_millihertz()?;
+  (rate > 0).then(|| Duration::from_secs_f64(1_000.0 / f64::from(rate)))
 }
 
 /// Presents the composed frame of `renderer` the old way
@@ -809,11 +1114,13 @@ fn key_input(state: ElementState, key: Key, repeat: bool) -> InputEvent {
   }
 }
 
-/// The render options of the game settings, with the window's fade.
-fn render_settings(settings: &Settings) -> RenderSettings {
+/// The render options of the settings of `game`, with the window's fade. The
+/// render distance is the one that its session makes land for (R616).
+fn render_settings(game: &Game) -> RenderSettings {
+  let settings = &game.settings;
   RenderSettings {
     fov_degrees: settings.fov_degrees,
-    render_distance: settings.render_distance,
+    render_distance: game.drawn_distance(),
     view_bobbing: settings.view_bobbing,
     fov_effects: settings.fov_effects,
     damage_tilt: settings.damage_tilt,
@@ -823,10 +1130,11 @@ fn render_settings(settings: &Settings) -> RenderSettings {
     render_scale: settings.render_scale,
     chunk_fade_seconds: CHUNK_FADE_SECONDS,
     main_hand: settings.main_hand,
+    lingering_effects: settings.lingering_effects,
   }
 }
 
-/// The canvas size in units for a framebuffer side and a GUI scale.
+/// The canvas size in units for a side of the overlay and a GUI scale.
 ///
 /// # Panics
 ///
@@ -878,6 +1186,33 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::headless::new_world_options;
+  use haiku_audio::Audio;
+  use haiku_core::DimensionHeights;
+  use haiku_game::GameConfig;
+  use haiku_world::Chunk;
+
+  #[test]
+  fn r606_the_land_at_the_eyes_is_missing_after_a_far_teleport() {
+    let name = format!("haiku_land_at_eyes_{}", std::process::id());
+    let root = std::env::temp_dir().join(name);
+    let config = GameConfig::in_game_dir(root.clone(), 1);
+    let mut game = Game::new(config, Content::get(), Audio::silent())
+      .expect("the game starts");
+    game
+      .create_world(new_world_options("land", Some("42")))
+      .expect("the world is made");
+    let session = game.session_mut().expect("a world is open");
+    assert!(!land_at_eyes(session), "no chunk is loaded yet");
+    let eye = BlockPos::containing(session.player.eye_pos());
+    let land = Chunk::new(eye.chunk(), DimensionHeights::OVERWORLD);
+    session.world.insert_terrain(land);
+    assert!(land_at_eyes(session));
+    session.player.body.pos.x += 10_000.0;
+    assert!(!land_at_eyes(session), "he is far away now");
+    drop(game);
+    std::fs::remove_dir_all(&root).expect("the test folder goes");
+  }
 
   #[test]
   fn civil_date_of_the_epoch_and_of_2024() {

@@ -81,7 +81,7 @@ impl Session {
           facing: Direction::South,
         })
       }
-      DimensionId::End => None,
+      DimensionId::End | DimensionId::Aether => None,
     }
   }
 }
@@ -412,12 +412,13 @@ mod tests {
     for p in &opening {
       assert!(is_kind(&session, *p, BlockKind::EndPortal), "{p:?} is lit");
     }
-    // It leads to the End.
+    // It leads to the End, and to the stage while the dragon lives (R644).
     let heart = opening[4];
     stand(&mut session, feet(heart));
     arrive(&mut session, DimensionId::End);
     let at = session.player.body.pos;
-    assert!((at.x - 100.5).abs() < 0.01 && (at.z - 0.5).abs() < 0.01);
+    let arrival = feet(session.generator.stage_plan().arrival());
+    assert!((at - arrival).length() < 0.01, "{at:?}");
     assert_eq!(session.stronghold_record().entry(site.index).masks().0, 0);
     session.close().expect("closes");
   }

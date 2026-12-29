@@ -4,17 +4,17 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use haiku_content::{
   BlockKind, BlockStateId, Content, DamageSource, DamageType, DecodeContext,
-  FoodKind, HeadKind, ItemKind, LootItem, MobKind, SpawnCategory, ThrownKind,
-  WoodType,
+  FoodKind, HeadKind, ItemKind, LootItem, MobCue, MobKind, SpawnCategory,
+  ThrownKind, WoodType,
 };
 use haiku_core::{
-  Aabb, BinReader, BinWriter, BlockPos, ChunkPos, CodecError, EntityId, Rng,
-  Vec3,
+  Aabb, BinReader, BinWriter, BlockPos, ChunkPos, CodecError, EntityId,
+  PosSet, Rng, Vec3,
 };
 use haiku_items::{Hand, ItemStack, TradeList};
 use haiku_player::{
@@ -28,8 +28,9 @@ use crate::arrow::{Arrow, ARROW_RULES, ARROW_SIZE, FLAME_TICKS};
 use crate::bed_swap::BedSwap;
 use crate::boat::{Boat, BoatStep};
 use crate::census::Census;
+use crate::choir::Choir;
 use crate::claims::Claims;
-use crate::coats::{coat_at, decode_coats, encode_coats};
+use crate::coats::{decode_coats, encode_coats, first_coat};
 use crate::crowd::Crowd;
 use crate::door_watch::DoorWatch;
 use crate::ender_pearl::{EnderPearl, PearlStep, ARRIVAL_DAMAGE};
@@ -38,14 +39,16 @@ use crate::entity_event::EntityEvent;
 use crate::entity_kind::EntityKind;
 use crate::entity_tick_timing::EntityTickTiming;
 use crate::eye_flight::{EyeFlight, EyeStep};
-use crate::projectile::{fly, FlightStep};
+use crate::orb_step::OrbStep;
+use crate::projectile::{fly, orient, FlightStep};
 use crate::experience_orb::{ExperienceOrb, GROUP_LIMIT, SCAN_INTERVAL};
 use crate::falling_block::FallingBlock;
 use crate::item_entity::{is_tangible, kind_at, ItemEntity};
 use crate::kill_context::KillContext;
-use crate::knockback::{along, knock, HURT_KNOCKBACK, PUNCH_PER_LEVEL};
+use crate::knockback::{along, knock, HURT_KNOCKBACK};
 use crate::lightning_bolt::{LightningBolt, DAMAGE, FIRE_TICKS};
 use crate::mob::{scatter, Mob, HORSE_TEMPER_MAX};
+use crate::mob_shot::MobShot;
 use crate::mob_tick_context::MobTickContext;
 use crate::natural_spawner::reinforce;
 use crate::no_spawn_zones::NoSpawnZones;
@@ -55,11 +58,14 @@ use crate::search_desk::SearchDesk;
 use crate::spawn_reason::SpawnReason;
 use crate::summon_error::SummonError;
 use crate::thrown::{Thrown, WIND_CHARGE_RADIUS};
+use cries::use_cue;
 use turning::turn_chance;
 
 mod boats;
+mod cries;
 mod defenders;
 mod potions;
+mod sweeping;
 mod villagers;
 mod village_day;
 mod village_places;
@@ -74,6 +80,7 @@ mod alarms;
 mod village_flight;
 mod village_refuge;
 mod golems;
+mod mooshrooms;
 mod turning;
 mod village_footing;
 mod village_doors;
@@ -184,7 +191,7 @@ pub struct EntityStore {
   /// The reason each live mob was spawned with.
   reasons: BTreeMap<EntityId, SpawnReason>,
   /// Chunks whose saved entities changed since the last take (R70).
-  dirty: HashSet<ChunkPos>,
+  dirty: PosSet<ChunkPos>,
   /// The next id to hand out; ids start at 1 (architecture 4.5).
   next_id: u32,
   /// The wall time of each part of the last tick (stage 10b). It is a
@@ -234,6 +241,16 @@ pub struct EntityStore {
   /// The villager near him at which the player looks in this tick with
   /// something in his hands (villager document, 16.9; R577).
   regarded: Option<EntityId>,
+  /// Where the player is in the land, while his own place lies in the docks
+  /// of an End ship (R602). The session sets it anew in each tick, so it is
+  /// neither saved nor part of equality.
+  viewer: Option<Vec3>,
+  /// What the creatures near the player are heard with (R608). Its chance
+  /// is a stream of its own, and it is neither saved nor part of equality.
+  choir: Choir,
+  /// The arrows that flew in the last tick, in id order (R640,
+  /// `flying_arrows`). Neither saved nor part of equality.
+  flown: Vec<EntityId>,
 }
 
 // --------------------------------------------------------------------------
@@ -259,7 +276,7 @@ impl EntityStore {
       content,
       entities: BTreeMap::new(),
       reasons: BTreeMap::new(),
-      dirty: HashSet::new(),
+      dirty: PosSet::default(),
       next_id: 1,
       last_tick: EntityTickTiming::default(),
       no_spawn: NoSpawnZones::none(),
@@ -274,6 +291,9 @@ impl EntityStore {
       swaps: Vec::new(),
       swap_day: None,
       regarded: None,
+      viewer: None,
+      choir: Choir::new(),
+      flown: Vec::new(),
     }
   }
 
@@ -289,6 +309,20 @@ impl EntityStore {
   /// or reinforcement (R532).
   pub fn no_spawn_zones(&self) -> &NoSpawnZones {
     &self.no_spawn
+  }
+
+  /// Where the player is in the land, for the creatures that go when he is
+  /// far away and for those that a zombie calls: a player aboard an End
+  /// ship stands in her docks, and is seen in the land (R602). `None`: his
+  /// own place counts. All that is done at the player himself goes by his
+  /// own place.
+  pub fn set_viewer(&mut self, at: Option<Vec3>) {
+    self.viewer = at;
+  }
+
+  /// The place that `set_viewer` gave, or that of `player` (R602).
+  fn seen_from(&self, player: &Player) -> Vec3 {
+    self.viewer.unwrap_or(player.body.pos)
   }
 
   /// The wall time of each part of the last `tick` (stage 10b). All zero
@@ -366,8 +400,9 @@ impl EntityStore {
     let mut state = Mob::new(mob, self.content, rng);
     // The gear that depends on the difficulty of this moment (R527).
     state.roll_gear(w.difficulty, self.content, rng);
-    // The coat of the place where the creature comes into being (R571).
-    state.set_coat(coat_at(mob, w, at));
+    // The coat of the place where the creature comes into being (R571), or
+    // the colour that a mooshroom draws (R596).
+    state.set_coat(first_coat(mob, w, at, rng));
     // And the biome type of a villager, which it keeps for life (R574).
     villagers::settle_land(&mut state, at, w);
     // The body is sized after the roll, since a zombie may be a baby.
@@ -453,26 +488,30 @@ impl EntityStore {
     self.add(EntityKind::Arrow(arrow), body, None)
   }
 
-  /// Adds an arrow that the mob `owner` shot from `pos` at `velocity`.
-  /// On a hit it deals `damage` points, rolled at the shot (Spec 6.3).
-  ///
-  /// The arrow cannot be picked up (APPROX: the spec gives no owner rule
-  /// for mobs). Returns its id.
+  /// Adds the arrow `shot` of the creature `owner` (bow document, 6 to 9;
+  /// R690), and returns its id. It is no critical hit (8.1), and nobody can
+  /// pick it up (10).
   ///
   /// # Panics
   ///
-  /// When the id counter would pass `u32::MAX`.
+  /// When a figure of the shot is out of its range (`Arrow::with_base`,
+  /// `with_power`, `with_punch`, `set_tip`), or the id counter would pass
+  /// `u32::MAX`.
   pub fn shoot_mob_arrow(
     &mut self,
-    pos: Vec3,
-    velocity: Vec3,
+    shot: MobShot,
     owner: EntityId,
-    damage: u8,
   ) -> EntityId {
-    let arrow = Arrow::new(Some(owner), false, false, false, false)
-      .with_rolled_damage(damage);
-    let mut body = Body::new(pos, Arrow::body_params());
-    body.velocity = velocity;
+    let mut arrow = Arrow::new(Some(owner), false, false, false, shot.flame)
+      .with_base(shot.base)
+      .with_power(shot.power)
+      .with_punch(shot.punch);
+    if let Some(tip) = shot.tip {
+      arrow.set_tip(tip);
+    }
+    let feet = shot.from - Vec3::new(0.0, 0.5 * ARROW_SIZE, 0.0);
+    let mut body = Body::new(feet, Arrow::body_params());
+    body.velocity = shot.velocity;
     self.add(EntityKind::Arrow(arrow), body, None)
   }
 
@@ -483,9 +522,33 @@ impl EntityStore {
   ///
   /// When the id counter would pass `u32::MAX`.
   pub fn shoot_pearl(&mut self, pos: Vec3, velocity: Vec3) -> EntityId {
+    self.launch_pearl(EnderPearl::thrown(), pos, velocity)
+  }
+
+  /// `shoot_pearl` for the Super Ender Pearl, which flies the same way and
+  /// looks different (R725).
+  ///
+  /// # Panics
+  ///
+  /// As `shoot_pearl`.
+  pub fn shoot_super_pearl(
+    &mut self,
+    pos: Vec3,
+    velocity: Vec3,
+  ) -> EntityId {
+    self.launch_pearl(EnderPearl::super_thrown(), pos, velocity)
+  }
+
+  /// Adds `pearl`, which flies at `velocity` from `pos`.
+  fn launch_pearl(
+    &mut self,
+    pearl: EnderPearl,
+    pos: Vec3,
+    velocity: Vec3,
+  ) -> EntityId {
     let mut body = Body::new(pos, EnderPearl::body_params());
     body.velocity = velocity;
-    self.add(EntityKind::EnderPearl(EnderPearl::thrown()), body, None)
+    self.add(EntityKind::EnderPearl(pearl), body, None)
   }
 
   /// Adds a thrown item of `kind` that flies at `velocity` from `pos`
@@ -539,6 +602,24 @@ impl EntityStore {
     self.add(EntityKind::Item(item), body, None)
   }
 
+  /// Throws out `stack`, which `player` parts with on purpose in a screen,
+  /// and returns its id (R579). Wherever there is room for it, it comes to
+  /// rest where he does not pick it up again (`ItemEntity::throw_clear`).
+  /// He is its thrower.
+  ///
+  /// # Panics
+  ///
+  /// When the id counter would pass `u32::MAX`.
+  pub fn throw_out(
+    &mut self,
+    stack: ItemStack,
+    player: &Player,
+    w: &World,
+  ) -> EntityId {
+    let (from, velocity) = ItemEntity::throw_clear(player, w);
+    self.throw_item(stack, from, velocity, Some(EntityId::PLAYER))
+  }
+
   /// Adds primed TNT over the block at `pos` and returns its id.
   ///
   /// The fuse is the default one, or a chain fuse when `chained`, and
@@ -578,6 +659,112 @@ impl EntityStore {
     self.riders.remove(&id);
     self.release_claims(&removed);
     Some(removed)
+  }
+
+  /// The id and the feet of all that is no creature and no lightning bolt,
+  /// in id order: what goes along when it comes aboard an End ship (R602).
+  pub fn things(&self) -> Vec<(EntityId, Vec3)> {
+    self
+      .entities
+      .values()
+      .filter(|e| {
+        !matches!(e.kind, EntityKind::Mob(_) | EntityKind::LightningBolt(_))
+      })
+      .map(|e| (e.id, e.body.pos))
+      .collect()
+  }
+
+  /// Takes the entity `id` into another space of the End, as `Body::cross`
+  /// does, and marks the chunks of both places dirty (R70; R602). An arrow
+  /// keeps the block it is stuck in. Creatures never go along, so one in
+  /// the back seat of a boat is set down where it sat.
+  ///
+  /// # Panics
+  ///
+  /// When `id` is not live. The caller has it from `things`.
+  pub fn cross(&mut self, id: EntityId, now: Vec3, prev: Vec3) {
+    let entity =
+      self.entities.get_mut(&id).expect("what goes aboard is live");
+    self.dirty.insert(entity.chunk());
+    entity.body.cross(now, prev);
+    if let EntityKind::Arrow(arrow) = &mut entity.kind {
+      arrow.stuck =
+        arrow.stuck.map(|cell| BlockPos::containing(cell.center() + now));
+    }
+    self.dirty.insert(entity.chunk());
+    self.riders.retain(|_, boat| *boat != id);
+  }
+
+  /// Removes the ender pearls in flight, for a player who falls asleep:
+  /// one that lands would fetch him back (R602).
+  pub fn forget_pearls(&mut self) {
+    let pearls: Vec<EntityId> = self
+      .entities
+      .values()
+      .filter(|e| matches!(e.kind, EntityKind::EnderPearl(_)))
+      .map(|e| e.id)
+      .collect();
+    for id in pearls {
+      self.remove(id);
+    }
+  }
+
+  /// The arrows that flew in the last tick, in id order, each with the
+  /// middle of its box before it and after it (R640): also one that stuck
+  /// at the end of it, since what it met on the way it has met. One that
+  /// struck a creature or the player is gone. An arrow that was shot since
+  /// then has not flown yet, and one whose chunk does not tick stands
+  /// still, so neither is among them.
+  pub fn flying_arrows(&self) -> Vec<(EntityId, Vec3, Vec3)> {
+    self
+      .flown
+      .iter()
+      .filter_map(|id| self.entities.get(id))
+      .map(|e| {
+        let now = e.body.aabb().center();
+        (e.id, now - (e.body.pos - e.body.prev_pos), now)
+      })
+      .collect()
+  }
+
+  /// The arrows that stick in a block whose cell has its middle within
+  /// `area`, in id order, each with that cell (R640).
+  pub fn arrows_stuck_in(&self, area: Aabb) -> Vec<(EntityId, BlockPos)> {
+    self
+      .entities
+      .values()
+      .filter_map(|e| match &e.kind {
+        EntityKind::Arrow(arrow) => Some((e.id, arrow.stuck?)),
+        _ => None,
+      })
+      .filter(|(_, cell)| area.contains(cell.center()))
+      .collect()
+  }
+
+  /// Frees the arrow `id` from where it sticks, if it does, and lets it fly
+  /// on with `velocity` from `at`, the middle of its box: an arrow that
+  /// rings on something that it cannot hurt (R640). Where it was at the
+  /// beginning of the tick it keeps, so it is seen to come and to go.
+  ///
+  /// # Panics
+  ///
+  /// When `id` is no live arrow. The caller has it from `flying_arrows` or
+  /// from `arrows_stuck_in`.
+  pub fn turn_arrow(&mut self, id: EntityId, at: Vec3, velocity: Vec3) {
+    let entity = self.entities.get_mut(&id).expect("the arrow is live");
+    let from = entity.chunk();
+    let EntityKind::Arrow(arrow) = &mut entity.kind else {
+      panic!("{id:?} is no arrow and rings on nothing");
+    };
+    arrow.stuck = None;
+    arrow.stuck_ticks = 0;
+    let body = &mut entity.body;
+    body.pos = at - (body.aabb().center() - body.pos);
+    body.velocity = velocity;
+    orient(body);
+    let to = entity.chunk();
+    self.dirty.insert(from);
+    self.dirty.insert(to);
   }
 
   /// The ids of all live entities, in ascending order.
@@ -684,6 +871,18 @@ impl EntityStore {
       .collect()
   }
 
+  /// Whether an entity that nothing can be pushed through overlaps `area`,
+  /// the half block that the lid of a shulker box moves into (the owner,
+  /// R682). Boats and shulkers are of that kind, and of the two the game has
+  /// the boats. Any other creature, an item or an orb is no hindrance.
+  pub fn stops_a_lid(&self, area: Aabb) -> bool {
+    self
+      .entities
+      .values()
+      .filter(|e| matches!(e.kind, EntityKind::Boat(_)))
+      .any(|e| e.body.aabb().intersects(&area))
+  }
+
   /// The ids of the item entities whose box overlaps `area`, in id order
   /// (R308). A hopper takes its items from these.
   pub fn item_ids_in(&self, area: Aabb) -> Vec<EntityId> {
@@ -724,14 +923,29 @@ impl EntityStore {
   /// mob. Items, projectiles, and the other non-mob entities are not living
   /// (R302: a stone pressure plate ignores them). An effect cloud is left
   /// out: it has no weight, so it presses no plate and touches no string
-  /// (R548, APPROX: the documents do not say).
+  /// (R548, APPROX: the documents do not say). The box of an experience orb
+  /// is as high as its room (`ExperienceOrb::weight`; R677).
   pub fn occupant_boxes(&self) -> Vec<(Aabb, bool)> {
+    let of = |e: &Entity| match e.kind {
+      EntityKind::ExperienceOrb(_) => ExperienceOrb::weight(&e.body),
+      _ => e.body.aabb(),
+    };
     self
       .entities
       .values()
       .filter(|e| !matches!(e.kind, EntityKind::EffectCloud(_)))
-      .map(|e| (e.body.aabb(), is_living_mob(e)))
+      .map(|e| (of(e), is_living_mob(e)))
       .collect()
+  }
+
+  /// Whether the box of an entity overlaps `area`: of any that
+  /// `occupant_boxes` lists, so an effect cloud does not count. It makes no
+  /// list, since an End ship asks for cell after cell (R603).
+  pub fn occupied(&self, area: Aabb) -> bool {
+    self.entities.values().any(|e| {
+      !matches!(e.kind, EntityKind::EffectCloud(_))
+        && e.body.aabb().intersects(&area)
+    })
   }
 
   /// Whether a hostile living mob overlaps `area` (Spec 9.8.2).
@@ -771,8 +985,9 @@ impl EntityStore {
   /// has no direction and does not push.
   ///
   /// When the blow kills, the mob's loot and experience fall where it
-  /// stood (Spec 8.6). Returns None when `id` is not a live mob or the
-  /// damage window refuses the blow.
+  /// stood (Spec 8.6), or its experience feeds the sculk catalyst near by
+  /// (R679). Returns None when `id` is not a live mob or the damage window
+  /// refuses the blow.
   ///
   /// # Panics
   ///
@@ -821,6 +1036,10 @@ impl EntityStore {
   /// A villager that a zombie kills may turn into a zombie villager instead
   /// of dying (villager document, 13.4; R576). The outcome says `killed` all
   /// the same, and nothing drops.
+  ///
+  /// Of a death within 8 blocks of a sculk catalyst no orbs are left: the
+  /// nearest one gets the experience that a kill by the player would have
+  /// left, whatever the cause of the death (R679).
   fn hurt_with(
     &mut self,
     id: EntityId,
@@ -844,6 +1063,7 @@ impl EntityStore {
     let EntityKind::Mob(mob) = &mut entity.kind else {
       return None;
     };
+    let before = mob.health;
     let outcome = mob.hurt(src, amount, content)?;
     // The blow of the player and an arrow carry no place, so a villager
     // runs from where the one stands that struck it (villager document,
@@ -862,6 +1082,8 @@ impl EntityStore {
       && ctx.rng.chance(turn_chance(ctx.world.difficulty))
     {
       self.turn(id, MobKind::ZombieVillager, ctx.world, ctx.rng);
+      // It is no death, so what is heard is the zombie (R608).
+      self.cry_as(id, MobKind::Zombie, MobCue::Infect, ctx.player);
       return Some(outcome);
     }
     let struck = mob.kind == MobKind::Villager
@@ -869,6 +1091,7 @@ impl EntityStore {
       && outcome.dealt > 0.0;
     let mut loot = Vec::new();
     let mut xp = 0;
+    let mut catalyst = None;
     if outcome.killed {
       let mut kill =
         KillContext::of(mob, src, on_fire).with_looting(looting);
@@ -876,6 +1099,10 @@ impl EntityStore {
         kill = kill.with_charged_blast();
       }
       loot = mob.loot(kill, content, ctx.rng);
+      catalyst = ctx.world.catalyst_near(pos);
+      if catalyst.is_some() {
+        kill = kill.whoever_did_it();
+      }
       xp = mob.experience(kill, content, ctx.rng);
     }
     self.dirty.insert(BlockPos::containing(pos).chunk());
@@ -885,8 +1112,12 @@ impl EntityStore {
       self.clear_deathbed(id, ctx.world);
       self.bury_claims(id);
       self.drop_stacks(pos, loot, ctx.rng);
-      self.drop_xp(pos, xp);
+      match catalyst {
+        Some(at) => ctx.world.feed_catalyst(at, pos, xp),
+        None => self.drop_xp(pos, xp),
+      }
     }
+    self.cry_harm(id, before, src.kind, ctx.player);
     if struck {
       // R575: a villager minds a blow of the player, and the others mind a
       // killing that they see (villager document, 9.1).
@@ -934,7 +1165,12 @@ impl EntityStore {
     };
     let marks = (hit.looting, false);
     let damage = hit.damage + bonus;
+    let around = self.entities.get(&id).map(|e| e.body.aabb());
     let outcome = self.hurt_with(id, &hit.source, damage, marks, ctx)?;
+    // R671: the sword goes on to those beside it.
+    if let (Some(points), Some(around)) = (hit.sweep, around) {
+      self.sweep((id, around), points, hit, ctx);
+    }
     let from = ctx.player.body.pos;
     let yaw = f64::from(ctx.player.body.yaw).to_radians();
     let resistance = self.resistance_of(id);
@@ -972,7 +1208,8 @@ impl EntityStore {
   /// Sits `player` in the boat `id` (R554). Returns false when `id` is no
   /// boat, or the player sneaks, sits in a boat already, or is a
   /// spectator, or is dead or in bed (R564: a sleeper would ride on
-  /// asleep, with the bed taken).
+  /// asleep, with the bed taken), or is `spared` (R640: he falls to the
+  /// harbour, and in a boat he would not come down).
   pub fn board(&self, id: EntityId, player: &mut Player) -> bool {
     let Some(entity) = self.entities.get(&id) else {
       return false;
@@ -980,6 +1217,7 @@ impl EntityStore {
     let free = player.vehicle.is_none()
       && !player.sneaking
       && !player.dead
+      && !player.spared
       && player.sleep == haiku_player::SleepState::Awake
       && player.game_mode != GameMode::Spectator;
     if !free || !matches!(entity.kind, EntityKind::Boat(_)) {
@@ -1029,8 +1267,8 @@ impl EntityStore {
     if seated && player.dead {
       // R564: a death between his tick and this one is reported in the
       // next tick, and its drops fall from the bottom of the boat. The
-      // last position is lifted too: the tick of a dead player sets it
-      // no more, and the view is drawn between the two.
+      // last position is lifted too, since the view is drawn between the
+      // two until the next tick of the dead player sets it (R586).
       let feet = player.saved_feet();
       let lift = feet - player.body.pos;
       player.body.pos = feet;
@@ -1048,8 +1286,9 @@ impl EntityStore {
   /// an iron golem (L3509; R576), and a golden apple begins the cure of a
   /// zombie villager with Weakness (villager document, 13.5; R576). The item
   /// takes its wear or is used up, or is replaced. A player with infinite
-  /// materials keeps the ingot and the apple (L4172; R576). Returns false
-  /// when nothing happens and the item stays.
+  /// materials keeps the ingot and the apple (L4172; R576). A mooshroom has
+  /// a method of its own, `use_on_mooshroom` (R596). Returns false when
+  /// nothing happens and the item stays.
   ///
   /// # Panics
   ///
@@ -1085,6 +1324,9 @@ impl EntityStore {
       Some((drops, pos)) => {
         self.dirty.insert(BlockPos::containing(pos).chunk());
         self.drop_stacks(pos, drops, ctx.rng);
+        if let Some(cue) = use_cue(item) {
+          self.cry(id, cue, ctx.player);
+        }
         true
       }
       None => false,
@@ -1143,6 +1385,7 @@ impl EntityStore {
     }
     eat_one(slot);
     self.dirty.insert(chunk);
+    self.cry(id, MobCue::Eat, ctx.player);
     true
   }
 
@@ -1187,6 +1430,7 @@ impl EntityStore {
     eat_one(slot);
     mob.try_tame(rule, roll);
     self.dirty.insert(chunk);
+    self.cry(id, MobCue::Eat, ctx.player);
     true
   }
 
@@ -1224,6 +1468,7 @@ impl EntityStore {
     }
     eat_one(slot);
     self.dirty.insert(chunk);
+    self.cry(id, MobCue::Saddle, ctx.player);
     true
   }
 
@@ -1256,7 +1501,11 @@ impl EntityStore {
     if !mob.ride_attempt(roll) {
       return false;
     }
+    let refuses = !mob.tamed;
     self.dirty.insert(chunk);
+    if refuses {
+      self.cry(id, MobCue::Angry, ctx.player);
+    }
     true
   }
 
@@ -1292,7 +1541,9 @@ impl EntityStore {
   /// orbs in the blast are destroyed (L3816, L4085). TNT that is already
   /// primed is pushed from its own position (L2096) and keeps its fuse:
   /// the short fuse is for TNT blocks (L2116; R572).
-  /// The player takes the same damage, with an APPROX push (R105).
+  /// The player takes the same damage, with an APPROX push (R105). A blast
+  /// comes from its centre, also one that no creature made, so a raised
+  /// shield stops it from before him, and with it the push (R650).
   ///
   /// # Panics
   ///
@@ -1386,7 +1637,11 @@ impl EntityStore {
         let exposure = f64::from(ctx.world.explosion_exposure(centre, aabb));
         let damage = PrimedTnt::blast_damage(ratio, exposure, radius);
         let strength = PrimedTnt::blast_knockback(ratio, exposure, 0.0);
-        ctx.player.hurt(&blast.source, damage, ctx.world, ctx.rng);
+        let src = blast.source.at(centre);
+        let outcome = ctx.player.hurt(&src, damage, ctx.world, ctx.rng);
+        if outcome.blocked {
+          return;
+        }
         // The player's push points toward the source (R546).
         let dir = centre - aabb.center();
         ctx.player.knockback(strength, dir.x, dir.z);
@@ -1532,13 +1787,48 @@ impl EntityStore {
   ///
   /// When the chunk holds more than `u32::MAX` entities.
   pub fn encode_chunk(&self, pos: ChunkPos) -> Vec<u8> {
+    self.encode_ids(&self.saved_ids(pos))
+  }
+
+  /// The ids of the entities that the blob of each chunk holds, in the
+  /// order of `encode_chunk`, from one walk over the store (R585). A chunk
+  /// that holds none is not listed. `encode_ids` makes the blob of a list.
+  pub fn saved_by_chunk(&self) -> HashMap<ChunkPos, Vec<EntityId>> {
+    let mut out: HashMap<ChunkPos, Vec<EntityId>> = HashMap::new();
+    for entity in self.entities.values().filter(|e| is_saved(e)) {
+      out.entry(entity.chunk()).or_default().push(entity.id);
+    }
+    out
+  }
+
+  /// The blob of every chunk that holds saved entities, as `encode_chunk`
+  /// gives it, for a store that is given up with its world. It takes one
+  /// walk over the store and not one for each chunk (R720).
+  ///
+  /// # Panics
+  ///
+  /// As `encode_chunk`.
+  pub fn blobs_by_chunk(&self) -> HashMap<ChunkPos, Vec<u8>> {
+    let members = self.saved_by_chunk();
+    let blobs = members.iter().map(|(pos, ids)| {
+      (*pos, self.encode_ids(ids))
+    });
+    blobs.collect()
+  }
+
+  /// The chunk blob of the entities `members`, which are those of one
+  /// chunk as `saved_by_chunk` lists them, or none.
+  ///
+  /// # Panics
+  ///
+  /// When one of them is not live, or for more than `u32::MAX` of them.
+  pub fn encode_ids(&self, members: &[EntityId]) -> Vec<u8> {
     let mut w = BinWriter::new();
-    let members = self.saved_ids(pos);
     let count = u32::try_from(members.len()).expect("entity count fits u32");
     w.u32(count);
     let mut records = Vec::with_capacity(members.len());
     for id in members {
-      let entity = self.entities.get(&id).expect("saved ids are live");
+      let entity = self.entities.get(id).expect("saved ids are live");
       entity.encode(&mut w, self.content);
       records.push(entity);
     }
@@ -1550,14 +1840,19 @@ impl EntityStore {
   /// Captures the chunk blob of `pos` and removes its entities.
   ///
   /// Unlike `remove`, this records nothing dirty: the caller saves the
-  /// blob it gets back (architecture section 7, R70).
+  /// blob it gets back (architecture section 7, R70). It walks over the
+  /// store once (R720), so whoever gives all of it up takes
+  /// `blobs_by_chunk`.
   ///
   /// # Panics
   ///
   /// When the chunk holds more than `u32::MAX` entities.
   pub fn take_chunk(&mut self, pos: ChunkPos) -> Vec<u8> {
-    let blob = self.encode_chunk(pos);
-    for id in self.ids_at(pos) {
+    let ids = self.ids_at(pos);
+    let is_kept = |id: &EntityId| self.get(*id).is_some_and(is_saved);
+    let saved: Vec<EntityId> = ids.iter().copied().filter(is_kept).collect();
+    let blob = self.encode_ids(&saved);
+    for id in ids {
       if let Some(entity) = self.entities.remove(&id) {
         // R574: nobody takes the bed of a villager that is away.
         self.shelve_claims(&entity, pos);
@@ -1620,18 +1915,21 @@ impl EntityStore {
   /// then applies the harm, arrow, and egg it produced, and may despawn.
   /// Entities outside the ticking set are not ticked (R57). Their frozen
   /// mobs, and the hostile mobs outside `ctx.live`, are checked by
-  /// `sweep_frozen` at the end. Entities spawned during the tick wait for
-  /// the next one. The wall time of each part is kept for `last_tick`
-  /// (stage 10b), and the timing does not change the tick's result.
+  /// `sweep_frozen` at the end. What has fallen into the void is removed
+  /// (R602). Entities spawned during the tick wait for the next one. The
+  /// wall time of each part is kept for `last_tick` (stage 10b), and the
+  /// timing does not change the tick's result.
   ///
   /// # Panics
   ///
   /// When an entity age passes `u32::MAX`.
   pub fn tick(&mut self, ctx: &mut MobTickContext<'_>) -> Vec<EntityEvent> {
     self.charged_blasts.clear();
+    self.flown.clear();
     self.check_rider(ctx.player);
     let ids = self.ticking_ids(ctx.ticking);
     self.begin_villagers(ctx);
+    self.choir.begin();
     let mut events = Vec::new();
     let mut timing = EntityTickTiming::default();
     for &id in &ids {
@@ -1672,6 +1970,7 @@ impl EntityStore {
         if is_mob {
           events.extend(self.take_defender_death(id));
           self.tick_danger(id, ctx);
+          self.tick_voice(id, ctx);
         }
       }
       if is_mob {
@@ -1686,10 +1985,12 @@ impl EntityStore {
     let searched = self.desk.time();
     self.breed_pairs(&ids, ctx);
     self.settle_villagers(&ids, ctx);
+    self.choir.end();
     let searches = self.desk.time() - searched;
     timing.breeding = mark.elapsed().saturating_sub(searches);
     timing.routes = self.desk.time();
     let mark = Instant::now();
+    self.sweep_void(ctx.world);
     self.sweep_frozen(ctx);
     timing.sweep = mark.elapsed();
     self.last_tick = timing;
@@ -1698,13 +1999,27 @@ impl EntityStore {
 
   /// The live entities whose chunk is in `ticking`, in id order.
   fn ticking_ids(&self, ticking: &[ChunkPos]) -> Vec<EntityId> {
-    let set: HashSet<ChunkPos> = ticking.iter().copied().collect();
+    let set: PosSet<ChunkPos> = ticking.iter().copied().collect();
     self
       .entities
       .values()
       .filter(|e| set.contains(&e.chunk()))
       .map(|e| e.id)
       .collect()
+  }
+
+  /// Removes every entity that has fallen into the void (L70; R602). It
+  /// leaves nothing behind.
+  fn sweep_void(&mut self, w: &World) {
+    let lost: Vec<EntityId> = self
+      .entities
+      .values()
+      .filter(|e| w.in_void(e.body.pos))
+      .map(|e| e.id)
+      .collect();
+    for id in lost {
+      self.remove(id);
+    }
   }
 
   /// Checks the removal rules that run after the ticks (owner, 2026-12-03).
@@ -1722,7 +2037,7 @@ impl EntityStore {
   /// rule of `despawns` can fire only for a mob already idle past its
   /// limit when it froze. Non-mob entities are left alone.
   fn sweep_frozen(&mut self, ctx: &mut MobTickContext<'_>) {
-    let live: HashSet<ChunkPos> = ctx.live.iter().copied().collect();
+    let live: PosSet<ChunkPos> = ctx.live.iter().copied().collect();
     let outside: Vec<EntityId> = self
       .entities
       .values()
@@ -1734,7 +2049,7 @@ impl EntityStore {
     for id in outside {
       self.remove(id);
     }
-    let ticking: HashSet<ChunkPos> = ctx.ticking.iter().copied().collect();
+    let ticking: PosSet<ChunkPos> = ctx.ticking.iter().copied().collect();
     let frozen: Vec<EntityId> = self
       .entities
       .values()
@@ -1744,7 +2059,7 @@ impl EntityStore {
       .collect();
     let content = self.content;
     let difficulty = ctx.world.difficulty;
-    let player = ctx.player.body.pos;
+    let player = self.seen_from(ctx.player);
     for id in frozen {
       let Some(entity) = self.entities.get_mut(&id) else {
         continue;
@@ -1760,8 +2075,7 @@ impl EntityStore {
     self
       .entities
       .values()
-      .filter(|e| e.chunk() == pos)
-      .filter(|e| !matches!(e.kind, EntityKind::LightningBolt(_)))
+      .filter(|e| e.chunk() == pos && is_saved(e))
       .map(|e| e.id)
       .collect()
   }
@@ -1836,6 +2150,9 @@ impl EntityStore {
         // R576: a zombie goes for a villager too, and a golem for a zombie.
         let prey = self.prey_of((id, age), mob, &entity.body, ctx);
         mob.set_prey(prey);
+        // R690: and for one that has struck it.
+        let foe = self.foe_of(mob, &entity.body, ctx.world.difficulty);
+        mob.set_foe(foe);
         let from_mob = mob.tick(id, &mut entity.body, ctx, scare);
         // A charged creeper's blast is marked for `explode_entities`.
         if mob.charged
@@ -1868,9 +2185,14 @@ impl EntityStore {
       }
       EntityKind::ExperienceOrb(orb) => {
         if u64::from(age).is_multiple_of(SCAN_INTERVAL) {
-          self.absorb_orbs(orb, &entity.body);
+          self.absorb_orbs(orb, &entity.body, &*ctx.world);
         }
-        orb.tick(&mut entity.body, age, &*ctx.world, ctx.player)
+        let body = &mut entity.body;
+        let end = orb.tick(body, age, &*ctx.world, ctx.player, ctx.rng);
+        if end == OrbStep::Taken {
+          events.push(EntityEvent::OrbTaken);
+        }
+        end != OrbStep::Stays
       }
       EntityKind::PrimedTnt(tnt) => {
         match tnt.tick(&mut entity.body, &*ctx.world) {
@@ -1893,19 +2215,35 @@ impl EntityStore {
         removed
       }
       EntityKind::Arrow(arrow) => {
+        if arrow.stuck.is_none() {
+          self.flown.push(id);
+        }
         // A stuck arrow only counts its time (arrow.rs), so it needs no
         // targets and must not scan the entities (R366).
-        let targets = if arrow.stuck.is_some() {
+        // Nor does one that a shield has stopped strike anybody (R650).
+        let targets = if arrow.stuck.is_some() || arrow.spent {
           Vec::new()
         } else {
           self.hittables(ctx.player)
         };
         match arrow.tick(&mut entity.body, &*ctx.world, &targets) {
           FlightStep::Struck(target) => {
-            self.arrow_strike(target, arrow, &entity.body, ctx);
+            if self.arrow_strike(target, arrow, &entity.body, ctx) {
+              let shield = ctx.player.body.aabb();
+              arrow.bounce(&mut entity.body, &shield);
+              return false;
+            }
+            if arrow.base.is_some() {
+              // R691: the knock of the hit.
+              let at = entity.body.aabb().center();
+              events.push(EntityEvent::ArrowStruck(at));
+            }
             return true;
           }
           FlightStep::Blocked(hit) => {
+            if arrow.base.is_some() && !arrow.spent {
+              events.push(EntityEvent::ArrowStruck(hit.point));
+            }
             // R366: the block reacts to the hit (a target, a wooden button).
             ctx.world.projectile_hit(hit, ARROW_RULES.pickup_style);
           }
@@ -1961,10 +2299,17 @@ impl EntityStore {
         match step {
           FlightStep::Flying => false,
           FlightStep::Struck(target) => {
+            if kind == ThrownKind::ExperienceBottle {
+              let at = entity.body.aabb().center();
+              events.push(EntityEvent::PotionBroke(at));
+            }
             self.thrown_struck(target, kind, &entity.body, ctx);
             true
           }
           FlightStep::Blocked(hit) => {
+            if kind == ThrownKind::ExperienceBottle {
+              events.push(EntityEvent::PotionBroke(hit.point));
+            }
             self.thrown_blocked(hit, kind, ctx);
             true
           }
@@ -2003,14 +2348,20 @@ impl EntityStore {
 
   /// Merges the orbs near `orb` into it, at most `GROUP_LIMIT` of them
   /// (L4083). The merged orbs are removed, and the chunk of `orb`, which
-  /// is worth more after it, is marked dirty with theirs (R70, R572).
-  fn absorb_orbs(&mut self, orb: &mut ExperienceOrb, body: &Body) {
+  /// is worth more after it, is marked dirty with theirs (R70, R572). A
+  /// block between two orbs keeps them apart (R677).
+  fn absorb_orbs(
+    &mut self,
+    orb: &mut ExperienceOrb,
+    body: &Body,
+    w: &World,
+  ) {
     let near: Vec<EntityId> = self
       .entities
       .iter()
       .filter(|(_, e)| match &e.kind {
         EntityKind::ExperienceOrb(_) => {
-          ExperienceOrb::merges_with(body, &e.body)
+          ExperienceOrb::merges_with(w, body, &e.body)
         }
         _ => false,
       })
@@ -2086,25 +2437,28 @@ impl EntityStore {
         }
         None => return,
       };
-    if let Some((start, velocity, damage)) = arrow {
-      self.shoot_mob_arrow(start, velocity, id, damage);
+    if let Some(shot) = arrow {
+      self.shoot_mob_arrow(shot, id);
+      self.cry(id, MobCue::Shoot, ctx.player);
     }
     if egg {
       let stack = ItemStack::of(ItemKind::Egg, 1, ctx.world.content());
       self.drop_stacks(pos, vec![stack], ctx.rng);
+      self.cry(id, MobCue::Egg, ctx.player);
     }
     if call {
-      let near = BlockPos::containing(ctx.player.body.pos);
+      let near = BlockPos::containing(self.seen_from(ctx.player));
       reinforce(self, &*ctx.world, pos, near, ctx.rng);
     }
     if let Some(blow) = blow {
+      self.cry(id, MobCue::Attack, ctx.player);
       self.deal_blow(id, blow, pos, ctx);
     }
     for (kind, amount) in harm {
       self.hurt(id, &DamageSource::new(kind), amount, ctx);
     }
     let content = self.content;
-    let player = ctx.player.body.pos;
+    let player = self.seen_from(ctx.player);
     let Some(entity) = self.entities.get_mut(&id) else {
       return;
     };
@@ -2204,28 +2558,44 @@ impl EntityStore {
     out
   }
 
-  /// Applies an arrow's hit to the entity `target` (Spec 10.6.1).
+  /// Applies an arrow's hit to the entity `target` (Spec 10.6.1). Returns
+  /// whether a raised shield of the player stopped it (Spec 10.5; R650).
+  /// Such an arrow neither lights him nor gives him its potion.
+  ///
+  /// The hit comes to the player from where the arrow came: that is the
+  /// side his shield has to be on, and it pushes him along the path of the
+  /// arrow (L4740). Until R650 an arrow had no place, so that no shield
+  /// stopped one.
+  ///
+  /// The arrow of a creature is scaled by the difficulty when it hits the
+  /// player, as every blow of a creature is, and not when it hits another
+  /// creature, which turns on the archer (bow document, 8 and 8.1; R690).
   fn arrow_strike(
     &mut self,
     target: EntityId,
     arrow: &Arrow,
     body: &Body,
     ctx: &mut MobTickContext<'_>,
-  ) {
+  ) -> bool {
     let amount = arrow.impact_damage(body, ctx.rng);
-    let mut src = match arrow.owner {
-      Some(owner) => {
-        DamageSource::new(DamageType::Arrow).by(owner, arrow.owner_is_player)
-      }
-      None => DamageSource::new(DamageType::Arrow),
+    let harm = DamageSource::new(DamageType::Arrow);
+    let src = match arrow.owner {
+      Some(owner) => harm.by(owner, arrow.owner_is_player),
+      // One that was saved in its flight does not know its archer any more.
+      None if arrow.base.is_some() => harm.of_nameless_creature(),
+      None => harm,
     };
-    if arrow.rolled_damage.is_some() {
-      // The rolled damage is final, so the difficulty does not scale it
-      // again (Spec 6.3).
-      src = src.difficulty_applied();
-    }
     if target == EntityId::PLAYER {
+      let src = src.at(ctx.player.body.pos - body.velocity);
       let outcome = ctx.player.hurt(&src, amount, ctx.world, ctx.rng);
+      if outcome.blocked {
+        return true;
+      }
+      if arrow.punch > 0 && outcome.dealt > 0.0 {
+        // R691: Punch throws him on, the way that the hit has pushed him.
+        let way = (-body.velocity.x, -body.velocity.z);
+        ctx.player.thrust(arrow.punch_strength(), way.0, way.1);
+      }
       if arrow.burning {
         ctx.player.body.fire_ticks = FLAME_TICKS;
       }
@@ -2233,14 +2603,13 @@ impl EntityStore {
       if outcome.dealt > 0.0 {
         self.give_tip(target, arrow, ctx);
       }
-      return;
+      return false;
     }
     let outcome = self.hurt(target, &src, amount, ctx);
     if outcome.is_some() {
-      // The hurt of 0.4 plus each Punch level's half, along the arrow's
-      // path (L4740, L4742; R546).
-      let strength =
-        HURT_KNOCKBACK + PUNCH_PER_LEVEL * f64::from(arrow.punch);
+      // The hurt of 0.4 plus what its Punch adds, along the arrow's path
+      // (L4740, L4742; R546).
+      let strength = HURT_KNOCKBACK + arrow.punch_strength();
       let resistance = self.resistance_of(target);
       if let Some(entity) = self.entities.get_mut(&target) {
         let push =
@@ -2257,7 +2626,13 @@ impl EntityStore {
     // A tipped arrow gives its effects to what it hurts (R548).
     if outcome.is_some_and(|hurt| hurt.dealt > 0.0) {
       self.give_tip(target, arrow, ctx);
+      // And who is hurt turns on the creature that shot it (R690).
+      let archer = arrow.owner.filter(|_| !arrow.owner_is_player);
+      if let (Some(archer), Some(mob)) = (archer, self.mob_mut(target)) {
+        mob.resent(archer);
+      }
     }
+    false
   }
 
   /// Applies a thrown item's hit on the entity `target` (R367). A Snowball
@@ -2290,7 +2665,9 @@ impl EntityStore {
       }
       ThrownKind::ExperienceBottle => {
         let points = bottle_points(ctx);
-        self.drop_xp(body.pos, points);
+        // It flies by its middle, and close over a floor its feet are in
+        // the floor, where an orb would sink (R677).
+        self.drop_xp(body.aabb().center(), points);
       }
       // The eye flies on its own rules and never strikes (step_eye).
       ThrownKind::EyeOfEnder => {}
@@ -2326,7 +2703,7 @@ impl EntityStore {
       }
       ThrownKind::ExperienceBottle => {
         let points = bottle_points(ctx);
-        self.drop_xp(hit.point, points);
+        self.drop_xp(ExperienceOrb::feet_before(&hit), points);
       }
       // The eye flies on its own rules and never strikes (step_eye).
       ThrownKind::EyeOfEnder => {}
@@ -2590,6 +2967,12 @@ impl EntityStore {
       _ => None,
     }
   }
+}
+
+/// Whether `entity` is written to the save: lightning is not (Spec
+/// 8.10.7).
+fn is_saved(entity: &Entity) -> bool {
+  !matches!(entity.kind, EntityKind::LightningBolt(_))
 }
 
 /// Whether `entity` is a mob that is still alive.
@@ -2864,6 +3247,7 @@ fn despawns(
 mod tests {
   use super::*;
   use crate::arrow::STUCK_LIFE;
+  use crate::mob_brain::MobBrain;
   use haiku_content::{FoodKind, ItemKind, MobKind, RockKind};
   use haiku_core::DimensionHeights;
   use haiku_items::EquipmentSlot;
@@ -3205,6 +3589,50 @@ mod tests {
   }
 
   #[test]
+  fn r585_the_saved_ids_by_chunk_make_the_blob_of_each_chunk() {
+    let mut store = EntityStore::new(Content::get());
+    for at in [(1.0, 1.0), (20.0, 1.0), (3.0, 2.0)] {
+      let feet = Vec3::new(at.0, 64.0, at.1);
+      store.spawn(bolt_free_orb(), body(feet), SpawnReason::Command);
+    }
+    let struck = body(Vec3::new(40.0, 64.0, 1.0));
+    store.spawn(bolt(), struck, SpawnReason::Command);
+    let all = store.saved_by_chunk();
+    assert_eq!(all.len(), 2, "lightning is not saved");
+    for (pos, count) in [(0, 2), (1, 1)] {
+      let pos = ChunkPos::new(pos, 0);
+      assert_eq!(all[&pos].len(), count);
+      assert_eq!(store.encode_ids(&all[&pos]), store.encode_chunk(pos));
+    }
+    let empty = store.encode_chunk(ChunkPos::new(2, 0));
+    assert_eq!(store.encode_ids(&[]), empty);
+  }
+
+  #[test]
+  fn r720_the_blobs_of_all_chunks_are_those_that_each_chunk_gives() {
+    let mut store = EntityStore::new(Content::get());
+    for at in [(1.0, 1.0), (20.0, 1.0), (3.0, 2.0)] {
+      let feet = Vec3::new(at.0, 64.0, at.1);
+      store.spawn(bolt_free_orb(), body(feet), SpawnReason::Command);
+    }
+    // One stands beside an orb, and one alone in its chunk.
+    for x in [2.0, 40.0] {
+      let struck = body(Vec3::new(x, 64.0, 1.0));
+      store.spawn(bolt(), struck, SpawnReason::Command);
+    }
+    let blobs = store.blobs_by_chunk();
+    assert_eq!(blobs.len(), 2, "lightning is not saved");
+    for (pos, blob) in &blobs {
+      assert_eq!(*blob, store.encode_chunk(*pos), "{pos:?}");
+      assert_eq!(*blob, store.take_chunk(*pos), "{pos:?}");
+    }
+    assert_eq!(store.len(), 1, "the lightning of the chunk without a blob");
+    let alone = store.take_chunk(ChunkPos::new(2, 0));
+    assert_eq!(alone, store.encode_ids(&[]));
+    assert!(store.is_empty());
+  }
+
+  #[test]
   fn lightning_is_left_out_of_the_blob() {
     let mut store = EntityStore::new(Content::get());
     store.spawn(
@@ -3249,39 +3677,169 @@ mod tests {
     assert_eq!(before - player.health, 2.0, "one hit of 2, dealt once");
   }
 
-  #[test]
-  fn spec_6_3_a_skeleton_arrow_deals_its_rolled_damage_on_hard() {
-    // Hard scales a creature's hit by 1.5, but a rolled arrow is final
-    // (Spec 6.3), so the 7 rolled at the shot is the whole hit.
-    let content = Content::get();
-    let mut world = World::new(1, Rng::new(1), content);
-    let chunk = Chunk::new(ChunkPos::new(0, 0), DimensionHeights::OVERWORLD);
-    world.insert_chunk(chunk);
-    world.difficulty = Difficulty::Hard;
-    let mut player =
-      Player::new(Vec3::new(5.5, 100.0, 0.5), GameMode::Survival, content);
-    let before = player.health;
-    let mut rng = Rng::new(5);
-    let mut store = EntityStore::new(content);
-    store.shoot_mob_arrow(
-      Vec3::new(0.5, 100.5, 0.5),
-      Vec3::new(1.0, 0.0, 0.0),
-      EntityId(9),
-      7,
-    );
-    let ticking = [ChunkPos::new(0, 0)];
-    for _ in 0..30 {
-      let mut ctx = MobTickContext {
-        world: &mut world,
-        player: &mut player,
-        ticking: &ticking[..],
-        live: &ticking[..],
-        rng: &mut rng,
-      };
-      store.tick(&mut ctx);
+  /// The shot of a creature that flies east from `from`, a block a tick,
+  /// with the damage number 3 and a bow without enchantments (R690).
+  fn shot_from(from: Vec3) -> MobShot {
+    MobShot {
+      from,
+      velocity: Vec3::new(1.0, 0.0, 0.0),
+      base: 3.0,
+      power: 0,
+      punch: 0,
+      flame: false,
+      tip: None,
     }
-    assert!(store.is_empty(), "the arrow is removed by its hit");
-    assert_eq!(before - player.health, 7.0, "the rolled 7, not 10.5");
+  }
+
+  #[test]
+  fn r690_the_difficulty_counts_for_the_player_whom_an_arrow_hits() {
+    // Bow document, 8, step 3: 3 points become 2.5 on Easy and 4.5 on Hard.
+    // The same of an arrow that was saved and has no archer any more.
+    for (difficulty, want) in [
+      (Difficulty::Easy, 2.5),
+      (Difficulty::Normal, 3.0),
+      (Difficulty::Hard, 4.5),
+    ] {
+      for saved in [false, true] {
+        let (mut world, mut player, mut store) = thrown_world();
+        world.difficulty = difficulty;
+        player.body.pos = Vec3::new(5.5, 100.0, 0.5);
+        let from = Vec3::new(0.5, 100.75, 0.5);
+        let id = store.shoot_mob_arrow(shot_from(from), EntityId(9));
+        if saved {
+          let entity = store.get_mut(id).expect("it flies");
+          let EntityKind::Arrow(arrow) = &mut entity.kind else {
+            panic!("it was shot as an arrow");
+          };
+          arrow.owner = None;
+        }
+        run_store(&mut store, &mut world, &mut player, 10);
+        assert!(store.is_empty(), "the arrow is removed by its hit");
+        let took = 20.0 - player.health;
+        assert_eq!(took, want, "{difficulty:?}, saved: {saved}");
+      }
+    }
+  }
+
+  #[test]
+  fn r690_b11_a_zombie_takes_no_more_on_hard() {
+    // Bow document, 13, B11: "3 to 5 points, not one and a half times as
+    // much", and 8.1: it turns on the archer.
+    let (mut world, mut player, mut store) = thrown_world();
+    world.difficulty = Difficulty::Hard;
+    // At night, so that neither of them burns.
+    world.clock.set(18_000);
+    let (here, there) = (MobKind::Skeleton, MobKind::Zombie);
+    let archer = spawn_mob(&mut store, here, Vec3::new(1.5, 100.0, 8.5));
+    let zombie = spawn_mob(&mut store, there, Vec3::new(6.5, 100.0, 8.5));
+    let armour = Content::get().mob(MobKind::Zombie).armor;
+    let from = Vec3::new(5.0, 100.9, 8.5);
+    store.shoot_mob_arrow(shot_from(from), archer);
+    run_store(&mut store, &mut world, &mut player, 2);
+    let mob = store.mob_ref(zombie);
+    // Its natural armour takes a little of the 3 points.
+    let most = 3.0_f32;
+    let took = mob.max_health() - mob.health;
+    assert!(took <= most && took > most * (1.0 - armour / 25.0) - 0.01);
+    assert_eq!(mob.resents(), Some(archer));
+  }
+
+  #[test]
+  fn r690_a_creature_that_an_arrow_hit_fights_the_archer() {
+    // Bow document, 8.1, and four-creatures spec, 6.4. The player is far
+    // away and the ground is a floor of stone.
+    let (mut world, mut player, mut store) = stuck_world();
+    player.body.pos = Vec3::new(200.5, 64.0, 200.5);
+    world.clock.set(18_000);
+    let archer = summon_at(&mut store, &world, MobKind::Skeleton, 3.5, 8.5);
+    let zombie = summon_at(&mut store, &world, MobKind::Zombie, 12.5, 8.5);
+    for id in [archer, zombie] {
+      let mob = store.mob_mut(id).expect("a creature");
+      mob.persistent = true;
+      // Neither strolls about.
+      mob.brain = MobBrain::Idle { cooldown: 10_000 };
+    }
+    run_store(&mut store, &mut world, &mut player, 40);
+    let brain = store.mob_ref(zombie).brain;
+    assert!(!matches!(brain, MobBrain::Hunt { .. }), "they are at peace");
+    store.mob_mut(zombie).expect("a zombie").resent(archer);
+    let hunts = |target: EntityId| MobBrain::Hunt { target };
+    run_store(&mut store, &mut world, &mut player, 1);
+    assert_eq!(store.mob_ref(zombie).brain, hunts(archer));
+    // It walks there and strikes, and the skeleton shoots back.
+    let mut answered = false;
+    for _ in 0..190 {
+      run_store(&mut store, &mut world, &mut player, 1);
+      let there = store.get(archer).is_some();
+      answered |= there && store.mob_ref(archer).brain == hunts(zombie);
+    }
+    assert!(answered, "the skeleton has turned on it too");
+  }
+
+  #[test]
+  fn r691_the_hit_of_a_creatures_arrow_is_told_and_the_players_is_not() {
+    let content = Content::get();
+    let stone = content.blocks.default_state(BlockKind::Rock(
+      haiku_content::RockKind::Stone,
+    ));
+    let told = |own: bool| {
+      let (mut world, mut player, mut store) = thrown_world();
+      let wall = BlockPos::new(3, 100, 0);
+      world.set_block(wall, stone, SetBlockFlags::DEFAULT).expect("loaded");
+      let from = Vec3::new(0.5, 100.5, 0.5);
+      if own {
+        let feet = from - Vec3::new(0.0, 0.25, 0.0);
+        let way = Vec3::new(1.0, 0.0, 0.0);
+        store.shoot_arrow(feet, way, false, Some(EntityId::PLAYER));
+      } else {
+        store.shoot_mob_arrow(shot_from(from), EntityId(9));
+      }
+      let ticking = [ChunkPos::new(0, 0)];
+      let mut rng = Rng::new(1);
+      let mut told = Vec::new();
+      for _ in 0..10 {
+        let mut ctx = MobTickContext {
+          world: &mut world,
+          player: &mut player,
+          ticking: &ticking[..],
+          live: &ticking[..],
+          rng: &mut rng,
+        };
+        told.extend(store.tick(&mut ctx));
+      }
+      told
+    };
+    assert!(told(true).is_empty(), "as before");
+    let [EntityEvent::ArrowStruck(at)] = told(false)[..] else {
+      panic!("one knock");
+    };
+    assert!((at.x - 3.0).abs() < 1e-9, "at the face of the wall: {at:?}");
+  }
+
+  #[test]
+  fn r691_punch_throws_the_player_about_as_far_as_the_document_says() {
+    // Bow document, 9: about 3.5 cells more at level I and 3.3 more for the
+    // next one. The player stands on stone and does not walk.
+    let thrown = |punch: u8| {
+      let (mut world, mut player, mut store) = stuck_world();
+      player.body.pos = Vec3::new(2.5, 64.0, 8.5);
+      player.body.on_ground = true;
+      let shot = MobShot {
+        punch,
+        ..shot_from(Vec3::new(1.4, 65.0, 8.5))
+      };
+      store.shoot_mob_arrow(shot, EntityId(9));
+      run_store(&mut store, &mut world, &mut player, 1);
+      assert!(store.is_empty(), "it is hit at once");
+      let start = player.body.pos;
+      for _ in 0..40 {
+        player.body.travel(&world, Vec3::ZERO, 0.0, false);
+      }
+      player.body.pos.x - start.x
+    };
+    let (plain, one, two) = (thrown(0), thrown(1), thrown(2));
+    assert!((one - plain - 3.5).abs() < 0.4, "{one} against {plain}");
+    assert!((two - one - 3.3).abs() < 0.4, "{two} against {one}");
   }
 
   /// A world with one loaded chunk, a player far from the flights, and an
@@ -3928,12 +4486,13 @@ mod tests {
     (world, player, EntityStore::new(content))
   }
 
-  /// Stores an arrow stuck in the block (`x`, 65, `z`) and returns its id.
-  /// A stuck arrow only counts its time (arrow.rs).
+  /// Stores an arrow stuck in the floor at (`x`, 63, `z`) and returns its
+  /// id. A stuck arrow only counts its time, as long as its block is there
+  /// (arrow.rs; R690).
   fn stuck_arrow(store: &mut EntityStore, x: i32, z: i32) -> EntityId {
     let mut arrow = Arrow::new(None, false, false, false, false);
-    arrow.stuck = Some(BlockPos::new(x, 65, z));
-    let pos = Vec3::new(f64::from(x) + 0.5, 65.0, f64::from(z) + 0.5);
+    arrow.stuck = Some(BlockPos::new(x, 63, z));
+    let pos = Vec3::new(f64::from(x) + 0.5, 63.75, f64::from(z) + 0.5);
     let body = Body::new(pos, Arrow::body_params());
     store.add(EntityKind::Arrow(arrow), body, None)
   }
@@ -4655,7 +5214,49 @@ mod tests {
       smite: 0,
       bane: 0,
       looting,
+      sweep: None,
     }
+  }
+
+  #[test]
+  fn r671_a_sweep_strikes_those_beside_the_victim_and_nobody_else() {
+    let (mut world, mut player, mut store) = blast_scene();
+    let mut rng = Rng::new(7);
+    let at = |store: &mut EntityStore, kind, x, z| {
+      summon_at(store, &world, kind, x, z)
+    };
+    let struck = at(&mut store, MobKind::Zombie, 8.5, 8.5);
+    let beside = at(&mut store, MobKind::Zombie, 9.6, 8.5);
+    let spider = at(&mut store, MobKind::Spider, 8.5, 10.1);
+    let far = at(&mut store, MobKind::Zombie, 8.5, 5.5);
+    let health = |store: &EntityStore, id| {
+      match store.get(id).map(|e| &e.kind) {
+        Some(EntityKind::Mob(mob)) => mob.health,
+        _ => panic!("the creature is there"),
+      }
+    };
+    let whole = [struck, beside, spider, far].map(|id| health(&store, id));
+    let ticking = [ChunkPos::new(0, 0)];
+    let mut ctx = MobTickContext {
+      world: &mut world,
+      player: &mut player,
+      ticking: &ticking[..],
+      live: &ticking[..],
+      rng: &mut rng,
+    };
+    let mut hit = looting_hit(4.0, 0);
+    hit.sweep = Some(1.0);
+    hit.bane = 1;
+    store.melee(struck, &hit, &mut ctx).expect("a hit");
+    let left = [struck, beside, spider, far].map(|id| health(&store, id));
+    let lost: Vec<f32> =
+      whole.iter().zip(left).map(|(was, is)| was - is).collect();
+    // A zombie has armour that a small blow hardly dents (L3513).
+    assert!(lost[0] > lost[1] && lost[1] > 0.8, "{lost:?}");
+    assert!(lost[2] > lost[1] + 1.0, "Bane of Arthropods: {lost:?}");
+    assert_eq!(lost[3], 0.0, "it stands too far off");
+    let flies = |id| store.get(id).expect("there").body.velocity.length();
+    assert!(flies(beside) > 0.1 && flies(far) == 0.0);
   }
 
   /// The most rotten flesh one of `kills` zombie kills by a melee hit of
@@ -4971,6 +5572,30 @@ mod tests {
   }
 
   #[test]
+  fn r677_orbs_of_a_bottle_that_strikes_low_stay_over_the_floor() {
+    // The middle of the bottle is 0.05 over the floor, and its feet are
+    // 0.075 under it.
+    let (mut world, mut player, mut store) = stuck_world();
+    let cow = Vec3::new(8.5, 64.0, 4.5);
+    spawn_mob(&mut store, MobKind::Cow, cow);
+    let from = Vec3::new(7.0, 63.925, 4.5);
+    let bottle = ThrownKind::ExperienceBottle;
+    store.shoot_thrown(bottle, from, Vec3::new(3.0, 0.0, 0.0));
+    run_store(&mut store, &mut world, &mut player, 1);
+    assert!(!any_thrown(&store), "it struck the cow");
+    run_store(&mut store, &mut world, &mut player, 15);
+    let orbs: Vec<f64> = store
+      .ids()
+      .iter()
+      .filter_map(|id| store.get(*id))
+      .filter(|e| matches!(e.kind, EntityKind::ExperienceOrb(_)))
+      .map(|e| e.body.pos.y)
+      .collect();
+    assert!(!orbs.is_empty(), "the bottle gives some");
+    assert!(orbs.iter().all(|&y| y > 63.999), "{orbs:?}");
+  }
+
+  #[test]
   fn r572_an_orb_that_takes_another_marks_its_own_chunk() {
     // R70. As above: the orb at x 0.3 takes the one at x -0.1.
     let (mut world, mut player, mut store) = stuck_world();
@@ -5062,5 +5687,99 @@ mod tests {
     summon_at(&mut store, &world, MobKind::ZombieVillager, 4.5, 12.5);
     assert_eq!(store.count(SpawnCategory::Creature), 1, "the cow");
     assert_eq!(store.count(SpawnCategory::Monster), 1);
+  }
+
+  /// `thrown_world` with a stone at (5, 100, 0), and an arrow that flies at
+  /// it from the west with 3 blocks a tick.
+  fn arrow_at_a_wall() -> (World, Player, EntityStore, EntityId) {
+    let (mut world, player, mut store) = thrown_world();
+    let rock = BlockKind::Rock(RockKind::Stone);
+    let stone = Content::get().blocks.default_state(rock);
+    world
+      .set_block(BlockPos::new(5, 100, 0), stone, SetBlockFlags::DEFAULT)
+      .expect("the chunk is loaded");
+    let from = Vec3::new(0.5, 100.0, 0.5);
+    let fast = Vec3::new(3.0, 0.0, 0.0);
+    let id = store.shoot_arrow(from, fast, true, Some(EntityId::PLAYER));
+    (world, player, store, id)
+  }
+
+  #[test]
+  fn r640_an_arrow_tells_its_whole_step_also_when_it_sticks() {
+    let (mut world, mut player, mut store, id) = arrow_at_a_wall();
+    assert!(store.flying_arrows().is_empty(), "it has not flown yet");
+    let step = |store: &EntityStore| {
+      let told = store.flying_arrows();
+      let [(arrow, before, after)] = told[..] else {
+        panic!("one arrow flies, not {told:?}");
+      };
+      assert_eq!(arrow, id);
+      (before, after)
+    };
+    let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-9;
+    run_store(&mut store, &mut world, &mut player, 1);
+    let (before, after) = step(&store);
+    // The middle of its box lies a quarter of a block over its feet.
+    let first = Vec3::new(3.5, 100.25, 0.5);
+    assert!(near(before, Vec3::new(0.5, 100.25, 0.5)), "{before:?}");
+    assert!(near(after, first), "{after:?}");
+    // In the second tick it meets the wall, 1.5 blocks on.
+    run_store(&mut store, &mut world, &mut player, 1);
+    let (before, after) = step(&store);
+    assert!(near(before, first), "{before:?}");
+    assert!((after.x - 5.0).abs() < 1e-9, "{after:?}");
+    let cell = BlockPos::new(5, 100, 0);
+    let area = Aabb::new(
+      Vec3::new(5.0, 100.0, 0.0),
+      Vec3::new(6.0, 101.0, 1.0),
+    );
+    assert_eq!(store.arrows_stuck_in(area), vec![(id, cell)]);
+    let beside = area.offset(Vec3::new(1.0, 0.0, 0.0));
+    assert!(store.arrows_stuck_in(beside).is_empty());
+    // It sticks, and tells nothing any more.
+    for _ in 0..3 {
+      run_store(&mut store, &mut world, &mut player, 1);
+      assert!(store.flying_arrows().is_empty(), "it sticks");
+    }
+    assert_eq!(store.arrows_stuck_in(area), vec![(id, cell)]);
+  }
+
+  #[test]
+  fn r640_an_arrow_that_is_turned_flies_on_from_there() {
+    let (mut world, mut player, mut store, id) = arrow_at_a_wall();
+    run_store(&mut store, &mut world, &mut player, 2);
+    store.take_dirty_chunks();
+    let at = Vec3::new(4.0, 100.5, 0.5);
+    let velocity = Vec3::new(-0.5, 0.25, 0.0);
+    store.turn_arrow(id, at, velocity);
+    assert_eq!(store.take_dirty_chunks(), vec![ChunkPos::new(0, 0)]);
+    let arrow = store.get(id).expect("it is live");
+    assert!((arrow.body.aabb().center() - at).length() < 1e-9);
+    assert_eq!(arrow.body.yaw, 90.0, "it points to the west");
+    let everywhere = arrow.body.aabb().inflate(50.0, 50.0, 50.0);
+    assert!(store.arrows_stuck_in(everywhere).is_empty());
+    run_store(&mut store, &mut world, &mut player, 1);
+    let (_, before, after) = store.flying_arrows()[0];
+    assert!((before - at).length() < 1e-9, "{before:?}");
+    assert!((after - (at + velocity)).length() < 1e-9, "{after:?}");
+  }
+
+  #[test]
+  #[should_panic(expected = "is no arrow and rings on nothing")]
+  fn r640_nothing_but_an_arrow_is_turned() {
+    let mut store = EntityStore::new(Content::get());
+    let cow = spawn_mob(&mut store, MobKind::Cow, Vec3::ZERO);
+    store.turn_arrow(cow, Vec3::ZERO, Vec3::ZERO);
+  }
+
+  #[test]
+  fn r640_the_spared_boards_no_boat() {
+    let (_, mut player, mut store) = thrown_world();
+    let boat = store.set_boat(WoodType::Oak, player.body.pos, 0.0);
+    player.spared = true;
+    assert!(!store.board(boat, &mut player));
+    assert_eq!(player.vehicle, None);
+    player.spared = false;
+    assert!(store.board(boat, &mut player));
   }
 }

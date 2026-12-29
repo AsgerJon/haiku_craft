@@ -135,7 +135,7 @@ impl RecipeBookState {
       .enumerate()
       .filter(|(slot, _)| self.unlocked[*slot])
       .map(|(_, &entry)| entry)
-      .filter(|entry| entry.station(c) == station)
+      .filter(|entry| entry.station(c) == station && entry.is_listed(c))
       .filter(|entry| {
         let name = c.items.def(entry.result(c)).display_name;
         name.to_lowercase().contains(&needle)

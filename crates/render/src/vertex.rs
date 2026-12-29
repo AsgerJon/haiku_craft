@@ -4,6 +4,8 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_core::Direction;
+
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
@@ -14,7 +16,7 @@
 
 /// One triangle corner in camera space (architecture section 8).
 ///
-/// The rasterizer interpolates every field except `tile`, with
+/// The rasterizer interpolates every field except `tile` and `looks`, with
 /// perspective-correct weights, and hands each covered pixel's
 /// interpolated vertex to its shader. Light stays raw (0 to 15), so
 /// the light map applies at draw time and time of day never remeshes.
@@ -35,6 +37,10 @@ pub(crate) struct Vertex {
   pub shade: f32,
   /// Biome tint per channel, from 0 to 1. White is no tint.
   pub tint: [f32; 3],
+  /// The way that a face of a closed see-through block looks: only an eye
+  /// on that side of its plane sees it (R683). None for a face that is seen
+  /// from both sides. All corners of a face share it.
+  pub looks: Option<Direction>,
 }
 
 // --------------------------------------------------------------------------

@@ -36,6 +36,15 @@ pub const END_SHIP_CHEST: LootTable = LootTable {
   guaranteed: &[(ItemKind::Elytra, 1)],
 };
 
+/// The chest in the chart hall of a great End ship: the two pools of an
+/// End City chest and no Elytra (R600). APPROX: the owner wants the player
+/// to get his Elytra out of the machine aboard, so no chest there holds a
+/// whole one.
+pub const SHIP_CHART_CHEST: LootTable = LootTable {
+  pools: &END_CITY_POOLS,
+  guaranteed: &[],
+};
+
 /// The pools of an End City chest, in the order of the spec's list
 /// [L1410]: 2 to 6 picks, then the trim roll.
 const END_CITY_POOLS: [LootPool; 2] = [
@@ -166,6 +175,22 @@ mod tests {
         .map(|s| s.count)
         .collect();
       assert_eq!(wings, [1], "seed {seed}");
+    }
+  }
+
+  #[test]
+  fn r600_the_chart_chest_rolls_the_picks_of_the_city_and_no_elytra() {
+    let c = Content::get();
+    for seed in 0..500_u64 {
+      let stacks = SHIP_CHART_CHEST.roll(&mut Rng::new(seed), c);
+      assert!((2..=6).contains(&stacks.len()), "seed {seed}");
+      let wings =
+        stacks.iter().any(|s| s.def(c).kind == ItemKind::Elytra);
+      assert!(!wings, "seed {seed} rolled an Elytra");
+      // The same rolls as the small ship's chest, without its Elytra.
+      let mut small = END_SHIP_CHEST.roll(&mut Rng::new(seed), c);
+      small.retain(|s| s.def(c).kind != ItemKind::Elytra);
+      assert_eq!(small, stacks, "seed {seed}");
     }
   }
 

@@ -13,16 +13,20 @@ use std::time::{Duration, Instant};
 
 use haiku_audio::Audio;
 use haiku_content::Content;
-use haiku_core::{BlockPos, ChunkPos, WorldSeed};
+use haiku_core::{
+  BlockPos, ChunkPos, GateSight, ShipSight, TallySight, WorldSeed,
+};
 use haiku_game::{CreateWorldOptions, Game, GameConfig, GameError, Session};
 use haiku_gen::Generator;
+use haiku_mobs::EndSight;
 use haiku_render::{write_png, RenderSettings, Renderer, Scene};
 use haiku_world::ChunkStatus;
 
 use crate::app_error::AppError;
 use crate::hud_bridge::hud_state;
 use crate::texture_setup::{
-  apply_armour, apply_mob_looks, apply_mob_skins, load_textures,
+  apply_armour, apply_fight, apply_mob_looks, apply_mob_skins,
+  apply_totems, load_textures,
 };
 
 // --------------------------------------------------------------------------
@@ -120,6 +124,10 @@ pub fn run_ticks(
 /// The world is made in a temporary game folder, which is deleted when
 /// the run ends. `size` gives the window size, or the default size when
 /// None. `time` sets the world clock before the run, when given.
+///
+/// The picture has the pixels of `size` over the render scale of the
+/// settings. Drawn without `gpu` it has at most about those of Full HD
+/// (R160, R706).
 ///
 /// # Errors
 ///
@@ -330,8 +338,14 @@ fn shoot(
   apply_armour(&mut renderer, &textures.armour);
   renderer.set_wool(textures.wool.as_ref());
   renderer.set_wings(textures.wings.clone());
+  renderer.set_shield(textures.shield.clone());
+  apply_fight(&mut renderer, &textures.fight);
   renderer.set_sky_art(textures.sky.clone());
+  renderer.set_glint(textures.glint.clone());
   renderer.set_armour_looks(textures.armour_looks);
+  renderer.set_arms_looks(textures.arms_looks);
+  apply_totems(&mut game, &mut renderer, textures.totems);
+  game.set_book_texts(textures.books.texts);
   if gpu {
     renderer.use_gpu().map_err(|err| AppError::Window {
       reason: format!("starting the GPU renderer failed: {err}"),
@@ -355,12 +369,19 @@ fn shoot(
   loop {
     let session = game.session().ok_or(GameError::NoSession)?;
     let seconds = started.elapsed().as_secs_f64();
-    let scene = scene_of(session, seconds);
+    let ships = session.ship_sights();
+    let sight = session.end_sight(0.0);
+    let gates = session.gate_sights();
+    let tallies = session.tally_sights();
+    let sight = sight.as_ref();
+    let scene =
+      scene_of(session, &ships, sight, &gates, &tallies, seconds);
     renderer.draw_world(&scene);
-    let (fb_w, fb_h) = renderer.frame_size();
-    let gui = game.gui_scale(fb_w, fb_h);
-    let hud = hud_state(&game, 0.0);
+    let (fb_w, fb_h) = renderer.gui_size();
+    let gui = game.hud_scale(fb_w, fb_h);
+    let hud = hud_state(&game, 0.0, (fb_w, fb_h));
     renderer.draw_hud(&scene, &hud, gui);
+    renderer.draw_totem(&session.totem_views(scene.partial_tick));
     // The HUD is laid over each frame, the last one included, before it
     // is read. On the GPU path the composite reads the frame back, which
     // waits for the GPU, so this loop never submits frames faster than
@@ -383,12 +404,13 @@ fn shoot(
 }
 
 /// The render settings of a screenshot: the game's settings, with the
-/// chunk fade off so that the frame is drawn at once (architecture 9).
+/// chunk fade off so that the frame is drawn at once (architecture 9), and
+/// the render distance that its session makes land for (R616).
 pub(crate) fn shot_settings(game: &Game) -> RenderSettings {
   let s = &game.settings;
   RenderSettings {
     fov_degrees: s.fov_degrees,
-    render_distance: s.render_distance,
+    render_distance: game.drawn_distance(),
     view_bobbing: s.view_bobbing,
     fov_effects: s.fov_effects,
     damage_tilt: s.damage_tilt,
@@ -398,6 +420,7 @@ pub(crate) fn shot_settings(game: &Game) -> RenderSettings {
     render_scale: s.render_scale,
     chunk_fade_seconds: 0.0,
     main_hand: s.main_hand,
+    lingering_effects: s.lingering_effects,
   }
 }
 
@@ -415,20 +438,38 @@ fn spawn_chunks_full(session: &Session) -> bool {
   })
 }
 
-/// The scene of one frame of `session`, at `seconds` since the start.
-pub(crate) fn scene_of(session: &Session, seconds: f64) -> Scene<'_> {
+/// The scene of one frame of `session`, at `seconds` since the start, with
+/// the End ships `ships` that the session has in view (R603), `sight`, what
+/// the End shows of the story of the dragon (R640), the wing gates `gates`
+/// that are on their way (R632), and the gates `tallies` before the
+/// challenge rooms of a stronghold (R699).
+pub(crate) fn scene_of<'a>(
+  session: &'a Session,
+  ships: &'a [ShipSight],
+  sight: Option<&'a EndSight>,
+  gates: &'a [GateSight],
+  tallies: &'a [TallySight],
+  seconds: f64,
+) -> Scene<'a> {
   Scene {
     world: &session.world,
     player: &session.player,
     entities: &session.entities,
     block_entities: &session.block_entities,
     partial_tick: 0.0,
+    look: None,
     target: session.target,
     show_hitboxes: false,
     show_chunk_borders: false,
     hide_hand: false,
     seconds,
     portal: session.portal_progress(),
+    ships,
+    gates,
+    tallies,
+    eye_drift: session.eye_drift(),
+    veil: session.veil(0.0),
+    sight,
   }
 }
 
@@ -439,6 +480,8 @@ pub(crate) fn scene_of(session: &Session, seconds: f64) -> Scene<'_> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::app::EYES_OPEN_REACH;
+  use haiku_core::{DimensionId, DOCKS_FROM_CHUNK};
 
   #[test]
   fn world_layout_splits_parent_and_folder() {
@@ -473,6 +516,88 @@ mod tests {
   fn missing_seed_is_a_blank_seed_text() {
     let options = new_world_options("w1", None);
     assert!(options.seed_text.is_empty());
+  }
+
+  /// The longest that the loading screen may stand in the test below, in
+  /// seconds.
+  const DREAM_LOADS: u64 = 600;
+
+  #[test]
+  fn r616_the_loading_screen_of_the_dream_goes_away_at_any_distance() {
+    // The render and the simulation distance of the options, and up to where
+    // the land is drawn.
+    for (drawn, live, want) in [(32, 32, 12), (2, 32, 2)] {
+      let name = format!("haiku_dream_{drawn}_{}", std::process::id());
+      let root = std::env::temp_dir().join(name);
+      let config = GameConfig::in_game_dir(root.clone(), 1);
+      let mut game = Game::new(config, Content::get(), Audio::silent())
+        .expect("the game starts");
+      // Little of the Overworld is made, which he leaves at once.
+      game.settings.render_distance = 2;
+      game.settings.simulation_distance = 2;
+      let options = CreateWorldOptions {
+        commands_allowed: true,
+        ..new_world_options("dream", Some("42"))
+      };
+      game.create_world(options).expect("the world is made");
+      game.run_command("dream").expect("he falls asleep");
+      let dimension =
+        |game: &Game| game.session().map(|open| open.dimension());
+      while dimension(&game) != Some(DimensionId::Aether) {
+        game.tick().expect("the game ticks");
+      }
+      game.settings.render_distance = drawn;
+      game.settings.simulation_distance = live;
+      let session = game.session_mut().expect("a world is open");
+      session.render_distance = drawn;
+      session.simulation_distance = live;
+      let settings = shot_settings(&game);
+      assert_eq!(settings.render_distance, want);
+      let mut renderer = Renderer::new(Content::get(), settings, 64, 48);
+      let started = Instant::now();
+      // The mouse is free as long as a screen lies over the world. The game
+      // is told what the window tells it in every frame. The screen of a
+      // trip waits for the land near him (R618), and that of a world that is
+      // opened in the dream for all of it, so both have to come.
+      while !game.mouse_grabbed() || !renderer.terrain_built() {
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_secs(DREAM_LOADS), "it stays up");
+        let near = renderer.near_built(EYES_OPEN_REACH);
+        game.set_terrain_built(renderer.terrain_built());
+        game.set_near_built(near);
+        let covered = !game.mouse_grabbed();
+        game.tick().expect("the game ticks");
+        let opens = covered && game.mouse_grabbed();
+        assert!(near || !opens, "it goes before the land is drawn");
+        for pos in game.drain_unloaded() {
+          renderer.forget_chunk(pos);
+        }
+        let session = game.session().expect("a world is open");
+        let eye = BlockPos::containing(session.player.eye_pos());
+        if session.world.biome(eye).is_some() {
+          let ships = session.ship_sights();
+          let sight = session.end_sight(0.0);
+          let seconds = waited.as_secs_f64();
+          let gates = session.gate_sights();
+          let tallies = session.tally_sights();
+          let sight = sight.as_ref();
+          let scene =
+            scene_of(session, &ships, sight, &gates, &tallies, seconds);
+          renderer.draw_world(&scene);
+        }
+        thread::sleep(SHOT_POLL);
+      }
+      // 14 chunks to each side, and one more that would stay. The docks of
+      // the ship far out are loaded besides (R617).
+      let session = game.session().expect("a world is open");
+      let loaded = session.world.chunk_positions();
+      let is_land = |pos: &&ChunkPos| pos.x < DOCKS_FROM_CHUNK;
+      let land = loaded.iter().filter(is_land).count();
+      assert!(land <= 31 * 31, "{land} chunks of land are loaded");
+      game.save_and_quit().expect("the world is saved");
+      drop(game);
+      std::fs::remove_dir_all(&root).expect("the test folder goes");
+    }
   }
 
   #[test]

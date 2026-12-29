@@ -11,6 +11,8 @@
 mod abilities;
 mod active_effects;
 mod armor_wear;
+mod bed_view;
+mod bedside;
 mod body;
 mod body_params;
 mod bow_shot;
@@ -24,6 +26,10 @@ mod food_data;
 mod food_pulse;
 mod game_mode;
 mod glide;
+mod guard;
+mod guard_cue;
+mod home;
+mod homes;
 mod hurt_outcome;
 mod interaction;
 mod item_use_state;
@@ -45,14 +51,19 @@ mod respawn_point;
 mod riding;
 mod ritual;
 mod ritual_step;
+mod sign_work;
 mod sleep_refusal;
 mod sleep_state;
+mod sweep_arc;
+mod totem;
 mod travel_outcome;
+mod view_ease;
 mod withering;
 mod potion_use;
 
 pub use abilities::Abilities;
 pub use active_effects::ActiveEffects;
+pub use bed_view::{BedView, LYING_EYE, PILLOW};
 pub use body::Body;
 pub use body_params::BodyParams;
 pub use bow_shot::{BowShot, FULL_DRAW_TICKS};
@@ -65,13 +76,19 @@ pub use experience_error::ExperienceError;
 pub use food_data::FoodData;
 pub use food_pulse::FoodPulse;
 pub use game_mode::GameMode;
+pub use guard::Guard;
+pub use guard_cue::GuardCue;
+pub use home::Home;
+pub use homes::Homes;
 pub use hurt_outcome::HurtOutcome;
 pub use item_use_state::ItemUseState;
 pub use main_hand::MainHand;
 pub use melee_hit::MeleeHit;
 pub use mining_state::MiningState;
 pub use perspective::Perspective;
-pub use player::{world_spawn_spot, Player};
+pub use player::{
+  waking_spot, world_spawn_spot, Player, PEARL_LAUNCH_SPEED,
+};
 pub use player_event::PlayerEvent;
 pub use player_input::PlayerInput;
 pub use player_tick_context::PlayerTickContext;
@@ -86,9 +103,17 @@ pub use ritual::{
   start_ritual_after_set,
 };
 pub use ritual_step::RitualStep;
+pub use sign_work::SignWork;
 pub use sleep_refusal::SleepRefusal;
 pub use sleep_state::SleepState;
+pub use sweep_arc::SweepArc;
+pub use totem::{
+  PackId, TotemAnimation, TotemCue, TotemEasing, TotemFault, TotemFlight,
+  TotemFrames, TotemKeyframe, TotemLibrary, TotemMotion, TotemPlay,
+  TotemPose, TotemSource, TotemTrack, TotemView,
+};
 pub use travel_outcome::TravelOutcome;
+pub use view_ease::ViewEase;
 
 // --------------------------------------------------------------------------
 // Constants

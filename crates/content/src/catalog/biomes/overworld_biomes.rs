@@ -3186,7 +3186,14 @@ pub(crate) const OVERWORLD_BIOMES: &[BiomeDef] = &[
         max_group: 4,
       },
     ],
-    creatures: &[],
+    // [L666][L3410] Only the Mooshroom, weight 8 in groups of 4 to 8
+    // (R596).
+    creatures: &[SpawnEntry {
+      mob: MobKind::Mooshroom,
+      weight: 8,
+      min_group: 4,
+      max_group: 8,
+    }],
     creature_probability: 0.1,
     flowers: &[],
   },
@@ -4101,6 +4108,21 @@ mod tests {
       let listed = R445_CAMELS.iter().any(|&(b, _, _, _)| b == d.biome);
       let has = d.creatures.iter().any(|e| e.mob == MobKind::Camel);
       assert_eq!(has, listed, "{:?} camel", d.biome);
+    }
+  }
+
+  #[test]
+  fn r596_only_the_mushroom_fields_list_the_mooshroom_and_nothing_else() {
+    // L666: "Only Mooshroom (8, groups 4 to 8) as creature".
+    let fields = row(Biome::MushroomFields).creatures;
+    assert_eq!(fields.len(), 1);
+    let entry = fields[0];
+    assert_eq!(entry.mob, MobKind::Mooshroom);
+    let figures = (entry.weight, entry.min_group, entry.max_group);
+    assert_eq!(figures, (8, 4, 8));
+    for d in OVERWORLD_BIOMES {
+      let has = d.creatures.iter().any(|e| e.mob == MobKind::Mooshroom);
+      assert_eq!(has, d.biome == Biome::MushroomFields, "{:?}", d.biome);
     }
   }
 }

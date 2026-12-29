@@ -7,9 +7,10 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use haiku_content::Content;
 use haiku_core::{BlockPos, DimensionId};
 use haiku_gen::PointKind;
-use haiku_items::{kit, kit_of_place, BlockEntity};
+use haiku_items::{kit, kit_of_place, BlockEntity, Container, ItemStack};
 
 use super::Session;
 
@@ -41,12 +42,16 @@ impl Session {
   /// `pos`, or `None` when no plan of this dimension names a chest there.
   ///
   /// A provision chest that stands outside every plan, such as one given
-  /// by command, is an ordinary store that issues nothing (R535). The
-  /// Overworld holds the strongholds and the Nether the sanctuaries.
+  /// by command, is an ordinary store without a kit (R535). The Overworld
+  /// holds the strongholds and the Nether the sanctuaries, and a superflat
+  /// world has neither (R665).
   pub(super) fn provision_chest_at(
     &self,
     pos: BlockPos,
   ) -> Option<(u32, u8, u8)> {
+    if !self.generator.has_strongholds() {
+      return None;
+    }
     let (site, plan) = match self.dimension {
       DimensionId::Overworld => {
         let site = self.generator.stronghold_site_nearest(pos.x, pos.z);
@@ -58,7 +63,7 @@ impl Session {
         let plan = self.generator.sanctuary_plan(&site);
         (site, plan)
       }
-      DimensionId::End => return None,
+      DimensionId::End | DimensionId::Aether => return None,
     };
     let found = plan
       .points_of(PointKind::ProvisionChest)
@@ -71,9 +76,11 @@ impl Session {
   /// is already open on the player (design 10.2; R535).
   ///
   /// When the record says that a kit is due at this chest, the chest is
-  /// given the full kit of its place and the record marks it drawn.
-  /// Issued stacks that an earlier kit left in the chest are replaced,
-  /// and whatever else the player left inside stays where it is. A chest
+  /// filled up to the full kit of its place and the record marks it drawn.
+  /// The gear that an earlier kit left in the chest is replaced
+  /// (`is_left_over`; R666), supplies that still lie there count for the
+  /// kit (`lacking`; R628), and whatever else the player left inside stays
+  /// where it is. A chest
   /// with no room for the kit is not opened: the screen closes with a
   /// line in the chat, and the kit stays due. A chest that is not due
   /// shows what it holds, so walking away and coming back does not
@@ -98,8 +105,11 @@ impl Session {
       panic!("the provision chest at {pos:?} has no container");
     };
     let free: Vec<usize> = (0..container.len())
-      .filter(|&i| container.slot(i).is_none_or(|s| s.issued))
+      .filter(|&i| {
+        container.slot(i).is_none_or(|old| is_left_over(old, &stacks))
+      })
       .collect();
+    let stacks = lacking(container, stacks);
     if free.len() < stacks.len() {
       self.player.menu = None;
       self.chat.push(NO_ROOM_FOR_KIT_MESSAGE.to_owned());
@@ -108,8 +118,12 @@ impl Session {
     for &i in &free {
       *container.slot_mut(i) = None;
     }
-    for (stack, &i) in stacks.into_iter().zip(&free) {
-      *container.slot_mut(i) = Some(stack);
+    let mut free = free.into_iter();
+    for stack in stacks {
+      if !top_up(container, &stack, c) {
+        let i = free.next().expect("the free slots were counted");
+        *container.slot_mut(i) = Some(stack);
+      }
     }
     let drawn = self.level.strongholds.take_chest_kit(index, place, slot);
     assert!(drawn, "the kit was due at the chest at {pos:?}");
@@ -126,19 +140,37 @@ impl Session {
   /// strongholds' (design 13.3), so a sanctuary renews the kits of its
   /// stronghold, its own sixth kit included. Nothing holds a block in
   /// the End.
+  ///
+  /// A plan takes some 90 ms to build, and no tick has that (R611). So it is
+  /// asked for only where the columns of a plan meet the chunk of the block.
+  /// The worker that made or read that chunk has built it there already, and
+  /// a bed that lies in no stronghold builds none (R720).
   pub(super) fn renew_kits_at_bed(&mut self, at: BlockPos) -> bool {
+    // R665: no bed of a superflat world lies in a stronghold.
+    if !self.generator.has_strongholds() {
+      return false;
+    }
     let (index, holds) = match self.dimension {
       DimensionId::Overworld => {
         let site = self.generator.stronghold_site_nearest(at.x, at.z);
+        let near = self.generator.stronghold_sites_meeting(at.chunk());
+        if !near.contains(&site) {
+          return false;
+        }
         let plan = self.generator.stronghold_plan(&site);
-        (site.index, plan.bounds().contains(at))
+        // R627: the whole tower too, as the old crown was a part of it.
+        (site.index, plan.holds(at))
       }
       DimensionId::Nether => {
         let site = self.generator.sanctuary_site_nearest(at.x, at.z);
+        let near = self.generator.sanctuaries_meeting(at.chunk());
+        if !near.contains(&site) {
+          return false;
+        }
         let plan = self.generator.sanctuary_plan(&site);
         (site.index, plan.bounds().contains(at))
       }
-      DimensionId::End => return false,
+      DimensionId::End | DimensionId::Aether => return false,
     };
     if !holds {
       return false;
@@ -147,6 +179,69 @@ impl Session {
     self.chat.push(KITS_RENEWED_MESSAGE.to_owned());
     true
   }
+}
+
+/// Whether `old`, which lies in a provision chest, is gear that an earlier
+/// kit left there and that the new kit `stacks` replaces: a piece of this
+/// kit with the enchantments that the kit gives it, the Curse of Vanishing
+/// among them, however worn it is. Until R666 the mark "Issued" told it.
+/// What the player has named, repaired, enchanted, dyed or trimmed is no
+/// longer as the kit gave it, so it is his, and it stays.
+fn is_left_over(old: &ItemStack, stacks: &[ItemStack]) -> bool {
+  old.vanishes_on_death()
+    && stacks.iter().any(|new| {
+      let unworn = ItemStack {
+        damage: new.damage,
+        ..old.clone()
+      };
+      unworn.stacks_with(new)
+    })
+}
+
+/// What `stacks`, a kit, has and `container` lacks: all of its gear, and of
+/// each supply as many as are missing. Supplies bear no curse, so what an
+/// earlier kit left cannot be told from what the player has put there, and
+/// without this count each new kit would pile them up (R628).
+fn lacking(container: &Container, stacks: Vec<ItemStack>) -> Vec<ItemStack> {
+  let mut there: Vec<ItemStack> = (0..container.len())
+    .filter_map(|i| container.slot(i).cloned())
+    .collect();
+  let mut out = Vec::new();
+  for mut stack in stacks {
+    if !stack.vanishes_on_death() {
+      for old in &mut there {
+        if old.stacks_with(&stack) {
+          let n = old.count.min(stack.count);
+          old.count -= n;
+          stack.count -= n;
+        }
+      }
+    }
+    if stack.count > 0 {
+      out.push(stack);
+    }
+  }
+  out
+}
+
+/// Lays `stack` onto the first stack of its like in `container` that has
+/// room for all of it, and says whether there was one (R628).
+fn top_up(
+  container: &mut Container,
+  stack: &ItemStack,
+  c: &Content,
+) -> bool {
+  for i in 0..container.len() {
+    let Some(old) = container.slot_mut(i) else {
+      continue;
+    };
+    let room = old.max_stack(c).saturating_sub(old.count);
+    if old.stacks_with(stack) && stack.count <= room {
+      old.count += stack.count;
+      return true;
+    }
+  }
+  false
 }
 
 // --------------------------------------------------------------------------
@@ -160,16 +255,14 @@ mod tests {
 
   use haiku_audio::Audio;
   use haiku_content::{
-    BlockKind, BlockStateId, Content, DamageSource, DamageType, ItemKind,
-    PropertyKey, RockKind,
+    BlockKind, BlockStateId, Content, DamageSource, DamageType,
+    Enchantment, ItemKind, PropertyKey, RockKind,
   };
   use haiku_core::{
     Aabb, ChunkPos, DimensionHeights, Direction, Rng, Vec3,
   };
   use haiku_gen::{PlanPart, StrongholdPlan, StrongholdSite};
-  use haiku_items::{
-    ItemStack, Menu, MenuKind, SlotRef, TOO_EXPENSIVE,
-  };
+  use haiku_items::{ItemStack, Menu, MenuKind};
   use haiku_mobs::EntityKind;
   use haiku_player::{GameMode, PlayerEvent, PlayerInput, PlayerTickContext};
   use haiku_save::{
@@ -215,6 +308,10 @@ mod tests {
       dimension: DimensionId::Overworld,
       portals: Vec::new(),
       strongholds: StrongholdRecord::new(),
+      end: haiku_save::EndRecord::default(),
+      dream: haiku_save::DreamRecord::default(),
+      world_type: haiku_world::WorldType::Normal,
+      dragon: haiku_core::DragonRecord::default(),
     };
     let layout = SaveLayout::new(dir.join("saves"), dir.join("backups"));
     let save = WorldSave::create(&layout, "world", &level, c)
@@ -431,7 +528,9 @@ mod tests {
     let s = &mut h.session;
     open(s, a);
     assert_eq!(held(s, a), want, "the first opening shows the full kit");
-    assert!(held(s, a).iter().all(|st| st.issued));
+    let gear = |st: &ItemStack| st.def(c).max_damage > 0;
+    let cursed = |st: &ItemStack| st.vanishes_on_death();
+    assert!(held(s, a).iter().all(|st| cursed(st) == gear(st)), "R666");
     assert!(!s.level.strongholds.chest_kit_due(h.site.index, place, 0));
     assert!(s.level.strongholds.chest_kit_due(h.site.index, place, 1));
     // Leaving and opening again does not refill what was taken.
@@ -469,10 +568,128 @@ mod tests {
     open(s, a);
     let after = held(s, a);
     assert_eq!(after.len(), kit_stacks.len() + 1);
-    assert!(after.iter().any(|st| st.item == c.items.id(ItemKind::Diamond)
-      && !st.issued));
-    let issued = after.iter().filter(|st| st.issued).count();
-    assert_eq!(issued, kit_stacks.len());
+    let diamond = c.items.id(ItemKind::Diamond);
+    assert!(after.iter().any(|st| st.item == diamond && st.count == 3));
+    let gear = |stacks: &[ItemStack]| {
+      stacks.iter().filter(|st| st.vanishes_on_death()).count()
+    };
+    assert_eq!(gear(&after), gear(&kit_stacks));
+  }
+
+  #[test]
+  fn r666_worn_gear_of_the_kit_is_replaced_and_his_own_stays() {
+    let c = Content::get();
+    let mut h = hall("worn");
+    let a = h.chests[0];
+    let s = &mut h.session;
+    let want = kit(kit_of_place(h.level - 1), c);
+    open(s, a);
+    // He puts back every piece worn, but he has named the bow.
+    let Some(BlockEntity::Chest(container)) = s.block_entities.get_mut(a)
+    else {
+      panic!("a container");
+    };
+    for i in 0..container.len() {
+      let Some(stack) = container.slot_mut(i) else {
+        continue;
+      };
+      if stack.vanishes_on_death() {
+        stack.damage = 7;
+      }
+      if stack.def(c).kind == ItemKind::Bow {
+        stack.name = Some("Mine".to_owned());
+      }
+    }
+    // And a book with the curse, which is no piece of the kit.
+    let curse = vec![(Enchantment::CurseOfVanishing, 1)];
+    let book = ItemStack::of(ItemKind::EnchantedBook, 1, c);
+    let book = book.with_enchants(curse, c);
+    *container.slot_mut(26) = Some(book.clone());
+    s.level.strongholds.renew_kits(h.site.index);
+    open(s, a);
+    let after = held(s, a);
+    for stack in &want {
+      assert!(after.contains(stack), "{} is fresh", stack.def(c).name);
+    }
+    assert!(after.contains(&book), "his book");
+    let mine = after.iter().filter(|st| st.name.is_some()).count();
+    assert_eq!(mine, 1, "his bow");
+    assert_eq!(after.len(), want.len() + 2, "and nothing else");
+  }
+
+  #[test]
+  fn r628_supplies_are_filled_up_and_never_piled_up() {
+    let c = Content::get();
+    let mut h = hall("supplies");
+    let a = h.chests[0];
+    let s = &mut h.session;
+    let want = kit(kit_of_place(h.level - 1), c);
+    open(s, a);
+    // Five kits in a row, of which he takes three arrows each time.
+    for round in 0..5 {
+      let arrow = c.items.id(ItemKind::Arrow);
+      let Some(BlockEntity::Chest(container)) =
+        s.block_entities.get_mut(a)
+      else {
+        panic!("a container");
+      };
+      for i in 0..container.len() {
+        if let Some(stack) = container.slot_mut(i) {
+          if stack.item == arrow {
+            stack.count -= 3;
+          }
+        }
+      }
+      s.level.strongholds.renew_kits(h.site.index);
+      open(s, a);
+      assert_eq!(held(s, a), want, "round {round}");
+    }
+    // His own arrows in the chest count for the kit and stay whole.
+    let Some(BlockEntity::Chest(container)) = s.block_entities.get_mut(a)
+    else {
+      panic!("a container");
+    };
+    container.take_all();
+    *container.slot_mut(20) = Some(ItemStack::of(ItemKind::Arrow, 64, c));
+    s.level.strongholds.renew_kits(h.site.index);
+    open(s, a);
+    let arrows: Vec<u8> = held(s, a)
+      .iter()
+      .filter(|st| st.def(c).kind == ItemKind::Arrow)
+      .map(|st| st.count)
+      .collect();
+    assert_eq!(arrows, [64]);
+  }
+
+  #[test]
+  fn r650_a_chest_from_before_the_shields_gets_one_with_its_next_kit() {
+    let c = Content::get();
+    let mut h = hall("shields");
+    let a = h.chests[0];
+    let s = &mut h.session;
+    let want = kit(kit_of_place(h.level - 1), c);
+    let shield = c.items.id(ItemKind::Shield);
+    open(s, a);
+    // The kit of before R650 lies in it, as a save of that time has it.
+    let Some(BlockEntity::Chest(container)) = s.block_entities.get_mut(a)
+    else {
+      panic!("a container");
+    };
+    for i in 0..container.len() {
+      let slot = container.slot_mut(i);
+      if slot.as_ref().is_some_and(|st| st.item == shield) {
+        *slot = None;
+      }
+    }
+    open(s, a);
+    let shields = |s: &Session| {
+      held(s, a).iter().filter(|st| st.item == shield).count()
+    };
+    assert_eq!(shields(s), 0, "its kit is not due yet");
+    s.level.strongholds.renew_kits(h.site.index);
+    open(s, a);
+    assert_eq!(shields(s), 1);
+    assert_eq!(held(s, a).len(), want.len(), "and nothing twice");
   }
 
   #[test]
@@ -514,7 +731,7 @@ mod tests {
   }
 
   #[test]
-  fn r535_a_provision_chest_outside_every_plan_issues_nothing() {
+  fn r535_a_provision_chest_outside_every_plan_gives_nothing() {
     let mut h = hall("outside");
     let far = BlockPos::new(h.site.axis.0 + 4000, 64, h.site.axis.1);
     ensure_ring(&mut h.session, far.chunk(), 0);
@@ -549,7 +766,7 @@ mod tests {
   }
 
   #[test]
-  fn r535_t7_the_death_the_wake_the_refill_and_the_refusals() {
+  fn r535_t7_the_death_the_wake_and_the_refill() {
     let c = Content::get();
     let mut h = hall("t7");
     let place = h.level - 1;
@@ -569,28 +786,9 @@ mod tests {
     assert_eq!(take_all(s, a), want.len());
     let coal = ItemStack::of(ItemKind::Coal, 5, c);
     assert!(s.player.inventory.insert(coal, c).is_none());
-    // The refusals: no workstation works the issued armour (T7).
-    let helmet = want
-      .iter()
-      .find(|st| st.is_issued_armour(c))
-      .expect("a kit has armour")
-      .clone();
-    let plan = haiku_items::plan_grindstone(Some(&helmet), None, c);
-    assert!(plan.is_none(), "the grindstone refuses the piece");
-    let mut anvil = Menu::anvil(bed);
-    let mut blocks = haiku_items::BlockEntities::new();
-    let mut rng = Rng::new(1);
-    *s.player.inventory.slot_mut(30) = Some(helmet.clone());
-    for click in [SlotRef::Player(30), SlotRef::AnvilLeft] {
-      let action = haiku_items::ClickAction::Primary(click);
-      let inv = &mut s.player.inventory;
-      anvil.click(action, inv, &mut blocks, c, &mut rng);
-    }
-    let plan = anvil.anvil_plan(c).expect("the anvil answers");
-    assert_eq!(plan.cost(), TOO_EXPENSIVE);
-    assert!(anvil.anvil_result(c).is_none());
-    // He dies far from the hall: the issued gear is destroyed, the rest
-    // drops where he fell.
+    // He dies far from the hall: the gear of the kit is destroyed by its
+    // curse (R666), the rest drops where he fell, the supplies of the kit
+    // with it (R628).
     s.player.body.pos = Vec3::new(
       f64::from(bed.x) + 0.5,
       f64::from(bed.y) + 6.0,
@@ -598,13 +796,18 @@ mod tests {
     );
     die(s);
     let lying = dropped(s);
-    assert!(lying.iter().all(|st| !st.issued), "nothing issued drops");
+    assert!(lying.iter().all(|st| !st.vanishes_on_death()));
+    let supplies: u32 = want
+      .iter()
+      .filter(|st| !st.vanishes_on_death())
+      .map(|st| u32::from(st.count))
+      .sum();
     assert_eq!(
       lying.iter().map(|st| u32::from(st.count)).sum::<u32>(),
-      5,
-      "the coal lies where he fell"
+      5 + supplies,
+      "the coal and the supplies lie where he fell"
     );
-    assert_eq!(s.player.inventory.destroy_issued(), 0, "none was kept");
+    assert!(s.player.inventory.take_all().is_empty(), "none was kept");
     // He wakes in the hall, underground, in a loaded chunk.
     s.respawn();
     assert!(!s.pending_respawn, "the chunks were loaded");
@@ -650,6 +853,12 @@ mod tests {
     for place in 0..7 {
       assert!(h.session.level.strongholds.kit_due(index, place));
     }
+    // R627: a bed on the crown of the tower is one of the stronghold.
+    let deck = h.plan.tower().expect("a tower").deck();
+    let (x, z) = h.site.axis;
+    assert!(h.session.renew_kits_at_bed(BlockPos::new(x + 12, deck + 1, z)));
+    let beside = BlockPos::new(x + 24, deck + 1, z);
+    assert!(!h.session.renew_kits_at_bed(beside));
   }
 
   #[test]

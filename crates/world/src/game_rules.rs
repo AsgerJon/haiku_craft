@@ -63,8 +63,8 @@ pub struct GameRules {
   pub spawn_mobs: bool,
   /// Monsters spawn (on).
   pub spawn_monsters: bool,
-  /// Fire spreads only within this distance of a player; -1 means
-  /// no limit (128).
+  /// Fire burns, spreads and goes out only within this distance of a
+  /// player; 0 stops it all and -1 means no limit (128; R659).
   pub fire_spread_radius: i32,
   /// Drowning hurts (on).
   pub drowning_damage: bool,

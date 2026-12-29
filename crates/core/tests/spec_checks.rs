@@ -132,14 +132,15 @@ fn spec_1_1_2_nether_row() {
   assert_eq!(dim.logical_height, 128, "spec line 66: logical height");
 }
 
-/// Spec 1.1.2 line 67: the End spans layers 0 to 255.
+/// Spec 1.1.2 line 67: the End spans layers 0 to 255. R640 has 64 more on
+/// top of them (docs/dragon_design.md, 4), so 0 to 319.
 #[test]
 fn spec_1_1_2_end_row() {
   let dim = DimensionHeights::END;
   assert_eq!(dim.min_y, 0, "spec line 67: lowest layer");
-  assert_eq!(dim.height, 256, "spec line 67: total height");
-  assert_eq!(dim.max_y(), 255, "spec line 67: highest layer");
-  assert_eq!(dim.logical_height, 256, "spec line 67: logical height");
+  assert_eq!(dim.height, 256 + 64, "spec line 67 and R640: height");
+  assert_eq!(dim.max_y(), 255 + 64, "spec line 67 and R640: highest");
+  assert_eq!(dim.logical_height, 256 + 64, "spec line 67 and R640");
 }
 
 /// Spec 1.1.2 line 69: Nether portal travel stops at layer 127.
@@ -214,7 +215,8 @@ fn spec_1_1_3_section_is_16_cubed_4096() {
   assert_eq!(origin, BlockPos::new(-16, -64, 32), "spec line 74");
 }
 
-/// Spec 1.1.3 line 74: 24 sections per Overworld chunk, 16 otherwise.
+/// Spec 1.1.3 line 74: 24 sections per Overworld chunk, 16 otherwise. The
+/// End has four more since R640.
 #[test]
 fn spec_1_1_3_sections_per_chunk() {
   let overworld = DimensionHeights::OVERWORLD.section_count();
@@ -222,7 +224,7 @@ fn spec_1_1_3_sections_per_chunk() {
   let nether = DimensionHeights::NETHER.section_count();
   assert_eq!(nether, 16, "spec line 74: Nether");
   let end = DimensionHeights::END.section_count();
-  assert_eq!(end, 16, "spec line 74: End");
+  assert_eq!(end, 16 + 4, "spec line 74 and R640: End");
 }
 
 /// Spec 1.1.3 line 74: Overworld sections run from y -4 to 19.
@@ -281,11 +283,12 @@ fn spec_1_2_1_overworld_ambient_light_0() {
   assert_eq!(light, 0.0, "spec line 86: ambient light");
 }
 
-/// Spec 1.2.1 line 87: the Overworld cloud layer is at height 192.33.
+/// Spec 1.2.1 line 87 puts the Overworld cloud layer at height 192.33. The
+/// owner's word of 27 December 2026 is newer and wins: 192 (R587).
 #[test]
-fn spec_1_2_1_overworld_cloud_height_192_33() {
+fn r587_the_overworld_cloud_height_is_192() {
   let cloud = DimensionType::OVERWORLD.cloud_height;
-  assert_close(cloud, 192.33, EPS, 87);
+  assert_close(cloud, 192.0, EPS, 87);
 }
 
 /// Spec 1.2.1 line 91: 12,000 to 24,000 ticks is 10 to 20 minutes.

@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use haiku_audio::Audio;
 use haiku_content::Content;
-use haiku_core::Rgb;
 use haiku_game::{
   CreateWorldOptions, Game, GameConfig, InputEvent, Key, UiPrim,
 };
@@ -23,6 +22,9 @@ use haiku_game::{
 
 /// The canvas the chat is read on, in units.
 const CANVAS: (i32, i32) = (640, 360);
+
+/// The framebuffer that the HUD is asked for, in pixels.
+const FRAMEBUFFER: (u32, u32) = (640, 360);
 
 // --------------------------------------------------------------------------
 // Types
@@ -98,18 +100,19 @@ fn r552_the_chat_fades_is_drawn_once_and_walks_its_history() {
     say(&mut game, line);
   }
   let shown = |game: &Game| {
-    game.chat_lines().iter().filter(|(_, a, _)| *a > 0.0).count()
+    let rows = game.chat_lines(FRAMEBUFFER);
+    rows.iter().filter(|row| row.alpha > 0.0).count()
   };
   assert!(shown(&game) > 0, "new lines show");
 
-  // Open, only the screen draws the lines, and all of them in white.
+  // Open, only the screen draws the lines, and all of them in full.
   tap(&mut game, Key::T);
-  assert!(game.chat_lines().is_empty(), "the HUD draws none");
+  assert!(game.chat_lines(FRAMEBUFFER).is_empty(), "the HUD draws none");
   let frame = game.ui_frame(CANVAS.0, CANVAS.1);
   let mut rows = 0;
   for prim in &frame.prims {
-    if let UiPrim::Label { color, .. } = prim {
-      assert_eq!(*color, Rgb::from_hex(0x00FF_FFFF));
+    if let UiPrim::ChatRow(row) = prim {
+      assert_eq!(row.alpha, 1.0);
       rows += 1;
     }
   }

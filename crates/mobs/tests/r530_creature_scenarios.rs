@@ -1,5 +1,7 @@
 //! Scenario tests M1, M3, M5, M11, M12 and M13 of the four-creatures
 //! spec (section 9), run through the public API of the mobs crate (R530).
+//! M5 has the pace of the owner's document on the skeleton's bow, which is
+//! the newer one (R689), and B14 of that document is here too.
 //!
 //! Each scenario builds a small world, puts creatures and a player in it,
 //! and ticks them as the session does.
@@ -342,8 +344,9 @@ fn r530_m3_a_helmet_stops_the_burning_and_wears() {
 // M5: a skeleton ten cells off
 
 /// The ticks at which a new arrow appears, and the points each arrow
-/// hit took from the player, in `ticks` ticks of a skeleton at (3.5, 64,
-/// 8.5) and a survival player at (13.5, 64, 8.5), on `difficulty`.
+/// hit took from the player, in `ticks` ticks of a skeleton with a plain bow
+/// at (3.5, 64, 8.5) and a survival player at (13.5, 64, 8.5), on
+/// `difficulty`.
 fn skeleton_duel(
   difficulty: Difficulty,
   ticks: u32,
@@ -355,9 +358,15 @@ fn skeleton_duel(
   let mut store = EntityStore::new(content);
   let mut rng = Rng::new(9);
   let feet = Vec3::new(3.5, FLOOR_Y, 8.5);
-  store
+  let id = store
     .summon(MobKind::Skeleton, feet, SpawnReason::Command, &world, &mut rng)
     .expect("the spot is free");
+  // Its bow may have come enchanted (R691).
+  if let Some(EntityKind::Mob(mob)) = store.get_mut(id).map(|e| &mut e.kind)
+  {
+    let bow = ItemStack::of(ItemKind::Bow, 1, content);
+    mob.equip(EquipmentSlot::Mainhand, Some(bow), content);
+  }
   let mut seen: BTreeSet<EntityId> = BTreeSet::new();
   let mut shots = Vec::new();
   let mut hits = Vec::new();
@@ -380,11 +389,13 @@ fn skeleton_duel(
 }
 
 #[test]
-fn r530_m5_a_skeleton_shoots_every_2_seconds_on_normal() {
-  let (shots, hits) = skeleton_duel(Difficulty::Normal, 400);
-  assert!(shots.len() >= 8, "shots at {shots:?}");
+fn r530_m5_a_skeleton_shoots_every_3_seconds_on_normal() {
+  // The newer document has 3 seconds here and 2 on Hard (R689), and the
+  // older one had 2 and 1.
+  let (shots, hits) = skeleton_duel(Difficulty::Normal, 900);
+  assert_eq!(shots.len(), 15, "shots at {shots:?}");
   for pair in shots.windows(2) {
-    assert_eq!(pair[1] - pair[0], 40, "shots at {shots:?}");
+    assert_eq!(pair[1] - pair[0], 60, "shots at {shots:?}");
   }
   assert!(hits.len() >= 3, "{} hits in {} shots", hits.len(), shots.len());
   for hit in &hits {
@@ -393,13 +404,15 @@ fn r530_m5_a_skeleton_shoots_every_2_seconds_on_normal() {
 }
 
 #[test]
-fn r530_m5_a_skeleton_shoots_every_second_on_hard() {
-  let (shots, hits) = skeleton_duel(Difficulty::Hard, 400);
-  assert!(shots.len() >= 16, "shots at {shots:?}");
+fn r530_m5_a_skeleton_shoots_every_2_seconds_on_hard() {
+  // R689 and R690, in place of the 35 ticks and the 8 to 13 points of R687.
+  let (shots, hits) = skeleton_duel(Difficulty::Hard, 3_000);
+  assert_eq!(shots.len(), 75, "shots at {shots:?}");
   for pair in shots.windows(2) {
-    assert_eq!(pair[1] - pair[0], 20, "shots at {shots:?}");
+    assert_eq!(pair[1] - pair[0], 40, "shots at {shots:?}");
   }
-  assert!(hits.len() >= 6, "{} hits in {} shots", hits.len(), shots.len());
+  // Nearly every arrow hits a player who stands still.
+  assert!(hits.len() >= 70, "{} hits in {} shots", hits.len(), shots.len());
   for hit in &hits {
     assert!((4.0..=8.0).contains(hit), "a hit of {hit} on Hard");
   }
@@ -546,6 +559,7 @@ fn drops_of(kind: MobKind, kills: u32) -> BTreeMap<String, u32> {
     smite: 0,
     bane: 0,
     looting: 0,
+    sweep: None,
   };
   for _ in 0..kills {
     let feet = Vec3::new(8.5, FLOOR_Y, 8.5);
@@ -602,6 +616,14 @@ fn r530_m13_a_thousand_kills_of_each_give_the_average_drops() {
       );
     }
   }
+}
+
+#[test]
+fn r691_b14_between_67_and_103_bows_in_a_thousand_skeletons() {
+  // Bow document, 13, B14, ten times over, so that chance counts for less.
+  let totals = drops_of(MobKind::Skeleton, 10_000);
+  let bows = totals.get("bow").map_or(0, |n| *n);
+  assert!((670..=1_030).contains(&bows), "{bows} bows in 10,000 kills");
 }
 
 #[test]

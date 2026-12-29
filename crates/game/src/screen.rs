@@ -4,12 +4,13 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_core::BlockPos;
-use haiku_items::SignSide;
+use haiku_core::{BlockPos, Rgb};
+use haiku_items::{BookId, SignSide};
 
 use crate::action::Action;
 use crate::create_world_options::CreateWorldOptions;
 use crate::text_edit::TextEdit;
+use crate::wake_view::WakeView;
 
 // --------------------------------------------------------------------------
 // Constants
@@ -80,6 +81,11 @@ pub enum Screen {
     status: String,
     /// The share of the terrain meshed, from 0 to 1, for the bar (R143).
     progress: f32,
+    /// The colour of a sleep that covers the picture, on a trip into the
+    /// dream or home from it, or `None` for any other wait. With one the
+    /// screen shows nothing but it, and is over as soon as the land near
+    /// him is drawn (docs/aether_design.md, 8.4; R618).
+    over: Option<Rgb>,
   },
   /// The pause menu of a world (12.3.1).
   Pause,
@@ -96,6 +102,18 @@ pub enum Screen {
   },
   /// The Skin menu, where the main hand is chosen (R211).
   Skin,
+  /// The Video Settings screen: VSync and the frame rate limit (12.9.3;
+  /// R586).
+  Video,
+  /// The Sounds screen: a volume slider for each sound group (12.9.2;
+  /// R609).
+  Sounds,
+  /// The Mob Sounds screen: a volume slider for each creature, which is the
+  /// owner's wish and in no document (APPROX; R609).
+  MobSounds {
+    /// The first row of the list in view.
+    scroll: usize,
+  },
   /// The death screen (12.3.2).
   Death {
     /// The experience points at death, shown as the score.
@@ -144,6 +162,21 @@ pub enum Screen {
     /// inventory key still closes the screen (L5516; APPROX; R561).
     typing: bool,
   },
+  /// The reading screen: one page of an open book (12.6.1; the End ship
+  /// design, 9; R601). It dims the world, which goes on behind it.
+  Book {
+    /// The book.
+    book: BookId,
+    /// The page in view, from 0.
+    page: usize,
+    /// The lectern it lies on, or `None` for the book in the hand.
+    lectern: Option<BlockPos>,
+  },
+  /// The screen that opens out of the full white of the bath in the dream:
+  /// the places where he can wake, as islands in the evening sky
+  /// (docs/aether_design.md, 11; R620). The world goes on behind it and is
+  /// not drawn.
+  Wake(WakeView),
 }
 
 // --------------------------------------------------------------------------
@@ -221,6 +254,15 @@ mod tests {
     assert_ne!(top, lower);
     assert_ne!(top, Screen::Container);
     assert_eq!(top.clone(), top);
+  }
+
+  #[test]
+  fn r620_the_screen_of_the_bath_compares_by_its_view() {
+    let early = Screen::Wake(WakeView::opened(1.0, true, None));
+    assert_eq!(early.clone(), early);
+    let later = Screen::Wake(WakeView::opened(1.0, false, None));
+    assert_ne!(early, later, "it hears him sooner");
+    assert_ne!(early, Screen::Container);
   }
 
   #[test]

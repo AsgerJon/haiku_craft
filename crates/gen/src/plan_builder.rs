@@ -7,7 +7,8 @@
 //! order they were added, so a later fill wins (R529). After them come
 //! the passes that read the finished table: the lines of sight, the
 //! relief of the walls, the interiors of the arenas, the rims of the
-//! windows and, last, the lamps (R541).
+//! windows and the lamps (R541). Last the walls round the gates are cleared
+//! for their crowns (R698), after the lamps, so that none of them moves.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -71,6 +72,9 @@ pub(crate) struct PlanBuilder {
   /// Every cell on a line of sight to the fire, open air included: no
   /// relief may stand there (R541).
   pub(crate) lines: HashSet<BlockPos>,
+  /// Every foot cell on a flight and of the space at its two ends: no
+  /// pilaster may stand there (R629, `builder_flights.rs`).
+  pub(crate) flights: HashSet<BlockPos>,
   /// Boxes that get a masonry shell, painted before the air.
   pub(crate) shells: Vec<CellBox>,
   /// Boxes that are carved to air after the shells.
@@ -141,6 +145,7 @@ impl PlanBuilder {
       points: Vec::new(),
       sight: Vec::new(),
       lines: HashSet::new(),
+      flights: HashSet::new(),
       shells: Vec::new(),
       airs: Vec::new(),
       details: Vec::new(),
@@ -282,9 +287,28 @@ impl PlanBuilder {
     });
   }
 
-  /// Applies the queued shells, air and details, then opens the sight
-  /// lines of the windows, and returns the finished plan.
+  /// Paints everything (`paint`), clears the walls round the gates (R698)
+  /// and returns the finished plan.
   pub(crate) fn build(mut self) -> StrongholdPlan {
+    self.paint();
+    if !self.sanctuary {
+      self.clear_gates();
+    }
+    StrongholdPlan::assemble(
+      self.site,
+      self.sanctuary,
+      self.grid,
+      self.fills,
+      self.boxes,
+      self.points,
+      self.sight,
+    )
+  }
+
+  /// Applies the queued shells, air and details, opens the sight lines of
+  /// the windows, and runs the passes that read the finished table, up to
+  /// the lamps.
+  pub(crate) fn paint(&mut self) {
     let shells = std::mem::take(&mut self.shells);
     for s in shells {
       self.fill_warded(s);
@@ -312,15 +336,6 @@ impl PlanBuilder {
       self.window_rims();
     }
     self.lamps();
-    StrongholdPlan::assemble(
-      self.site,
-      self.sanctuary,
-      self.grid,
-      self.fills,
-      self.boxes,
-      self.points,
-      self.sight,
-    )
   }
 }
 

@@ -13,6 +13,7 @@ use haiku_content::Content;
 
 use crate::lod::Lod;
 use crate::mesh_builder::MeshBuilder;
+use crate::packed_faces::PackedFaces;
 use crate::section_mesh::SectionMesh;
 use crate::section_snapshot::SectionSnapshot;
 use crate::texture_atlas::TextureAtlas;
@@ -35,9 +36,15 @@ const MAX_THREADS: usize = 4;
 // Types
 // --------------------------------------------------------------------------
 
-/// One snapshot to mesh, with its smooth lighting setting and its level of
-/// detail (R365).
-type Job = (SectionSnapshot, bool, Lod);
+/// One snapshot to mesh, with its smooth lighting setting, its level of
+/// detail (R365), and whether its faces are packed for the GPU (R583).
+type Job = (SectionSnapshot, bool, Lod, bool);
+
+/// A job or a result with the number of the world it is of (R583).
+type OfWorld<T> = (u64, T);
+
+/// One finished mesh, with its faces packed when the job asked for it.
+pub(crate) type BuiltMesh = (SectionMesh, Option<PackedFaces>);
 
 /// A pool of mesh threads fed from one job channel (architecture 6).
 ///
@@ -46,10 +53,12 @@ type Job = (SectionSnapshot, bool, Lod);
 /// every thread.
 #[derive(Debug)]
 pub struct MeshWorkers {
-  jobs: Option<Sender<Job>>,
-  results: Receiver<SectionMesh>,
+  jobs: Option<Sender<OfWorld<Job>>>,
+  results: Receiver<OfWorld<BuiltMesh>>,
   handles: Vec<JoinHandle<()>>,
   in_flight: usize,
+  /// The number of the world that is drawn, counted from 0.
+  world: u64,
 }
 
 // --------------------------------------------------------------------------
@@ -73,8 +82,8 @@ impl MeshWorkers {
     let count = cores
       .saturating_sub(RESERVED_CORES)
       .clamp(MIN_THREADS, MAX_THREADS);
-    let (job_tx, job_rx) = mpsc::channel::<Job>();
-    let (result_tx, result_rx) = mpsc::channel::<SectionMesh>();
+    let (job_tx, job_rx) = mpsc::channel::<OfWorld<Job>>();
+    let (result_tx, result_rx) = mpsc::channel::<OfWorld<BuiltMesh>>();
     let queue = Arc::new(Mutex::new(job_rx));
     let mut handles = Vec::with_capacity(count);
     for i in 0..count {
@@ -93,6 +102,7 @@ impl MeshWorkers {
       results: result_rx,
       handles,
       in_flight: 0,
+      world: 0,
     }
   }
 
@@ -108,7 +118,8 @@ impl MeshWorkers {
   }
 
   /// Queues `snapshot` for meshing with the given smooth lighting setting
-  /// and level of detail (R365).
+  /// and level of detail (R365). With `pack` the faces come packed for the
+  /// GPU, and the mesh without its vertices (R583).
   ///
   /// # Panics
   ///
@@ -118,12 +129,20 @@ impl MeshWorkers {
     snapshot: SectionSnapshot,
     smooth_lighting: bool,
     lod: Lod,
+    pack: bool,
   ) {
     let jobs = self.jobs.as_ref().expect("the job channel is open");
     jobs
-      .send((snapshot, smooth_lighting, lod))
+      .send((self.world, (snapshot, smooth_lighting, lod, pack)))
       .expect("the mesh threads stopped before the job was sent");
     self.in_flight += 1;
+  }
+
+  /// Drops the meshes of all jobs sent so far when they are finished, for
+  /// a new world (R583). A section of it may be at the place and at the
+  /// revision of one that is still being meshed for the old one.
+  pub(crate) fn begin_world(&mut self) {
+    self.world += 1;
   }
 
   /// Takes every mesh finished so far, without waiting for the rest.
@@ -131,11 +150,16 @@ impl MeshWorkers {
   /// # Panics
   ///
   /// When every mesh thread has stopped while jobs are still in flight.
-  pub fn take_finished(&mut self) -> Vec<SectionMesh> {
+  pub(crate) fn take_finished(&mut self) -> Vec<BuiltMesh> {
     let mut done = Vec::new();
     loop {
       match self.results.try_recv() {
-        Ok(mesh) => done.push(mesh),
+        Ok((world, built)) => {
+          self.in_flight -= 1;
+          if world == self.world {
+            done.push(built);
+          }
+        }
         Err(TryRecvError::Empty) => break,
         Err(TryRecvError::Disconnected) => panic!(
           "the mesh threads stopped with {} jobs in flight",
@@ -143,7 +167,6 @@ impl MeshWorkers {
         ),
       }
     }
-    self.in_flight -= done.len();
     done
   }
 }
@@ -164,8 +187,8 @@ impl Drop for MeshWorkers {
 /// The thread stops when the job channel closes or the result receiver
 /// is gone.
 fn run(
-  queue: Arc<Mutex<Receiver<Job>>>,
-  results: Sender<SectionMesh>,
+  queue: Arc<Mutex<Receiver<OfWorld<Job>>>>,
+  results: Sender<OfWorld<BuiltMesh>>,
   content: &'static Content,
   atlas: Arc<TextureAtlas>,
 ) {
@@ -174,12 +197,13 @@ fn run(
       let receiver = queue.lock().expect("the mesh job queue is poisoned");
       receiver.recv()
     };
-    let Ok((snapshot, smooth, lod)) = job else {
+    let Ok((world, (snapshot, smooth, lod, pack))) = job else {
       return;
     };
-    let mesh =
+    let mut mesh =
       MeshBuilder::new(content, &atlas, &snapshot, smooth).build_lod(lod);
-    if results.send(mesh).is_err() {
+    let faces = pack.then(|| mesh.pack());
+    if results.send((world, (mesh, faces))).is_err() {
       return;
     }
   }
@@ -213,7 +237,7 @@ mod tests {
       vec![15; count],
       vec![Biome::Plains; SIDE * SIDE],
     );
-    workers.submit(snap, true, Lod::Near);
+    workers.submit(snap, true, Lod::Near, false);
     assert_eq!(workers.in_flight(), 1);
     let mut got = Vec::new();
     for _ in 0..5000 {
@@ -224,9 +248,44 @@ mod tests {
       thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(got.len(), 1, "the mesh thread did not answer");
-    assert!(got[0].is_empty());
-    assert_eq!(got[0].revision(), 9);
+    let (mesh, faces) = &got[0];
+    assert!(mesh.is_empty());
+    assert_eq!(mesh.revision(), 9);
+    assert_eq!(*faces, None, "nobody asked for packed faces");
     assert_eq!(workers.in_flight(), 0);
+  }
+
+  #[test]
+  fn r583_a_mesh_of_the_last_world_is_dropped() {
+    let content = Content::get();
+    let atlas = Arc::new(TextureAtlas::build(content));
+    let mut workers = MeshWorkers::new(content, atlas);
+    let count = SIDE * SIDE * SIDE;
+    let snap = |revision: u32| {
+      SectionSnapshot::from_parts(
+        SectionPos { x: 0, y: 0, z: 0 },
+        revision,
+        vec![BlockStateId::AIR; count],
+        vec![0; count],
+        vec![15; count],
+        vec![Biome::Plains; SIDE * SIDE],
+      )
+    };
+    workers.submit(snap(1), true, Lod::Near, false);
+    workers.begin_world();
+    workers.submit(snap(2), true, Lod::Near, false);
+    assert_eq!(workers.in_flight(), 2);
+    let mut got = Vec::new();
+    for _ in 0..5000 {
+      got.extend(workers.take_finished());
+      if workers.in_flight() == 0 {
+        break;
+      }
+      thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(workers.in_flight(), 0, "the mesh threads did not answer");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0.revision(), 2);
   }
 
   #[test]
@@ -248,7 +307,7 @@ mod tests {
       vec![15; count],
       vec![Biome::Plains; SIDE * SIDE],
     );
-    workers.submit(snap, false, Lod::Far);
+    workers.submit(snap, false, Lod::Far, true);
     let mut got = Vec::new();
     for _ in 0..5000 {
       got.extend(workers.take_finished());
@@ -258,8 +317,11 @@ mod tests {
       thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(got.len(), 1, "the mesh thread did not answer");
-    assert_eq!(got[0].lod(), Lod::Far);
-    assert_eq!(got[0].revision(), 4);
-    assert_eq!(got[0].triangle_count(), 12, "one lone block at LOD 2");
+    let (mesh, faces) = &got[0];
+    assert_eq!(mesh.lod(), Lod::Far);
+    assert_eq!(mesh.revision(), 4);
+    assert_eq!(mesh.triangle_count(), 12, "one lone block at LOD 2");
+    let faces = faces.as_ref().expect("the faces were asked for (R583)");
+    assert_eq!(faces.counts(), [6, 0, 0]);
   }
 }

@@ -6,6 +6,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
+use super::glass::{joined_tile, steps_around};
 use super::*;
 
 // --------------------------------------------------------------------------
@@ -155,6 +156,7 @@ impl MeshBuilder<'_> {
       _ => None,
     };
     let front = self.front_of(state);
+    let one_sided = self.is_one_sided(info);
     let low = group.map(|g| g * side);
     let cell = low.map(|c| c + 1);
     let lo = low.map(|c| c as f32);
@@ -165,7 +167,12 @@ impl MeshBuilder<'_> {
       }
       let outside = self.outside_cells(low, face, side);
       let (block_light, sky_light) = self.light_at(outside[0]);
-      let texture = TextureId::for_oriented(info.block, face, axis, front);
+      let texture = match self.atlas.glass(info.block) {
+        Some(first) => {
+          self.coarse_glass(first, state, group, face, side, grid)
+        }
+        None => TextureId::for_oriented(info.block, face, axis, front),
+      };
       let tint = unit_rgb(self.face_tint(info.tint, texture, cell));
       let shade = face_shade(face);
       let (a, u, v) = plane_axes(face);
@@ -178,24 +185,48 @@ impl MeshBuilder<'_> {
         p[v] = if cv == 0 { lo[v] } else { hi[v] };
         let side_f = side as f32;
         let rel = [0, 1, 2].map(|k| (p[k] - lo[k]) / side_f);
-        let uv = if a == 1 {
-          [rel[0], rel[2]]
-        } else {
-          let across = if a == 0 { rel[2] } else { rel[0] };
-          [across, 1.0 - rel[1]]
-        };
         let vertex = Vertex {
           position: p,
-          uv,
+          uv: face_uv(face, rel),
           tile: texture.index() as u32,
           block_light: f32::from(block_light),
           sky_light: f32::from(sky_light),
           shade,
           tint,
+          looks: one_sided.then_some(face),
         };
         self.layer_mut(info.render_layer).push(vertex);
       }
     }
+  }
+
+  /// The tile that a face of `group`, which shows the glass `state`, takes
+  /// from the tiles of joined glass that start with `first`: the frame is
+  /// where the group beside it shows another block (R615).
+  ///
+  /// Beyond the section one cell of its border stands for the group there:
+  /// the one nearest the low corner of that group (APPROX, ours).
+  fn coarse_glass(
+    &self,
+    first: TextureId,
+    state: BlockStateId,
+    group: [usize; 3],
+    face: Direction,
+    side: usize,
+    grid: &[Option<BlockStateId>],
+  ) -> TextureId {
+    let groups = SECTION_CELLS / side;
+    let joined = steps_around(face).map(|step| {
+      let next = [0, 1, 2].map(|k| group[k] as i64 + i64::from(step[k]));
+      if next.iter().all(|&c| c >= 0 && c < groups as i64) {
+        let next = next.map(|c| c as usize);
+        return grid[grid_index(next, groups)] == Some(state);
+      }
+      let last = SECTION_CELLS as i64 + 1;
+      let cell = next.map(|c| (c * side as i64 + 1).clamp(0, last) as usize);
+      self.state_at(cell) == state
+    });
+    joined_tile(first, joined)
   }
 
   /// Whether the group beyond `face` hides a face of a group of `info`

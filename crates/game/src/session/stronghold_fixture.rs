@@ -1,6 +1,6 @@
-//! Test helpers: a session on a generated stronghold, a player placed
-//! where a test needs him, and the waits (R534). Compiled for tests
-//! only.
+//! Test helpers: a session on a generated stronghold or aboard an End
+//! ship, a player placed where a test needs him, and the waits (R534,
+//! R605). Compiled for tests only.
 
 // --------------------------------------------------------------------------
 // Imports
@@ -14,16 +14,16 @@ use std::time::{Duration, Instant};
 
 use haiku_audio::Audio;
 use haiku_content::Content;
-use haiku_core::{BlockPos, DimensionId, Rng, Vec3};
+use haiku_core::{BlockPos, DimensionId, Direction, Rng, Vec3};
 use haiku_gen::{
-  PlanBox, PlanPart, StrongholdPlan, StrongholdSite,
+  GreatShip, PlanBox, PlanPart, StrongholdPlan, StrongholdSite,
 };
 use haiku_mobs::EntityKind;
 use haiku_player::{GameMode, PlayerInput};
 use haiku_save::{LevelData, SaveLayout, StrongholdRecord, WorldSave};
-use haiku_world::{Clock, Difficulty, GameRules, Weather};
+use haiku_world::{Clock, Difficulty, GameRules, Weather, WorldType};
 
-use super::Session;
+use super::{block_feet, Session};
 
 // --------------------------------------------------------------------------
 // Constants
@@ -81,6 +81,10 @@ fn level() -> LevelData {
     dimension: DimensionId::Overworld,
     portals: Vec::new(),
     strongholds: StrongholdRecord::new(),
+    end: haiku_save::EndRecord::default(),
+    dream: haiku_save::DreamRecord::default(),
+    world_type: WorldType::Normal,
+    dragon: haiku_core::DragonRecord::default(),
   }
 }
 
@@ -92,8 +96,16 @@ fn narrow(session: &mut Session) {
 
 /// A session on a new world kept under `dir`.
 pub(super) fn open(dir: &Path) -> Session {
+  open_type(dir, WorldType::Normal)
+}
+
+/// A session on a new world of `world_type` kept under `dir` (R665).
+pub(super) fn open_type(dir: &Path, world_type: WorldType) -> Session {
   let c = Content::get();
-  let level = level();
+  let level = LevelData {
+    world_type,
+    ..level()
+  };
   let layout = SaveLayout::new(dir.join("saves"), dir.join("backups"));
   let save = WorldSave::create(&layout, "world", &level, c)
     .expect("the world folder is new");
@@ -169,6 +181,36 @@ pub(super) fn run_until(
   }
 }
 
+/// Ticks the session `n` times with no input and returns the chat lines
+/// (R618).
+pub(super) fn told_in(session: &mut Session, n: u32) -> Vec<String> {
+  let mut lines = Vec::new();
+  for _ in 0..n {
+    lines.extend(session.tick(&PlayerInput::default()).expect("ticks"));
+  }
+  lines
+}
+
+/// Ticks the session until `done` holds, as `run_until` does, and returns
+/// the chat lines (R618).
+pub(super) fn told_until(
+  session: &mut Session,
+  what: &str,
+  done: impl Fn(&Session) -> bool,
+) -> Vec<String> {
+  let started = Instant::now();
+  let mut lines = Vec::new();
+  while !done(session) {
+    assert!(
+      started.elapsed() < Duration::from_secs(WAIT_SECS),
+      "gave up waiting for {what}"
+    );
+    lines.extend(told_in(session, 1));
+    thread::sleep(Duration::from_millis(1));
+  }
+  lines
+}
+
 /// Places the player at `feet` and waits until the chunks round him are
 /// `Full`, then ticks twice so that the watch, the block pass and the
 /// fight have seen the place.
@@ -177,19 +219,80 @@ pub(super) fn go(session: &mut Session, feet: Vec3) {
   run(session, 2);
 }
 
-/// Holds the player at `feet` until the chunks round him are `Full`. A
+/// Holds the player at `feet` until the chunks round him are `Full`, or for
+/// a place aboard an End ship until all of her chunks are (R605). A
 /// spectator starts no fight and suffocates in nothing, so the wait for
 /// the chunks cannot be a fight; the game mode is put back after.
 pub(super) fn wait_ring(session: &mut Session, feet: Vec3) {
   stand(session, feet);
   let centre = BlockPos::containing(feet).chunk();
+  let docked = session.in_docks();
   let mode = session.player.game_mode;
   session.player.set_game_mode(GameMode::Spectator);
   run_until(session, "the chunks round the player", Some(feet), |s| {
-    s.ring_full(centre, DISTANCE as i32)
+    if docked {
+      docks_full(s)
+    } else {
+      s.ring_full(centre, DISTANCE as i32)
+    }
   });
   session.player.set_game_mode(mode);
   stand(session, feet);
+}
+
+/// Whether a ship is in range and the docks of all in range are `Full` as
+/// far as they tick (R605).
+pub(super) fn docks_full(session: &Session) -> bool {
+  let mut docks = session.ticking_docks().peekable();
+  docks.peek().is_some()
+    && docks.all(|rect| rect.positions().all(|pos| session.is_full(pos)))
+}
+
+/// Whether the docks in range are `Full` as far as they tick, and so is
+/// the land round the place where the player is seen (R605).
+pub(super) fn settled(session: &Session) -> bool {
+  docks_full(session)
+    && session.ring_full(session.land_chunk(), DISTANCE as i32)
+}
+
+/// A session in the End without creatures, on a new world under `dir`, and
+/// the ship nearest to the origin. The level knows that her site is free,
+/// and the player stands in the cell `plan` of her plan. Her docks and the
+/// land round the place where he is seen are there (R605).
+pub(super) fn aboard(dir: &Path, plan: [i32; 3]) -> (Session, GreatShip) {
+  let mut session = open(dir);
+  session
+    .switch_dimension(DimensionId::End)
+    .expect("the End opens");
+  session.world.rules.spawn_mobs = false;
+  let ship = session
+    .generator
+    .great_ship_nearest(0, 0, &[])
+    .expect("a ship within reach");
+  session.level.end.sites.push((ship.id(), true));
+  let feet = block_feet(ship.dock_cell(plan));
+  let what = "her docks and the land round her";
+  run_until(&mut session, what, Some(feet), settled);
+  stand(&mut session, feet);
+  (session, ship)
+}
+
+/// The step of one block toward `side`, as a vector.
+pub(super) fn step_to(side: Direction) -> Vec3 {
+  let (x, y, z) = side.offset();
+  Vec3::new(f64::from(x), f64::from(y), f64::from(z))
+}
+
+/// The point of the docks that lies at `plan` in the plan of `ship`, where
+/// the cell (x, y, z) reaches from its own numbers to the next ones. So
+/// the third number is the distance from her rail: -6 is the end of the
+/// gangway (R605).
+pub(super) fn dock_point(ship: &GreatShip, plan: [f64; 3]) -> Vec3 {
+  let [x, y, z] = plan.map(|v| v - 0.5);
+  ship.dock_cell([0, 0, 0]).center()
+    + step_to(ship.heading()) * x
+    + Vec3::new(0.0, y, 0.0)
+    + step_to(ship.heading().rotate_cw()) * z
 }
 
 /// The stronghold nearest to the origin and its plan.

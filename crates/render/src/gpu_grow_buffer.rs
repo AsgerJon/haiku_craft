@@ -27,6 +27,8 @@ pub(crate) struct GpuGrowBuffer {
   usage: wgpu::BufferUsages,
   /// The label shown in GPU debuggers.
   label: &'static str,
+  /// The bytes that `fill` packed last, kept for their room (R648).
+  packed: Vec<u8>,
 }
 
 // --------------------------------------------------------------------------
@@ -46,7 +48,30 @@ impl GpuGrowBuffer {
       capacity: MIN_CAPACITY,
       usage,
       label,
+      packed: Vec::new(),
     }
+  }
+
+  /// Writes the data of a frame, which `pack` appends to an empty list, at
+  /// the start of the buffer, growing it first if needed. Returns the bytes
+  /// written.
+  ///
+  /// The list keeps its room, so a frame allocates nothing once the list
+  /// has grown (R648). It is for a vertex source, which is bound anew by
+  /// each draw: whether the buffer was replaced is not told.
+  pub(crate) fn fill(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pack: impl FnOnce(&mut Vec<u8>),
+  ) -> usize {
+    let mut packed = std::mem::take(&mut self.packed);
+    packed.clear();
+    pack(&mut packed);
+    self.write(device, queue, &packed);
+    let written = packed.len();
+    self.packed = packed;
+    written
   }
 
   /// Writes `bytes` at the start of the buffer, growing it first if

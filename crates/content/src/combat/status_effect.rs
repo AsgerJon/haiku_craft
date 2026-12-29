@@ -81,6 +81,20 @@ pub enum StatusEffect {
   /// villagers sell cheaper to the player who has it and give him things.
   /// Raids do not exist, so only a command gives it.
   HeroOfTheVillage,
+  /// Saturation, food on every tick (suspicious stew document, 5; R596).
+  /// The game description calls it instant (L4935). The newer document
+  /// has it last 7 to 10 ticks, so it is a timed effect here.
+  Saturation,
+  /// Blindness, black fog close by and no sprinting (suspicious stew
+  /// document, 5; R596).
+  Blindness,
+  /// Wither, damage over time that can kill (suspicious stew document, 5;
+  /// L4932; R596). The blow of a wither skeleton gives it too.
+  Wither,
+  /// Haste, faster mining and faster attacks (the owner's second playtest
+  /// report of 28 December 2026, 3; L4915; R678). Only a command gives it:
+  /// no potion does, and the Beacon is a block without effects here.
+  Haste,
 }
 
 // --------------------------------------------------------------------------
@@ -90,7 +104,7 @@ pub enum StatusEffect {
 impl StatusEffect {
   /// Every member in declaration order. The save format keys effects by
   /// their index here, so new members are appended and never inserted.
-  pub const ALL: [StatusEffect; 24] = [
+  pub const ALL: [StatusEffect; 28] = [
     StatusEffect::Regeneration,
     StatusEffect::Absorption,
     StatusEffect::Resistance,
@@ -115,6 +129,10 @@ impl StatusEffect {
     StatusEffect::Oozing,
     StatusEffect::Infested,
     StatusEffect::HeroOfTheVillage,
+    StatusEffect::Saturation,
+    StatusEffect::Blindness,
+    StatusEffect::Wither,
+    StatusEffect::Haste,
   ];
 
   /// Whether the effect acts once when applied and is never kept as an
@@ -184,6 +202,8 @@ mod tests {
       StatusEffect::Invisibility,
       StatusEffect::InstantHealth,
       StatusEffect::HeroOfTheVillage,
+      StatusEffect::Saturation,
+      StatusEffect::Haste,
     ];
     for e in beneficial {
       assert_eq!(e.category(), EffectCategory::Beneficial, "{e:?}");
@@ -192,6 +212,8 @@ mod tests {
       StatusEffect::Slowness,
       StatusEffect::Weakness,
       StatusEffect::InstantDamage,
+      StatusEffect::Blindness,
+      StatusEffect::Wither,
     ];
     for e in harmful {
       assert_eq!(e.category(), EffectCategory::Harmful, "{e:?}");
@@ -209,5 +231,24 @@ mod tests {
       instant,
       vec![StatusEffect::InstantHealth, StatusEffect::InstantDamage]
     );
+  }
+
+  #[test]
+  fn r596_the_three_new_effects_stand_at_the_end_with_their_names() {
+    // The saves of players and creatures keep the index in this list.
+    let names: Vec<&str> =
+      StatusEffect::ALL[24..27].iter().map(|e| e.display_name()).collect();
+    assert_eq!(names, ["Saturation", "Blindness", "Wither"]);
+  }
+
+  #[test]
+  fn r678_haste_stands_behind_all_that_a_save_may_name() {
+    // The saves of players and creatures keep the index in this list, so
+    // the 27 effects of before keep theirs.
+    assert_eq!(StatusEffect::ALL[26], StatusEffect::Wither);
+    assert_eq!(StatusEffect::ALL[27], StatusEffect::Haste);
+    assert_eq!(StatusEffect::ALL.len(), 28);
+    assert_eq!(StatusEffect::Haste.display_name(), "Haste");
+    assert!(!StatusEffect::Haste.is_instant());
   }
 }

@@ -35,6 +35,11 @@
 //! zone or in the top block of a piece of cover (a ledge top has no
 //! other floor to hold one).
 //!
+//! R698. When the lamps stand, `clear_gates` takes three columns of piers
+//! away. One can stand in their places then, and to light them it adds two
+//! lamps a level by itself, so that none of those put here moves
+//! (`builder_gate.rs`).
+//!
 //! APPROX: the brief asks for "a very well illuminated" arena and names
 //! no level, so 12 (a lamp at most two cells away along the floor) and a
 //! margin of 4 cells (the clear ground of a gate is 4 cells deep, so the
@@ -280,7 +285,7 @@ impl PlanBuilder {
   /// Whether a walker may stand with feet at `p`: an open cell with room
   /// above it and a floor under it. With `wading` a cell of still water
   /// holds the feet too, with air over it (R544: the central zone of a
-  /// flooded arena is waded).
+  /// flooded arena is waded). A sign on a wall leaves the room free (R668).
   fn standable(&self, p: BlockPos, wading: bool) -> bool {
     let free = |q: BlockPos| {
       matches!(
@@ -289,6 +294,7 @@ impl PlanBuilder {
           StrongholdRole::Air
             | StrongholdRole::Ward { .. }
             | StrongholdRole::Gate { .. }
+            | StrongholdRole::Lore { .. }
         )
       )
     };

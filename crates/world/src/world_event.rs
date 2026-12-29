@@ -4,7 +4,7 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use haiku_content::{BlockStateId, ItemDrop, WoodType};
+use haiku_content::{BlockKind, BlockStateId, ItemDrop, WoodType};
 use haiku_core::{BlockPos, Vec3};
 
 use crate::PortalFrame;
@@ -104,12 +104,60 @@ pub enum WorldEvent {
     /// The wood of the sapling.
     wood: WoodType,
   },
+  /// A door, a trapdoor or a switch has moved: it has opened or come on,
+  /// or it has shut or gone off (Spec L1767, L6276, L6277; R612). It is
+  /// for the ear alone: the receiver plays the sound.
+  ///
+  /// One comes for each movement, whoever makes it: a hand, power, a
+  /// villager, or a burst of wind. None comes of a state that is only
+  /// written, by the generator, a load, a command, or a copper door that
+  /// changes its stage.
+  PartMoved {
+    /// The middle of the thing, which for a door is where its two halves
+    /// meet.
+    at: Vec3,
+    /// The kind of its block.
+    kind: BlockKind,
+    /// Whether it has opened or come on.
+    on: bool,
+  },
   /// A bell rang: a player used it, an arrow hit it, or it took power
   /// (Spec 5.7.3, L2173; R576). The receiver plays the sound and tells
   /// the villagers, which hide (the villager document, 13.2).
   BellRung {
     /// The cell of the bell.
     pos: BlockPos,
+  },
+  /// An Eye of Ender has gone into an End Portal Frame (Spec 1.3.6; the
+  /// owner, R692). The receiver plays the sounds.
+  EyeFramed {
+    /// The cell of the frame.
+    pos: BlockPos,
+    /// The eyes that the other frames of its ring held already, 0 to 11,
+    /// and 0 where no whole ring stands.
+    eyes: usize,
+    /// The middle of the opening, when this eye has lit it.
+    opened: Option<BlockPos>,
+  },
+  /// A sculk catalyst blooms, because something died near it (R679). The
+  /// receiver plays the sound.
+  SculkBloomed {
+    /// The cell of the catalyst.
+    pos: BlockPos,
+  },
+  /// Sculk has spread by a step (R679). The receiver plays the sound.
+  SculkSpread {
+    /// The last block that turned into sculk.
+    pos: BlockPos,
+  },
+  /// A sculk sensor or a sculk shrieker is due to come up on new sculk
+  /// (R680). The receiver places it when nobody stands in the cell: the
+  /// world does not know the bodies, and a shrieker is a whole block.
+  SculkTopGrows {
+    /// The cell over the sculk.
+    pos: BlockPos,
+    /// The sensor or the shrieker.
+    kind: BlockKind,
   },
 }
 

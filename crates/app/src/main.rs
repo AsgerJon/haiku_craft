@@ -12,17 +12,28 @@ mod app_error;
 mod bench_frame;
 mod bench_report;
 mod bench_stat;
+mod bench_weather;
 mod cli;
 mod cli_mode;
 mod frame_bench;
 mod frame_bench_options;
+mod frame_clock;
+mod frame_pace;
+mod frame_pacer;
 mod headless;
 mod hud_bridge;
+mod island_pictures;
+#[cfg(test)]
+mod island_shot;
 mod key_map;
+mod picture_clock;
+mod picture_news;
+mod picture_work;
 mod skin_fetch;
 mod system_clipboard;
 mod texture_setup;
 mod ui_bridge;
+mod world_pictures;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -151,6 +162,8 @@ fn run_window(no_audio: bool, cpu_present: bool) -> Result<(), AppError> {
   // dropping it closes the device (R380).
   let mut game = Game::new(config, Content::get(), audio)?;
   game.set_clipboard(clipboard());
+  // Only the window keeps what is sent in the chat (R592).
+  game.start_chat();
   App::run(game, Content::get(), game_dir, cpu_present)
 }
 

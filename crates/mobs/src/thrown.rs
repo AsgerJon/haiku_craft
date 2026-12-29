@@ -109,6 +109,7 @@ pub(crate) fn rules_of(kind: ThrownKind) -> Ballistics {
     water_drag: drag,
     pickup_style: false,
     stuck_life: 0,
+    margin: 0.0,
   }
 }
 

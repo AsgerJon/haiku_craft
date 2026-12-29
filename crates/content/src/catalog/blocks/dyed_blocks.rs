@@ -23,7 +23,7 @@
 use crate::blocks::block_row::BlockRow;
 use crate::{
   BlockKind, BlockLoot, BlockModel, DyeColor, Flammability, ItemKind,
-  PropertySpec, RenderLayer, StateFlags, ToolKind,
+  PropertyKey, PropertySpec, RenderLayer, SilkRule, StateFlags, ToolKind,
 };
 
 // --------------------------------------------------------------------------
@@ -45,8 +45,13 @@ const PICKAXE: BlockRow = BlockRow {
 /// APPROX: no tool is named, so requires_tool is false. APPROX: the flags
 /// are WASHABLE only, as L1862 names the washing and no other flag. APPROX:
 /// no opacity is named, so the candle does not block light; the Cutout
-/// layer and the one-candle drop are APPROX too, as the spec gives neither.
+/// layer is APPROX too, as the spec gives none. APPROX (R675): every candle
+/// that stands there drops, as with petals and pickles, for the spec names
+/// no drop and one of four would lose three.
 const CANDLE: BlockRow = BlockRow {
+  loot: BlockLoot::Amount {
+    key: PropertyKey::Candles,
+  },
   hardness: 0.1,
   resistance: 0.1,
   model: BlockModel::Candle,
@@ -66,9 +71,11 @@ const CANDLE: BlockRow = BlockRow {
 /// Cake's (L2367), as the spec gives no stack for the Candle Cake. APPROX:
 /// the Cutout layer, as the candle's picture is cut out, and opacity 0, as
 /// the Cake's partial model. The flags are NONE: L1862 names candles for
-/// washing but not Candle Cakes. Gaps: the push rule (L2266), and the
-/// flint and steel lighting, since L2277 names Candles only.
+/// washing but not Candle Cakes. It "drops only the candle" (L1709), so
+/// Silk Touch does not lift it whole (R675). Gaps: the push rule (L2266),
+/// and the flint and steel lighting, since L2277 names Candles only.
 const CANDLE_CAKE: BlockRow = BlockRow {
+  silk: SilkRule::NoDifference,
   hardness: 0.5,
   resistance: 0.5,
   model: BlockModel::CandleCake,

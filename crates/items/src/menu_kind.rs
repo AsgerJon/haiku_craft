@@ -17,7 +17,8 @@ use haiku_content::CookingStation;
 /// The v1 container screens (Spec 12.4 (L5518-L5521)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MenuKind {
-  /// The player inventory: armor, off-hand, 2 by 2 grid (E).
+  /// The player inventory: armor, off-hand, the slot of the Super Ender
+  /// Pearl (R694), 2 by 2 grid (E).
   Inventory,
   /// The Crafting Table's 3 by 3 grid ("Crafting").
   Crafting,
@@ -79,6 +80,12 @@ pub enum MenuKind {
   /// `ClickAction::CreativeTake`. The only slots are the nine of the
   /// hotbar.
   Creative,
+  /// A Wing Loom: a fruit slot and a wings slot, titled "Wing Loom" (the
+  /// End ship design, 7.6; R601).
+  WingLoom,
+  /// A Loom: a banner, a dye and a pattern item, a grid of patterns, and a
+  /// result, titled "Loom" from the block name (L5529; R652).
+  Loom,
 }
 
 // --------------------------------------------------------------------------

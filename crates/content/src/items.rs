@@ -30,6 +30,7 @@ pub(crate) mod potion_tier;
 pub(crate) mod potion_type;
 pub(crate) mod rarity;
 pub(crate) mod seed_kind;
+pub(crate) mod stew_flower;
 pub(crate) mod thrown_kind;
 pub(crate) mod tool_def;
 pub(crate) mod tool_kind;
@@ -40,6 +41,10 @@ pub(crate) mod armor_trim;
 pub(crate) mod dyeing;
 pub(crate) mod trim_material;
 pub(crate) mod trim_pattern;
+pub(crate) mod banner_arms;
+pub(crate) mod banner_layer;
+pub(crate) mod banner_pattern;
+pub(crate) mod pattern_item;
 
 // --------------------------------------------------------------------------
 // Constants

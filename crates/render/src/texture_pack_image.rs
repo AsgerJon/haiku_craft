@@ -27,7 +27,7 @@ const RGBA: usize = 4;
 /// The widest or tallest interface picture the loader reads, in texels. It
 /// bounds the memory one picture can take, and is checked before the decode
 /// buffer is made (R195).
-const MAX_PICTURE_SIDE: u32 = 2048;
+pub(crate) const MAX_PICTURE_SIDE: u32 = 2048;
 
 /// The most texels a strip of frames may hold, and the most that the tiles
 /// of its frames may hold together, as a narrow frame still becomes a
@@ -160,6 +160,22 @@ pub(crate) fn decode_image(
   bytes: &[u8],
 ) -> Result<PackImage, TexturePackError> {
   decode_within(file, bytes, check_picture_size)
+}
+
+/// The width and the height of the PNG `bytes`, read from its header alone,
+/// so that a caller can weigh a picture before it is decoded (R580).
+///
+/// # Errors
+///
+/// `Png` when the bytes are not a PNG.
+pub(crate) fn picture_size(
+  file: &str,
+  bytes: &[u8],
+) -> Result<(u32, u32), TexturePackError> {
+  let reader = png::Decoder::new(bytes)
+    .read_info()
+    .map_err(|err| png_error(file, err))?;
+  Ok((reader.info().width, reader.info().height))
 }
 
 /// The strip of frames of the PNG `bytes` at the size of its file, as

@@ -52,9 +52,13 @@ const BROKEN_SUFFIX: &str = "broken";
 /// Payloads stay on disk and are read on demand. The index slot of a
 /// chunk is `index_of`, which is the local `z` times 32 plus the local
 /// `x` (architecture section 7).
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The file stays open, so its payloads are those of its own index even
+/// when the save thread puts a new file in its place meanwhile (R585).
+#[derive(Debug)]
 pub struct RegionFile {
   path: PathBuf,
+  file: File,
   head: Vec<u8>,
 }
 
@@ -115,6 +119,7 @@ impl RegionFile {
     }
     let region = RegionFile {
       path: path.to_path_buf(),
+      file,
       head,
     };
     for index in 0..REGION_CHUNKS {
@@ -129,6 +134,16 @@ impl RegionFile {
       }
     }
     Ok(Some(region))
+  }
+
+  /// Whether slot `index` has a payload (R640). It is not read.
+  ///
+  /// # Panics
+  ///
+  /// When `index` is not below 1,024.
+  pub fn holds(&self, index: usize) -> bool {
+    let (_, length, _, _) = self.entry(index);
+    length != 0
   }
 
   /// The raw bytes of the payload in slot `index`, or `None` when the
@@ -148,8 +163,7 @@ impl RegionFile {
     if length == 0 {
       return Ok(None);
     }
-    let mut file =
-      File::open(&self.path).map_err(|s| SaveError::io(&self.path, s))?;
+    let mut file = &self.file;
     file
       .seek(SeekFrom::Start(u64::from(offset)))
       .map_err(|s| SaveError::io(&self.path, s))?;
@@ -470,6 +484,26 @@ mod tests {
     let second = RegionFile::read(&path).expect("reads").expect("exists");
     assert_eq!(second.payload(5).expect("reads"), Some(five.to_vec()));
     assert_eq!(second.payload(9).expect("reads"), Some(nine.to_vec()));
+    fs::remove_dir_all(&dir).expect("removes the test folder");
+  }
+
+  #[test]
+  fn r585_an_open_region_keeps_its_payloads_when_it_is_replaced() {
+    let dir = scratch("replaced");
+    let path = dir.join("r.0.0.hcr");
+    let old: &[u8] = b"the old bytes";
+    let new: &[u8] = b"new";
+    RegionFile::write(&path, None, &[(4, old)], 1).expect("writes");
+    let first = RegionFile::read(&path).expect("reads").expect("exists");
+    // The save thread writes the region between the two steps of a read,
+    // and puts another payload where the old one began.
+    let fresh = [(3, old), (4, new)];
+    RegionFile::write(&path, Some(&first), &fresh, 2).expect("rewrites");
+    let bytes = first.payload(4).expect("reads").expect("present");
+    assert_eq!(bytes, old);
+    assert!(first.check_payload(4, &bytes).is_ok(), "nothing is damaged");
+    let second = RegionFile::read(&path).expect("reads").expect("exists");
+    assert_eq!(second.payload(4).expect("reads"), Some(new.to_vec()));
     fs::remove_dir_all(&dir).expect("removes the test folder");
   }
 

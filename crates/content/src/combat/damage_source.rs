@@ -29,9 +29,12 @@ pub struct DamageSource {
   pub direct: Option<EntityId>,
   /// Where the harm came from.
   pub position: Option<Vec3>,
-  /// Whether the difficulty is already applied to the amount, so the
-  /// difficulty rule must not scale it again (Spec 6.3).
-  pub difficulty_applied: bool,
+  /// Whether a creature caused it that nobody knows any more: its arrow was
+  /// saved, and the ids of creatures are not (R690).
+  pub nameless_creature: bool,
+  /// Whether the enchantments of worn armour do nothing against it, for the
+  /// blast of a crystal of the dragon (R703).
+  pub past_enchantments: bool,
 }
 
 // --------------------------------------------------------------------------
@@ -47,7 +50,8 @@ impl DamageSource {
       attacker_is_player: false,
       direct: None,
       position: None,
-      difficulty_applied: false,
+      nameless_creature: false,
+      past_enchantments: false,
     }
   }
 
@@ -76,32 +80,38 @@ impl DamageSource {
     }
   }
 
-  /// The source whose amount already has the difficulty applied, so the
-  /// difficulty rule does not scale it again. A skeleton rolls its arrow
-  /// damage for each difficulty (Spec 6.3).
-  pub fn difficulty_applied(self) -> DamageSource {
+  /// The source as that of a creature that is not known any more. The
+  /// difficulty counts for it as for one that is (R690).
+  pub fn of_nameless_creature(self) -> DamageSource {
     DamageSource {
-      difficulty_applied: true,
+      nameless_creature: true,
+      ..self
+    }
+  }
+
+  /// The source against which Protection and its kin do nothing either, so
+  /// that of all he has only Resistance helps him, if its type goes past
+  /// armour (the owner on the blast of a crystal; R703).
+  pub fn past_enchantments(self) -> DamageSource {
+    DamageSource {
+      past_enchantments: true,
       ..self
     }
   }
 
   /// Whether a player victim's damage scales with difficulty
-  /// (Spec 9.2.3, 10.1.1). An amount that already has the difficulty
-  /// applied is never scaled again (Spec 6.3).
+  /// (Spec 9.2.3, 10.1.1).
   ///
   /// # Panics
   ///
   /// When the damage type table has no row for the kind.
   pub fn scales_with_difficulty(&self) -> bool {
-    if self.difficulty_applied {
-      return false;
-    }
     match self.kind.scaling() {
       DamageScaling::Never => false,
       DamageScaling::Always => true,
       DamageScaling::WhenCausedByLivingNonPlayer => {
-        self.attacker.is_some() && !self.attacker_is_player
+        self.nameless_creature
+          || (self.attacker.is_some() && !self.attacker_is_player)
       }
     }
   }
@@ -116,20 +126,30 @@ mod tests {
   use super::*;
 
   #[test]
-  fn a_mob_arrow_scales_with_difficulty_unless_it_is_applied() {
+  fn r690_a_mob_arrow_scales_with_difficulty_also_without_its_archer() {
     // [L4623]: an arrow scales when a living non-player caused it.
-    let arrow = DamageSource::new(DamageType::Arrow).by(EntityId(3), false);
-    assert!(arrow.scales_with_difficulty());
-    // Spec 6.3: a rolled arrow damage is final, so it is not scaled.
-    let rolled = arrow.difficulty_applied();
-    assert!(!rolled.scales_with_difficulty());
-    assert!(rolled.difficulty_applied);
+    let arrow = DamageSource::new(DamageType::Arrow);
+    let known = arrow.by(EntityId(3), false);
+    assert!(known.scales_with_difficulty());
+    // Its archer is not known any more after a save (bow document, 8).
+    let loaded = arrow.of_nameless_creature();
+    assert!(loaded.scales_with_difficulty());
+    assert_eq!(loaded.attacker, None);
+    assert!(!arrow.by(EntityId::PLAYER, true).scales_with_difficulty());
   }
 
   #[test]
   fn a_source_without_attacker_does_not_scale() {
     let arrow = DamageSource::new(DamageType::Arrow);
     assert!(!arrow.scales_with_difficulty());
-    assert!(!arrow.difficulty_applied);
+    assert!(!arrow.past_enchantments);
+  }
+
+  #[test]
+  fn r703_magic_that_nobody_cast_knows_no_difficulty() {
+    let blast = DamageSource::new(DamageType::Magic).past_enchantments();
+    assert!(blast.past_enchantments && blast.kind.ignores_armor());
+    assert!(!blast.scales_with_difficulty());
+    assert!(!blast.kind.bypasses_effects(), "Resistance helps");
   }
 }

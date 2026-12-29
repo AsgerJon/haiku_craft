@@ -8,57 +8,63 @@ use haiku_core::Vec3;
 
 use crate::entity_model::EntityModel;
 use crate::flat_batch::FlatBatch;
+use crate::gpu_frame::from_eye;
 use crate::gpu_grow_buffer::GpuGrowBuffer;
 use crate::gpu_layouts::GpuLayouts;
-use crate::gpu_pipeline::{create_pipeline, PipelineDesc};
-use crate::potion_look::tint_of;
+use crate::gpu_pipeline::{create_pipeline, PipelineDesc, QUAD_VERTICES};
 use crate::skin_face::SkinFace;
 use crate::skin_key::SkinKey;
 use crate::skin_place::SkinPlace;
+use crate::sky_constants::{sky_shader, SkyText};
 
 // --------------------------------------------------------------------------
 // Constants
 // --------------------------------------------------------------------------
 
-/// The WGSL source of the skin shader.
+/// The WGSL source of the skin shader itself (`shader_source`).
 const SHADER: &str = include_str!("shaders/skin.wgsl");
 
-/// The bytes of one skin vertex: position, texel coordinate, texel
-/// rectangle, light, overlay, and tint (R565).
-pub(crate) const SKIN_VERTEX_BYTES: u64 = 68;
+/// The bytes of one skin face, one instance for its six vertices: the four
+/// corners, the texel rectangle, the light, the overlay, and the tint
+/// (R565, R648).
+pub(crate) const SKIN_FACE_BYTES: u64 = 88;
 
-/// The vertex attributes of a skin vertex, in the order of `VertexIn` in
-/// the shader.
-const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+/// The attributes of a skin face, in the order of `FaceIn` in the shader.
+///
+/// The light and the overlay stay as they are, since a share of an overlay
+/// can bring a texel to the middle between two bytes, where the last bit
+/// tells. The tint goes in bytes: the shader rounds a texel times the tint
+/// to a byte, and no product of two bytes comes near such a middle (R648).
+const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
   0 => Float32x3,
-  1 => Float32x2,
-  2 => Uint32x4,
-  3 => Float32,
-  4 => Float32x4,
-  5 => Float32x3,
+  1 => Float32x3,
+  2 => Float32x3,
+  3 => Float32x3,
+  4 => Uint32x4,
+  5 => Float32,
+  6 => Float32x4,
+  7 => Unorm8x4,
 ];
 
 /// The bind group index of the skin sheet.
 pub(crate) const SKIN_GROUP: u32 = 2;
+
+/// How far up in the third word of a face's rectangle the texels to a 16th
+/// of a block lie for a face that shimmers (R590). A sheet has at most
+/// `Limits::max_texture_dimension_2d` texels a side, 8192 by default, so
+/// the texels of a rectangle leave the upper half of a word free.
+const GLINT_SHIFT: u32 = 16;
 
 /// The least width of the skin sheet in texels (own tunable). The sheet
 /// widens when a picture is wider, or when the pictures do not fit the
 /// device's largest texture at this width (see `fit_places`).
 const SHEET_WIDTH: u32 = 1024;
 
-/// The bytes of one skin vertex, as a length.
-const VERTEX_BYTES: usize = SKIN_VERTEX_BYTES as usize;
+/// The bytes of one skin face, as a length.
+const FACE_BYTES: usize = SKIN_FACE_BYTES as usize;
 
-/// The bytes of one face: its six vertices.
-const FACE_BYTES: usize = FACE_VERTICES * VERTEX_BYTES;
-
-/// The vertices of one face: two triangles.
-const FACE_VERTICES: usize = 6;
-
-/// The corner of a face that each of its six vertices takes: the
-/// triangles top left, top right, bottom right and top left, bottom
-/// right, bottom left, as the CPU path splits a texel quad.
-const CORNER_ORDER: [usize; FACE_VERTICES] = [0, 1, 2, 0, 2, 3];
+/// The bytes of a face that hold its four corners.
+const PLACE_BYTES: usize = 48;
 
 /// The largest colour channel value, 255.
 const BYTE_MAX: f32 = 255.0;
@@ -75,13 +81,17 @@ pub(crate) type SheetLayout = (Vec<(u32, u32)>, (u32, u32));
 /// draws the skin faces of a batch from them (lag stage 16).
 ///
 /// Every picture lies in one sheet, so one draw call draws every face of
-/// a batch. The sheet is rebuilt when the models' pictures change.
+/// a batch. The sheet is rebuilt when the models' pictures change. A new
+/// design of a banner or a shield changes only its slot of the page
+/// `SkinKey::Arms`, which is written into the sheet that is there (R652).
 #[derive(Debug)]
 pub(crate) struct GpuSkins {
   /// The pipeline: depth test and write, no blend, holes discarded.
   pipeline: wgpu::RenderPipeline,
   /// The layout of group 2, the sheet.
   layout: wgpu::BindGroupLayout,
+  /// The sheet.
+  texture: wgpu::Texture,
   /// Group 2: the sheet.
   group: wgpu::BindGroup,
   /// Where each picture lies in the sheet.
@@ -89,17 +99,14 @@ pub(crate) struct GpuSkins {
   /// The revision of the models' pictures the sheet holds, or None before
   /// the first build.
   revision: Option<u64>,
-  /// The vertices of the faces of the frame: the faces of the world
-  /// batch, then the faces of the hand batch.
-  verts: GpuGrowBuffer,
-  /// The number of vertices `verts` holds for the world batch.
-  world_vertices: u32,
-  /// The number of vertices `verts` holds for the hand batch, which
+  /// The faces of the frame, one instance each (R648): the faces of the
+  /// world batch, then the faces of the hand batch.
+  faces: GpuGrowBuffer,
+  /// The number of faces that `faces` holds for the world batch.
+  world_faces: u32,
+  /// The number of faces that `faces` holds for the hand batch, which
   /// follow those of the world batch.
-  hand_vertices: u32,
-  /// The vertex bytes of the frame, kept between frames so that the
-  /// frame allocates nothing once the buffer has grown.
-  bytes: Vec<u8>,
+  hand_faces: u32,
 }
 
 // --------------------------------------------------------------------------
@@ -115,7 +122,7 @@ impl GpuSkins {
   ) -> GpuSkins {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
       label: Some("skin shader"),
-      source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+      source: wgpu::ShaderSource::Wgsl(shader_source().into()),
     });
     let layout =
       device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -140,12 +147,13 @@ impl GpuSkins {
           Some(&layouts.frame),
           Some(&layouts.draw),
           Some(&layout),
+          Some(&layouts.glint),
         ],
         immediate_size: 0,
       });
     let vertex = wgpu::VertexBufferLayout {
-      array_stride: SKIN_VERTEX_BYTES,
-      step_mode: wgpu::VertexStepMode::Vertex,
+      array_stride: SKIN_FACE_BYTES,
+      step_mode: wgpu::VertexStepMode::Instance,
       attributes: &ATTRIBUTES,
     };
     let pipeline = create_pipeline(
@@ -164,27 +172,29 @@ impl GpuSkins {
       },
     );
     // One clear texel, so that the group exists before the first build.
-    let group = upload_sheet(device, queue, &layout, (1, 1), &[0; 4]);
-    let verts = GpuGrowBuffer::new(
+    let (texture, group) =
+      upload_sheet(device, queue, &layout, (1, 1), &[0; 4]);
+    let faces = GpuGrowBuffer::new(
       device,
-      "skin vertices",
+      "skin face instances",
       wgpu::BufferUsages::VERTEX,
     );
     GpuSkins {
       pipeline,
       layout,
+      texture,
       group,
       places: Vec::new(),
       revision: None,
-      verts,
-      world_vertices: 0,
-      hand_vertices: 0,
-      bytes: Vec::new(),
+      faces,
+      world_faces: 0,
+      hand_faces: 0,
     }
   }
 
   /// Rebuilds the sheet from the pictures of `models`, when they changed
-  /// since the last build.
+  /// since the last build. Else it writes the designs that were composed
+  /// since the last call into their slots (R652).
   ///
   /// # Panics
   ///
@@ -197,7 +207,9 @@ impl GpuSkins {
     models: &EntityModel,
   ) {
     let revision = models.skin_revision();
+    let fresh = models.take_fresh_arms();
     if self.revision == Some(revision) {
+      self.write_arms(queue, models, &fresh);
       return;
     }
     let keys = models.skin_keys();
@@ -227,7 +239,7 @@ impl GpuSkins {
         }
       }
     }
-    self.group =
+    (self.texture, self.group) =
       upload_sheet(device, queue, &self.layout, (width, height), &bytes);
     self.places = keys
       .into_iter()
@@ -238,8 +250,32 @@ impl GpuSkins {
     self.revision = Some(revision);
   }
 
+  /// Writes the slots `slots` of the page of the arms of `models` into the
+  /// sheet, which has the page already (R652). In a frame without a new
+  /// design there are none.
+  fn write_arms(
+    &self,
+    queue: &wgpu::Queue,
+    models: &EntityModel,
+    slots: &[usize],
+  ) {
+    if slots.is_empty() {
+      return;
+    }
+    let page = place_of(&self.places, SkinKey::Arms).origin;
+    for &slot in slots {
+      let (at, size, bytes) = models.with_arms(|arms| arms.slot_bytes(slot));
+      let origin = wgpu::Origin3d {
+        x: page.0 + at.0,
+        y: page.1 + at.1,
+        z: 0,
+      };
+      write_part(queue, &self.texture, origin, size, &bytes);
+    }
+  }
+
   /// Writes the skin faces of the `world` batch and then of the `hand`
-  /// batch, relative to `eye`, as the vertices of the frame. Returns the
+  /// batch, relative to `eye`, as the instances of the frame. Returns the
   /// bytes written.
   ///
   /// # Panics
@@ -254,58 +290,34 @@ impl GpuSkins {
     (world, hand): (&FlatBatch, &FlatBatch),
     eye: Vec3,
   ) -> usize {
-    let count = world.faces().len() + hand.faces().len();
-    let mut bytes = std::mem::take(&mut self.bytes);
-    bytes.clear();
-    bytes.reserve(count * FACE_BYTES);
-    // Faces come in runs of one picture, so the last place is kept.
-    let mut last: Option<SkinPlace> = None;
-    for face in world.faces().iter().chain(hand.faces()) {
-      let place = match last {
-        Some(place) if place.key == face.key => place,
-        _ => {
-          let place = self.place_of(face.key);
-          last = Some(place);
-          place
-        }
-      };
-      assert!(
-        place.holds(face.rect),
-        "the texels {:?} of a face leave the {} by {} picture {:?}",
-        face.rect,
-        place.size.0,
-        place.size.1,
-        face.key
-      );
-      push_face(&mut bytes, face, place.origin, eye);
-    }
-    let vertices = |batch: &FlatBatch| {
-      u32::try_from(batch.faces().len() * FACE_VERTICES)
-        .expect("the skin vertex count fits in a u32")
+    let count = |batch: &FlatBatch| {
+      u32::try_from(batch.faces().len())
+        .expect("the skin face count fits in a u32")
     };
-    self.world_vertices = vertices(world);
-    self.hand_vertices = vertices(hand);
-    self.verts.write(device, queue, &bytes);
-    let written = bytes.len();
-    self.bytes = bytes;
-    written
+    self.world_faces = count(world);
+    self.hand_faces = count(hand);
+    let places = &self.places;
+    self.faces.fill(device, queue, |out| {
+      push_instances(out, world.faces(), places, eye);
+      push_instances(out, hand.faces(), places, eye);
+    })
   }
 
   /// Draws the faces of the world batch written for the frame. The frame
-  /// group and the draw slot must be bound. Returns the draw calls
-  /// issued, zero or one.
+  /// group, the draw slot and the shimmer of worn armour must be bound.
+  /// Returns the draw calls issued, zero or one.
   pub(crate) fn draw_world(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
-    self.draw_range(pass, 0, self.world_vertices)
+    self.draw_range(pass, 0, self.world_faces)
   }
 
   /// Draws the faces of the hand batch written for the frame, as
   /// `draw_world` draws those of the world batch.
   pub(crate) fn draw_hand(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
-    self.draw_range(pass, self.world_vertices, self.hand_vertices)
+    self.draw_range(pass, self.world_faces, self.hand_faces)
   }
 
-  /// Draws `count` vertices from vertex `first`. Returns the draw calls
-  /// issued, zero or one.
+  /// Draws `count` faces from face `first`. Returns the draw calls issued,
+  /// zero or one.
   fn draw_range(
     &self,
     pass: &mut wgpu::RenderPass<'_>,
@@ -317,31 +329,70 @@ impl GpuSkins {
     }
     pass.set_pipeline(&self.pipeline);
     pass.set_bind_group(SKIN_GROUP, &self.group, &[]);
-    pass.set_vertex_buffer(0, self.verts.buffer().slice(..));
-    pass.draw(first..first + count, 0..1);
+    pass.set_vertex_buffer(0, self.faces.buffer().slice(..));
+    pass.draw(0..QUAD_VERTICES, first..first + count);
     1
-  }
-
-  /// The place of the picture of `key` in the sheet.
-  fn place_of(&self, key: SkinKey) -> SkinPlace {
-    self
-      .places
-      .iter()
-      .find(|place| place.key == key)
-      .copied()
-      .unwrap_or_else(|| panic!("the skin sheet holds no picture {key:?}"))
   }
 }
 
+/// The shader source: the figures of the look, the twilight, and then the
+/// skin shader itself (R710).
+fn shader_source() -> String {
+  sky_shader(&[SkyText::Twilight], SHADER)
+}
+
+/// The place in `places`, those of the sheet, of the picture of `key`.
+///
+/// # Panics
+///
+/// When the sheet does not hold the picture.
+fn place_of(places: &[SkinPlace], key: SkinKey) -> SkinPlace {
+  places
+    .iter()
+    .find(|place| place.key == key)
+    .copied()
+    .unwrap_or_else(|| panic!("the skin sheet holds no picture {key:?}"))
+}
+
+/// Writes `bytes`, `size` texels of R, G, B and A row by row, into `texture`
+/// from the texel `origin` on.
+fn write_part(
+  queue: &wgpu::Queue,
+  texture: &wgpu::Texture,
+  origin: wgpu::Origin3d,
+  size: (u32, u32),
+  bytes: &[u8],
+) {
+  queue.write_texture(
+    wgpu::TexelCopyTextureInfo {
+      texture,
+      mip_level: 0,
+      origin,
+      aspect: wgpu::TextureAspect::All,
+    },
+    bytes,
+    wgpu::TexelCopyBufferLayout {
+      offset: 0,
+      bytes_per_row: Some(size.0 * 4),
+      rows_per_image: Some(size.1),
+    },
+    wgpu::Extent3d {
+      width: size.0,
+      height: size.1,
+      depth_or_array_layers: 1,
+    },
+  );
+}
+
 /// A sheet texture of `size` texels holding `bytes` (R, G, B, A per
-/// texel), bound as group 2 of `layout`.
+/// texel), and the same bound as group 2 of `layout`.
 fn upload_sheet(
   device: &wgpu::Device,
   queue: &wgpu::Queue,
   layout: &wgpu::BindGroupLayout,
   size: (u32, u32),
   bytes: &[u8],
-) -> wgpu::BindGroup {
+) -> (wgpu::Texture, wgpu::BindGroup) {
   let extent = wgpu::Extent3d {
     width: size.0,
     height: size.1,
@@ -358,30 +409,17 @@ fn upload_sheet(
       | wgpu::TextureUsages::COPY_DST,
     view_formats: &[],
   });
-  queue.write_texture(
-    wgpu::TexelCopyTextureInfo {
-      texture: &texture,
-      mip_level: 0,
-      origin: wgpu::Origin3d::ZERO,
-      aspect: wgpu::TextureAspect::All,
-    },
-    bytes,
-    wgpu::TexelCopyBufferLayout {
-      offset: 0,
-      bytes_per_row: Some(size.0 * 4),
-      rows_per_image: Some(size.1),
-    },
-    extent,
-  );
+  write_part(queue, &texture, wgpu::Origin3d::ZERO, size, bytes);
   let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-  device.create_bind_group(&wgpu::BindGroupDescriptor {
+  let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
     label: Some("skins"),
     layout,
     entries: &[wgpu::BindGroupEntry {
       binding: 0,
       resource: wgpu::BindingResource::TextureView(&view),
     }],
-  })
+  });
+  (texture, group)
 }
 
 /// Where each picture of `sizes` (width, height) starts in a sheet at
@@ -438,22 +476,65 @@ pub(crate) fn fit_places(
   }
 }
 
-/// Appends the six vertices of `face`, whose picture starts at `origin`
-/// in the sheet, relative to `eye`. The face is built in one array and
-/// appended once, since this runs for every face of every frame.
-fn push_face(
+/// Appends the instance of each face of `faces` to `out`, relative to `eye`
+/// and with the texels where `places` has its picture.
+///
+/// This runs for every face of every frame. The faces come in runs of one
+/// picture, so what a run shares is done once for it: the place is looked
+/// up, and the furthest texels of the run are held against the picture
+/// (R648).
+///
+/// # Panics
+///
+/// When `places` does not have the picture of a face, or a face reads
+/// texels outside its picture.
+fn push_instances(
   out: &mut Vec<u8>,
+  faces: &[SkinFace],
+  places: &[SkinPlace],
+  eye: Vec3,
+) {
+  out.reserve(faces.len() * FACE_BYTES);
+  for run in faces.chunk_by(|one, next| one.key == next.key) {
+    let place = place_of(places, run[0].key);
+    let mut ends = (0_u32, 0_u32);
+    for face in run {
+      let (tu, tv, tw, th) = face.rect;
+      ends = (ends.0.max(tu + tw), ends.1.max(tv + th));
+      out.extend_from_slice(&face_bytes(face, place.origin, eye));
+    }
+    assert!(
+      place.holds((0, 0, ends.0, ends.1)),
+      "the texels of a face end at {ends:?}, outside the {} by {} picture \
+       {:?}",
+      place.size.0,
+      place.size.1,
+      place.key
+    );
+  }
+}
+
+/// The instance of `face`, whose picture starts at `origin` in the sheet,
+/// relative to `eye`: the corners top left, top right, bottom right, and
+/// bottom left, and then what the whole face shares.
+///
+/// The four corners are sent, though the last one follows from the others:
+/// worked out in single precision it would not be the same to the last bit.
+/// The texel coordinates of the corners do follow from the rectangle, whose
+/// numbers are whole (`vs_main` in `skin.wgsl`, R648).
+fn face_bytes(
   face: &SkinFace,
   origin: (u32, u32),
   eye: Vec3,
-) {
+) -> [u8; FACE_BYTES] {
+  let corners = face
+    .corners
+    .map(|corner| from_eye(corner, eye).map(f32::to_le_bytes));
   let (tu, tv, tw, th) = face.rect;
-  let (u0, v0) = (origin.0 + tu, origin.1 + tv);
-  let (u1, v1) = (u0 + tw, v0 + th);
-  // The texel coordinate of each corner: top left, top right, bottom
-  // right, bottom left.
-  let uvs = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
-  let rect = [u0, v0, u1 - 1, v1 - 1];
+  let (u, v) = (origin.0 + tu, origin.1 + tv);
+  // The shimmer adds no word to a face, so a face without it costs what it
+  // did (R590).
+  let glint = face.glint.unwrap_or(0) << GLINT_SHIFT;
   let overlay = match face.overlay {
     Some((rgb, alpha)) => [
       f32::from(rgb.r) / BYTE_MAX,
@@ -464,43 +545,28 @@ fn push_face(
     None => [0.0; 4],
   };
   // A face without a tint is multiplied by white, which changes nothing.
-  let tint = face.tint.map_or([1.0; 3], tint_of);
-  // The words that every vertex of the face shares, after its position
-  // and its texel coordinate: the rectangle, the light, the overlay, and
-  // the tint.
-  let shared: [[u8; 4]; 12] = [
-    rect[0].to_le_bytes(),
-    rect[1].to_le_bytes(),
-    rect[2].to_le_bytes(),
-    rect[3].to_le_bytes(),
-    face.light.to_le_bytes(),
-    overlay[0].to_le_bytes(),
-    overlay[1].to_le_bytes(),
-    overlay[2].to_le_bytes(),
-    overlay[3].to_le_bytes(),
-    tint[0].to_le_bytes(),
-    tint[1].to_le_bytes(),
-    tint[2].to_le_bytes(),
+  // The fourth byte is not read.
+  let tint = match face.tint {
+    Some(rgb) => [rgb.r, rgb.g, rgb.b, u8::MAX],
+    None => [u8::MAX; 4],
+  };
+  let look = [
+    u,
+    v,
+    (u + tw - 1) | glint,
+    v + th - 1,
+    face.light.to_bits(),
+    overlay[0].to_bits(),
+    overlay[1].to_bits(),
+    overlay[2].to_bits(),
+    overlay[3].to_bits(),
+    u32::from_le_bytes(tint),
   ];
   let mut bytes = [0_u8; FACE_BYTES];
-  let (vertices, _) = bytes.as_chunks_mut::<VERTEX_BYTES>();
-  for (vertex, corner) in vertices.iter_mut().zip(CORNER_ORDER) {
-    let rel = face.corners[corner] - eye;
-    let (u, v) = uvs[corner];
-    let own: [[u8; 4]; 5] = [
-      (rel.x as f32).to_le_bytes(),
-      (rel.y as f32).to_le_bytes(),
-      (rel.z as f32).to_le_bytes(),
-      (u as f32).to_le_bytes(),
-      (v as f32).to_le_bytes(),
-    ];
-    let words = own.iter().chain(&shared);
-    let (slots, _) = vertex.as_chunks_mut::<4>();
-    for (slot, word) in slots.iter_mut().zip(words) {
-      *slot = *word;
-    }
-  }
-  out.extend_from_slice(&bytes);
+  let (places, looks) = bytes.split_at_mut(PLACE_BYTES);
+  places.copy_from_slice(corners.as_flattened().as_flattened());
+  looks.copy_from_slice(look.map(u32::to_le_bytes).as_flattened());
+  bytes
 }
 
 // --------------------------------------------------------------------------
@@ -509,9 +575,24 @@ fn push_face(
 
 #[cfg(test)]
 mod tests {
+  use haiku_content::MobKind;
   use haiku_core::Rgb;
 
   use super::*;
+  use crate::gpu_pipeline::{corner_order_wgsl, CORNER_ORDER};
+  use crate::potion_look::tint_of;
+
+  /// Where the rectangle of a face starts in its bytes.
+  const RECT_AT: usize = PLACE_BYTES;
+
+  /// Where the light of a face starts in its bytes.
+  const LIGHT_AT: usize = RECT_AT + 16;
+
+  /// Where the overlay of a face starts in its bytes.
+  const OVERLAY_AT: usize = LIGHT_AT + 4;
+
+  /// Where the tint of a face starts in its bytes.
+  const TINT_AT: usize = OVERLAY_AT + 16;
 
   /// The `f32` at byte `at` of `bytes`.
   fn float_at(bytes: &[u8], at: usize) -> f32 {
@@ -537,18 +618,48 @@ mod tests {
       light: 0.75,
       overlay: Some((Rgb::from_hex(0xFF_00_00), 0.5)),
       tint: None,
+      glint: None,
     }
   }
 
+  /// The same face with the tint `rgb` (0xRRGGBB).
+  fn dyed(rgb: u32) -> SkinFace {
+    SkinFace {
+      tint: Some(Rgb::from_hex(rgb)),
+      ..face()
+    }
+  }
+
+  /// The place and the texel coordinate of vertex `vertex` of the face
+  /// `bytes`, as `vs_main` of `skin.wgsl` unpacks them.
+  fn unpacked(bytes: &[u8], vertex: usize) -> ([f32; 3], [f32; 2]) {
+    let corner = CORNER_ORDER[vertex] as usize;
+    let place = [0, 4, 8].map(|at| float_at(bytes, 12 * corner + at));
+    let [u, v, last_u, last_v] =
+      [0, 4, 8, 12].map(|at| word_at(bytes, RECT_AT + at) & 0xFFFF);
+    let start = [u as f32, v as f32];
+    let end = [(last_u + 1) as f32, (last_v + 1) as f32];
+    let uvs = [start, [end[0], start[1]], end, [start[0], end[1]]];
+    (place, uvs[corner])
+  }
+
   #[test]
-  fn attributes_fill_the_skin_vertex() {
+  fn attributes_fill_the_skin_face() {
     let total: u64 = ATTRIBUTES.iter().map(|a| a.format.size()).sum();
-    assert_eq!(total, SKIN_VERTEX_BYTES);
+    assert_eq!(total, SKIN_FACE_BYTES);
+    assert_eq!(ATTRIBUTES[4].offset, RECT_AT as u64);
+    assert_eq!(ATTRIBUTES[5].offset, LIGHT_AT as u64);
+    assert_eq!(ATTRIBUTES[6].offset, OVERLAY_AT as u64);
+    assert_eq!(ATTRIBUTES[7].offset, TINT_AT as u64);
+    // Within what every device gives that the game asks for.
+    let limits = wgpu::Limits::default();
+    assert!(ATTRIBUTES.len() <= limits.max_vertex_attributes as usize);
   }
 
   #[test]
   fn the_skin_shader_parses_and_is_valid() {
-    let module = crate::gpu_pipeline::validated_wgsl("skin.wgsl", SHADER);
+    let source = shader_source();
+    let module = crate::gpu_pipeline::validated_wgsl("skin.wgsl", &source);
     let names: Vec<&str> =
       module.entry_points.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, vec!["vs_main", "fs_main"]);
@@ -563,63 +674,154 @@ mod tests {
   }
 
   #[test]
-  fn a_face_is_six_vertices() {
-    let mut bytes = Vec::new();
-    push_face(&mut bytes, &face(), (0, 0), Vec3::ZERO);
-    assert_eq!(bytes.len(), FACE_VERTICES * SKIN_VERTEX_BYTES as usize);
+  fn r648_a_face_is_one_instance_of_88_bytes() {
+    let mut out = Vec::new();
+    let place = SkinPlace {
+      key: SkinKey::Player,
+      origin: (100, 200),
+      size: (64, 64),
+    };
+    let (one, other) = (face(), dyed(0x00_FF_00));
+    push_instances(&mut out, &[one, other], &[place], Vec3::ZERO);
+    assert_eq!(out.len(), 2 * 88, "it was 408 for each face");
+    let (first, second) = out.split_at(FACE_BYTES);
+    assert_eq!(first, face_bytes(&one, (100, 200), Vec3::ZERO));
+    assert_eq!(second, face_bytes(&other, (100, 200), Vec3::ZERO));
+    // The faces of the hand follow those of the world.
+    push_instances(&mut out, &[other], &[place], Vec3::ZERO);
+    assert_eq!(out[2 * FACE_BYTES..], out[FACE_BYTES..2 * FACE_BYTES]);
+  }
+
+  #[test]
+  fn r648_each_run_of_faces_starts_at_the_place_of_its_picture() {
+    let place = |key: SkinKey, origin: (u32, u32)| SkinPlace {
+      key,
+      origin,
+      size: (64, 64),
+    };
+    let zombie = SkinKey::Mob(MobKind::Zombie);
+    let places =
+      [place(SkinKey::Player, (0, 0)), place(zombie, (64, 128))];
+    let other = SkinFace {
+      key: zombie,
+      ..face()
+    };
+    let mut out = Vec::new();
+    push_instances(&mut out, &[face(), other, face()], &places, Vec3::ZERO);
+    let (faces, _) = out.as_chunks::<FACE_BYTES>();
+    let starts: Vec<(u32, u32)> = faces
+      .iter()
+      .map(|bytes| (word_at(bytes, RECT_AT), word_at(bytes, RECT_AT + 4)))
+      .collect();
+    assert_eq!(starts, vec![(8, 16), (72, 144), (8, 16)]);
+  }
+
+  #[test]
+  #[should_panic(expected = "outside the 64 by 17 picture Player")]
+  fn r648_a_face_that_leaves_its_picture_is_refused() {
+    // The face ends at row 18, and another one of its run does not.
+    let short = SkinPlace {
+      key: SkinKey::Player,
+      origin: (0, 0),
+      size: (64, 17),
+    };
+    let inside = SkinFace {
+      rect: (0, 0, 4, 2),
+      ..face()
+    };
+    let faces = [face(), inside];
+    push_instances(&mut Vec::new(), &faces, &[short], Vec3::ZERO);
+  }
+
+  #[test]
+  #[should_panic(expected = "holds no picture Player")]
+  fn r648_a_face_without_a_picture_in_the_sheet_is_refused() {
+    push_instances(&mut Vec::new(), &[face()], &[], Vec3::ZERO);
   }
 
   #[test]
   fn positions_are_relative_to_the_eye() {
-    let mut bytes = Vec::new();
-    push_face(&mut bytes, &face(), (0, 0), Vec3::new(1.0, 1.0, 1.0));
-    // The first vertex is the top left corner, (0, 1, 2).
+    let bytes = face_bytes(&face(), (0, 0), Vec3::new(1.0, 1.0, 1.0));
+    // The first corner is the top left one, (0, 1, 2).
     assert_eq!(float_at(&bytes, 0), -1.0);
     assert_eq!(float_at(&bytes, 4), 0.0);
     assert_eq!(float_at(&bytes, 8), 1.0);
   }
 
   #[test]
+  fn r648_an_instance_unpacks_to_the_six_vertices_that_were_written() {
+    // The last corner does not lie in the plane of the others, so that it
+    // is seen to be the one that was given.
+    let mut bent = face();
+    bent.corners[3] = Vec3::new(0.1, 0.2, 2.3);
+    let eye = Vec3::new(0.3, -64.7, 1_000.1);
+    let bytes = face_bytes(&bent, (100, 200), eye);
+    // The corners and the texel coordinates as each vertex had them before
+    // R648: top left, top right, bottom right, bottom left.
+    let uvs = [
+      [108.0, 216.0],
+      [112.0, 216.0],
+      [112.0, 218.0],
+      [108.0, 218.0],
+    ];
+    for (vertex, corner) in [0, 1, 2, 0, 2, 3].into_iter().enumerate() {
+      let (place, uv) = unpacked(&bytes, vertex);
+      let rel = bent.corners[corner] - eye;
+      let wanted = [rel.x as f32, rel.y as f32, rel.z as f32];
+      assert_eq!(place, wanted, "vertex {vertex}");
+      assert_eq!(uv, uvs[corner], "vertex {vertex}");
+    }
+  }
+
+  #[test]
+  fn r648_the_skin_shader_unpacks_a_face_in_the_corner_order() {
+    for line in [
+      corner_order_wgsl(),
+      "f.top_left, f.top_right, f.bottom_right, f.bottom_left".to_string(),
+      "let start = vec2<f32>(f.rect.xy);".to_string(),
+      "(f.rect.zw & vec2<u32>(0xffffu)) + vec2<u32>(1u)".to_string(),
+      "start, vec2<f32>(end.x, start.y), end, vec2<f32>(start.x, end.y)"
+        .to_string(),
+      "let corner = order[index];".to_string(),
+      "let rel = places[corner] + draw.origin.xyz;".to_string(),
+      "out.uv = uvs[corner];".to_string(),
+      "out.rect = f.rect;".to_string(),
+      "@location(2) @interpolate(flat) rect: vec4<u32>,".to_string(),
+    ] {
+      assert!(SHADER.contains(&line), "the shader holds: {line}");
+    }
+  }
+
+  #[test]
   fn texel_coordinates_start_at_the_place_of_the_picture() {
-    let mut bytes = Vec::new();
-    push_face(&mut bytes, &face(), (100, 200), Vec3::ZERO);
-    let stride = SKIN_VERTEX_BYTES as usize;
+    let bytes = face_bytes(&face(), (100, 200), Vec3::ZERO);
     // Vertex 0 is the top left corner, 1 the top right, 2 the bottom
     // right, and 5 the bottom left. A swap of two of them would turn the
     // picture on its face.
-    let uv = |vertex: usize| {
-      let base = vertex * stride;
-      (float_at(&bytes, base + 12), float_at(&bytes, base + 16))
-    };
-    assert_eq!(uv(0), (108.0, 216.0));
-    assert_eq!(uv(1), (112.0, 216.0));
-    assert_eq!(uv(2), (112.0, 218.0));
-    assert_eq!(uv(5), (108.0, 218.0));
+    let uv = |vertex: usize| unpacked(&bytes, vertex).1;
+    assert_eq!(uv(0), [108.0, 216.0]);
+    assert_eq!(uv(1), [112.0, 216.0]);
+    assert_eq!(uv(2), [112.0, 218.0]);
+    assert_eq!(uv(5), [108.0, 218.0]);
     // Each texel coordinate lies at its own corner of the face.
-    let x = |vertex: usize| float_at(&bytes, vertex * stride);
-    let y = |vertex: usize| float_at(&bytes, vertex * stride + 4);
-    assert_eq!((x(0), y(0)), (0.0, 1.0));
-    assert_eq!((x(1), y(1)), (1.0, 1.0));
-    assert_eq!((x(2), y(2)), (1.0, 0.0));
-    assert_eq!((x(5), y(5)), (0.0, 0.0));
+    let place = |vertex: usize| unpacked(&bytes, vertex).0;
+    assert_eq!(place(0), [0.0, 1.0, 2.0]);
+    assert_eq!(place(1), [1.0, 1.0, 2.0]);
+    assert_eq!(place(2), [1.0, 0.0, 2.0]);
+    assert_eq!(place(5), [0.0, 0.0, 2.0]);
     // The rectangle holds the first and the last texel of the face.
     let rect: Vec<u32> =
-      (0..4).map(|k| word_at(&bytes, 20 + 4 * k)).collect();
+      (0..4).map(|k| word_at(&bytes, RECT_AT + 4 * k)).collect();
     assert_eq!(rect, vec![108, 216, 111, 217]);
   }
 
   #[test]
-  fn the_light_and_the_overlay_ride_on_every_vertex() {
-    let mut bytes = Vec::new();
-    push_face(&mut bytes, &face(), (0, 0), Vec3::ZERO);
-    let stride = SKIN_VERTEX_BYTES as usize;
-    for vertex in 0..FACE_VERTICES {
-      let base = vertex * stride;
-      assert_eq!(float_at(&bytes, base + 36), 0.75);
-      assert_eq!(float_at(&bytes, base + 40), 1.0);
-      assert_eq!(float_at(&bytes, base + 44), 0.0);
-      assert_eq!(float_at(&bytes, base + 52), 0.5);
-    }
+  fn the_light_and_the_overlay_ride_on_the_face() {
+    let bytes = face_bytes(&face(), (0, 0), Vec3::ZERO);
+    assert_eq!(float_at(&bytes, LIGHT_AT), 0.75);
+    let overlay =
+      [0, 4, 8, 12].map(|at| float_at(&bytes, OVERLAY_AT + at));
+    assert_eq!(overlay, [1.0, 0.0, 0.0, 0.5]);
   }
 
   #[test]
@@ -628,27 +830,88 @@ mod tests {
       overlay: None,
       ..face()
     };
-    let mut bytes = Vec::new();
-    push_face(&mut bytes, &plain, (0, 0), Vec3::ZERO);
-    assert_eq!(float_at(&bytes, 52), 0.0);
+    let bytes = face_bytes(&plain, (0, 0), Vec3::ZERO);
+    assert_eq!(float_at(&bytes, OVERLAY_AT + 12), 0.0);
   }
 
   #[test]
-  fn r565_the_tint_rides_on_every_vertex_and_none_is_white() {
-    let dyed = SkinFace {
-      tint: Some(Rgb::from_hex(0xFF_00_33)),
-      ..face()
+  fn r565_the_tint_rides_on_the_face_and_none_is_white() {
+    for (face, want) in [
+      (dyed(0xFF_00_33), [0xFF_u8, 0x00, 0x33]),
+      (face(), [0xFF, 0xFF, 0xFF]),
+    ] {
+      let bytes = face_bytes(&face, (0, 0), Vec3::ZERO);
+      assert_eq!(bytes[TINT_AT..TINT_AT + 3], want);
+    }
+  }
+
+  #[test]
+  fn r648_a_tint_in_bytes_gives_every_texel_the_byte_it_had() {
+    // The shader rounds the texel times the tint to a byte. A step or two
+    // of a float in the tint, more than a device may lose when it reads the
+    // byte, never changes that byte.
+    let shown = |texel: f32, tint: f32| {
+      (texel * tint * BYTE_MAX + 0.5).floor() as u32
     };
-    let stride = SKIN_VERTEX_BYTES as usize;
-    for (face, want) in [(dyed, [1.0, 0.0, 0.2]), (face(), [1.0; 3])] {
-      let mut bytes = Vec::new();
-      push_face(&mut bytes, &face, (0, 0), Vec3::ZERO);
-      for vertex in 0..FACE_VERTICES {
-        let base = vertex * stride + 56;
-        let tint = [0, 4, 8].map(|at| float_at(&bytes, base + at));
-        assert_eq!(tint, want, "vertex {vertex}");
+    for tint in 0..=255_u8 {
+      let [exact, _, _] = tint_of(Rgb {
+        r: tint,
+        g: 0,
+        b: 0,
+      });
+      let below = exact.next_down().next_down().max(0.0);
+      let above = exact.next_up().next_up();
+      for texel in 0..=255_u8 {
+        let share = f32::from(texel) / BYTE_MAX;
+        let byte = shown(share, exact);
+        // The whole number nearest to the product, as tint_texel has it.
+        let product = u32::from(texel) * u32::from(tint);
+        assert_eq!(byte, (product + 127) / 255, "{texel} by {tint}");
+        assert_eq!(byte, shown(share, below), "{texel} by {tint}");
+        assert_eq!(byte, shown(share, above), "{texel} by {tint}");
       }
     }
+  }
+
+  #[test]
+  fn r590_the_shimmer_rides_in_the_free_bits_of_the_rectangle() {
+    let enchanted = SkinFace {
+      glint: Some(2),
+      ..face()
+    };
+    let plain = face_bytes(&face(), (100, 200), Vec3::ZERO);
+    let lit = face_bytes(&enchanted, (100, 200), Vec3::ZERO);
+    let at = RECT_AT + 8;
+    assert_eq!(word_at(&plain, at), 111);
+    assert_eq!(word_at(&lit, at), 111 | (2 << 16));
+    // The rest of the face is the same, and so are its vertices.
+    assert_eq!(plain[..at], lit[..at]);
+    assert_eq!(plain[at + 4..], lit[at + 4..]);
+    for vertex in 0..CORNER_ORDER.len() {
+      assert_eq!(unpacked(&plain, vertex), unpacked(&lit, vertex));
+    }
+  }
+
+  #[test]
+  fn r590_the_skin_shader_adds_the_shimmer_as_the_cpu_path_does() {
+    use crate::glint_art::GLINT_SIDE;
+    use crate::world_glint::UNIT_GLINT;
+    for line in [
+      format!("const GLINT_SIDE: u32 = {GLINT_SIDE}u;"),
+      format!("const UNIT_GLINT: f32 = {UNIT_GLINT:.1};"),
+      format!("let fine = in.rect.z >> {GLINT_SHIFT}u;"),
+      "let high = vec2<i32>(in.rect.zw & vec2<u32>(0xffffu));".to_string(),
+      "(vec2<f32>(spot - low) + 0.5) / f32(fine) * UNIT_GLINT;".to_string(),
+      "floor(middle + frame.fog_flags.zw)".to_string(),
+      "vec2<i32>(place % vec2<u32>(GLINT_SIDE))".to_string(),
+      "lit = min(lit + light.rgb, vec3<f32>(1.0));".to_string(),
+    ] {
+      assert!(SHADER.contains(&line), "the shader holds: {line}");
+    }
+    // The fog takes the light with the colour.
+    let add = SHADER.find("lit + light.rgb").expect("the light");
+    let fog = SHADER.rfind("fog_mix(lit").expect("the fog");
+    assert!(add < fog, "the light is added before the fog");
   }
 
   #[test]
@@ -703,26 +966,6 @@ mod tests {
     assert_eq!(fit_places(&[(2048, 2048); 17], 1024, 8192), None);
     // One picture wider than the limit fits no sheet either.
     assert_eq!(fit_places(&[(9000, 16)], 1024, 8192), None);
-  }
-
-  #[test]
-  fn the_face_bytes_are_the_vertices_in_order() {
-    // Each vertex holds its position, its texel coordinate, then the
-    // words that the face shares.
-    let mut bytes = Vec::new();
-    push_face(&mut bytes, &face(), (0, 0), Vec3::ZERO);
-    let stride = SKIN_VERTEX_BYTES as usize;
-    // Vertices 0 and 3 are both the top left corner, 2 and 4 both the
-    // bottom right.
-    assert_eq!(bytes[0..stride], bytes[3 * stride..4 * stride]);
-    assert_eq!(bytes[2 * stride..3 * stride], bytes[4 * stride..5 * stride]);
-    // Vertex 5 is the bottom left corner, (0, 0, 2), at texel (8, 18).
-    let last = 5 * stride;
-    assert_eq!(float_at(&bytes, last), 0.0);
-    assert_eq!(float_at(&bytes, last + 4), 0.0);
-    assert_eq!(float_at(&bytes, last + 8), 2.0);
-    assert_eq!(float_at(&bytes, last + 12), 8.0);
-    assert_eq!(float_at(&bytes, last + 16), 18.0);
   }
 
   #[test]

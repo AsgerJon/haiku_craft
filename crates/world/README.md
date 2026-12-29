@@ -43,6 +43,47 @@ in `block_updates.rs`. Behaviour files hold free functions serving
 `World` (R34); `explosion_plan.rs` and `explosion_outcome.rs` hold the
 explosion functions beside the type each one returns.
 
+`WorldEvent::PartMoved` (R612) says that a door, a trapdoor, a lever, a
+button, a pressure plate or a tripwire hook has opened or come on, or has
+shut or gone off, with the middle of the thing and its block kind, for the
+session to play its sound. It is sent where the thing is moved (`door.rs`,
+`trapdoor.rs`, `switch.rs`, `pressure_plate.rs`, `tripwire.rs`) and never
+by the write of a state, so weathering, wax, a placed or broken door, the
+generator, a load and the plan of an End ship send none.
+
+`LandMap` (R619) is the land within 64 blocks of a point as the dream shows
+it, one `LandTop` for each column: from above, or cut open 6 blocks over the
+point where the dimension has a roof. It is filled from chunks in any order
+and makes no land. All its measures are APPROX.
+
+`Chunk::grown_to` (R640) gives a chunk that was saved with fewer sections
+those that its dimension has got on top since, air and open sky, without a
+change to anything that it held. `World::insert_chunk` still refuses a chunk
+of another height, so whoever reads a file asks for it first.
+`World::insert_relit` (R640) adds a `Full` chunk whose blocks were changed
+while it was in no world, and makes its light anew. `Chunk::is_bare_in` and
+`Chunk::put_lid` (R644) ask for and replace whole sections. `World::raze`
+(R644) empties whole sections of a loaded chunk at once but for the cells that
+it is told to leave, takes what goes out of the lists of the world, and lets
+the light of its lamps go with it; the open sky comes down the columns.
+`World::even_light` then lets that light spread aside, once the chunks beside
+it are razed too. Together they leave the land as if the stones had never been
+there. `World::lift` puts a copy of such sections into another chunk, only to
+be looked at: no list knows of it, and its light does not spread.
+`World::wake_fluids` finds the fluid that nothing feeds any more, too (R644):
+the spring of a waterfall may go with what is razed, and nobody tells the
+water under it.
+
+`sculk.rs` (R679, R680) is what a sculk catalyst does. Whoever knows of a
+death asks `World::catalyst_near`, which looks into an index and at no block,
+and gives the experience to `World::feed_catalyst` in place of orbs. The
+growth goes on in `World::tick_blocks`, in finished land that is loaded,
+whether or not it ticks. It is not saved: `World::settle_sculk` lets it end
+at once and returns the events of that. `World::bar_sculk` names the boxes in
+which nothing grows beside the wards. `World::blooms` is for the renderer,
+and `WorldEvent::SculkTopGrows` asks the session for a sensor or a shrieker,
+since the world does not know who stands there.
+
 ## Decisions and APPROX deviations
 
 - Random tickers: the content row flag, plus Lava (5.2.5 [L1907]) and
@@ -95,13 +136,38 @@ explosion functions beside the type each one returns.
   step 4 [L2099] says; 4.1.3 [L1465] words it the other way round.
   Explosions drop as with a correct tool; rays stop at unloaded
   chunks. Exposure uses a grid step of 1 / (2 x size + 1).
+- Silk Touch and Fortune (R675): `BreakContext` carries both and the
+  family of the held tool to the drops. Ice that Silk Touch lifts leaves no
+  water.
 - Survival and support: unloaded neighbours count as solid (R27);
-  vines need a solid block behind a covered face; mushrooms off
+  vines need a solid block behind a covered face, and a sculk vein loses
+  each face that has none (R680); mushrooms off
   mycelium and podzol need raw light below 13; wall arms are Tall
   under a solid block, and the post hides on a straight run.
 - Stairs corners follow the stairs in front and behind of the same
   half. A new chest pairs with a single chest beside it facing the
   same way unless the placer sneaks.
+- Containers (the owner, 28 December 2026, issue 6; R681, R682). The lid
+  of a shulker box opens away from the face it was set against. A barrel,
+  a dispenser, a dropper and a crafter turn their front to the player, up
+  and down too, and a hopper leads into the block it was set against
+  (APPROX, `way_of` and `spout_of` in `block_updates.rs`).
+  `container_lid.rs` has the two rules of what keeps a container shut
+  (`World::container_is_held_shut`), and the half block a shulker box
+  opens into (`World::shulker_lid_space`).
+- A chunk file keeps the text of each state (`saved_state.rs`). Of a
+  shulker box it has the word `lid` for the way it opens. A box with the
+  older word `facing` was saved before R681 and opens upward, whatever is
+  written there.
+- Fence gates (4.4.5 [L1659], 5.7.2 [L2162]; R625), `fence_gate.rs`: a
+  use (`World::use_fence_gate`), a wind burst and a power edge open and
+  shut a gate of every wood. The leaves swing away from whoever opens it,
+  which turns the facing round along its axis (APPROX); power opens it
+  toward the facing it has. A held signal changes nothing, so a hand may
+  shut a powered gate (APPROX, as for the trapdoor). A wall at either end
+  lowers it, open or shut; a wall before or behind it does not (APPROX).
+  The outline of an open gate is its two leaves, so looks, arrows and the
+  sight of creatures pass between them.
 - Neighbour updates run from a queue; a cascade beyond 1,048,576
   updates panics (C6). Scheduled ticks run at most 65,536 per tick.
 - Game rule limits the spec does not state: respawn radius, sleep
@@ -120,8 +186,9 @@ explosion functions beside the type each one returns.
 - Nether Portals (R249): `nether_portal.rs` lights complete Obsidian
   frames, removes a portal whose frame breaks, and builds the portal a
   trip arrives in (`World::light_portal`, `portal_frame_at`,
-  `create_portal`, `PortalFrame`).
-- Silk touch and fortune (DEFER), so breaks use the fortune 0 drops.
+  `create_portal`, `PortalFrame`). A portal that finds no ground on both
+  sides gets a platform of Obsidian, as wide as its opening and three deep,
+  with three blocks of air over it (R660).
 
 ## Public API outline
 
@@ -130,7 +197,9 @@ explosion functions beside the type each one returns.
   `set_block`, `block_light`, `sky_light`, `brightness`,
   `sky_darkening`, `is_bright`, `height`, `biome`, `temperature`,
   `precipitation`, `is_raining_at`, `can_see_sky`, `fluid`,
-  `fluid_flow`), physics (`collisions`, `move_aabb`, `raycast`,
+  `fluid_flow`), the clouds over a place (`shower_ready`, `rain_depth`,
+  `falls_at`, `settle_weather`; R710), physics (`collisions`,
+  `move_aabb`, `raycast`,
   `is_in_wall`), players' block use (`place_block`, `break_block`,
   `can_survive`, `apply_bone_meal`), ticking (`tick_clock`,
   `tick_weather`, `tick_blocks`, `schedule_tick`, `scheduled_in`,
@@ -140,9 +209,14 @@ explosion functions beside the type each one returns.
 - Storage: `Chunk` (`ContentCodec`), `ChunkStatus`, `ChunkRegion`,
   `Section`, `LightLayer`, `NibbleArray`, `HeightmapKind`.
 - Time and weather: `Clock`, `TimeMarker`, `MoonPhase`, `Weather`,
-  `WeatherKind` (`Clock` and `Weather` implement `Codec`).
+  `WeatherKind` (`Clock` and `Weather` implement `Codec`), `SkyLevels`, which
+  `Weather::shown` gives the picture, `ShowerField`, and the figures of the
+  clouds that the rules and the picture share (`cloud_layer.rs`; R710).
 - Rules: `GameRules` (`Codec`), `GameRuleKey`, `GameRuleValue`,
   `GameRuleError`, `Difficulty` (`Codec`).
+- World types: `WorldType` (`Codec`), `FlatPreset`, `FlatLayer` (R665). A new
+  preset is a row in `FlatPreset::ALL` with a new code. The layers of one
+  that worlds were made with never change.
 - Values: `WorldEvent`, `WorldError`, `SetBlockFlags`, `BlockHit`,
   `FluidMode`, `MoveResult`, `PlaceContext`, `PlaceError`,
   `BreakContext`, `BrokenBlock`, `Explosion`, `ExplosionInteraction`,

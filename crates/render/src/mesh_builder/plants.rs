@@ -23,13 +23,13 @@ impl MeshBuilder<'_> {
   /// Meshes the plant-like block at `cell` (R202).
   ///
   /// A crop is two crossed planes (Spec 13.2.1). A stem, cocoa pod, vine,
-  /// lily pad, sea pickle, turtle egg, or frogspawn is the boxes of its
-  /// shape table, so its faces are culled like any other box, and a vine
-  /// face against a solid block is hidden.
+  /// sculk vein (R680), lily pad, sea pickle, turtle egg, or frogspawn is
+  /// the boxes of its shape table, so its faces are culled like any other
+  /// box, and a vine face against a solid block is hidden.
   ///
   /// # Panics
   ///
-  /// When the block is not one of the eight plant models, which the
+  /// When the block is not one of the nine plant models, which the
   /// dispatch in `cell` never sends here.
   pub(super) fn plant(
     &mut self,
@@ -43,6 +43,7 @@ impl MeshBuilder<'_> {
       BlockModel::Stem
       | BlockModel::Cocoa
       | BlockModel::Vine
+      | BlockModel::Multiface
       | BlockModel::LilyPad
       | BlockModel::SeaPickle
       | BlockModel::TurtleEgg
@@ -90,7 +91,7 @@ impl MeshBuilder<'_> {
 mod tests {
   use super::*;
   use crate::section_snapshot::SIDE;
-  use haiku_content::{RockKind, WoodType};
+  use haiku_content::{Biome, RockKind, WoodType};
   use haiku_core::SectionPos;
 
   /// A snapshot of section (0, 0, 0) with open sky and the given cells
@@ -212,6 +213,25 @@ mod tests {
     // The panel on the north side has five faces left: its north face
     // lies on the stone and is hidden.
     assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 5 * 6);
+  }
+
+  /// A sculk vein on the floor and on a wall draws both of its panels, and
+  /// hides the face of each that lies on its block (R680).
+  #[test]
+  fn r680_a_sculk_vein_draws_a_panel_on_the_floor_too() {
+    let blocks = &Content::get().blocks;
+    let vein = blocks.default_state(BlockKind::SculkVein);
+    let vein = blocks.with_value(vein, PropertyKey::Down, 1);
+    let stone = blocks.default_state(BlockKind::Rock(RockKind::Stone));
+    let floor = ([9, 8, 9], stone);
+    let mesh = mesh_of(&[([9, 9, 9], vein), floor]);
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 5 * 6);
+    let top = top_of(mesh.layer(RenderLayer::Cutout));
+    assert!((top - (8.0 + 1.0 / 16.0)).abs() < 1e-6, "{top}");
+    let both = blocks.with_value(vein, PropertyKey::North, 1);
+    let mesh = mesh_of(&[([9, 9, 9], both), floor, ([9, 9, 8], stone)]);
+    // An edge of each of them lies on the stone of the other one.
+    assert_eq!(mesh.layer(RenderLayer::Cutout).len(), 2 * 4 * 6);
   }
 
   /// A vine that covers no face has no panels to draw.

@@ -4,36 +4,42 @@
 // Imports
 // --------------------------------------------------------------------------
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use haiku_content::{
-  ArmorMaterial, ArmorPiece, BlockKind, BlockModel, Content, CopperStage,
-  CropKind, DyeColor, ItemId, MineralKind, MobKind, PropertyKey, RockKind,
-  TrimPattern, WoodType,
+  ArmorMaterial, ArmorPiece, BannerPattern, BlockKind, BlockModel, Content,
+  CopperStage, CropKind, DyeColor, ItemId, ItemKind, MineralKind, MobKind,
+  PropertyKey, RockKind, StatusEffect, TrimPattern, WoodType,
 };
 use haiku_core::Rgb;
 
 use crate::armour_looks::ArmourLooks;
+use crate::arms_looks::ArmsLooks;
 use crate::armour_sheet::{armour_file, armour_of, laid_over};
 use crate::dye_look::{tinted_texels, LEATHER_RGB};
 use crate::look_tiles::{bake_looks, STITCH_FILES, TRIM_FILES};
 use crate::look_pictures::{read_baby_wool, read_looks};
 use crate::mob_look::MobLook;
-use crate::end_portal_face::end_portal_face;
+use crate::fight_pictures::read_fight;
+use crate::glass_art::GLASS_SETS;
+use crate::glass_files::{read_glass, GlassTable};
+use crate::glint_art::GlintArt;
 use crate::gui_skin::GuiSkin;
 use crate::creature_model::holds_wool;
 use crate::moving_tile::MovingTile;
 use crate::pack_image::PackImage;
 use crate::potion_look::tint_texel;
 use crate::resource_pack_stack::ResourcePackStack;
+use crate::shield_model::holds_shield;
 use crate::sky_art::SkyArt;
+use crate::shulker_picture::box_tiles;
 use crate::skin_key::SkinKey;
 use crate::stand_in::{
   banner_cut, icon_of, icon_sheet, part_in, pot_top, sign_cut, state_files,
   Part,
 };
 use crate::texture_atlas::{
-  dye, look, DESTROY_STAGES, ENTITY_TILES, TILE_SIDE,
+  dye, look, DESTROY_STAGES, ENTITY_TILES, SWEEP_TILES, TILE_SIDE,
 };
 use crate::texture_id::{
   has_six_way_front, ROLES_PER_BLOCK, ROLE_BASE, ROLE_BOTTOM,
@@ -94,8 +100,24 @@ const TORN_WINGS: [&str; 1] = ["elytra_broken.png"];
 const WING_PICTURE: &str =
   "assets/minecraft/textures/entity/equipment/wings/elytra.png";
 
+/// The sheet of the shield in a pack that bears arms, a white field on its
+/// plate (R652).
+const ARMS_PLATE: &str =
+  "assets/minecraft/textures/entity/shield/shield_base.png";
+
+/// The stem of the picture of a bare field, for a banner and a shield
+/// (R652).
+const FIELD_FILE: &str = "base";
+
+/// The sheet of the shield in a pack, without a pattern (R650).
+const SHIELD_PICTURE: &str =
+  "assets/minecraft/textures/entity/shield/shield_base_nopattern.png";
+
 /// The folder of the chest sheets in a pack (R198, R242).
 const CHEST_FOLDER: &str = "assets/minecraft/textures/entity/chest";
+
+/// The folder of the sheets of the shulker boxes in a pack (R681).
+const BOX_FOLDER: &str = "assets/minecraft/textures/entity/shulker";
 
 /// The pack folder of the decorated pot's pictures (R253). They are entity
 /// pictures, not block files, so the loader reads them from here.
@@ -128,10 +150,17 @@ const TRIM_ICON_FOLDER: &str = "assets/minecraft/textures/trims/items";
 /// The pictures of the small entities, as (sheet under `MOB_FOLDER`, the
 /// width the part is measured for, the part): the side of an arrow, whose
 /// feathers are at the left, and an experience orb of middle size (R556).
-const ENTITY_PARTS: [(&str, u32, Part); ENTITY_TILES - 1] = [
+const ENTITY_PARTS: [(&str, u32, Part); 2] = [
   ("projectiles/arrow.png", 32, (0, 0, 16, 5)),
   ("experience/experience_orb.png", 64, (16, 16, 16, 16)),
 ];
+
+/// The pictures of the arc of a sweep in a pack, but for their number and
+/// their ending (R671).
+const SWEEP_PICTURE: &str = "assets/minecraft/textures/particle/sweep_";
+
+/// The pack folder of the pictures of the status effects (R597).
+const EFFECT_FOLDER: &str = "assets/minecraft/textures/mob_effect";
 
 /// The pack folder of the mob pictures (R436). Each mob's file is a path
 /// under it, as `MOB_SKINS` gives.
@@ -150,7 +179,9 @@ const MOB_FOLDER: &str = "assets/minecraft/textures/entity";
 /// illager folder's `vex.png` (R540; the pack's second picture,
 /// `vex_charging.png`, is not used). The iron golem takes the picture
 /// without cracks, and the zombie villager the one without clothes (R576).
-const MOB_SKINS: [(MobKind, &str); 21] = [
+/// The mooshroom takes the red picture from the cow's folder; its brown one
+/// is a look (`look_pictures.rs`, R596).
+const MOB_SKINS: [(MobKind, &str); 22] = [
   (MobKind::Pig, "pig/pig_temperate.png"),
   (MobKind::Cow, "cow/cow_temperate.png"),
   (MobKind::Sheep, "sheep/sheep.png"),
@@ -175,6 +206,7 @@ const MOB_SKINS: [(MobKind, &str); 21] = [
     "zombie_villager/zombie_villager.png",
   ),
   (MobKind::Witch, "witch/witch.png"),
+  (MobKind::Mooshroom, "cow/mooshroom_red.png"),
 ];
 
 /// The chest sheet each chest kind cuts its tiles from, as `(kind, file
@@ -250,8 +282,11 @@ const FACE_FILES: [(usize, &str); 5] = [
 /// The Tipped Arrow takes the pack's `tipped_arrow_base` as its plain
 /// layer (R547); its coloured layer is `tipped_arrow_head`, read apart
 /// (`LIQUID_FILES`). The rockets of every flight duration look the same
-/// (R558).
-const ITEM_FILE_ALIASES: [(&str, &str); 9] = [
+/// (R558). The Ship Book takes `written_book` (R600, APPROX). The banner
+/// patterns of the Thing and of the Snout are called by what they show in
+/// the pack (R652). The Super Ender Pearl has the picture of the Ender Pearl
+/// (R693), and `lime` turns its colour (R725).
+const ITEM_FILE_ALIASES: [(&str, &str); 13] = [
   ("enchanted_golden_apple", "golden_apple"),
   ("redstone_dust", "redstone"),
   ("turtle_shell_helmet", "turtle_helmet"),
@@ -261,6 +296,21 @@ const ITEM_FILE_ALIASES: [(&str, &str); 9] = [
   ("tipped_arrow", "tipped_arrow_base"),
   ("firework_rocket_2", "firework_rocket"),
   ("firework_rocket_3", "firework_rocket"),
+  ("ship_book", "written_book"),
+  ("thing_banner_pattern", "mojang_banner_pattern"),
+  ("snout_banner_pattern", "piglin_banner_pattern"),
+  ("super_ender_pearl", "ender_pearl"),
+];
+
+/// The lime of the Super Ender Pearl by the light of the picture that it is
+/// made of, 0 to 255, each as red, green and blue; a straight line lies
+/// between two steps (APPROX, our own choice on both packs, R725).
+const LIMES: [(u32, [u32; 3]); 5] = [
+  (0, [18, 44, 4]),
+  (70, [62, 130, 8]),
+  (130, [132, 214, 22]),
+  (190, [196, 250, 72]),
+  (255, [246, 255, 206]),
 ];
 
 /// The blocks whose pack file has another stem, as `(block, stem)` pairs
@@ -296,9 +346,15 @@ const ITEM_FILE_ALIASES: [(&str, &str); 9] = [
 /// the Pedestal takes `quartz_block`, the Keystone Pedestal takes
 /// `chiseled_quartz_block`, and the Provision Chest takes the barrel's
 /// files. The Warded Lamp of R531 takes `redstone_lamp` (its lit file,
-/// `redstone_lamp_on`, is in `LIT_FILE_ALIASES`). Both default packs hold
-/// every one of these files.
-const BLOCK_FILE_ALIASES: [(&str, &str); 69] = [
+/// `redstone_lamp_on`, is in `LIT_FILE_ALIASES`). The blocks of the great
+/// End ship take existing files too (R600; the End ship design, 7.1): a dark
+/// Ship Lamp is `amethyst_block`, and the Wing Loom has the front of the
+/// loom, while its sides, its top and its lit top are in the tables below.
+/// The design names no file for the Wing Mount, which takes `gold_block`,
+/// nor for the Helm, which takes `stripped_cherry_log`, the wood of the
+/// crates and the boats aboard (APPROX). Both default packs hold every one
+/// of these files.
+const BLOCK_FILE_ALIASES: [(&str, &str); 73] = [
   ("water", "water_still"),
   ("lava", "lava_still"),
   ("fire", "fire_0"),
@@ -368,6 +424,10 @@ const BLOCK_FILE_ALIASES: [(&str, &str); 69] = [
   ("keystone_pedestal", "chiseled_quartz_block"),
   ("provision_chest", "barrel"),
   ("warded_lamp", "redstone_lamp"),
+  ("ship_lamp", "amethyst_block"),
+  ("wing_loom", "loom"),
+  ("wing_mount", "gold_block"),
+  ("helm", "stripped_cherry_log"),
 ];
 
 /// The top file of the blocks whose top does not follow their stem, as
@@ -381,8 +441,9 @@ const BLOCK_FILE_ALIASES: [(&str, &str); 69] = [
 /// the flat of it. A Respawn Anchor
 /// shows its uncharged top, `respawn_anchor_top_off`, as charging is not
 /// built (APPROX, R240); its bottom is `respawn_anchor_bottom` by the bottom
-/// rule.
-const TOP_FILE_ALIASES: [(&str, &str); 12] = [
+/// rule. A Wing Loom at rest has the violet stone of the ship's lamps on its
+/// top (R600).
+const TOP_FILE_ALIASES: [(&str, &str); 13] = [
   ("dispenser", "furnace_top"),
   ("dropper", "furnace_top"),
   ("sticky_piston", "piston_top_sticky"),
@@ -396,6 +457,7 @@ const TOP_FILE_ALIASES: [(&str, &str); 12] = [
   ("grindstone", "grindstone_round"),
   ("respawn_anchor", "respawn_anchor_top_off"),
   ("bell", "bell_top"),
+  ("wing_loom", "amethyst_block"),
 ];
 
 /// The side file of the blocks whose side does not follow their stem, as
@@ -408,8 +470,8 @@ const TOP_FILE_ALIASES: [(&str, &str); 12] = [
 /// (R556). A Respawn Anchor shows
 /// its side at charge 0, `respawn_anchor_side0`, on every side (APPROX,
 /// R240); the side1 to side4 charge files are not drawn, as charging is not
-/// built.
-const SIDE_FILE_ALIASES: [(&str, &str); 13] = [
+/// built. A Wing Loom has the sides of a Purpur Pillar (R600).
+const SIDE_FILE_ALIASES: [(&str, &str); 14] = [
   ("dispenser", "furnace_side"),
   ("dropper", "furnace_side"),
   ("crafter", "crafter_east"),
@@ -427,6 +489,7 @@ const SIDE_FILE_ALIASES: [(&str, &str); 13] = [
   // pole sides too (R309). The piston's own sides are its `piston_side`.
   ("sticky_piston", "piston_side"),
   ("piston_head", "piston_side"),
+  ("wing_loom", "purpur_pillar_side"),
 ];
 
 /// The bottom file of the blocks whose bottom does not follow their stem, as
@@ -481,8 +544,10 @@ const BOTTOM_FILE_ALIASES: [(&str, &str); 28] = [
 /// Repeater or Comparator shows its `_on` file in the lit role (R304); the
 /// plain file is the picture of the unpowered diode. A powered, detector, or
 /// activator rail shows its `_on` file while its `Powered` flag is set
-/// (R310).
-const LIT_FILE_ALIASES: [(&str, &str); 51] = [
+/// (R310). A lit Ship Lamp shows `pearlescent_froglight_side` (R600). A
+/// Sculk Catalyst in bloom shows its lit file on its four sides alone
+/// (L6129, R679).
+const LIT_FILE_ALIASES: [(&str, &str); 53] = [
   ("cave_vines", "cave_vines_lit"),
   ("cave_vines_plant", "cave_vines_plant_lit"),
   ("redstone_lamp", "redstone_lamp_on"),
@@ -534,17 +599,23 @@ const LIT_FILE_ALIASES: [(&str, &str); 51] = [
   ("soul_campfire", "soul_campfire_log_lit"),
   ("brazier", "shroomlight"),
   ("warded_lamp", "redstone_lamp_on"),
+  ("ship_lamp", "pearlescent_froglight_side"),
+  ("sculk_catalyst", "sculk_catalyst_side_bloom"),
 ];
 
 /// The filled top of the blocks whose top changes while a part is in, as
 /// `(block, file stem)` pairs (R229, R231). An End Portal Frame with its eye
 /// in shows `end_portal_frame_eye`, and a Composter at level 8 shows
 /// `composter_ready`. An inverted Daylight Detector shows its inverted top,
-/// `daylight_detector_inverted_top`, in the same role (R306).
-const FILLED_TOP_ALIASES: [(&str, &str); 3] = [
+/// `daylight_detector_inverted_top`, in the same role (R306). The top of a
+/// Wing Loom at work shows the picture of a lit Ship Lamp (R600), and that
+/// of a Sculk Catalyst in bloom its own (L6129, R679).
+const FILLED_TOP_ALIASES: [(&str, &str); 5] = [
   ("end_portal_frame", "end_portal_frame_eye"),
   ("composter", "composter_ready"),
   ("daylight_detector", "daylight_detector_inverted_top"),
+  ("wing_loom", "pearlescent_froglight_side"),
+  ("sculk_catalyst", "sculk_catalyst_top_bloom"),
 ];
 
 /// The honey front of the blocks that hold honey, as `(block, file stem)`
@@ -679,6 +750,8 @@ pub struct TexturePack {
   crops: Vec<NamedTable>,
   /// The interface pictures the stack gives, by `UiSprite` index (R195).
   ui: Vec<Option<PackImage>>,
+  /// The pictures of the status effects that the stack gives (R597).
+  effects: HashMap<StatusEffect, PackImage>,
   /// The skin picture of each roster mob, by `MobKind` index (R436).
   mobs: Vec<Option<PackImage>>,
   /// The texels of each compass picture, from `compass_00` to
@@ -698,6 +771,8 @@ pub struct TexturePack {
   wool: Option<PackImage>,
   /// The picture of the worn wings (R558).
   wings: Option<PackImage>,
+  /// The sheet of the shield (R650).
+  shield: Option<PackImage>,
   /// The textures of worn armour, in the layout of a player skin (R556).
   armour: ArmourTextures,
   /// The block pictures that move, from the strips with an animation file
@@ -710,6 +785,8 @@ pub struct TexturePack {
   /// The pictures of the sky: the sun, the moon of each phase, and the
   /// End sky (R570).
   sky: SkyArt,
+  /// The shimmer over enchanted items (R590).
+  glint: GlintArt,
   /// The scalings of the interface pictures and the font, from the files
   /// beside the pictures and from the font sheet (R569).
   skin: GuiSkin,
@@ -723,6 +800,13 @@ pub struct TexturePack {
   look_texels: TexelTable,
   /// The pictures of worn armour that is dyed or trimmed (R565, R566).
   armour_looks: ArmourLooks,
+  /// The pictures of banners and of shields with arms (R652).
+  arms_looks: ArmsLooks,
+  /// The pictures of joined glass (R615).
+  glass: GlassTable,
+  /// The pictures of the story of the dragon, those that are in the layout
+  /// of their sheet (R641).
+  fight: Vec<(SkinKey, PackImage)>,
 }
 
 // --------------------------------------------------------------------------
@@ -753,9 +837,11 @@ impl TexturePack {
     pack.moving_files = moving_files;
     pack.moving = moving;
     pack.ui = read_ui(stack)?;
+    pack.effects = read_effects(stack)?;
     pack.skin = GuiSkin::read(stack, &pack.ui)?;
     pack.mobs = read_mobs(stack)?;
     pack.bake_chest(content, stack)?;
+    pack.bake_shulker_boxes(content, stack)?;
     pack.bake_decorated_pot(content, stack)?;
     pack.bake_boards(content, stack)?;
     pack.bake_pots(content);
@@ -763,6 +849,7 @@ impl TexturePack {
     pack.bake_entities(stack)?;
     pack.armour = read_armour(stack)?;
     pack.armour_looks = read_armour_looks(stack)?;
+    pack.arms_looks = read_arms_looks(stack)?;
     pack.wool = match layer_file(stack, WOOL_SHEET)? {
       Some(bytes) => wool_sheet(&bytes)?,
       None => None,
@@ -771,17 +858,20 @@ impl TexturePack {
       Some(bytes) => Some(decode_image(WING_PICTURE, &bytes)?),
       None => None,
     };
+    // A sheet of another layout keeps the built-in shield, as one of the
+    // boards does (R564).
+    pack.shield = match layer_file(stack, SHIELD_PICTURE)? {
+      Some(bytes) => Some(decode_image(SHIELD_PICTURE, &bytes)?),
+      None => None,
+    }
+    .filter(holds_shield);
     pack.dress_villager(stack)?;
     pack.looks = read_looks(stack)?;
     pack.baby_wool = read_baby_wool(stack)?;
     pack.sky = SkyArt::load(stack)?;
-    // The top of the End Portal shows the portal's own picture, which
-    // is an entity picture (R570). A block file of the pack comes first.
-    let portal = content.blocks.id(BlockKind::EndPortal).index();
-    let portal_top = portal * ROLES_PER_BLOCK + ROLE_TOP;
-    if pack.tiles[portal_top].is_none() {
-      pack.tiles[portal_top] = end_portal_face(stack)?;
-    }
+    pack.glint = GlintArt::load(stack)?;
+    pack.glass = read_glass(stack, content)?;
+    pack.fight = read_fight(stack)?;
     Ok(pack)
   }
 
@@ -873,6 +963,12 @@ impl TexturePack {
     self.wings.as_ref()
   }
 
+  /// The sheet of the shield, or None when the pack has none or one of
+  /// another layout (R650).
+  pub fn shield(&self) -> Option<&PackImage> {
+    self.shield.as_ref()
+  }
+
   /// The pictures of the babies and of the cold and warm coats that the
   /// pack gives, in the order of `MobLook::all` (R571).
   pub fn mob_looks(&self) -> &[(MobLook, PackImage)] {
@@ -889,6 +985,19 @@ impl TexturePack {
   /// sky without a picture keeps its built-in look.
   pub fn sky(&self) -> &SkyArt {
     &self.sky
+  }
+
+  /// The pictures of the story of the dragon that the pack gives: that of
+  /// the crystals, of the figures on the island and of her fireballs (R641).
+  /// What is missing here is drawn plain.
+  pub fn fight_pictures(&self) -> &[(SkinKey, PackImage)] {
+    &self.fight
+  }
+
+  /// The shimmer over enchanted items: the picture of the first pack that
+  /// has it, or the built-in stripes (R590).
+  pub fn glint(&self) -> &GlintArt {
+    &self.glint
   }
 
   /// Cuts the pictures of the small entities from their sheets (R556). A
@@ -917,6 +1026,16 @@ impl TexturePack {
         self.entities[place] = Some(tile_of(&picture, part));
       }
     }
+    // R671: the arc of a sweep, whose pictures are whole files.
+    for step in 0..SWEEP_TILES {
+      let file = format!("{SWEEP_PICTURE}{step}.png");
+      if let Some(bytes) = layer_file(stack, &file)? {
+        let picture = decode_image(&file, &bytes)?;
+        let whole = (0, 0, picture.width(), picture.height());
+        let place = ENTITY_TILES - SWEEP_TILES + step;
+        self.entities[place] = Some(tile_of(&picture, whole));
+      }
+    }
     Ok(())
   }
 
@@ -937,6 +1056,12 @@ impl TexturePack {
     &self.armour_looks
   }
 
+  /// The pictures of banners and of shields with arms, our own where the
+  /// pack has none (R652).
+  pub fn arms_looks(&self) -> &ArmsLooks {
+    &self.arms_looks
+  }
+
   /// The texels of the look picture at `place`, as look_tiles.rs orders
   /// them, or None when the pack has no picture for it (R565, R566).
   ///
@@ -945,6 +1070,16 @@ impl TexturePack {
   /// When `place` is past the last look picture.
   pub(crate) fn look_tile(&self, place: usize) -> Option<&[u32]> {
     self.look_texels[place].as_deref()
+  }
+
+  /// The tiles of the joined glass of kind `set`, by the numbers of
+  /// `GlassPicture`, or None when the pack brings none (R615).
+  ///
+  /// # Panics
+  ///
+  /// When `set` is past the last kind of glass.
+  pub(crate) fn glass(&self, set: usize) -> Option<&[Vec<u32>]> {
+    self.glass[set].as_deref()
   }
 
   /// Puts earth in the top of the flower pots, when the pack gives the pot
@@ -1024,6 +1159,47 @@ impl TexturePack {
       if self.tiles[index].is_none() {
         self.tiles[index] = Some(decode_tile(&file, &bytes)?);
       }
+    }
+    Ok(())
+  }
+
+  /// Cuts the tiles of each shulker box from its sheet, which shows a lid,
+  /// a base and so the way the box opens (R681). They take the place of the
+  /// one picture for all six faces that the block file gives. A pack
+  /// without the sheet, or with one of another layout, keeps that picture.
+  ///
+  /// # Errors
+  ///
+  /// `Io` when a read fails, and the decode errors of a sheet.
+  fn bake_shulker_boxes(
+    &mut self,
+    content: &Content,
+    stack: &ResourcePackStack,
+  ) -> Result<(), TexturePackError> {
+    for (block, def) in content.blocks.defs().iter().enumerate() {
+      let name = match def.kind {
+        BlockKind::ShulkerBox => "shulker".to_string(),
+        BlockKind::DyedShulkerBox(dye) => format!("shulker_{}", dye.name()),
+        _ => continue,
+      };
+      let file = format!("{BOX_FOLDER}/{name}.png");
+      let Some(bytes) = layer_file(stack, &file)? else {
+        continue;
+      };
+      let Some(tiles) = box_tiles(&decode_image(&file, &bytes)?) else {
+        continue;
+      };
+      let [side, top, bottom] = tiles;
+      let first = block * ROLES_PER_BLOCK;
+      // An icon shows the front of a block to the north, and that is a
+      // side of a box that stands (`block_face_tiles`).
+      for role in [ROLE_SIDE, ROLE_FRONT, ROLE_FRONT_LIT] {
+        self.tiles[first + role] = Some(side.clone());
+      }
+      for role in [ROLE_TOP, ROLE_FRONT_VERTICAL] {
+        self.tiles[first + role] = Some(top.clone());
+      }
+      self.tiles[first + ROLE_BOTTOM] = Some(bottom);
     }
     Ok(())
   }
@@ -1118,6 +1294,7 @@ impl TexturePack {
     let bow = named_tiles(&items, &BOW_FILES)?;
     let mut entities: TexelTable = vec![None; ENTITY_PARTS.len()];
     entities.extend(named_tiles(&items, &TORN_WINGS)?);
+    entities.resize(ENTITY_TILES, None);
     let stitches = named_tiles(&items, &STITCH_FILES)?;
     let trims = named_tiles(&items, &TRIM_FILES)?;
     let (mut sprites, item_unmatched) = item_sprites(content, items)?;
@@ -1144,17 +1321,23 @@ impl TexturePack {
       entities,
       wool: None,
       wings: None,
+      shield: None,
       armour: Vec::new(),
       moving: Vec::new(),
       look_texels,
       armour_looks: ArmourLooks::default(),
+      arms_looks: ArmsLooks::default(),
+      glass: vec![None; GLASS_SETS],
+      fight: Vec::new(),
       destroy,
       crops,
       ui: vec![None; UiSprite::ALL.len()],
+      effects: HashMap::new(),
       mobs: vec![None; MobKind::ALL.len()],
       looks: Vec::new(),
       baby_wool: None,
       sky: SkyArt::default(),
+      glint: GlintArt::default(),
       skin: GuiSkin::none(),
       tile_files,
       moving_files: Vec::new(),
@@ -1170,6 +1353,11 @@ impl TexturePack {
   /// The interface pictures by `UiSprite` index, for the atlas.
   pub(crate) fn ui_images(&self) -> &[Option<PackImage>] {
     &self.ui
+  }
+
+  /// The pictures of the status effects, for the atlas (R597).
+  pub(crate) fn effect_images(&self) -> &HashMap<StatusEffect, PackImage> {
+    &self.effects
   }
 
   /// The scalings of the interface pictures and the font (R569). A pack
@@ -1462,6 +1650,35 @@ fn stitches_of(
   Ok(stitches.filter(|over| size(over) == size(sheet)))
 }
 
+/// The pictures of banners and of shields with arms in the stack: the sheet
+/// of each, the field, and the 42 patterns, under the names that both have
+/// in their folders (`BannerPattern::file`, R652).
+///
+/// # Errors
+///
+/// `Io` when a read fails, and the decode errors of a picture.
+fn read_arms_looks(
+  stack: &ResourcePackStack,
+) -> Result<ArmsLooks, TexturePackError> {
+  let read = |folder: &str| {
+    let patterns = BannerPattern::ALL.map(BannerPattern::file);
+    std::iter::once(FIELD_FILE)
+      .chain(patterns)
+      .map(|stem| {
+        stack_image(stack, &format!("{MOB_FOLDER}/{folder}/{stem}.png"))
+      })
+      .collect::<Result<Vec<Option<PackImage>>, TexturePackError>>()
+  };
+  let (cloths, plates) = (read("banner")?, read("shield")?);
+  let sheet = stack_image(stack, BANNER_SHEET)?;
+  let plate = stack_image(stack, ARMS_PLATE)?;
+  Ok(ArmsLooks::of(sheet, plate, |on_plate, pattern| {
+    let at = pattern.map_or(0, |p| 1 + usize::from(p.code()));
+    let pictures = if on_plate { &plates } else { &cloths };
+    pictures[at].clone()
+  }))
+}
+
 /// The pictures of dyed and trimmed armour in the stack: the light leather
 /// with its stitches, and the trim of every pattern on every piece in the
 /// shades of a ramp (R565, R566). A picture the stack lacks, or one that is
@@ -1656,6 +1873,33 @@ fn read_ui(
     images.push(image);
   }
   Ok(images)
+}
+
+/// The pictures of the status effects in the stack `stack`, each from the
+/// first pack that has its file (R597).
+///
+/// # Errors
+///
+/// `Io` when a read fails, and the decode errors of a picture the loader
+/// cannot read.
+fn read_effects(
+  stack: &ResourcePackStack,
+) -> Result<HashMap<StatusEffect, PackImage>, TexturePackError> {
+  let mut images = HashMap::new();
+  for effect in StatusEffect::ALL {
+    let file = effect_file(effect);
+    if let Some(bytes) = layer_file(stack, &file)? {
+      images.insert(effect, decode_image(&file, &bytes)?);
+    }
+  }
+  Ok(images)
+}
+
+/// The file of the picture of `effect`, from the root of a pack: its name
+/// in small letters, with a low line for each space.
+fn effect_file(effect: StatusEffect) -> String {
+  let name = effect.display_name().to_ascii_lowercase().replace(' ', "_");
+  format!("{EFFECT_FOLDER}/{name}.png")
 }
 
 /// The skin pictures of the roster mobs in the stack `stack`, by `MobKind`
@@ -1904,7 +2148,9 @@ fn block_tiles(
       }
     }
     // A shulker box's top and front show its own file, as a barrel's front
-    // shows its top (R237). The pack gives one picture for each colour.
+    // shows its top (R237). The pack gives one picture for each colour. The
+    // sheet of the box takes its place where there is one
+    // (`bake_shulker_boxes`, R681).
     if matches!(
       def.kind,
       BlockKind::ShulkerBox | BlockKind::DyedShulkerBox(_)
@@ -2183,8 +2429,14 @@ fn block_tiles(
       tiles[bottom] = tiles[top].clone();
     }
     // A filled top with no file of its own shows the top, for an End Portal
-    // Frame (R229) and a Composter without composter_ready (R231).
-    if matches!(def.kind, BlockKind::EndPortalFrame | BlockKind::Composter) {
+    // Frame (R229), a Composter without composter_ready (R231) and a Sculk
+    // Catalyst without a picture of its bloom (R679).
+    if matches!(
+      def.kind,
+      BlockKind::EndPortalFrame
+        | BlockKind::Composter
+        | BlockKind::SculkCatalyst
+    ) {
       let top = block * ROLES_PER_BLOCK + ROLE_TOP;
       let filled = block * ROLES_PER_BLOCK + ROLE_TOP_FILLED;
       if tiles[filled].is_none() {
@@ -2510,6 +2762,27 @@ fn item_file(name: &str) -> String {
   format!("{stem}.png")
 }
 
+/// `texel` in lime, as light as it was, for the Super Ender Pearl (the
+/// owner: "a different color... lime maybe?"; R725).
+fn lime(texel: u32) -> u32 {
+  let [alpha, red, green, blue] = texel.to_be_bytes().map(u32::from);
+  if alpha == 0 {
+    return texel;
+  }
+  // The weights of the three for the eye, in parts of 256 (ITU-R BT.709).
+  let light = (54 * red + 183 * green + 19 * blue) >> 8;
+  let next = LIMES
+    .iter()
+    .position(|(most, _)| light <= *most)
+    .expect("the last step is that of white")
+    .max(1);
+  let ((from, dark), (to, bright)) = (LIMES[next - 1], LIMES[next]);
+  let mix = |lane: usize| {
+    (dark[lane] * (to - light) + bright[lane] * (light - from)) / (to - from)
+  };
+  alpha << 24 | mix(0) << 16 | mix(1) << 8 | mix(2)
+}
+
 /// The sprite texels of the item files, by item id, and the names of the
 /// files that name no item.
 ///
@@ -2527,7 +2800,10 @@ fn item_sprites(
     let file = item_file(def.name);
     named.insert(file.clone());
     if let Some(bytes) = bytes_of.get(&file) {
-      let texels = decode_tile(&file, bytes)?;
+      let mut texels = decode_tile(&file, bytes)?;
+      if def.kind == ItemKind::SuperEnderPearl {
+        texels.iter_mut().for_each(|texel| *texel = lime(*texel));
+      }
       let id = content.items.id(def.kind);
       sprites[id.0 as usize] = Some(texels);
     }
@@ -2808,6 +3084,9 @@ mod tests {
     let pack =
       TexturePack::from_files(content, Vec::new(), items).expect("loads");
     for (item, _) in ITEM_FILE_ALIASES {
+      // The Super Ender Pearl has a colour of its own (R725).
+      let is_lime = item == "super_ender_pearl";
+      let colour = if is_lime { lime(BLUE) } else { BLUE };
       let def = content
         .items
         .all()
@@ -2815,9 +3094,33 @@ mod tests {
         .find(|d| d.name == item)
         .expect("the aliased item exists");
       let id = content.items.id(def.kind);
-      assert!(all_texels(pack.sprite(id), BLUE), "{item} has no sprite");
+      assert!(all_texels(pack.sprite(id), colour), "{item} has no sprite");
     }
     assert!(pack.item_unmatched().is_empty());
+  }
+
+  #[test]
+  fn r725_the_super_pearl_is_lime_and_the_plain_one_is_not() {
+    let content = Content::get();
+    let teal = 0xFF10_5E52;
+    let items = vec![("ender_pearl.png".to_string(), solid(teal))];
+    let pack =
+      TexturePack::from_files(content, Vec::new(), items).expect("loads");
+    let of = |kind: ItemKind| pack.sprite(content.items.id(kind));
+    assert!(all_texels(of(ItemKind::EnderPearl), teal));
+    assert!(all_texels(of(ItemKind::SuperEnderPearl), lime(teal)));
+    // From black to white it is always more green than red than blue, it
+    // grows lighter and never darker, and what is clear stays clear.
+    let mut before = 0;
+    for grey in 0..=255_u32 {
+      let texel = lime(0x8000_0000 | grey << 16 | grey << 8 | grey);
+      let [alpha, red, green, blue] = texel.to_be_bytes();
+      assert_eq!(alpha, 0x80);
+      assert!(green > red && red > blue, "{grey}: {texel:x}");
+      assert!(u32::from(green) >= before, "{grey}: {texel:x}");
+      before = u32::from(green);
+    }
+    assert_eq!(lime(0), 0);
   }
 
   #[test]
@@ -3123,6 +3426,28 @@ mod tests {
     assert_eq!(pack.ui_applied(), 2);
   }
 
+  #[test]
+  fn r597_an_effect_takes_the_picture_of_its_name() {
+    use crate::texture_atlas::TextureAtlas;
+    let folder = "assets/minecraft/textures/mob_effect";
+    let speed = effect_file(StatusEffect::Speed);
+    assert_eq!(speed, format!("{folder}/speed.png"));
+    let hero = effect_file(StatusEffect::HeroOfTheVillage);
+    assert_eq!(hero, format!("{folder}/hero_of_the_village.png"));
+    let haste = effect_file(StatusEffect::Haste);
+    assert_eq!(haste, format!("{folder}/haste.png"), "R678");
+    let night = effect_file(StatusEffect::NightVision);
+    let dir = pack_with("effects", &[(night.as_str(), 36, 36)]);
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, Content::get());
+    fs::remove_dir_all(&dir).expect("remove the pack");
+    let pack = loaded.expect("the pack loads");
+    let sheet = TextureAtlas::with_pack(Content::get(), &pack);
+    let picture = sheet.effect(StatusEffect::NightVision);
+    assert_eq!(picture.map(PackImage::width), Some(36));
+    assert!(sheet.effect(StatusEffect::Speed).is_none(), "no such file");
+  }
+
   /// Paints the `w` by `h` texels at (`x0`, `y0`) of a 64 by 64 RGBA sheet
   /// with `px`.
   fn paint_sheet(
@@ -3213,6 +3538,61 @@ mod tests {
     // tile from a sheet.
     let unaffected = BlockKind::CopperChest(CopperStage::Unaffected);
     assert!(top(unaffected).is_none(), "no sheet, no tile");
+  }
+
+  #[test]
+  fn r681_a_shulker_box_takes_its_sheet_and_not_its_block_file() {
+    let content = Content::get();
+    let dir = std::env::temp_dir()
+      .join(format!("haiku_shulker_sheet_{}", std::process::id()));
+    if dir.exists() {
+      fs::remove_dir_all(&dir).expect("clear the pack folder");
+    }
+    let textures = dir.join("assets/minecraft/textures");
+    let sheets = textures.join("entity/shulker");
+    let blocks = textures.join("block");
+    fs::create_dir_all(&sheets).expect("make the sheet folder");
+    fs::create_dir_all(&blocks).expect("make the block folder");
+    let mut data = vec![0_u8; 64 * 64 * 4];
+    paint_sheet(&mut data, 64, (16, 0, 16, 16), [0x10, 0x20, 0x30, 0xFF]);
+    paint_sheet(&mut data, 64, (0, 16, 16, 12), [0x40, 0x50, 0x60, 0xFF]);
+    paint_sheet(&mut data, 64, (32, 28, 16, 16), [0x70, 0x80, 0x90, 0xFF]);
+    paint_sheet(&mut data, 64, (0, 44, 16, 8), [0xA0, 0xB0, 0xC0, 0xFF]);
+    let png = encode_png(64, 64, png::ColorType::Rgba, &data);
+    for name in ["shulker.png", "shulker_light_gray.png"] {
+      fs::write(sheets.join(name), &png).expect("write the sheet");
+    }
+    for name in ["shulker_box", "light_gray_shulker_box", "red_shulker_box"]
+    {
+      let file = blocks.join(format!("{name}.png"));
+      fs::write(file, solid(RED)).expect("write the block file");
+    }
+    let stack = ResourcePackStack::new(vec![dir.clone()]).expect("a pack");
+    let loaded = TexturePack::load(&stack, content);
+    fs::remove_dir_all(&dir).expect("remove the pack folder");
+    let pack = loaded.expect("the pack loads");
+    let tile = |kind: BlockKind, role: usize| {
+      let base = content.blocks.id(kind).index() * ROLES_PER_BLOCK;
+      pack.tile(base + role).expect("a tile of the box").to_vec()
+    };
+    let light_gray = BlockKind::DyedShulkerBox(DyeColor::LightGray);
+    for kind in [BlockKind::ShulkerBox, light_gray] {
+      let all = |role: usize, colour: u32| {
+        tile(kind, role).iter().all(|&texel| texel == colour)
+      };
+      assert!(all(ROLE_TOP, 0xFF_10_20_30), "{kind:?}: the lid");
+      assert!(all(ROLE_BOTTOM, 0xFF_70_80_90), "{kind:?}: the base");
+      for role in [ROLE_SIDE, ROLE_FRONT] {
+        let side = tile(kind, role);
+        assert_eq!(side.first(), Some(&0xFF_40_50_60), "the lid above");
+        assert_eq!(side.last(), Some(&0xFF_A0_B0_C0), "the base below");
+      }
+    }
+    // Without a sheet of its colour a box shows its block file all over.
+    let red = BlockKind::DyedShulkerBox(DyeColor::Red);
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM, ROLE_FRONT] {
+      assert!(tile(red, role).iter().all(|&texel| texel == RED), "{role}");
+    }
   }
 
   #[test]
@@ -5211,6 +5591,67 @@ mod tests {
   }
 
   #[test]
+  fn r679_a_catalyst_takes_the_pictures_of_its_bloom() {
+    let content = Content::get();
+    let base = base_of(content, BlockKind::SculkCatalyst);
+    let rest = vec![
+      ("sculk_catalyst_top.png".to_string(), solid(RED)),
+      ("sculk_catalyst_side.png".to_string(), solid(GREEN)),
+      ("sculk_catalyst_bottom.png".to_string(), solid(GREEN)),
+    ];
+    let mut all = rest.clone();
+    all.push(("sculk_catalyst_top_bloom.png".to_string(), solid(BLUE)));
+    all.push(("sculk_catalyst_side_bloom.png".to_string(), solid(WHITE)));
+    let pack =
+      TexturePack::from_files(content, all, Vec::new()).expect("loads");
+    let tile = |role: usize| pack.tile(base + role);
+    assert!(all_texels(tile(ROLE_TOP), RED), "its top at rest");
+    assert!(all_texels(tile(ROLE_SIDE), GREEN), "its side at rest");
+    assert!(all_texels(tile(ROLE_TOP_FILLED), BLUE), "its top in bloom");
+    assert!(all_texels(tile(ROLE_LIT), WHITE), "its side in bloom");
+    assert!(pack.unmatched().is_empty(), "every file names a block");
+    // A pack without the two shows it as it is at rest.
+    let pack =
+      TexturePack::from_files(content, rest, Vec::new()).expect("loads");
+    assert!(all_texels(pack.tile(base + ROLE_TOP_FILLED), RED));
+    assert!(all_texels(pack.tile(base + ROLE_LIT), GREEN));
+  }
+
+  #[test]
+  fn r600_the_blocks_of_the_great_ship_take_the_files_of_the_design() {
+    let content = Content::get();
+    let brown = 0xFF80_8000;
+    let items = vec![
+      ("amethyst_block.png".to_string(), solid(RED)),
+      ("pearlescent_froglight_side.png".to_string(), solid(WHITE)),
+      ("loom_front.png".to_string(), solid(GREEN)),
+      ("purpur_pillar_side.png".to_string(), solid(BLUE)),
+      ("gold_block.png".to_string(), solid(GREEN)),
+      ("stripped_cherry_log.png".to_string(), solid(brown)),
+    ];
+    let pack =
+      TexturePack::from_files(content, items, Vec::new()).expect("loads");
+    let tile = |kind: BlockKind, role: usize| {
+      pack.tile(base_of(content, kind) + role)
+    };
+    let lamp = BlockKind::ShipLamp;
+    for role in [ROLE_SIDE, ROLE_TOP, ROLE_BOTTOM] {
+      assert!(all_texels(tile(lamp, role), RED), "a dark lamp, {role}");
+    }
+    assert!(all_texels(tile(lamp, ROLE_LIT), WHITE), "a lit lamp");
+    let loom = BlockKind::WingLoom;
+    assert!(all_texels(tile(loom, ROLE_FRONT), GREEN), "its front");
+    assert!(all_texels(tile(loom, ROLE_FRONT_LIT), GREEN), "at work too");
+    assert!(all_texels(tile(loom, ROLE_SIDE), BLUE), "its sides");
+    assert!(all_texels(tile(loom, ROLE_TOP), RED), "its dark top");
+    assert!(all_texels(tile(loom, ROLE_TOP_FILLED), WHITE), "its lit top");
+    let mount = BlockKind::WingMount;
+    assert!(all_texels(tile(mount, ROLE_SIDE), GREEN), "the hook");
+    assert!(all_texels(tile(BlockKind::Helm, ROLE_SIDE), brown), "a helm");
+    assert!(pack.unmatched().is_empty(), "every file names a block");
+  }
+
+  #[test]
   fn r528_the_ender_compass_takes_the_first_compass_picture() {
     let content = Content::get();
     let item = content.items.id(ItemKind::EnderCompass);
@@ -5221,9 +5662,10 @@ mod tests {
     assert!(pack.item_unmatched().is_empty());
   }
 
-  /// The block files and the item file the R528 and R531 aliases name,
-  /// as `(folder, file)` pairs. Both default packs must hold every one.
-  const R528_FILES: [(&str, &str); 21] = [
+  /// The block files and the item files that the aliases of R528, R531 and
+  /// R600 name, as `(folder, file)` pairs. Both default packs must hold
+  /// every one.
+  const R528_FILES: [(&str, &str); 28] = [
     ("block", "stone_bricks.png"),
     ("block", "mossy_stone_bricks.png"),
     ("block", "cracked_stone_bricks.png"),
@@ -5245,6 +5687,13 @@ mod tests {
     ("block", "redstone_lamp.png"),
     ("block", "redstone_lamp_on.png"),
     ("item", "compass_00.png"),
+    ("block", "amethyst_block.png"),
+    ("block", "pearlescent_froglight_side.png"),
+    ("block", "loom_front.png"),
+    ("block", "purpur_pillar_side.png"),
+    ("block", "gold_block.png"),
+    ("block", "stripped_cherry_log.png"),
+    ("item", "written_book.png"),
   ];
 
   /// Needs the owner's textures folder, which the build machine does not
@@ -5344,6 +5793,34 @@ mod tests {
   }
 
   #[test]
+  fn r615_the_files_of_a_pack_win_over_the_made_pictures() {
+    let content = Content::get();
+    let dir = pack_with("joined_glass", &[]);
+    add_block_file(&dir, "glass.png", &solid(BLUE));
+    let folder = dir.join("assets/minecraft/optifine/ctm/glass/glass");
+    fs::create_dir_all(&folder).expect("make the folder of the glass");
+    let rules = "matchBlocks=glass\nmethod=ctm\ntiles=0-46";
+    fs::write(folder.join("glass.properties"), rules).expect("the rules");
+    for number in 0..47 {
+      let colour = if number == 26 { GREEN } else { RED };
+      fs::write(folder.join(format!("{number}.png")), solid(colour))
+        .expect("write a picture");
+    }
+    let pack = load_and_clear(&dir).expect("the pack loads");
+    assert!(pack.glass(1).is_none(), "no other glass is there");
+    let atlas =
+      crate::texture_atlas::TextureAtlas::with_pack(content, &pack);
+    let block = content.blocks.id(BlockKind::Glass);
+    let first = atlas.glass(block).expect("clear glass").index();
+    let texel = |tile: TextureId| atlas.texel(tile, 0, 0);
+    assert_eq!(texel(TextureId::from_index(first)), RED);
+    assert_eq!(texel(TextureId::from_index(first + 26)), GREEN);
+    // An icon, a block in the hand and a dropped one show this tile.
+    let single = TextureId::for_face(block, Direction::North, None);
+    assert_eq!(texel(single), BLUE);
+  }
+
+  #[test]
   fn r564_sheets_of_another_layout_keep_the_built_in_art() {
     let content = Content::get();
     let orb = format!("{MOB_FOLDER}/experience/experience_orb.png");
@@ -5362,6 +5839,51 @@ mod tests {
     // The orb is the second small entity of `ENTITY_PARTS`.
     assert!(pack.entity_tile(1).is_none());
     assert!(pack.sprite(content.items.id(ItemKind::Shield)).is_none());
+    assert!(pack.shield().is_none(), "nor the shield in the hand (R650)");
+    assert_eq!(pack.arms_looks(), &ArmsLooks::default(), "R652");
+  }
+
+  #[test]
+  fn r652_the_sheets_of_banners_and_their_patterns_are_taken() {
+    let field = format!("{MOB_FOLDER}/banner/{FIELD_FILE}.png");
+    let chief = BannerPattern::Chief.file();
+    let chief = format!("{MOB_FOLDER}/banner/{chief}.png");
+    let dir = pack_with(
+      "banner_sheets",
+      &[
+        (BANNER_SHEET, 128, 128),
+        (field.as_str(), 128, 128),
+        (chief.as_str(), 64, 64),
+      ],
+    );
+    let pack = load_and_clear(&dir).expect("the pack loads");
+    let looks = pack.arms_looks();
+    assert_eq!(looks.sheet.width(), 128);
+    assert_eq!(looks.cloth.size(), (84, 82), "two texels to a unit");
+    assert_eq!(looks.plate, ArmsLooks::default().plate, "our own shield");
+    assert_ne!(looks.cloth, ArmsLooks::default().cloth);
+  }
+
+  #[test]
+  fn r650_the_sheet_of_a_shield_is_taken_when_it_is_one() {
+    let sheet = crate::shield_model::plain_shield();
+    let texels: Vec<u8> = (0..sheet.width() * sheet.height())
+      .flat_map(|i| {
+        let argb = sheet.texel(i % sheet.width(), i / sheet.width());
+        let [a, r, g, b] = argb.to_be_bytes();
+        [r, g, b, a]
+      })
+      .collect();
+    let (width, height) = (sheet.width(), sheet.height());
+    let png = encode_png(width, height, png::ColorType::Rgba, &texels);
+    let dir = pack_with("shield_sheet", &[]);
+    let file = dir.join(SHIELD_PICTURE);
+    let folder = file.parent().expect("a file lies in a folder");
+    fs::create_dir_all(folder).expect("make the shield folder");
+    fs::write(&file, png).expect("write the sheet");
+    let pack = load_and_clear(&dir).expect("the pack loads");
+    let taken = pack.shield().expect("a sheet of the shield's layout");
+    assert_eq!(taken.texels(), sheet.texels());
   }
 
   #[test]

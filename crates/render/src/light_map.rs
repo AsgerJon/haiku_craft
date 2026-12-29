@@ -40,6 +40,26 @@ pub(crate) const NIGHT_VISION_AMBIENT: [f32; 3] = [0.5; 3];
 pub(crate) const NETHER_AMBIENT: [f32; 3] =
   [AMBIENT + 0.1, AMBIENT + 0.075, AMBIENT + 0.05];
 
+/// The ambient light of the End, the floor of every cell (own tunable,
+/// APPROX, R603). The description gives the End an ambient light of 0.25
+/// and a sky factor of 0 (L106, L6010), so that it is as bright under a
+/// roof as in the open. Here most of the same light comes from the sky, so
+/// that a room without a lamp is dark aboard an End ship.
+pub(crate) const END_AMBIENT: [f32; 3] = [0.05; 3];
+
+/// The factor of the sky's light in the End, by day and by night (own
+/// tunable, APPROX, R603; see `END_AMBIENT`, with which it makes 0.25).
+/// Since R646 the moods of the End have it (`EndMood::STILL`), and it stays
+/// here for the tests, which hold the two together.
+#[cfg(test)]
+pub(crate) const END_SKY_FACTOR: f32 = 0.20;
+
+/// The colour of the sky's light in the End, a pale greenish grey (own
+/// palette, APPROX, R603). It is in `EndMood::STILL` as the factor is
+/// (R646).
+#[cfg(test)]
+pub(crate) const END_SKY_RGB: Rgb = Rgb::from_hex(0xC8_D2_C4);
+
 /// Warm default tint of block light, 0x00RRGGBB (Spec 13.1.3 (L6002), R21).
 const BLOCK_TINT: u32 = 0xFFA85C;
 
@@ -140,6 +160,41 @@ impl LightMap {
   /// The cells in row-major order: cell `(b, s)` is at `b * 16 + s`.
   pub(crate) fn colours(&self) -> &[Rgb] {
     &self.colours
+  }
+
+  /// The table that lies `share` of the way from this one to `other`, from 0
+  /// to 1, cell by cell (R713).
+  ///
+  /// # Panics
+  ///
+  /// When `share` is outside 0 to 1.
+  pub(crate) fn toward(&self, other: &LightMap, share: f32) -> LightMap {
+    let pairs = self.colours.iter().zip(&other.colours);
+    LightMap {
+      colours: pairs.map(|(own, there)| own.lerp(*there, share)).collect(),
+    }
+  }
+
+  /// The same table under a sky that a lightning lights up: each channel of
+  /// a cell gets the share `more` of itself more, as far as the light of the
+  /// sky reaches it (R713). In a cave nothing changes.
+  pub(crate) fn lit_up(&self, more: [f32; 3]) -> LightMap {
+    let cells = self.colours.iter().enumerate();
+    let brighter = cells.map(|(index, own)| {
+      let sky = bright((index % LEVELS) as f32 / MAX_LEVEL);
+      let lit = |channel: u8, more: f32| -> u8 {
+        let c = f32::from(channel) * (1.0 + more * sky);
+        c.round().min(BYTE_MAX) as u8
+      };
+      Rgb {
+        r: lit(own.r, more[0]),
+        g: lit(own.g, more[1]),
+        b: lit(own.b, more[2]),
+      }
+    });
+    LightMap {
+      colours: brighter.collect(),
+    }
   }
 
   /// The colour at fractional levels, blended between the four cells
@@ -290,6 +345,21 @@ mod tests {
   }
 
   #[test]
+  fn r603_the_end_is_dark_under_a_roof_and_dim_in_the_open() {
+    let map =
+      LightMap::build_in(END_SKY_FACTOR, END_SKY_RGB, 0.0, END_AMBIENT);
+    // A twentieth of full light under a roof, in no hue.
+    let roof = map.colour(0, 0);
+    assert_eq!((roof.r, roof.g, roof.b), (13, 13, 13));
+    // The sky adds a fifth of its colour in the open.
+    let open = map.colour(0, 15);
+    assert_eq!((open.r, open.g, open.b), (53, 55, 52));
+    // A lamp is full light, a little warm.
+    let lamp = map.colour(15, 0);
+    assert_eq!((lamp.r, lamp.g, lamp.b), (255, 255, 251));
+  }
+
+  #[test]
   fn brighter_block_level_is_brighter() {
     let map = LightMap::build(1.0, Rgb::from_hex(0xFFFFFF), 0.0);
     assert!(map.colour(15, 0).r > map.colour(1, 0).r);
@@ -312,6 +382,36 @@ mod tests {
     let c = f32::from(plain.r) / BYTE_MAX;
     let lifted = (1.0 - (1.0 - c).powi(LIFT_POWER)) * BYTE_MAX;
     assert!((f32::from(bright.r) - lifted).abs() < 2.0, "{bright:?}");
+  }
+
+  #[test]
+  fn r713_a_table_goes_toward_another_cell_by_cell() {
+    let white = Rgb::from_hex(0xFF_FFFF);
+    let day = LightMap::build(1.0, white, 0.5);
+    let rain = LightMap::build(0.6, Rgb::from_hex(0xE0_E0FF), 0.5);
+    assert_eq!(day.toward(&rain, 0.0), day);
+    assert_eq!(day.toward(&rain, 1.0), rain);
+    let half = day.toward(&rain, 0.5);
+    for (block, sky) in [(0, 0), (0, 15), (9, 4)] {
+      let want = day.colour(block, sky).lerp(rain.colour(block, sky), 0.5);
+      assert_eq!(half.colour(block, sky), want);
+    }
+  }
+
+  #[test]
+  fn r713_a_lightning_lights_what_the_sky_lights() {
+    let map = LightMap::build(0.24, Rgb::from_hex(0x7A_7AFF), 0.0);
+    assert_eq!(map.lit_up([0.0; 3]), map);
+    let lit = map.lit_up([0.3, 0.2, 0.1]);
+    let (open, before) = (lit.colour(0, 15), map.colour(0, 15));
+    let more = |channel: u8, share: f32| {
+      (f32::from(channel) * (1.0 + share)).round() as u8
+    };
+    assert_eq!(open.r, more(before.r, 0.3));
+    assert_eq!(open.b, more(before.b, 0.1));
+    for block in 0..LEVELS {
+      assert_eq!(lit.colour(block, 0), map.colour(block, 0), "in a cave");
+    }
   }
 
   #[test]

@@ -312,12 +312,15 @@ impl Player {
   /// A fast glider can reach the edge of the loaded land. It then hangs
   /// where it is, with its speed, until the land ahead is there: an
   /// unloaded chunk is solid to a body, and would be a crash (our rule).
+  ///
+  /// The share of gravity is that of the dimension (R626). Slow Falling
+  /// sets a limit to the pull, so it is the same limit everywhere.
   pub(crate) fn glide(&mut self, w: &World) -> TravelOutcome {
     if !self.body.has_land_ahead(w) {
       return self.body.hang();
     }
     self.body.update_fluids(w);
-    let mut gravity = self.body.params.gravity;
+    let mut gravity = w.dimension.pull(self.body.params.gravity);
     let slow = self.effects.get(StatusEffect::SlowFalling).is_some();
     if slow && self.body.velocity.y <= 0.0 {
       gravity = gravity.min(SLOW_GRAVITY);

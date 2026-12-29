@@ -30,6 +30,11 @@ impl EntityId {
   /// Architecture section 4.5: `EntityId::PLAYER` is 0, and other ids
   /// are handed out from 1.
   pub const PLAYER: EntityId = EntityId(0);
+
+  /// The dragon, who is a part of the fight and no entity of the store
+  /// (docs/dragon_design.md, 1 and 14.1; R640). Damage credit names her
+  /// by it. The store never gives this id out: it ends one below.
+  pub const DRAGON: EntityId = EntityId(u32::MAX);
 }
 
 // --------------------------------------------------------------------------
@@ -47,5 +52,11 @@ mod tests {
     let mut ids = vec![EntityId(7), EntityId(2), EntityId::PLAYER];
     ids.sort();
     assert_eq!(ids, vec![EntityId(0), EntityId(2), EntityId(7)]);
+  }
+
+  #[test]
+  fn r640_the_dragon_has_the_last_id_of_all() {
+    assert_eq!(EntityId::DRAGON.0.checked_add(1), None);
+    assert_ne!(EntityId::DRAGON, EntityId::PLAYER);
   }
 }

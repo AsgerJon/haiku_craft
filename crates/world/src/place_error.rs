@@ -27,6 +27,8 @@ pub enum PlaceError {
   OutOfHeight,
   /// The target chunk is not loaded.
   ChunkNotLoaded,
+  /// The target lies in a ward, where nobody builds (R602).
+  Warded,
 }
 
 // --------------------------------------------------------------------------
@@ -41,6 +43,7 @@ impl fmt::Display for PlaceError {
       PlaceError::Obstructed => "an entity is in the way",
       PlaceError::OutOfHeight => "the target is outside the height range",
       PlaceError::ChunkNotLoaded => "the target chunk is not loaded",
+      PlaceError::Warded => "nobody builds in a warded place",
     };
     f.write_str(text)
   }

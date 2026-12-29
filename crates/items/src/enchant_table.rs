@@ -201,13 +201,14 @@ fn apply_bonus(boosted: u32, f1: f64, f2: f64) -> u32 {
 /// The enchantments the table may pick at `level`, with their levels
 /// (Spec 7.9.3, L3088).
 ///
-/// These are the non-treasure enchantments that apply to `target`. Each
+/// These are the non-treasure enchantments whose primary set holds
+/// `target` (L4795; an axe is a tool here, R591). Each
 /// is taken at the highest level whose range contains `level` (L4797).
 /// Enchantments with no such level are left out.
 fn candidates(target: ItemKind, level: u32) -> Vec<(Enchantment, u8)> {
   Enchantment::ALL
     .into_iter()
-    .filter(|e| e.offered_by_table() && e.applies_to(target))
+    .filter(|e| e.offered_by_table() && e.is_primary_for(target))
     .filter_map(|e| covering_level(e, level).map(|k| (e, k)))
     .collect()
 }
@@ -675,7 +676,7 @@ mod tests {
           let held = enchant_at(item, power, &mut rng);
           assert!(!held.is_empty(), "{item:?} at {power}");
           for (e, level) in held {
-            assert!(!e.is_treasure() && e.applies_to(item), "{e:?}");
+            assert!(!e.is_treasure() && e.is_primary_for(item), "{e:?}");
             assert!((1..=e.max_level()).contains(&level), "{e:?} {level}");
           }
         }

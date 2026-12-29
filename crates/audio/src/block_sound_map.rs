@@ -56,6 +56,17 @@ impl BlockSound {
       BlockKind::Ward => BlockSound::Glass,
       BlockKind::Brazier => BlockSound::Metal,
       BlockKind::ProvisionChest => BlockSound::Wood,
+      // R600: the blocks of the great End ship, each by what it looks like
+      // (APPROX): two lines of dark lamps lie in the floors that one walks
+      // on, and they ring as the amethyst that they show.
+      BlockKind::ShipLamp => BlockSound::Amethyst,
+      BlockKind::WingLoom => BlockSound::Wood,
+      BlockKind::WingMount => BlockSound::Metal,
+      BlockKind::Helm => BlockSound::CherryWood,
+      BlockKind::WingGate => BlockSound::Metal,
+      // R695: one block for five gates of wood, bronze and stone. All of
+      // them have iron or metal in them (APPROX).
+      BlockKind::TallyGate => BlockSound::Metal,
       BlockKind::WoodDoor(_)
       | BlockKind::WoodTrapdoor(_)
       | BlockKind::WoodSign(_)
@@ -562,6 +573,26 @@ mod tests {
     for (kind, group) in groups {
       assert_eq!(BlockSound::of_kind(kind), group, "{kind:?}");
     }
+  }
+
+  #[test]
+  fn r600_the_blocks_of_the_great_ship_take_the_group_of_their_look() {
+    let groups = [
+      (BlockKind::ShipLamp, BlockSound::Amethyst),
+      (BlockKind::WingLoom, BlockSound::Wood),
+      (BlockKind::WingMount, BlockSound::Metal),
+      (BlockKind::Helm, BlockSound::CherryWood),
+      (BlockKind::WingGate, BlockSound::Metal),
+    ];
+    for (kind, group) in groups {
+      assert_eq!(BlockSound::of_kind(kind), group, "{kind:?}");
+    }
+  }
+
+  #[test]
+  fn r695_a_blow_on_a_tally_gate_rings_as_metal() {
+    let group = BlockSound::of_kind(BlockKind::TallyGate);
+    assert_eq!(group, BlockSound::Metal);
   }
 
   #[test]

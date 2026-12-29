@@ -4,8 +4,8 @@
 //! Kinds: for each of the 16 `DyeColor`s, a standing `Banner(c)` and a
 //! `WallBanner(c)` (L1788, L1710). The standing form is the banner item:
 //! it stacks to 16 (L2366). The wall form has no item of its own and drops
-//! the standing one (L1475; R375). Pattern layers, the loom screen, and the
-//! banner patterns are gaps (R375).
+//! the standing one (L1475; R375). The layers of a placed banner are its
+//! block entity, and a banner without a layer has none (R652).
 //!
 //! Row format and naming: crates/content/README.md.
 
@@ -31,9 +31,11 @@ const BANNER_STACK: u8 = 16;
 /// APPROX: L1496 names wool and "similar" blocks, and a banner is wool-made
 /// (L2835), so lava ignition is ours. APPROX: the spec names no collision,
 /// so the row has none, as the sign's does (`CollisionRule::Empty`). APPROX:
-/// the Cutout layer and opacity 0, as the board is not a cube (R375). No
-/// flags: L1862 names no banner for washing, and L1512 names no banner for
-/// waterlogging, so the banner takes no water.
+/// the Cutout layer and opacity 0, as the board is not a cube (R375). L1862
+/// names no banner for washing, and L1512 names no banner for waterlogging,
+/// so the banner takes no water. The one flag says that it may have a block
+/// entity, which holds its layers, so that the world tells when one is gone
+/// (R652).
 const BANNER_SHARED: BlockRow = BlockRow {
   hardness: 1.0,
   resistance: 1.0,
@@ -41,7 +43,7 @@ const BANNER_SHARED: BlockRow = BlockRow {
   ignited_by_lava: true,
   collision: CollisionRule::Empty,
   opacity: 0,
-  flags: StateFlags::NONE,
+  flags: StateFlags::HAS_BLOCK_ENTITY,
   render_layer: RenderLayer::Cutout,
   ..BlockRow::SOLID
 };

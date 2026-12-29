@@ -78,6 +78,12 @@ impl SurfaceState {
     self.settling = false;
   }
 
+  /// Notes that the surface is to be configured in another way, of the
+  /// same size, before the next frame (R586).
+  pub(crate) fn change(&mut self) {
+    self.stale = true;
+  }
+
   /// Whether the window has pixels to show a frame in: no side is zero.
   pub(crate) fn has_area(&self) -> bool {
     self.size.0 > 0 && self.size.1 > 0
@@ -169,6 +175,15 @@ mod tests {
   #[test]
   fn a_configured_surface_is_not_configured_again() {
     let state = configured();
+    assert_eq!(state.pending_size(), None);
+  }
+
+  #[test]
+  fn r586_a_change_of_the_options_configures_once_at_the_same_size() {
+    let mut state = configured();
+    state.change();
+    assert_eq!(state.pending_size(), Some(SIZE));
+    state.configured();
     assert_eq!(state.pending_size(), None);
   }
 

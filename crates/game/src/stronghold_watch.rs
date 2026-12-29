@@ -6,9 +6,12 @@
 // --------------------------------------------------------------------------
 
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use haiku_core::{BlockPos, ChunkPos, DimensionId};
-use haiku_gen::{Generator, PlanPart, StrongholdPlan, StrongholdSite};
+use haiku_gen::{
+  Generator, PlanPart, SiteLookup, StrongholdPlan, StrongholdSite,
+};
 use haiku_mobs::NoSpawnZones;
 
 use crate::stronghold_place::StrongholdPlace;
@@ -39,6 +42,12 @@ pub(crate) const ZONE_REACH: i32 = 256;
 /// `ZONE_REACH` of the player. Each tick it only compares the player's
 /// cell with the cell of the last tick and, when it moved, looks for the
 /// named box that holds the new cell.
+///
+/// Where a site stands is found by reading up to 1,000 columns of the land,
+/// and its plan takes some 90 ms, which cost the owner ticks of 115 and
+/// 126 ms in flight. So the watch has the site and the plan that come within
+/// reach made on a thread of its own, and asks again when that has ended.
+/// Only over the site itself does a tick wait for them (R611).
 #[derive(Debug, Default)]
 pub struct StrongholdWatch {
   /// The chunk, dimension and trip count of the last site lookup.
@@ -51,6 +60,9 @@ pub struct StrongholdWatch {
   cell: Option<BlockPos>,
   /// The place of that cell, `None` outside the plan.
   place: Option<StrongholdPlace>,
+  /// The thread that fits the sites round the player and builds the plan of
+  /// the nearest one, while there is one (R611).
+  fitting: Option<JoinHandle<()>>,
   /// Site lookups made so far, for the cost figures.
   lookups: u64,
   /// Place lookups made so far, for the cost figures.
@@ -71,23 +83,33 @@ impl StrongholdWatch {
   /// the `travels`th trip of the session. Returns whether the no-spawn
   /// zones changed, so that the caller hands them to the entity store.
   ///
-  /// Only a new chunk, dimension or trip count asks the generator; the
-  /// End has no stronghold and no sanctuary.
+  /// Only a new chunk, dimension or trip count asks the generator, and
+  /// the end of a fit that it had started; the End has no stronghold and
+  /// no sanctuary.
+  ///
+  /// # Panics
+  ///
+  /// When the thread that fits a site panicked, with its message.
   pub fn refresh(
     &mut self,
-    generator: &Generator,
+    generator: &Arc<Generator>,
     dimension: DimensionId,
     travels: u64,
     feet: BlockPos,
   ) -> bool {
     let key = (travels, dimension, feet.chunk());
     let mut zones_changed = false;
-    if self.key != Some(key) {
+    let fitted = self.fit_has_ended();
+    if fitted || self.key != Some(key) {
       let new_trip = self.key.is_none_or(|(t, _, _)| t != travels);
+      let new_land = self.key.is_none_or(|(_, d, _)| d != dimension);
       self.key = Some(key);
       self.cell = None;
       self.lookups += 1;
-      self.near = StrongholdWatch::find_near(generator, dimension, feet);
+      if new_trip || new_land {
+        self.near = None;
+      }
+      self.look_near(generator, dimension, feet);
       let zones = match &self.near {
         Some((_, plan)) => StrongholdWatch::zones_of(plan),
         None => NoSpawnZones::none(),
@@ -108,50 +130,161 @@ impl StrongholdWatch {
     zones_changed
   }
 
-  /// The nearest site and its plan when the site lies within
-  /// `ZONE_REACH` of `feet` on the ground plane.
-  fn find_near(
-    generator: &Generator,
+  /// Whether the thread that fitted a site has ended since the last call.
+  ///
+  /// # Panics
+  ///
+  /// When that thread panicked, with its message.
+  fn fit_has_ended(&mut self) -> bool {
+    match self.fitting.take_if(|fit| fit.is_finished()) {
+      Some(fit) => {
+        if let Err(cause) = fit.join() {
+          std::panic::resume_unwind(cause);
+        }
+        true
+      }
+      None => false,
+    }
+  }
+
+  /// Sets `near` to the nearest site and its plan when the site lies
+  /// within `ZONE_REACH` of `feet` on the ground plane, else to `None`.
+  ///
+  /// When a site that comes into question is not fitted yet, or the plan of
+  /// the nearest one is not built, a thread of its own does it, one at a
+  /// time, and the site known so far stays near for as long as it is within
+  /// reach (R611).
+  fn look_near(
+    &mut self,
+    generator: &Arc<Generator>,
     dimension: DimensionId,
     feet: BlockPos,
-  ) -> Option<(StrongholdSite, Arc<StrongholdPlan>)> {
+  ) {
     let nether = match dimension {
       DimensionId::Overworld => false,
       DimensionId::Nether => true,
-      DimensionId::End => return None,
+      DimensionId::End | DimensionId::Aether => {
+        self.near = None;
+        return;
+      }
     };
-    let site = if nether {
-      generator.sanctuary_site_nearest(feet.x, feet.z)
-    } else {
-      generator.stronghold_site_nearest(feet.x, feet.z)
-    };
+    let at = (feet.x, feet.z);
+    match generator.stronghold_site_within(at, nether, ZONE_REACH) {
+      SiteLookup::Nothing => self.near = None,
+      SiteLookup::Nearest(site) => {
+        let known = self.near.as_ref().is_some_and(|(old, _)| *old == site);
+        if !StrongholdWatch::in_reach(&site, nether, feet) {
+          self.near = None;
+        } else if !known {
+          let plan = if StrongholdWatch::is_within(&site, nether, feet, 0) {
+            Some(StrongholdWatch::plan_of(generator, &site, nether))
+          } else {
+            generator.kept_plan(&site, nether)
+          };
+          match plan {
+            Some(plan) => self.near = Some((site, plan)),
+            None => self.have_made(generator, nether, feet),
+          }
+        }
+      }
+      SiteLookup::Unfitted => self.have_made(generator, nether, feet),
+    }
+  }
+
+  /// Has the sites round `feet` and the plan of the nearest one made on a
+  /// thread of its own, unless one is at it, and forgets the site known so
+  /// far when it is out of reach (R611).
+  fn have_made(
+    &mut self,
+    generator: &Arc<Generator>,
+    nether: bool,
+    feet: BlockPos,
+  ) {
+    let left_behind = self.near.as_ref().is_some_and(|(site, _)| {
+      !StrongholdWatch::in_reach(site, nether, feet)
+    });
+    if left_behind {
+      self.near = None;
+    }
+    if self.fitting.is_none() {
+      self.fitting = Some(StrongholdWatch::fit(generator, nether, feet));
+    }
+  }
+
+  /// Starts the thread that fits the sites round `feet` and builds the plan
+  /// of the nearest one, also when it is not within reach yet: who flies
+  /// toward it is there in a few seconds. The generator keeps both, so
+  /// nothing is handed back.
+  ///
+  /// # Panics
+  ///
+  /// When the system starts no thread.
+  fn fit(
+    generator: &Arc<Generator>,
+    nether: bool,
+    feet: BlockPos,
+  ) -> JoinHandle<()> {
+    let generator = Arc::clone(generator);
+    thread::Builder::new()
+      .name("stronghold-fit".to_owned())
+      .spawn(move || {
+        let site = if nether {
+          generator.sanctuary_site_nearest(feet.x, feet.z)
+        } else {
+          generator.stronghold_site_nearest(feet.x, feet.z)
+        };
+        StrongholdWatch::plan_of(&generator, &site, nether);
+      })
+      .expect("the thread that fits a stronghold can be started")
+  }
+
+  /// Whether `site` lies within `ZONE_REACH` of `feet` on the ground
+  /// plane: its sanctuary with `nether`, else its stronghold.
+  fn in_reach(site: &StrongholdSite, nether: bool, feet: BlockPos) -> bool {
+    StrongholdWatch::is_within(site, nether, feet, ZONE_REACH)
+  }
+
+  /// Whether `site` lies within `blocks` of `feet` on the ground plane, on
+  /// either axis of it (see `in_reach`).
+  fn is_within(
+    site: &StrongholdSite,
+    nether: bool,
+    feet: BlockPos,
+    blocks: i32,
+  ) -> bool {
     let bounds = if nether {
       site.sanctuary_bounds()
     } else {
       site.bounds()
     };
-    let reach = bounds.expand(ZONE_REACH);
-    let in_plane = reach.lo[0] <= feet.x
+    let reach = bounds.expand(blocks);
+    reach.lo[0] <= feet.x
       && feet.x <= reach.hi[0]
       && reach.lo[2] <= feet.z
-      && feet.z <= reach.hi[2];
-    if !in_plane {
-      return None;
-    }
-    let plan = if nether {
-      generator.sanctuary_plan(&site)
+      && feet.z <= reach.hi[2]
+  }
+
+  /// The plan of the sanctuary of `site` with `nether`, else of its
+  /// stronghold.
+  fn plan_of(
+    generator: &Generator,
+    site: &StrongholdSite,
+    nether: bool,
+  ) -> Arc<StrongholdPlan> {
+    if nether {
+      generator.sanctuary_plan(site)
     } else {
-      generator.stronghold_plan(&site)
-    };
-    Some((site, plan))
+      generator.stronghold_plan(site)
+    }
   }
 
   /// The no-spawn zones of a plan (stronghold design 10.1, 11.4).
   ///
   /// For a stronghold: the whole underground box with its perimeter, so
   /// every room, arena and stair, and the Gatehouse and the plaza with
-  /// the cells above it. For a sanctuary: its inside, its staging area
-  /// and the dais of the End portal. A hostile that a spawner of the
+  /// the cells above it, and the whole tower up to the top of the world,
+  /// its ledges outside too (R627). For a sanctuary: its inside, its staging
+  /// area and the dais of the End portal. A hostile that a spawner of the
   /// ring outside the sanctuary makes is not natural spawning and is not
   /// touched.
   pub fn zones_of(plan: &StrongholdPlan) -> NoSpawnZones {
@@ -168,6 +301,10 @@ impl StrongholdWatch {
     if !plan.is_sanctuary() {
       let under = plan.site().underground_box();
       boxes.push((under.lo, under.hi));
+    }
+    if let Some(tower) = plan.tower() {
+      let whole = tower.bounds();
+      boxes.push((whole.lo, whole.hi));
     }
     for part in parts {
       for b in plan.boxes_of(*part) {
@@ -208,12 +345,12 @@ impl StrongholdWatch {
   }
 
   /// The site the player is inside, with its plan: the underground
-  /// structure, the Gatehouse and the plaza in the Overworld, the
-  /// sanctuary in the Nether. `None` anywhere else.
+  /// structure, the Gatehouse with all of its tower (R627) and the plaza in
+  /// the Overworld, the sanctuary in the Nether. `None` anywhere else.
   pub fn inside(&self) -> Option<(&StrongholdSite, &Arc<StrongholdPlan>)> {
     let cell = self.cell?;
     let (site, plan) = self.near.as_ref()?;
-    plan.bounds().contains(cell).then_some((site, plan))
+    plan.holds(cell).then_some((site, plan))
   }
 
   /// The site that lies within reach of the player, inside it or not.
@@ -241,7 +378,7 @@ impl StrongholdWatch {
   }
 
   /// The site lookups made so far: one per chunk, dimension or trip
-  /// change.
+  /// change, and one when a fit has ended.
   pub fn lookups(&self) -> u64 {
     self.lookups
   }

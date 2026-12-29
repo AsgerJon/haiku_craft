@@ -84,14 +84,12 @@ pub enum BlockKind {
   /// Dead Horn Coral Block (L1586), pickaxe per L1753.
   DeadHornCoralBlock,
   /// Crimson Nylium (L1582), hardness 0.4, resistance 0.4 (APPROX
-  /// for resistance). Drops Netherrack; no tool is named. Silk touch
-  /// giving the Nylium itself, and spread onto Netherrack (a random
-  /// tick), are not built.
+  /// for resistance). Drops Netherrack, itself with Silk Touch (R675); no
+  /// tool is named. Spread onto Netherrack (a random tick) is not built.
   CrimsonNylium,
   /// Warped Nylium (L1582), hardness 0.4, resistance 0.4 (APPROX
-  /// for resistance). Drops Netherrack; no tool is named. Silk touch
-  /// giving the Nylium itself, and spread onto Netherrack (a random
-  /// tick), are not built.
+  /// for resistance). Drops Netherrack, itself with Silk Touch (R675); no
+  /// tool is named. Spread onto Netherrack (a random tick) is not built.
   WarpedNylium,
   // catalog/blocks/stairs_slabs_walls.rs (4.4.2)
   /// Stairs of a rock, for `RockKind::WITH_STAIRS` (Spec 4.4.2
@@ -166,13 +164,11 @@ pub enum BlockKind {
   /// A metal, gem, or raw storage block (L1640).
   MineralBlock(MineralKind),
   /// Nether Gold Ore (L1627); wooden pickaxe, 2 to 6 gold nuggets.
-  /// Fortune on the nugget count is not built. Smelting to Gold Ingot
-  /// (L2932) is a separate recipe row.
+  /// Smelting to Gold Ingot (L2932) is a separate recipe row.
   NetherGoldOre,
   /// Nether Quartz Ore (L1636); wood tier, 2 to 5 xp, drops Nether
-  /// Quartz. Fortune and silk touch are not built. Smelting to Quartz
-  /// (L2932) and blasting (L2940) are gaps (R255). R255 lifts the R75
-  /// and R222 deferral of this block.
+  /// Quartz. Smelting to Quartz (L2932) and blasting (L2940) are gaps
+  /// (R255). R255 lifts the R75 and R222 deferral of this block.
   NetherQuartzOre,
   /// Ancient Debris (L1637); diamond pickaxe (L1459, L1783).
   /// APPROX: the model is a cube, as the spec gives no axis state.
@@ -629,7 +625,8 @@ pub enum BlockKind {
   WetSponge,
   /// Dried Kelp Block (Spec 4.4.14 (L1751), 7.2.3 (L2843)).
   DriedKelpBlock,
-  /// Spawner (Spec 4.4.14 (L1751)). Spawning is not built (R229).
+  /// Spawner (Spec 4.4.14 (L1751)). Its block entity makes it work (R540,
+  /// R578).
   Spawner,
   /// Observer (Spec 4.4.14 (L1751), 5.8.3): hardness 3 / 3, six facings
   /// (APPROX, R234). Its change detection and 2 tick pulse are not built
@@ -642,8 +639,8 @@ pub enum BlockKind {
   /// and neither is the creaking mob it wakes (R227).
   CreakingHeart,
   /// Sculk Catalyst (Spec 4.4.14 (L1752), 4.6.1 (L1780), L1734): a cube of
-  /// hardness 3 that gives light 6. Its spread of sculk is not built
-  /// (R228).
+  /// hardness 3 that gives light 6 (R228). When something dies near it, it
+  /// blooms, and sculk grows from there (R679).
   SculkCatalyst,
   /// Sculk Shrieker (Spec 4.4.14 (L1752), 4.6.1 (L1780)): a cube of
   /// hardness 3. Its shriek and the Warden it summons are not built (R228).
@@ -678,8 +675,8 @@ pub enum BlockKind {
   /// Pale Moss Carpet (Spec 4.4.14 (L1493), 4.6.1 (L1780)). Its side
   /// connections are not built, as for Moss Carpet (R222).
   PaleMossCarpet,
-  /// Sculk (Spec 4.4.14 (L1752), 4.6.1 (L1780)). Its spread and the
-  /// experience it gives when broken are not built (R222).
+  /// Sculk (Spec 4.4.14 (L1752), 4.6.1 (L1780)). It gives 1 experience
+  /// and no item (R675), and a Sculk Catalyst spreads it (R679).
   Sculk,
   /// Hanging Roots (Spec 4.4.7 (L1687), 4.6.1 (L1792)). Hangs from the
   /// block above (R224).
@@ -717,7 +714,8 @@ pub enum BlockKind {
   /// solid face (R225).
   ResinClump,
   /// Sculk Vein (Spec 4.4.14 (L1752)): a multi-face sculk bit that attaches
-  /// to a solid face. Its spread is not built (R225).
+  /// to solid faces on any of the six sides of its cell (R680). It grows
+  /// round the sculk that a Sculk Catalyst spreads (R679).
   SculkVein,
   /// Shelf Mushroom (Spec 4.4.7 (L1687), L1669): a plant of hardness 0 that
   /// grows on poplar logs (L817, L819). The spec names no face, so it
@@ -743,24 +741,24 @@ pub enum BlockKind {
   /// Shroomlight (L1759); light 15 (L1725), hoe speeds mining (L1780).
   /// Slow-sliding friction (L3804) is not built.
   Shroomlight,
-  /// Live Tube Coral Block (L1753), pickaxe, 1.5 / 6. Drops itself
-  /// (APPROX: L1753 does not state the drop). Dying without adjacent
+  /// Live Tube Coral Block (L1753), pickaxe, 1.5 / 6. Drops its dead
+  /// form, itself with Silk Touch (L1593; R675). Dying without adjacent
   /// water after a delay is R376 (coral.rs, APPROX delay).
   TubeCoralBlock,
-  /// Live Brain Coral Block (L1753), pickaxe, 1.5 / 6. Drops itself
-  /// (APPROX: L1753 does not state the drop). Dying without adjacent
+  /// Live Brain Coral Block (L1753), pickaxe, 1.5 / 6. Drops its dead
+  /// form, itself with Silk Touch (L1593; R675). Dying without adjacent
   /// water after a delay is R376 (coral.rs, APPROX delay).
   BrainCoralBlock,
-  /// Live Bubble Coral Block (L1753), pickaxe, 1.5 / 6. Drops itself
-  /// (APPROX: L1753 does not state the drop). Dying without adjacent
+  /// Live Bubble Coral Block (L1753), pickaxe, 1.5 / 6. Drops its dead
+  /// form, itself with Silk Touch (L1593; R675). Dying without adjacent
   /// water after a delay is R376 (coral.rs, APPROX delay).
   BubbleCoralBlock,
-  /// Live Fire Coral Block (L1753), pickaxe, 1.5 / 6. Drops itself
-  /// (APPROX: L1753 does not state the drop). Dying without adjacent
+  /// Live Fire Coral Block (L1753), pickaxe, 1.5 / 6. Drops its dead
+  /// form, itself with Silk Touch (L1593; R675). Dying without adjacent
   /// water after a delay is R376 (coral.rs, APPROX delay).
   FireCoralBlock,
-  /// Live Horn Coral Block (L1753), pickaxe, 1.5 / 6. Drops itself
-  /// (APPROX: L1753 does not state the drop). Dying without adjacent
+  /// Live Horn Coral Block (L1753), pickaxe, 1.5 / 6. Drops its dead
+  /// form, itself with Silk Touch (L1593; R675). Dying without adjacent
   /// water after a delay is R376 (coral.rs, APPROX delay).
   HornCoralBlock,
   /// End Rod (Spec 4.4.11 (L1726), L1564): light 14, six facings, a slim
@@ -808,9 +806,9 @@ pub enum BlockKind {
   /// which is not built (R253). Its hardness and drop are APPROX (R253).
   SoulCampfire,
   /// Decorated Pot (Spec 4.4.12 (L1741), 6.10.2): hardness and resistance 0
-  /// (L1741), and it drops itself (L1741). Its sherds, the cracking into
-  /// parts, and its contents are not built (R253). Its shape is a box
-  /// (APPROX, R253).
+  /// (L1741), and it drops itself (L1741), to a tool its 4 bricks (L2758;
+  /// R675). Its sherds and its contents are not built (R253). Its shape is
+  /// a box (APPROX, R253).
   DecoratedPot,
   /// Dried Ghast (Spec 4.4.7 (L1687), L1520): a hydration state 0 to 3
   /// (L1520, L1687). Its rules are inferred (L1810). Becoming a ghast and
@@ -1063,6 +1061,34 @@ pub enum BlockKind {
   /// writes it lit in the safe parts; the arenas hold it unlit, for the
   /// code that lights it when an arena is won (design 8.3, 14.1).
   WardedLamp,
+  // catalog/blocks/great_ship.rs (R600; end ship design 7.1)
+  /// Ship Lamp (R600, APPROX): the lamp of the great End ship, dark until
+  /// she awakes. An unbreakable full cube with the `Lit` state, off by
+  /// default, and light 15 only while lit. No item.
+  ShipLamp,
+  /// Wing Loom (R600, APPROX): the machine aboard the great End ship that
+  /// makes Elytras out of Chorus Fruit. An unbreakable full cube whose
+  /// `HorizontalFacing` is the side toward the room; `Lit` while it works.
+  /// No item. Only the block exists here; its work is R601.
+  WingLoom,
+  /// Wing Mount (R600, APPROX): the hook on the wall behind it from which
+  /// the great pair of wings hangs. Unbreakable, without collision, with
+  /// an outline that a use can find. No item.
+  WingMount,
+  /// Helm (R600, APPROX): the wheel on the bridge of the great End ship.
+  /// Its `HorizontalFacing` is the side of the one who steers.
+  /// Unbreakable, no item. Steering is not built.
+  Helm,
+  /// Wing Gate (R632, APPROX): one of the nine cells of a gate of two
+  /// leaves with a pair of wings over the whole of it. `Open` it lets
+  /// everything through, and `Lit` it is awake and its lines glow.
+  /// Unbreakable, no item, and no hand opens it.
+  WingGate,
+  // catalog/blocks/tally_gate.rs (R695; docs/challenge_gates_design.md, 8)
+  /// Tally Gate (R695, APPROX): one of the twelve cells of a gate before a
+  /// challenge room of a stronghold, whose level its `Marks` are. `Open` it
+  /// lets everything through. Unbreakable, no item, and no hand opens it.
+  TallyGate,
 }
 
 // --------------------------------------------------------------------------
@@ -1089,10 +1115,19 @@ impl BlockKind {
     BlockKind::WardedLamp,
   ];
 
+  /// The five kinds of the great End ship (R600, R632), in catalog order.
+  pub const GREAT_SHIP: [BlockKind; 5] = [
+    BlockKind::ShipLamp,
+    BlockKind::WingLoom,
+    BlockKind::WingMount,
+    BlockKind::Helm,
+    BlockKind::WingGate,
+  ];
+
   /// Whether this kind is a stronghold block that no tool or blast
   /// breaks: the warded masonry, stairs and obsidian, the Warded Grate,
-  /// the Ward, the Provision Chest (R528) and the Warded Lamp (R531).
-  /// Hardness -1 and resistance
+  /// the Ward, the Provision Chest (R528), the Warded Lamp (R531) and the
+  /// Tally Gate (R695). Hardness -1 and resistance
   /// 3,600,000, as Bedrock.
   pub fn is_stronghold_unbreakable(self) -> bool {
     matches!(
@@ -1109,6 +1144,7 @@ impl BlockKind {
         | BlockKind::Ward
         | BlockKind::ProvisionChest
         | BlockKind::WardedLamp
+        | BlockKind::TallyGate
     )
   }
 
@@ -1240,8 +1276,8 @@ impl BlockKind {
   /// (L2161, L2163, L2168, L2169), and the pistons (L2256; R309). A full
   /// cube of these takes the power a cube carries (L2124). The doors
   /// join them (L2162; R372), and so do the trapdoors (L2162; R373), the
-  /// copper doors and trapdoors too (L2162; R420), and the Bell (L2173;
-  /// R576).
+  /// copper doors and trapdoors too (L2162; R420), the Bell (L2173; R576),
+  /// and the fence gates (L2162; R625).
   pub fn is_power_consumer(self) -> bool {
     matches!(
       self,
@@ -1260,6 +1296,7 @@ impl BlockKind {
         | BlockKind::CopperTrapdoor(_)
         | BlockKind::WaxedCopperTrapdoor(_)
         | BlockKind::Bell
+        | BlockKind::FenceGate(_)
     )
   }
 
@@ -1695,6 +1732,11 @@ impl BlockKind {
     // and R531 the Warded Lamp as the fifteenth.
     // They sit before the end-relative anchors, so those tests do not move.
     out.extend(BlockKind::STRONGHOLD);
+    // R600 adds the four kinds of the great End ship after them, before
+    // the same anchors, and R632 the Wing Gate as the fifth.
+    out.extend(BlockKind::GREAT_SHIP);
+    // R695 adds the Tally Gate after them, before the same anchors.
+    out.push(BlockKind::TallyGate);
     out.extend([
       BlockKind::Spawner,
       BlockKind::Observer,
@@ -1931,8 +1973,11 @@ mod tests {
     // brick kinds, the two warded stairs, the Warded Obsidian, the
     // Warded Grate, the Ward, the Brazier, the two Pedestals, and the
     // Provision Chest), after the Waxed Copper Trapdoors: 1187. R531 adds
-    // the Warded Lamp as the fifteenth of them: 1188.
-    assert_eq!(BlockKind::all().len(), 1188);
+    // the Warded Lamp as the fifteenth of them: 1188. R600 adds the four
+    // kinds of the great End ship after them: 1192. R632 adds the Wing
+    // Gate as the fifth of them: 1193. R695 adds the Tally Gate after them:
+    // 1194.
+    assert_eq!(BlockKind::all().len(), 1194);
   }
 
   #[test]
@@ -2323,6 +2368,8 @@ mod tests {
     assert!(BlockKind::Tnt.is_power_consumer());
     // R576: a bell rings when it is powered (L2173).
     assert!(BlockKind::Bell.is_power_consumer());
+    let gate = BlockKind::FenceGate(WoodType::Oak);
+    assert!(gate.is_power_consumer(), "L2162 (R625)");
     assert!(!BlockKind::Observer.is_power_consumer(), "a source");
     assert!(!BlockKind::Repeater.is_power_consumer());
     assert!(!BlockKind::Lever.is_power_consumer());

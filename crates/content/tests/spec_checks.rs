@@ -675,9 +675,9 @@ fn spec_4_4_1_tuff_calcite_dripstone() {
 #[test]
 fn spec_4_4_1_blackstone_family() {
   // L1581: Polished Blackstone is hardness 2 (L1581), but its bricks and
-  // chiseled form are 1.5. Not built and not checked: the fortune levels
-  // of the gilded block (see its own test), and the worldgen cracking
-  // (L1127) that makes the cracked bricks.
+  // chiseled form are 1.5. The Fortune levels of the gilded block are
+  // checked in r675_block_drops.rs. Not built and not checked: the
+  // worldgen cracking (L1127) that makes the cracked bricks.
   check_blocks(
     "L1581",
     &[
@@ -693,9 +693,8 @@ fn spec_4_4_1_blackstone_family() {
 
 #[test]
 fn spec_4_4_1_gilded_blackstone_drop() {
-  // L1581: 2 to 5 Gold Nuggets with a 10 percent base chance. Fortune
-  // levels 1, 2, and 3 (which raise the chance) are not built, and silk
-  // touch (which gives the block) is not built either.
+  // L1581: 2 to 5 Gold Nuggets with a 10 percent base chance. Fortune and
+  // Silk Touch are checked in r675_block_drops.rs.
   let def = block_named("Gilded Blackstone").expect("Gilded Blackstone");
   let ok = match def.loot {
     BlockLoot::ItemChance { item, min, max, chance } => {
@@ -738,8 +737,9 @@ fn spec_4_4_1_basalt_terracotta_nether() {
 #[test]
 fn spec_4_4_1_nylium_drop() {
   // L1582: Nylium drops Netherrack. The count of one is APPROX, since
-  // L1582 states no count. Silk touch (which gives the Nylium) and spread
-  // onto Netherrack (a random tick) are not built.
+  // L1582 states no count. Silk Touch, which gives the Nylium, is checked
+  // in r675_block_drops.rs. Spread onto Netherrack (a random tick) is not
+  // built.
   let netherrack = ItemKind::Block(BlockKind::Rock(RockKind::Netherrack));
   for name in ["Crimson Nylium", "Warped Nylium"] {
     let def = block_named(name).expect(name);
@@ -838,8 +838,8 @@ fn spec_4_4_1_bone_obsidian_dead_coral() {
 #[test]
 fn spec_4_4_1_live_coral() {
   // L1753: the five live coral blocks are 1.5 / 6 and need a pickaxe.
-  // Each drops itself (APPROX: L1753 names no drop). Dying without
-  // adjacent water after a delay is R376 (crates/world/src/coral.rs).
+  // Dying without adjacent water after a delay is R376
+  // (crates/world/src/coral.rs).
   let live = [
     "Tube Coral Block",
     "Brain Coral Block",
@@ -2071,8 +2071,9 @@ fn spec_7_4_2_station_burn_divisor() {
 // cubes) are left out because the spec does not fix them. v1 holds the
 // MUST subset (`MobKind`, section 3.2), the Villager of R430, the Cat
 // and Wolf of R433 (their horse, a variable row, is left out), the
-// Rabbit of R440, the Fox of R441, the Armadillo of R442, and the Camel
-// of R445; the Llama of R444 is left out with the variable rows. The
+// Rabbit of R440, the Fox of R441, the Armadillo of R442, the Camel of
+// R445, and the Mooshroom of R596 (its line, L3478, lies in the range);
+// the Llama of R444 is left out with the variable rows. The
 // other creatures are checked as absent: Squid, Bat, and Cave Spider
 // are SHOULD, the rest DEFER (coverage, section 8).
 
@@ -2083,6 +2084,7 @@ fn spec_8_3_1_passive_land_health() {
     &[
       ("Pig", 10.0),
       ("Cow", 10.0),
+      ("Mooshroom", 10.0),
       ("Sheep", 8.0),
       ("Chicken", 4.0),
       ("Villager", 20.0),
@@ -2097,7 +2099,6 @@ fn spec_8_3_1_passive_land_health() {
   check_absent_mobs(
     "L3476-L3510 (coverage 8.3)",
     &[
-      ("Mooshroom", 10.0),
       ("Skeleton Horse", 15.0),
       ("Zombie Horse", 25.0),
       ("Goat", 10.0),
@@ -2229,9 +2230,10 @@ fn spec_10_1_1_damage_type_count() {
   // The game defines 51 (L4566); v1 holds the 23 types of its own
   // sources (section 3.2, coverage 10.1.1 to 10.1.3, R80). R367 adds
   // Thrown (L4625) for the thrown items: 24. R558 adds Fly Into Wall
-  // (L4586) for a crash on wings: 25.
+  // (L4586) for a crash on wings: 25. Rammed is none of the 51 but our own
+  // (R640): 26.
   let count = DamageType::ALL.len();
-  assert_eq!(count, 25, "L4566 (section 3.2): the v1 set of the 51");
+  assert_eq!(count, 25 + 1, "L4566 (section 3.2): the v1 set of the 51");
 }
 
 #[test]
@@ -2254,6 +2256,8 @@ fn spec_10_1_1_scaling_modes() {
       DamageType::Explosion | DamageType::PlayerExplosion => {
         DamageScaling::Always
       }
+      // Our own type goes by no difficulty (R640).
+      DamageType::Rammed => DamageScaling::Never,
       _ => DamageScaling::WhenCausedByLivingNonPlayer,
     };
     let got = kind.scaling();
@@ -2282,6 +2286,8 @@ fn spec_10_1_2_ignores_armor() {
       DamageType::Freeze,
       DamageType::OnFire,
       DamageType::Magic,
+      // Our own (R640).
+      DamageType::Rammed,
     ]),
   );
 }
@@ -2310,6 +2316,8 @@ fn spec_10_1_2_pierces_shield() {
       DamageType::HotFloor,
       DamageType::LightningBolt,
       DamageType::SweetBerryBush,
+      // Our own (R640).
+      DamageType::Rammed,
     ]),
   );
 }
@@ -2356,6 +2364,17 @@ fn spec_10_1_3_effects_bypass() {
     DamageType::bypasses_effects,
     &[(DamageType::Starve, true)],
   );
+}
+
+#[test]
+fn r640_nothing_stops_the_dragon_but_the_two_that_stop_all() {
+  let kind = DamageType::Rammed;
+  assert_eq!(DamageType::ALL.last(), Some(&kind), "it is the last");
+  assert!(kind.ignores_armor() && kind.pierces_shield());
+  assert!(kind.bypasses_effects() && kind.no_knockback());
+  assert!(!kind.bypasses_invulnerability(), "Creative and a totem do");
+  assert_eq!(kind.fixed_amount(), None);
+  assert!(kind.death_message().contains("in the way of the dragon"));
 }
 
 #[test]

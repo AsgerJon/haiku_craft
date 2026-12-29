@@ -6,7 +6,7 @@
 
 use haiku_content::StatusEffect;
 use haiku_core::Rgb;
-use haiku_player::SleepState;
+use haiku_player::{BedView, SleepState};
 
 use crate::framebuffer::Framebuffer;
 use crate::scene::Scene;
@@ -20,10 +20,6 @@ const BLACK: Rgb = Rgb::from_hex(0x00_00_00);
 
 /// The sleep darkening at its darkest, 0.8 (R62, own tunable).
 const SLEEP_DARKEST: f32 = 0.8;
-
-/// The ticks in bed before the darkening is at its darkest (R62, own
-/// tunable).
-const SLEEP_FULL_TICKS: f32 = 40.0;
 
 /// The ticks over which the darkening fades after waking (R62, own
 /// tunable).
@@ -40,11 +36,12 @@ const FREEZE_FULL_TICKS: f32 = 140.0;
 /// The strongest freezing tint, 0.6 (R62, own tunable).
 const FREEZE_MAX_ALPHA: f32 = 0.6;
 
-/// The nausea wobble amplitude in pixels at amplifier 0 (R62, own
-/// tunable).
+/// The nausea wobble amplitude in pixels of the GUI at amplifier 0 (R62,
+/// own tunable; R706).
 const NAUSEA_AMPLITUDE_PX: f64 = 6.0;
 
-/// The nausea wobble spatial frequency per row (R62, own tunable).
+/// The nausea wobble spatial frequency per row of the GUI (R62, own
+/// tunable; R706).
 const NAUSEA_FREQUENCY: f64 = 0.05;
 
 /// The nausea wobble speed in radians per second (R62, own tunable).
@@ -58,11 +55,12 @@ const PORTAL_RGB: Rgb = Rgb::from_hex(0x8E_3C_FF);
 /// grows from 0, so that it builds up as the trip nears.
 const PORTAL_TINT_MAX: f32 = 0.4;
 
-/// The portal warp in pixels at full portal time (APPROX, R254).
+/// The portal warp in pixels of the GUI at full portal time (APPROX, R254,
+/// R706).
 const PORTAL_WARP_PX: f64 = 10.0;
 
-/// The portal ripple's spatial frequency, in radians per pixel (APPROX,
-/// R254).
+/// The portal ripple's spatial frequency, in radians per pixel of the GUI
+/// (APPROX, R254, R706).
 const RIPPLE_FREQUENCY: f64 = 0.045;
 
 /// The portal ripple's speed in radians per second (APPROX, R254).
@@ -76,8 +74,9 @@ pub(crate) const CHANNEL_VALUES: usize = 256;
 // --------------------------------------------------------------------------
 
 /// The full-screen effects of one frame: powder snow freezing, sleep
-/// darkening, the nausea wobble, and the portal ripple and tint (Spec
-/// 12.5.13, R62, R254), worked out once as tables (lag stage 27).
+/// darkening, the nausea wobble, the portal ripple and tint, and the veil
+/// of a journey (Spec 12.5.13, R62, R254, R603), worked out once as tables
+/// (lag stage 27).
 ///
 /// The effects act on the world and the hand, before the HUD is laid
 /// over them. A tint turns each colour channel into another value, so
@@ -86,6 +85,10 @@ pub(crate) const CHANNEL_VALUES: usize = 256;
 /// column. The CPU path applies the tables with `apply`, and the GPU
 /// path sends the same tables to its composite pass, so both show the
 /// same picture.
+///
+/// The frame is the picture of the world, which may have more pixels than
+/// the GUI (`FrameSizes`, R706). The waves keep the size that they have on
+/// the screen: they are measured in pixels of the GUI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScreenEffects {
   /// The value each channel value shows after every tint of the frame:
@@ -109,11 +112,20 @@ pub(crate) struct ScreenEffects {
 
 impl ScreenEffects {
   /// The effects of the frame of `scene`, for a frame of `size` (width,
-  /// height) pixels.
+  /// height) pixels, of which `grain` lie side by side under one of the GUI
+  /// (`FrameSizes::grain`, R706).
   ///
-  /// The tints come in this order: freezing, sleep, portal. The wobble
-  /// comes before the ripple.
-  pub(crate) fn of(scene: &Scene<'_>, size: (u32, u32)) -> ScreenEffects {
+  /// The tints come in this order: freezing, sleep, portal, veil. The
+  /// wobble comes before the ripple.
+  ///
+  /// The veil stands in the place of the tint of the sleep, also where it
+  /// is clear: who wakes after a journey is held in the bed as one who is
+  /// just waking, and the veil alone says how dark it is for him (R603).
+  pub(crate) fn of(
+    scene: &Scene<'_>,
+    size: (u32, u32),
+    grain: f64,
+  ) -> ScreenEffects {
     let mut tints: Vec<(Rgb, f32)> = Vec::new();
     let frozen = scene.player.body.frozen_ticks.max(0) as f32;
     if frozen > 0.0 {
@@ -121,16 +133,20 @@ impl ScreenEffects {
       tints.push((FREEZE_RGB, ratio * FREEZE_MAX_ALPHA));
     }
     let darkness = match scene.player.sleep {
+      // R685: his eyes stay open until he has seen what is over him.
       SleepState::Asleep { ticks, .. } => {
-        (ticks as f32 / SLEEP_FULL_TICKS).clamp(0.0, 1.0) * SLEEP_DARKEST
+        BedView::shut(ticks) * SLEEP_DARKEST
       }
+      // It clears from as dark as it was, or one who gets up at once would
+      // see it go dark first.
       SleepState::Waking { ticks } => {
         let left = 1.0 - ticks as f32 / WAKE_FADE_TICKS;
-        left.clamp(0.0, 1.0) * SLEEP_DARKEST
+        let was = scene.player.shut_at_rise() * SLEEP_DARKEST;
+        left.clamp(0.0, 1.0) * was
       }
       SleepState::Awake => 0.0,
     };
-    if darkness > 0.0 {
+    if darkness > 0.0 && scene.veil.is_none() {
       tints.push((BLACK, darkness));
     }
     let nausea =
@@ -145,7 +161,9 @@ impl ScreenEffects {
       portal = Some(f64::from(progress) * PORTAL_WARP_PX);
       tints.push((PORTAL_RGB, PORTAL_TINT_MAX * progress));
     }
-    ScreenEffects::build(&tints, (nausea, portal), scene.seconds, size)
+    tints.extend(scene.veil);
+    let warps = (nausea, portal);
+    ScreenEffects::at_grain(&tints, warps, scene.seconds, size, grain)
   }
 
   /// The effects with no tint and no shift, for a frame of `size`: those
@@ -157,7 +175,8 @@ impl ScreenEffects {
   /// The effects from their parts: the `tints` in the order they are
   /// laid (colour and amount from 0 to 1), the amplitudes in pixels of
   /// the nausea wobble and of the portal ripple (`warps`, None for an
-  /// effect that is off), the time in `seconds`, and the frame `size`.
+  /// effect that is off), the time in `seconds`, and the frame `size`,
+  /// whose pixels are those of the GUI.
   ///
   /// # Panics
   ///
@@ -168,6 +187,24 @@ impl ScreenEffects {
     seconds: f64,
     size: (u32, u32),
   ) -> ScreenEffects {
+    ScreenEffects::at_grain(tints, warps, seconds, size, 1.0)
+  }
+
+  /// As `build`, for a frame of which `grain` pixels lie side by side under
+  /// one of the GUI, by which the amplitudes are measured: each wave is so
+  /// many times as high and as long in the pixels of the frame (R706).
+  ///
+  /// # Panics
+  ///
+  /// As for `build`, and when `grain` is less than 1.
+  pub(crate) fn at_grain(
+    tints: &[(Rgb, f32)],
+    warps: (Option<f64>, Option<f64>),
+    seconds: f64,
+    size: (u32, u32),
+    grain: f64,
+  ) -> ScreenEffects {
+    assert!(grain >= 1.0, "the world is never coarser than the GUI");
     let (width, height) = size;
     let mut tint = [[0_u8; 3]; CHANNEL_VALUES];
     for (value, slot) in tint.iter_mut().enumerate() {
@@ -186,25 +223,26 @@ impl ScreenEffects {
     let wobble = nausea.map(|amplitude| {
       (0..height)
         .map(|y| {
-          let phase =
-            f64::from(y) * NAUSEA_FREQUENCY + seconds * NAUSEA_SPEED;
-          (amplitude * phase.sin()).round() as i32
+          let row = f64::from(y) / grain;
+          let phase = row * NAUSEA_FREQUENCY + seconds * NAUSEA_SPEED;
+          (amplitude * grain * phase.sin()).round() as i32
         })
         .collect()
     });
     let ripple = portal.map(|amplitude| {
       let across = (0..height)
         .map(|y| {
-          let phase =
-            f64::from(y) * RIPPLE_FREQUENCY + seconds * RIPPLE_SPEED;
-          (amplitude * phase.sin()).round() as i32
+          let row = f64::from(y) / grain;
+          let phase = row * RIPPLE_FREQUENCY + seconds * RIPPLE_SPEED;
+          (amplitude * grain * phase.sin()).round() as i32
         })
         .collect();
       let down = (0..width)
         .map(|x| {
-          let phase = f64::from(x) * RIPPLE_FREQUENCY * 1.3
-            - seconds * RIPPLE_SPEED * 0.7;
-          (amplitude * phase.cos()).round() as i32
+          let column = f64::from(x) / grain;
+          let phase =
+            column * RIPPLE_FREQUENCY * 1.3 - seconds * RIPPLE_SPEED * 0.7;
+          (amplitude * grain * phase.cos()).round() as i32
         })
         .collect();
       (across, down)
@@ -593,6 +631,32 @@ mod tests {
         assert_eq!(effects.source(x, y), (sx as u32, sy as u32));
       }
     }
+  }
+
+  #[test]
+  fn r706_the_waves_are_as_large_on_the_screen_in_a_finer_world() {
+    let warps = (Some(6.0), Some(10.0));
+    let fine_size = (2 * SIZE.0, 2 * SIZE.1);
+    let coarse = ScreenEffects::build(&[], warps, 1.5, SIZE);
+    let fine = ScreenEffects::at_grain(&[], warps, 1.5, fine_size, 2.0);
+    assert_eq!(fine.size(), fine_size);
+    let (coarse, fine) = (coarse.shift_words(), fine.shift_words());
+    assert_eq!(fine.len(), 2 * coarse.len());
+    // Every table has twice the words, and each second one is the shift of
+    // a pixel of the GUI, in pixels that are half as large. The rounding
+    // is finer, so the two are at most a pixel apart.
+    for (at, &shift) in coarse.iter().enumerate() {
+      let twice = fine[2 * at];
+      assert!((twice - 2 * shift).abs() <= 1, "{twice} for {shift}");
+    }
+    assert!(fine.iter().any(|&shift| shift > 10), "it is twice as high");
+    assert!(fine.iter().any(|shift| shift % 2 != 0), "and moves finer");
+  }
+
+  #[test]
+  #[should_panic(expected = "never coarser")]
+  fn r706_a_world_with_fewer_pixels_than_the_gui_is_refused() {
+    ScreenEffects::at_grain(&[], (None, None), 0.0, SIZE, 0.5);
   }
 
   #[test]

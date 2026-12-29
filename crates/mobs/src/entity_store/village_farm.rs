@@ -112,11 +112,7 @@ impl EntityStore {
     villager.day.facing = Some(cell.center());
     match work {
       FieldWork::Harvest => {
-        let how = BreakContext {
-          tool_correct: true,
-          shears: false,
-          drop_items: true,
-        };
+        let how = BreakContext::BARE;
         let broken = ctx
           .world
           .break_block(cell, how)

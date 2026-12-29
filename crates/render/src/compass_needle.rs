@@ -11,7 +11,6 @@ use haiku_content::{Content, ItemKind};
 use haiku_core::{DimensionId, Vec3};
 use haiku_items::{CompassReading, ItemStack};
 
-use crate::camera::lerp_angle;
 use crate::scene::Scene;
 
 // --------------------------------------------------------------------------
@@ -77,14 +76,15 @@ pub(crate) struct NeedleView {
 // --------------------------------------------------------------------------
 
 impl NeedleView {
-  /// The view of the player of `scene` (R537). The place and the facing
-  /// are those of the partial tick.
+  /// The view of the player of `scene` (R537). The place is that of the
+  /// partial tick, and the facing that of the view (R586). For one aboard
+  /// an End ship it is the place in the land where he is seen (R603).
   pub(crate) fn of(scene: &Scene<'_>) -> NeedleView {
     let body = &scene.player.body;
     let partial = scene.partial_tick;
     NeedleView::new(
-      body.lerp_pos(partial),
-      lerp_angle(body.prev_yaw, body.yaw, partial),
+      body.lerp_pos(partial) + scene.eye_drift.at(partial),
+      scene.seen_look().0,
       DimensionId::ALL
         .into_iter()
         .find(|d| d.dimension_type() == scene.world.dimension),

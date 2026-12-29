@@ -446,8 +446,8 @@ impl BlockSound {
   /// APPROX: the spec gives a step rule for every block (L6293 to L6299)
   /// but no step sound per group, so this grouping is ours. Each group
   /// goes to the set whose material it most resembles: stone-like rock
-  /// to `Stone`, planks and logs to `Wood`, plants, leaves, and soft
-  /// earth to `Grass`, metal and fittings to `Metal`, and so on.
+  /// to `Stone`, planks and logs to `Wood`, plants and leaves to `Grass`,
+  /// metal and fittings to `Metal`, and so on.
   pub fn step_set(self) -> Option<StepSet> {
     match self {
       BlockSound::Empty => None,
@@ -496,7 +496,7 @@ impl BlockSound {
       | BlockSound::Stem
       | BlockSound::Scaffolding
       | BlockSound::CreakingHeart => Some(StepSet::Wood),
-      // Plants, leaves, fungi, vines, mud, and soft earth.
+      // Plants, leaves, fungi, vines, and what is overgrown.
       BlockSound::Grass
       | BlockSound::LilyPad
       | BlockSound::WetGrass
@@ -526,13 +526,8 @@ impl BlockSound {
       | BlockSound::MossCarpet
       | BlockSound::BigDripleaf
       | BlockSound::SmallDripleaf
-      | BlockSound::RootedDirt
       | BlockSound::HangingRoots
       | BlockSound::MangroveRoots
-      | BlockSound::MuddyMangroveRoots
-      | BlockSound::Mud
-      | BlockSound::MudBricks
-      | BlockSound::PackedMud
       | BlockSound::SculkVein
       | BlockSound::GlowLichen
       | BlockSound::CherrySapling
@@ -540,6 +535,11 @@ impl BlockSound {
       | BlockSound::PoplarLeaves
       | BlockSound::ShelfMushroom
       | BlockSound::RedShrub => Some(StepSet::Grass),
+      BlockSound::RootedDirt => Some(StepSet::Earth),
+      BlockSound::Mud
+      | BlockSound::MuddyMangroveRoots
+      | BlockSound::MudBricks
+      | BlockSound::PackedMud => Some(StepSet::Mud),
       BlockSound::Gravel | BlockSound::SuspiciousGravel => {
         Some(StepSet::Gravel)
       }
@@ -662,6 +662,8 @@ mod tests {
       (BlockSound::Amethyst, StepSet::Glass),
       (BlockSound::Wool, StepSet::Soft),
       (BlockSound::Honey, StepSet::Soft),
+      (BlockSound::RootedDirt, StepSet::Earth),
+      (BlockSound::PackedMud, StepSet::Mud),
     ];
     for (group, set) in cases {
       assert_eq!(group.step_set(), Some(set), "{group:?}");

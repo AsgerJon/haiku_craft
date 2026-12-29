@@ -56,7 +56,8 @@ pub struct PlayerInput {
   /// A hotbar slot, 0 to 8, selected this tick.
   pub hotbar: Option<u8>,
   /// A drop this tick: `Some(true)` drops the whole stack in the main
-  /// hand, `Some(false)` drops one item from it.
+  /// hand, `Some(false)` drops one item from it, and none of a tool, a
+  /// piece of armour or a totem (R595).
   pub drop: Option<bool>,
   /// Whether the main and off hands swap this tick.
   pub swap_hands: bool,
